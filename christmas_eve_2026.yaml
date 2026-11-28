@@ -7,10 +7,9 @@ condition:
   - condition: template
     value_template: "{{ now().year == 2026 and now().month == 12 and now().day == 24 }}"
 action:
-  - action: shell_command.mystery_phone_engine
+  - action: rest_command.mystery_phone_dial
     data:
-      code: "SURPRISE_CHRISTMAS"
-  - action: script.ring_mystery_phone
+      code: SURPRISE_CHRISTMAS
   - action: automation.turn_off
     target:
       entity_id: automation.mystery_phone_one_shot_christmas_eve_2026

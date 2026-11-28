@@ -1,20 +1,24 @@
-# BooMyers Manor Mystery Phone - Gemini source package
+# BooMyers Manor Mystery Phone
 
-This package extracts the **original, uncorrected** proposed code and configuration from the supplied Word guide. It is for GitHub Copilot review, **not for direct deployment**.
+This repository contains a Home Assistant OS add-on and Asterisk/automation configuration for the Steepletone STP1960 telephone connected through a Linksys PAP2 adapter.
 
-## Contents
-- `engine.py`: original Python game engine, including all themes and game rules.
-- `asterisk/extensions.conf`: proposed Asterisk dial and ring contexts (snippets, not the full installed file).
-- `homeassistant/configuration_snippet.yaml`: proposed `shell_command` snippet, not a complete Home Assistant configuration.
-- `homeassistant/ring_mystery_phone.yaml`: proposed ring script.
-- `homeassistant/mystery_phone_automation.yaml`: proposed webhook automation.
-- `homeassistant/christmas_eve_2026.yaml`: proposed one-time Christmas automation.
-- `ORIGINAL_GEMINI_SETUP_GUIDE.docx`: complete original document, including installation steps and optional sound effects.
+The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.docx`. Its code examples are reference material only; use the corrected files and installation steps in [`INSTALLATION.md`](INSTALLATION.md).
+
+## What is included
+
+- `mystery_phone/`: locally built Home Assistant add-on with the original game engine, serialized background processing, audio generation and bundled prerecorded messages.
+- `extensions.conf`: Asterisk dial and ring-back contexts. Merge these into the Asterisk add-on's custom dialplan; do not replace unrelated configuration.
+- `mystery_phone_automation.yaml` and `ring_mystery_phone.yaml`: return-call automation and script.
+- `configuration_snippet.yaml` and `christmas_eve_2026.yaml`: optional Home Assistant request command and Christmas Eve trigger.
+- `tests/`: standard-library unit tests for reserved answers, state persistence and offline demo playback.
+
+The phone can dial `0001` for the first physical test without an internet connection or Gemini key. After that works, add a Gemini API key to the add-on options and start a theme with its existing theme/difficulty code. The game retains its themes, characters, Easter eggs, lives, hints, endings and personal details.
 
 ## Important
-The extraction preserves the document's code text; it does **not** validate the design or fix bugs. In particular, do not assume the API model IDs, Asterisk media mounts, cross-container webhook URL, Home Assistant shell-command runtime, or ring-back behaviour are correct.
 
-No real API key is included. Do not commit secrets, credentials, private Home Assistant backups or personally identifying files. Use a separate **private** repository, unrelated to Tyne POS.
+- Home Assistant shell commands are not used to run the game. The add-on queues requests so Gemini calls do not block an automation or lose progress to a short execution timeout.
+- The add-on and TECH7Fox Asterisk add-on both use Home Assistant's shared `/media/asterisk` directory. Audio is written as mono 8 kHz, 16-bit PCM WAV, which Asterisk can play.
+- The local HTTP endpoint is protected by a random bearer token. Set the same token in the add-on options and Asterisk dialplan; never commit your actual token or Gemini key.
+- No changes are deployed to a Home Assistant installation by this repository.
 
-## Suggested first Copilot goal
-Review the extracted code against the guide and produce a minimal, testable phone -> Asterisk -> prerecorded audio -> ring-back path. Keep the original game content for later integration. Do not deploy unverified changes to Home Assistant.
+See [`INSTALLATION.md`](INSTALLATION.md) for a plain-English setup and first-test checklist.

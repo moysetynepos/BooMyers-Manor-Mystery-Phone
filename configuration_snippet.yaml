@@ -1,2 +1,12 @@
-shell_command:
-  mystery_phone_engine: 'python3 /config/mystery_phone/engine.py "{{ code }}"'
+# Add this under rest_command: in Home Assistant configuration.yaml.
+# Replace the LAN address with the address you use to open Home Assistant.
+rest_command:
+  mystery_phone_dial:
+    url: "http://<HOME_ASSISTANT_LAN_IP>:8765/dial"
+    method: POST
+    headers:
+      Authorization: !secret mystery_phone_authorization
+      Content-Type: application/json
+    payload: '{"code":"{{ code }}"}'
+    content_type: application/json
+    timeout: 5

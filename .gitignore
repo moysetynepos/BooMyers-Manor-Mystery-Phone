@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+secrets.yaml
+.env
+case_state.json
+case_state.json.tmp

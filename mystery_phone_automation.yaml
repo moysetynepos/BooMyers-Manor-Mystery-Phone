@@ -1,18 +1,19 @@
-alias: Mystery Phone - Game Master Loop
-mode: single
+alias: Mystery Phone - Ring When Audio Is Ready
+mode: queued
+max: 20
 trigger:
   - platform: webhook
-    webhook_id: mystery_phone_dialed
+    # Replace with the Webhook ID configured in the mystery-phone add-on.
+    webhook_id: REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID
     allowed_methods:
       - POST
     local_only: true
+condition:
+  - condition: template
+    value_template: >-
+      {% set job_id = trigger.json.job_id | default('') | string %}
+      {{ job_id | length == 12 and job_id.isdigit() }}
 action:
-  - variables:
-      dialed_code: >-
-        {{ trigger.json.digits | string if trigger is defined and trigger.json is defined and trigger.json.digits is defined else '0000' }}
-  - action: shell_command.mystery_phone_engine
-    data:
-      code: "{{ dialed_code }}"
-  - delay:
-      seconds: 3
   - action: script.ring_mystery_phone
+    data:
+      job_id: "{{ trigger.json.job_id }}"
