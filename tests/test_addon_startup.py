@@ -13,6 +13,7 @@ SERVICE_DIR = (
 class AddonStartupTests(unittest.TestCase):
     def test_server_is_registered_as_an_enabled_s6_longrun(self):
         dockerfile = (ADDON_DIR / "Dockerfile").read_text(encoding="utf-8")
+        addon_config = (ADDON_DIR / "config.yaml").read_text(encoding="utf-8")
         service_run = SERVICE_DIR / "run"
         enabled_service = (
             ADDON_DIR
@@ -21,6 +22,7 @@ class AddonStartupTests(unittest.TestCase):
 
         self.assertIn("COPY rootfs /", dockerfile)
         self.assertNotRegex(dockerfile, r"(?m)^\s*(?:CMD|ENTRYPOINT)\b")
+        self.assertRegex(addon_config, r"(?m)^init:\s*false\s*$")
         self.assertEqual((SERVICE_DIR / "type").read_text(encoding="utf-8").strip(), "longrun")
         self.assertTrue((SERVICE_DIR / "dependencies.d/base").is_file())
         self.assertTrue(enabled_service.is_file())
