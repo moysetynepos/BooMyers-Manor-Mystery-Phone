@@ -84,16 +84,15 @@ THEMES = {
         "sfx_tag": "christmas",
         "setting": (
             "A chaotic Christmas Eve emergency at the North Pole reaching Vicky and Andy at "
-            "BooMyers Manor on Stonelea Court. Santa or his head elf desperately needs their help "
-            "saving the sleigh run—while their two cats, Mister Myers (who loves attacking and "
-            "shredding gift wrapping) and Spooky Boo (who sniffs out Christmas snacks and cat food, "
-            "bites open packets, and sprints off forcing Vicky and Andy to chase her), keep causing "
-            "hilarious, playful festive mischief along the way."
+            "BooMyers Manor. Santa or his head elf desperately needs their help saving the sleigh "
+            "run—while their cats, Mister Myers and Spooky Boo, add playful feline mischief along "
+            "the way."
         ),
         "villains": [
             {
                 "name": "Krampus",
-                "escalation": "Rattling iron chains, stamping hooves in the snow outside Stonelea Court, and heavy breathing down the chimney getting louder with each wrong dial.",
+                "escalation": "Rattling iron chains, stamping hooves in the snow outside BooMyers Manor, and heavy "
+                "breathing down the chimney getting louder with each wrong dial.",
                 "bad_ending": "Krampus hijacks the telephone line with rattling chains, chuckling darkly as he confiscates the naughty list and cancels dessert at BooMyers Manor until next December."
             },
             {
@@ -152,7 +151,8 @@ THEMES = {
             {
                 "name": "The Candle-Snuffer of 1884",
                 "escalation": "An icy sigh sweeping through the earpiece and the caller's last candle sputtering lower with each mistake.",
-                "bad_ending": "The final flame dies with a hiss of cold air; the ghost claims the unresolved memory and fades back into the quarry mist outside Stonelea Court."
+                "bad_ending": "The final flame dies with a hiss of cold air; the ghost claims the unresolved memory "
+                "and fades back into the quarry mist outside BooMyers Manor."
             }
         ]
     },
@@ -188,15 +188,16 @@ THEMES = {
         "villain_style": "Waterlogged, hollow, ghostly sea-captain voice dripping with dread.",
         "sfx_tag": "foghorn",
         "setting": (
-            "Atmospheric coastal horror inspired by John Carpenter's The Fog. A glowing bank of unnatural "
-            "sea mist rolls up from the coast toward Stonelea Court and BooMyers Manor as a century-old "
+            "Atmospheric coastal horror inspired by John Carpenter's The Fog. A glowing bank of "
+            "unnatural sea mist rolls up from the coast toward BooMyers Manor as a century-old "
             "shipwrecked crew calls from the harbour."
         ),
         "villains": [
             {
                 "name": "Captain Blake's Drowned Crew",
                 "escalation": "A deep mournful foghorn, dripping seawater, and the creak of sodden ship timbers pressing closer to the door of BooMyers Manor after each wrong number.",
-                "bad_ending": "A cold brass ship's bell tolls through the static. Captain Blake whispers that the debt of a hundred years is paid in full as the glowing fog swallows Stonelea Court."
+                "bad_ending": "A cold brass ship's bell tolls through the static. Captain Blake whispers that the "
+                "debt of a hundred years is paid in full as the glowing fog swallows BooMyers Manor."
             },
             {
                 "name": "The Phantom Helmsman of the Black Clipper",
@@ -226,7 +227,8 @@ THEMES = {
             {
                 "name": "The Voice in the Storm Drain",
                 "escalation": "Faint circus calliope chimes, the rubbery squeak of a red balloon, and echoing laughter rising from beneath the floorboards with every missed code.",
-                "bad_ending": "Giggling static floods the earpiece as the entity whispers that time is up down on Stonelea Court—and down here, everything floats."
+                "bad_ending": "Giggling static floods the earpiece as the entity whispers that time is up down at "
+                "BooMyers Manor—and down here, everything floats."
             },
             {
                 "name": "The Obsessed Neighbour Upstairs",
@@ -261,7 +263,9 @@ THEMES = {
             {
                 "name": "Hilary Briss the Butcher",
                 "escalation": "A greasy whisper on the line insisting that Vicky and Andy look pale and simply must try a little parcel of the special stuff, growing pushier with each wrong dial.",
-                "bad_ending": "Hilary Briss rings the doorbell of Stonelea Court holding a brown-paper parcel of the special stuff, chuckling that once you dial the wrong number, you never leave his customer list."
+                "bad_ending": "Hilary Briss rings the doorbell of BooMyers Manor holding a brown-paper parcel of "
+                "the special stuff, chuckling that once you dial the wrong number, you never leave "
+                "his customer list."
             },
             {
                 "name": "Pauline Campbell-Jones",
@@ -278,8 +282,9 @@ THEMES = {
         "villain_style": "Imperious, ghostly Victorian phantom echoing through stone halls.",
         "sfx_tag": "thunder",
         "setting": (
-            "A stormy midnight inside a grand gothic cliffside estate modeled on BooMyers Manor—secret "
-            "passages behind portraits, flickering candelabras, dark purple velvet curtains, and a Victorian curse."
+            "A stormy midnight inside a grand gothic cliffside estate modeled at BooMyers "
+            "Manor—secret passages behind portraits, flickering candelabras, dark purple velvet "
+            "curtains, and a Victorian curse."
         ),
         "villains": [
             {
@@ -388,10 +393,11 @@ THEMES = {
         "villain_style": "Cheeky, dramatic, mock-villainous announcer narrating a triumphant feline coup.",
         "sfx_tag": "cat",
         "setting": (
-            "A lighthearted, year-round daft comedy set right inside BooMyers Manor on Stonelea Court! "
-            "Mister Myers (destroyer of boxes, paper, and careful arrangements) and Spooky Boo (notorious "
-            "raider of human snacks and cat-food pouches who bites packets open and legs it down the hallway) "
-            "are either playful undercover sidekicks or cheeky furry masterminds in a ridiculous domestic caper."
+            "A lighthearted, year-round daft comedy set right inside BooMyers Manor at BooMyers "
+            "Manor! Mister Myers (destroyer of boxes, paper, and careful arrangements) and Spooky "
+            "Boo (notorious raider of human snacks and cat-food pouches who bites packets open "
+            "and legs it down the hallway) are either playful undercover sidekicks or cheeky "
+            "furry masterminds in a ridiculous domestic caper."
         ),
         "villains": [
             {
@@ -400,7 +406,7 @@ THEMES = {
                 "bad_ending": "Mission failed! Spooky Boo has successfully chewed into the forbidden treat cupboard and bolted under the bed with the entire stash while Mister Myers stands guard, leaving Vicky and Andy officially outsmarted by two long-haired cats."
             },
             {
-                "name": "Lord Mister Myers' Takeover of Stonelea Court",
+                "name": "Lord Mister Myers' Takeover of BooMyers Manor",
                 "escalation": "Knocked-over coasters, shredded delivery envelopes, and imperious staring intensifying with every missed dial.",
                 "bad_ending": "Mister Myers calmly bats the final clue under the sofa and sits squarely on the router, declaring himself Supreme Landlord of BooMyers Manor until double dinners are served."
             }
@@ -501,7 +507,8 @@ THEMES = {
             {
                 "name": "The Parish Council Chairman",
                 "escalation": "Furious gavel-banging and bylaws being read aloud faster and louder after every missed code.",
-                "bad_ending": "The Chairman bangs his gavel, declares the fete ruined, and sentences Stonelea Court to an entire year of lukewarm tea and soggy scones."
+                "bad_ending": "The Chairman bangs his gavel, declares the fete ruined, and sentences BooMyers Manor "
+                "to an entire year of lukewarm tea and soggy scones."
             }
         ]
     }
@@ -809,10 +816,10 @@ EASTER_EGGS = {
         "voice": "Orus",
         "style": "Warm, authentic 1940s BBC wireless shipping-forecast announcer with soothing British cadence.",
         "prompt": (
-            "Deliver a charming, witty 55-word 1940s British wireless shipping forecast and coastal "
-            "bulletin dedicated to Vicky and Andy at BooMyers Manor on Stonelea Court. Mention coastal "
-            "breezes off the North Sea, big band dance music tuning in, and advise keeping the kettle warm "
-            "and the cats indoors. Plain spoken text only, no markdown."
+            "Deliver a charming, witty 55-word 1940s British wireless shipping forecast and "
+            "coastal bulletin dedicated to Vicky and Andy at BooMyers Manor. Mention coastal "
+            "breezes off the North Sea, big band dance music tuning in, and advise keeping the "
+            "kettle warm and the cats indoors. Plain spoken text only, no markdown."
         )
     },
     "6369": {
@@ -1536,17 +1543,16 @@ ACTIVE ANTAGONIST FOR THIS ENTIRE STORY (stay strictly faithful to this villain�
 
 DIFFICULTY: {diff['name']}
 PUZZLE DESIGN RULES: {diff['rules']}
-LIVES PER CLUE: {max_lives}
-
-PERSONAL EASTER EGGS:
-Naturally weave in playful touches of Vicky and Andy, BooMyers Manor, Stonelea Court, their coastal
-cliffside location, and (where natural to the theme) their cats Mister Myers and Spooky Boo.
-Use canon characters and relationships accurately when known; otherwise use original supporting
-characters rather than inventing false canon. Give this case a fresh setting, motive, supporting cast,
-clue structure, story progression, and dramatic consequences. Earlier discoveries must influence later
-events, and the final discovery must resolve the central mystery. Avoid repeating these recent non-spoiler
-case configurations where possible; previously used themes and characters are still allowed:
-{_history_context(recent_history)}
+LIVES PER CLUE: {max_lives}"  PERSONAL EASTER EGGS: Naturally weave in playful touches of Vicky and Andy, "
+"BooMyers Manor, BooMyers Manor, their coastal cliffside location, and (where natural "
+"to the theme) their cats Mister Myers and Spooky Boo. Use canon characters and "
+"relationships accurately when known; otherwise use original supporting characters "
+"rather than inventing false canon. Give this case a fresh setting, motive, "
+"supporting cast, clue structure, story progression, and dramatic consequences. "
+"Earlier discoveries must influence later events, and the final discovery must "
+"resolve the central mystery. Avoid repeating these recent non-spoiler case "
+"configurations where possible; previously used themes and characters are still "
+"allowed:"{_history_context(recent_history)}
 
 STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
