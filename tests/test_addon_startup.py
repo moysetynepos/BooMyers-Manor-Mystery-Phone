@@ -1,0 +1,35 @@
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ADDON_DIR = ROOT / "mystery_phone"
+SERVICE_DIR = (
+    ADDON_DIR
+    / "rootfs/etc/s6-overlay/s6-rc.d/boomyers-mystery-phone"
+)
+
+
+class AddonStartupTests(unittest.TestCase):
+    def test_server_is_registered_as_an_enabled_s6_longrun(self):
+        dockerfile = (ADDON_DIR / "Dockerfile").read_text(encoding="utf-8")
+        service_run = SERVICE_DIR / "run"
+        enabled_service = (
+            ADDON_DIR
+            / "rootfs/etc/s6-overlay/user-bundles.d/user/contents.d/boomyers-mystery-phone"
+        )
+
+        self.assertIn("COPY rootfs /", dockerfile)
+        self.assertNotRegex(dockerfile, r"(?m)^\s*(?:CMD|ENTRYPOINT)\b")
+        self.assertEqual((SERVICE_DIR / "type").read_text(encoding="utf-8").strip(), "longrun")
+        self.assertTrue((SERVICE_DIR / "dependencies.d/base").is_file())
+        self.assertTrue(enabled_service.is_file())
+        self.assertEqual(
+            service_run.read_text(encoding="utf-8"),
+            "#!/usr/bin/with-contenv bashio\nexec python3 /app/server.py\n",
+        )
+        self.assertTrue(service_run.stat().st_mode & 0o111)
+
+
+if __name__ == "__main__":
+    unittest.main()

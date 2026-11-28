@@ -16,6 +16,10 @@ These steps install the files in this repository; they do not change your Home A
 
 The add-on stores game progress in its private persistent data directory and shares audio through Home Assistant's `/media/asterisk` folder. Its local request port is protected by the token you just created.
 
+### Update an existing installation
+
+After this startup fix is merged, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.1` from **Settings → Apps**. The update rebuilds the add-on with its s6-managed startup service; it does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`.
+
 ## 2. Add the Asterisk dialplan
 
 The TECH7Fox Asterisk add-on uses the shared media folder and host networking. The dialplan therefore sends requests to `127.0.0.1:8765` and plays the prepared WAV from `/media/asterisk`.

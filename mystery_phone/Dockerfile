@@ -4,6 +4,5 @@ RUN apk add --no-cache ffmpeg
 
 WORKDIR /app
 COPY . /app
-RUN chmod a+x /app/run.sh
-
-CMD ["/app/run.sh"]
+COPY rootfs /
+RUN chmod a+x /etc/s6-overlay/s6-rc.d/boomyers-mystery-phone/run
