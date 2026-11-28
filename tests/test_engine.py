@@ -92,6 +92,16 @@ class MysteryEngineTests(unittest.TestCase):
             "31", "32", "33", "34", "41", "42", "43", "44",
         })
         self.assertTrue(all(len(theme["villains"]) >= 5 for theme in engine.THEMES.values()))
+        for villains in engine.ADDITIONAL_VILLAINS.values():
+            self.assertTrue(all(
+                villain["motivation"] and villain["escalation"] and villain["bad_ending"]
+                for villain in villains
+            ))
+            self.assertEqual(len({villain["motivation"] for villain in villains}), len(villains))
+        self.assertIn("Black Dog", {v["name"] for v in engine.THEMES["21"]["villains"]})
+        self.assertIn("John Clay", {v["name"] for v in engine.THEMES["31"]["villains"]})
+        self.assertIn("Leslie Garland", {v["name"] for v in engine.THEMES["32"]["villains"]})
+        self.assertIn("Harlan Orgill", {v["name"] for v in engine.THEMES["32"]["villains"]})
 
     def test_random_theme_selection_uses_the_existing_theme_catalogue(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -176,7 +186,7 @@ class MysteryEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between five and ten"):
             engine.validate_case_data({**valid_case(), "stages": []}, max_lives=5)
 
-    def test_puzzle_validator_rejects_bad_proof_low_variety_and_review_flags(self):
+    def test_puzzle_validator_keeps_correctness_checks_without_forcing_style_distribution(self):
         case = valid_case()
         case["stages"][0]["solvability_proof"] = "The clue gives a different result."
         with self.assertRaisesRegex(ValueError, "exact derived answer"):
@@ -185,13 +195,10 @@ class MysteryEngineTests(unittest.TestCase):
         case = valid_case()
         for stage in case["stages"]:
             stage["puzzle_style"] = "number_conversion"
-        with self.assertRaisesRegex(ValueError, "three distinct puzzle styles"):
-            engine.validate_case_data(case, max_lives=5)
+        self.assertIs(engine.validate_case_data(case, max_lives=5), case)
 
-        case = valid_case(stage_count=6)
-        for stage in case["stages"][:4]:
-            stage["puzzle_style"] = "number_conversion"
-        with self.assertRaisesRegex(ValueError, "may dominate"):
+        case["stages"][0]["puzzle_style"] = "unknown_style"
+        with self.assertRaisesRegex(ValueError, "unsupported puzzle style"):
             engine.validate_case_data(case, max_lives=5)
 
         for failed_check in (
@@ -211,29 +218,90 @@ class MysteryEngineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, failed_check):
                     engine.validate_puzzle_review(review, case)
 
-    def test_generation_regeneration_stops_after_bounded_failures(self):
+    def test_failed_generation_preserves_active_and_paused_cases_unchanged(self):
+        for was_active in (True, False):
+            with self.subTest(was_active=was_active), tempfile.TemporaryDirectory() as directory:
+                state_path = Path(directory) / "case_state.json"
+                history_path = Path(directory) / "case_history.json"
+                previous_state = active_state(valid_case(stage_count=7))
+                previous_state.update({
+                    "active": was_active,
+                    "current_stage": 3,
+                    "lives_left": 2,
+                    "hint_index": 1,
+                })
+                with (
+                    patch.object(engine, "BASE_DIR", directory),
+                    patch.object(engine, "STATE_FILE", str(state_path)),
+                    patch.object(engine, "HISTORY_FILE", str(history_path)),
+                    patch.object(engine, "MAX_CASE_GENERATION_ATTEMPTS", 2),
+                    patch.object(engine, "gemini_text_json", return_value={}) as generator,
+                ):
+                    engine.save_state(previous_state)
+                    original_save = engine.load_state()
+                    with self.assertRaisesRegex(RuntimeError, "after 2 attempts"):
+                        engine.generate_full_case("11", 1, "test-key", stage_count=5)
+                    saved_case = engine.load_state()
+                self.assertEqual(generator.call_count, 2)
+                self.assertEqual(saved_case, original_save)
+                self.assertEqual(saved_case["active"], was_active)
+                self.assertEqual(
+                    (saved_case["current_stage"], saved_case["lives_left"], saved_case["hint_index"]),
+                    (3, 2, 1),
+                )
+
+    def test_corrupt_history_does_not_prevent_active_state_save_or_completion(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "case_state.json"
             history_path = Path(directory) / "case_history.json"
-            previous_state = active_state(valid_case())
+            state = active_state(valid_case())
             with (
                 patch.object(engine, "BASE_DIR", directory),
                 patch.object(engine, "STATE_FILE", str(state_path)),
                 patch.object(engine, "HISTORY_FILE", str(history_path)),
-                patch.object(engine, "MAX_CASE_GENERATION_ATTEMPTS", 2),
-                patch.object(engine, "gemini_text_json", return_value={}) as generator,
+                patch.object(engine, "get_api_key", return_value="test-key"),
+                patch.object(engine, "render_call"),
             ):
-                engine.save_state(previous_state)
-                previous_case_id = previous_state["case_id"]
-                with self.assertRaisesRegex(RuntimeError, "after 2 attempts"):
-                    engine.generate_full_case("11", 1, "test-key", stage_count=5)
-                saved_case = engine.load_state()
-                history = engine.load_case_history()
-            self.assertEqual(generator.call_count, 2)
-            self.assertFalse(saved_case["active"])
-            self.assertEqual(saved_case["case_id"], previous_case_id)
-            self.assertEqual(saved_case["current_stage"], 0)
-            self.assertEqual(history[-1]["outcome"], "paused")
+                history_path.write_text("{broken", encoding="utf-8")
+                with self.assertLogs(engine.LOGGER, level="WARNING"):
+                    engine.save_state(state)
+                saved_state = engine.load_state()
+                self.assertEqual(saved_state["case_id"], state["case_id"])
+                self.assertTrue(saved_state["active"])
+                self.assertEqual(saved_state["current_stage"], 0)
+
+                history_path.unlink()
+                engine.save_state(saved_state)
+                history_path.write_text("{broken", encoding="utf-8")
+                with self.assertLogs(engine.LOGGER, level="WARNING"):
+                    for stage in saved_state["case"]["stages"]:
+                        engine.handle_dial(stage["answer"])
+                self.assertIsNone(engine.load_state())
+
+    def test_unwritable_history_does_not_prevent_active_state_save(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            original_atomic_write = engine._atomic_write_json
+
+            def fail_history_write(path, value):
+                if path == str(history_path):
+                    raise PermissionError("history is read-only")
+                return original_atomic_write(path, value)
+
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "_atomic_write_json", side_effect=fail_history_write),
+                self.assertLogs(engine.LOGGER, level="WARNING"),
+            ):
+                engine.save_state(state)
+                saved_state = engine.load_state()
+            self.assertTrue(saved_state["active"])
+            self.assertEqual(saved_state["current_stage"], 0)
+            self.assertEqual(saved_state["case_id"], state["case_id"])
 
     def test_recent_history_reduces_but_does_not_remove_a_previously_used_villain(self):
         theme = engine.THEMES["32"]
