@@ -1,4 +1,10 @@
 alias: Ring Mystery Phone
+mode: queued
+max: 20
+fields:
+  job_id:
+    description: Numeric ID of the audio file prepared by the mystery-phone add-on
+    example: "123456789012"
 sequence:
   - action: asterisk.send_action
     data:
@@ -6,7 +12,7 @@ sequence:
       parameters:
         Channel: PJSIP/8000
         Context: mystery-ring
-        Exten: "123"
+        Exten: "{{ job_id }}"
         Priority: 1
         CallerID: "Switchboard <0000>"
         Timeout: 60000
