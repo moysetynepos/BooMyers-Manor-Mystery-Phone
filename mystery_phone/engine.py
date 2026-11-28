@@ -18,12 +18,15 @@ import sys
 import urllib.error
 import urllib.request
 import wave
+import uuid
+from datetime import datetime, timezone
 
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 BASE_DIR = os.environ.get("MYSTERY_BASE_DIR", "/config/mystery_phone")
 STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
+HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
 ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
@@ -37,6 +40,28 @@ UNAVAILABLE_AUDIO = os.environ.get(
 STORY_MODEL = "gemini-3.8-flash"
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
+MAX_CASE_GENERATION_ATTEMPTS = 2
+MAX_HISTORY_ENTRIES = 100
+
+STAGE_COUNT_WEIGHTS = {
+    1: {5: 8, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
+    2: {5: 6, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
+    3: {5: 1, 6: 3, 7: 4, 8: 4, 9: 3, 10: 1},
+    4: {5: 1, 6: 1, 7: 2, 8: 4, 9: 5, 10: 5},
+    5: {5: 1, 6: 1, 7: 2, 8: 4, 9: 5, 10: 6},
+}
+
+PUZZLE_STYLES = (
+    "witness_contradiction",
+    "alibi_timeline",
+    "telephone_message",
+    "coded_telegram",
+    "sound_or_earlier_detail",
+    "cross_stage_deduction",
+    "logical_elimination",
+    "number_conversion",
+    "investigative_discovery",
+)
 
 OPERATOR_VOICE = "Kore"
 OPERATOR_STYLE = (
@@ -480,6 +505,45 @@ THEMES = {
     }
 }
 
+# Additional plausible antagonists complement the original catalogues. The
+# generation prompt creates each case-specific escalation and ending.
+ADDITIONAL_VILLAIN_NAMES = {
+    "11": ["The Mislabelled Parcel Inspector", "The North Pole Timekeeper"],
+    "12": ["The Snowbound Magistrate", "The Midnight Porter", "The Missing Heir's Solicitor"],
+    "13": ["The Quarry Caretaker's Ghost", "The Bell-Ringer's Widow", "The Unnamed Passenger"],
+    "21": ["Black Dog", "Israel Hands", "Blind Pew"],
+    "22": ["The Lighthouse Warden", "The Salvage Captain", "The Fog-Signal Keeper"],
+    "23": ["The Room 217 Presence", "The Quarry Caller"],
+    "24": ["The Local Registrar"],
+    "25": ["The Portrait Restorer", "The Chapel Caretaker", "The Crypt Physician"],
+    "31": ["John Clay", "Baron Gruner"],
+    "32": ["Leslie Garland", "Harlan Orgill"],
+    "33": ["The Poisoned Violinist", "The Snowbound Chauffeur", "The Family Solicitor"],
+    "34": ["The Parcel-Obsessed Neighbour", "The Pantry Phantom", "The Mysterious Treat Collector"],
+    "41": ["The Harbour Spy", "The Blackout Saboteur", "The False-Signal Officer"],
+    "42": ["The Lift Engineer", "The Locked-Room Guest", "The Last Guest"],
+    "43": ["The Moonlit Baroness", "The Graveyard Physician", "The Black Chapel Abbot"],
+    "44": ["The Marrow Thief", "The Scone-Swapper", "The Fete Groundskeeper"],
+}
+
+for _theme_code, _names in ADDITIONAL_VILLAIN_NAMES.items():
+    _theme = THEMES[_theme_code]
+    for _name in _names:
+        _theme["villains"].append(
+            {
+                "name": _name,
+                "escalation": (
+                    f"Distinctive clues connected to {_name} draw closer to the caller "
+                    "with every wrong dial."
+                ),
+                "bad_ending": (
+                    f"{_name} escapes with the central prize and leaves the "
+                    f"{_theme['name']} mystery unresolved."
+                ),
+            }
+        )
+
+
 # =============================================================================
 # SECRET EASTER EGG NOVELTY NUMBERS (Always 1-call, never spoil active game!)
 # =============================================================================
@@ -865,14 +929,103 @@ def load_state():
     return None
 
 
-def save_state(state):
-    os.makedirs(BASE_DIR, exist_ok=True)
-    temporary_path = f"{STATE_FILE}.tmp"
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_case_history():
+    if not os.path.exists(HISTORY_FILE):
+        return []
+    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        try:
+            history = json.load(f)
+        except json.JSONDecodeError as err:
+            raise RuntimeError(f"Investigation history is not valid JSON: {err}") from err
+    if not isinstance(history, list):
+        raise RuntimeError("Investigation history must be a JSON list")
+    if not all(
+        isinstance(entry, dict) and isinstance(entry.get("case_id"), str)
+        for entry in history
+    ):
+        raise RuntimeError("Investigation history contains an invalid case entry")
+    return history
+
+
+def _atomic_write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary_path = f"{path}.tmp"
     with open(temporary_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+        json.dump(value, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(temporary_path, STATE_FILE)
+    os.replace(temporary_path, path)
+
+
+def record_case_history(state, status, completed_at=None):
+    case = state.get("case")
+    if not isinstance(case, dict) or not isinstance(case.get("stages"), list):
+        return
+
+    state.setdefault("case_id", uuid.uuid4().hex)
+    state.setdefault("started_at", _utc_now())
+    stage_count = state.get("stage_count") or len(case["stages"])
+    state["stage_count"] = stage_count
+
+    answers = [s.get("answer") for s in case["stages"] if isinstance(s, dict)]
+
+    antagonist = state.get("villain_name") or ""
+    terminal = status in ("success", "failure")
+
+    def redact_archive_text(value):
+        for answer in answers:
+            if isinstance(answer, str) and answer:
+                value = value.replace(answer, "[redacted]")
+        if antagonist and not terminal:
+            value = re.sub(re.escape(antagonist), "[redacted]", value, flags=re.IGNORECASE)
+        return value
+
+    case_title = redact_archive_text(
+        case.get("case_title") or state.get("theme_name", "Mystery case")
+    )
+    summary = case.get("case_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        summary = f"A {state.get('theme_name', 'mystery')} investigation: {case_title}."
+    summary = redact_archive_text(summary)
+
+    supporting_characters = case.get("supporting_characters", [])
+    if not isinstance(supporting_characters, list):
+        supporting_characters = []
+    entry = {
+        "case_id": state["case_id"],
+        "title": case_title,
+        "theme_code": state.get("theme_code"),
+        "theme_name": state.get("theme_name"),
+        "difficulty": state.get("difficulty"),
+        "difficulty_name": state.get("difficulty_name"),
+        "stage_count": stage_count,
+        "principal_antagonist": antagonist if terminal else None,
+        "supporting_characters": [
+            redact_archive_text(item.strip()) for item in supporting_characters
+            if isinstance(item, str) and item.strip()
+        ][:8],
+        "started_at": state["started_at"],
+        "completed_at": completed_at,
+        "outcome": status,
+        "summary": summary.strip(),
+    }
+
+    history = load_case_history()
+    history = [item for item in history if item.get("case_id") != state["case_id"]]
+    history.append(entry)
+    _atomic_write_json(HISTORY_FILE, history[-MAX_HISTORY_ENTRIES:])
+
+
+def save_state(state):
+    record_case_history(
+        state,
+        "in_progress" if state.get("active") else "paused",
+    )
+    _atomic_write_json(STATE_FILE, state)
 
 
 def clear_state():
@@ -880,14 +1033,45 @@ def clear_state():
         os.remove(STATE_FILE)
 
 
-def validate_case_data(case_data, max_lives):
+def choose_stage_count(difficulty):
+    if difficulty not in STAGE_COUNT_WEIGHTS:
+        raise ValueError("difficulty must be between 1 and 5")
+    counts = tuple(STAGE_COUNT_WEIGHTS[difficulty])
+    weights = tuple(STAGE_COUNT_WEIGHTS[difficulty][count] for count in counts)
+    return random.choices(counts, weights=weights, k=1)[0]
+
+
+def _recent_case_history(limit=8):
+    return load_case_history()[-limit:]
+
+
+def choose_villain(theme, theme_code, recent_history=None):
+    recent_history = recent_history if recent_history is not None else _recent_case_history()
+    recent_names = [
+        item.get("principal_antagonist")
+        for item in recent_history
+        if item.get("theme_code") == theme_code
+    ]
+    villains = theme["villains"]
+    weights = [
+        1 / (1 + recent_names.count(villain["name"]) * 3)
+        for villain in villains
+    ]
+    return random.choices(villains, weights=weights, k=1)[0]
+
+
+def validate_case_data(case_data, max_lives, expected_stage_count=None):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
     stages = case_data.get("stages")
-    if not isinstance(stages, list) or len(stages) != 5:
-        raise ValueError("the case must contain exactly five stages")
+    if not isinstance(stages, list) or not 5 <= len(stages) <= 10:
+        raise ValueError("the case must contain between five and ten stages")
+    if expected_stage_count is not None and len(stages) != expected_stage_count:
+        raise ValueError(f"the case must contain exactly {expected_stage_count} stages")
 
     answers = set()
+    puzzle_styles = set()
+    puzzle_style_counts = {}
     reserved_suffixes = ("01", "02", "03", "04", "05")
     for index, stage in enumerate(stages, start=1):
         if not isinstance(stage, dict) or stage.get("stage") != index:
@@ -904,8 +1088,14 @@ def validate_case_data(case_data, max_lives):
         speech = stage.get("caller_speech")
         if not isinstance(speech, str) or not 75 <= len(speech.split()) <= 115:
             raise ValueError(f"stage {index} dialogue must contain 75 to 115 words")
-        if not isinstance(stage.get("solvability_proof"), str) or not stage["solvability_proof"].strip():
-            raise ValueError(f"stage {index} is missing its solvability proof")
+        proof = stage.get("solvability_proof")
+        if not isinstance(proof, str) or answer not in proof:
+            raise ValueError(f"stage {index} proof must show the exact derived answer")
+        puzzle_style = stage.get("puzzle_style")
+        if puzzle_style not in PUZZLE_STYLES:
+            raise ValueError(f"stage {index} has an unsupported puzzle style")
+        puzzle_styles.add(puzzle_style)
+        puzzle_style_counts[puzzle_style] = puzzle_style_counts.get(puzzle_style, 0) + 1
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
             isinstance(hint, str) and hint.strip() for hint in hints
@@ -916,23 +1106,156 @@ def validate_case_data(case_data, max_lives):
             isinstance(reaction, str) and reaction.strip() for reaction in reactions
         ):
             raise ValueError(f"stage {index} is missing wrong-guess reactions")
+    if len(puzzle_styles) < 3:
+        raise ValueError("the case must use at least three distinct puzzle styles")
+    if max(puzzle_style_counts.values()) > math.ceil(len(stages) / 2):
+        raise ValueError("no single puzzle style may dominate the case")
 
     for field in ("case_title", "operator_intro", "victory_operator", "victory_caller", "bad_ending_villain"):
         if not isinstance(case_data.get(field), str) or not case_data[field].strip():
             raise ValueError(f"the case is missing {field}")
+    failure_endings = case_data.get("failure_endings")
+    if not isinstance(failure_endings, list) or len(failure_endings) < 3 or not all(
+        isinstance(ending, str) and ending.strip() for ending in failure_endings
+    ):
+        raise ValueError("the case must provide at least three failure endings")
+    if len(set(failure_endings)) < 3:
+        raise ValueError("the case must provide three distinct failure endings")
+    summary = case_data.get("case_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("the case is missing its non-spoiler summary")
+    characters = case_data.get("supporting_characters")
+    if not isinstance(characters, list) or not 1 <= len(characters) <= 6 or not all(
+        isinstance(character, str) and character.strip() for character in characters
+    ):
+        raise ValueError("the case must list one to six supporting characters")
     return case_data
 
 
-def generate_full_case(theme_code, difficulty, api_key):
+def validate_puzzle_review(review, case_data):
+    if not isinstance(review, dict) or not isinstance(review.get("stages"), list):
+        raise ValueError("the independent puzzle review must return a stages list")
+    assessments = review["stages"]
+    if len(assessments) != len(case_data["stages"]):
+        raise ValueError("the independent puzzle review must assess every stage")
+
+    required_checks = (
+        "answer_follows",
+        "sufficient_information",
+        "unique_solution",
+        "explanation_matches",
+        "internally_consistent",
+        "spoken_only",
+        "difficulty_appropriate",
+    )
+    for index, (assessment, stage) in enumerate(
+        zip(assessments, case_data["stages"]), start=1
+    ):
+        if not isinstance(assessment, dict) or assessment.get("stage") != index:
+            raise ValueError(f"the independent puzzle review is missing stage {index}")
+        if assessment.get("answer") != stage["answer"]:
+            raise ValueError(f"the independent puzzle review disagrees on stage {index}'s answer")
+        failed = [check for check in required_checks if assessment.get(check) is not True]
+        if failed:
+            issues = assessment.get("issues", [])
+            if not isinstance(issues, list):
+                raise ValueError(
+                    f"the independent puzzle review returned invalid issues for stage {index}"
+                )
+            issue_text = "; ".join(str(issue) for issue in issues if issue)
+            detail = f": {issue_text}" if issue_text else ""
+            raise ValueError(
+                f"the independent puzzle review rejected stage {index} "
+                f"({', '.join(failed)}){detail}"
+            )
+
+
+def _case_review_prompt(case_data, difficulty_name):
+    puzzle_payload = [
+        {
+            "stage": stage["stage"],
+            "answer": stage["answer"],
+            "proof": stage["solvability_proof"],
+            "spoken_clues": stage["caller_speech"],
+            "puzzle_style": stage["puzzle_style"],
+        }
+        for stage in case_data["stages"]
+    ]
+    return f"""
+Act as an independent puzzle editor. Check each puzzle using only the spoken_clues and
+ordinary knowledge explicitly stated there. Do not trust the supplied answer or proof:
+re-solve it, test plausible alternatives, check clue consistency, and verify that the
+explanation derives exactly the same four digits. Reject outside trivia and anything
+requiring a screen, image, map, or other visual access. Judge difficulty for {difficulty_name}.
+This review is a fallible editorial check, not a mathematical proof.
+
+Return ONLY JSON in this shape, with one assessment for every stage:
+{{"stages":[{{"stage":1,"answer":"1234","answer_follows":true,
+"sufficient_information":true,"unique_solution":true,"explanation_matches":true,
+"internally_consistent":true,"spoken_only":true,"difficulty_appropriate":true,
+"issues":[]}}]}}
+
+Puzzles:
+{json.dumps(puzzle_payload, ensure_ascii=False)}
+"""
+
+
+def _history_context(history=None):
+    rows = []
+    cases = history if history is not None else _recent_case_history()
+    for entry in cases:
+        rows.append(
+            "- "
+            + json.dumps(
+                {
+                    "theme": entry.get("theme_name"),
+                    "title": entry.get("title"),
+                    "antagonist": entry.get("principal_antagonist"),
+                    "supporting_characters": entry.get("supporting_characters", []),
+                    "summary": entry.get("summary"),
+                },
+                ensure_ascii=False,
+            )
+        )
+    return "\n".join(rows) if rows else "No previous cases are recorded."
+
+
+def generate_full_case(theme_code, difficulty, api_key, stage_count=None):
     if theme_code == "50":
         theme_code = random.choice(list(THEMES.keys()))
     theme = THEMES[theme_code]
     diff = DIFFICULTY_PROFILES[difficulty]
-    villain = random.choice(theme["villains"])
+    if stage_count is None:
+        stage_count = choose_stage_count(difficulty)
+    if not isinstance(stage_count, int) or not 5 <= stage_count <= 10:
+        raise ValueError("stage_count must be between five and ten")
+
+    previous_state = load_state()
+    if previous_state and previous_state.get("active"):
+        previous_state["active"] = False
+        save_state(previous_state)
+
+    recent_history = _recent_case_history()
+    if previous_state and previous_state.get("villain_name"):
+        recent_history.append(
+            {
+                "theme_code": previous_state.get("theme_code"),
+                "principal_antagonist": previous_state["villain_name"],
+                "theme_name": previous_state.get("theme_name"),
+                "title": previous_state.get("case", {}).get("case_title"),
+                "supporting_characters": previous_state.get("case", {}).get(
+                    "supporting_characters", []
+                ),
+                "summary": previous_state.get("case", {}).get("case_summary"),
+            }
+        )
+        recent_history = recent_history[-8:]
+    villain = choose_villain(theme, theme_code, recent_history)
     max_lives = diff["lives"]
+    style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
 
     prompt = f"""
-You are designing a complete, atmospheric, 5-stage interactive audio mystery played over a vintage
+You are designing a complete, atmospheric, {stage_count}-stage interactive audio mystery played over a vintage
 rotary telephone by Vicky and Andy (ALWAYS address them as "Vicky and Andy", with Vicky first).
 
 THEME: {theme['name']}
@@ -949,57 +1272,86 @@ LIVES PER CLUE: {max_lives}
 PERSONAL EASTER EGGS:
 Naturally weave in playful touches of Vicky and Andy, BooMyers Manor, Stonelea Court, their coastal
 cliffside location, and (where natural to the theme) their cats Mister Myers and Spooky Boo.
+Use canon characters and relationships accurately when known; otherwise use original supporting
+characters rather than inventing false canon. Give this case a fresh setting, motive, supporting cast,
+clue structure, story progression, and dramatic consequences. Earlier discoveries must influence later
+events, and the final discovery must resolve the central mystery. Avoid repeating these recent non-spoiler
+case configurations where possible; previously used themes and characters are still allowed:
+{_history_context(recent_history)}
 
 STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
 2. NEVER use any of these reserved codes as an answer: {sorted(RESERVED_CODES)} or any code ending in 01, 02, 03, 04, or 05.
-3. Every single 4-digit answer MUST be 100% deducible SOLELY from the spoken dialogue of that stage (or standard rotary telephone dial letters: 2=ABC, 3=DEF, 4=GHI, 5=JKL, 6=MNO, 7=PQRS, 8=TUV, 9=WXYZ). NEVER rely on obscure outside trivia or vague guesswork.
+3. Every answer MUST be uniquely deducible from information Vicky and Andy hear. Players must not need
+outside trivia, a screen, image, or an unspoken convention other than standard telephone dial letters.
 4. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
-5. Stage dialogues should be vivid, immersive, and 75 to 115 words each—long enough to give crystal-clear, fair clues while staying punchy over the phone.
-6. Provide exactly {max_lives - 1} escalating wrong-guess threat reactions ("wrong_reactions") for each stage, steadily raising the tension from {villain['name']} with every mistake.
-7. Provide 3 escalating hints per stage (hint 1: gentle nudge; hint 2: explains the exact method; hint 3: guides them almost all the way to the digits without stating them outright).
+5. Stage dialogue must be vivid, immersive, and 75 to 115 words, with all necessary clues spoken aloud.
+6. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
+7. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
+8. Vary puzzle approaches across the case. Pick naturally from witness contradictions, alibis and
+timelines, telephone messages, coded telegrams, sounds or earlier details, cross-stage clues, logical
+deductions, number conversions, and investigative discoveries. Do not assign a required type to a stage
+or follow a fixed sequence. Aim for at least three different approaches. Random style inspirations:
+{style_inspiration}.
+9. Each solvability_proof must show the exact four-digit result and the derivation. Spoken clues must
+support that derivation and rule out reasonable alternatives.
 
-Return ONLY valid JSON matching this exact schema:
+Return ONLY valid JSON matching this schema:
 {{
-  "case_title": "Short evocative title",
-  "operator_intro": "Warm 1940s Switchboard Operator greeting Vicky and Andy by name, reminding them to grab a pen and notepad before she connects this urgent call (under 45 words).",
+  "case_title": "Short evocative, non-spoiler title; do not identify the antagonist or solution",
+  "case_summary": "One or two non-spoiler sentences describing the setting and threat; no answers, culprit identity, or solutions",
+  "supporting_characters": ["One to six named witnesses, suspects, or allies"],
+  "operator_intro": "Warm greeting for Vicky and Andy, under 45 words",
   "stages": [
     {{
       "stage": 1,
+      "puzzle_style": "one value from: {', '.join(PUZZLE_STYLES)}",
       "answer": "4-digit string",
-      "solvability_proof": "Brief internal explanation proving how the 4 digits are derived strictly from caller_speech",
-      "caller_speech": "In-character spoken story & clue ending with a clear reason to dial the 4-digit number",
-      "recap": "Short 40-word Operator summary of this stage and its clue",
+      "solvability_proof": "Internal derivation with exact answer digits and why clues uniquely support them",
+      "caller_speech": "In-character spoken story and clue",
+      "recap": "Short operator summary of this stage and its clue",
       "hints": ["Hint 1", "Hint 2", "Hint 3"],
-      "wrong_reactions": [
-        "Strike 1 in-character tension beat from {villain['name']} (25-40 words)",
-        "Strike 2 escalating tension beat (25-40 words)"
-      ]
+      "wrong_reactions": ["Distinct escalating in-character reactions"]
     }}
   ],
-  "victory_operator": "Brief warm congratulation from the Switchboard Operator (under 25 words).",
-  "victory_caller": "Heartwarming or triumphant 80-100 word grand finale celebrating Vicky and Andy solving the case.",
-  "bad_ending_villain": "Dramatic, memorable 75-95 word failure finale delivered by {villain['name']} matching the theme's bad-ending direction."
+  "victory_operator": "Brief warm congratulation",
+  "victory_caller": "Story-specific triumphant finale resolving the central mystery",
+  "bad_ending_villain": "A story-specific failure finale for {villain['name']}",
+  "failure_endings": ["At least three distinct theme- and plot-appropriate failure finales"]
 }}
-Ensure "stages" has EXACTLY 5 stages (stage 1 through stage 5) and each stage's "wrong_reactions" has at least {max_lives - 1} distinct escalating entries.
+Return exactly {stage_count} stages numbered in order and at least three distinct puzzle_style values
+without assigning styles to fixed stage positions; no single style should occupy more than half the
+stages. Include at least three varied failure_endings. The victory ending resolves the mystery; each
+failure ending is dramatic and faithful to the theme.
 """
 
     last_error = None
     case_data = None
-    for attempt in range(2):
+    for attempt in range(MAX_CASE_GENERATION_ATTEMPTS):
         retry_note = (
-            f"\nThe previous response failed validation: {last_error}. Return a corrected complete case."
+            f"\nThe previous response failed validation or independent review: {last_error}. "
+            "Correct every identified problem and return the complete case."
             if last_error else ""
         )
         try:
             case_data = validate_case_data(
-                gemini_text_json(prompt + retry_note, api_key), max_lives
+                gemini_text_json(prompt + retry_note, api_key),
+                max_lives,
+                expected_stage_count=stage_count,
             )
+            review = gemini_text_json(
+                _case_review_prompt(case_data, diff["name"]), api_key
+            )
+            validate_puzzle_review(review, case_data)
             break
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as err:
             last_error = str(err)
+            case_data = None
     if case_data is None:
-        raise RuntimeError(f"Gemini did not produce a valid mystery case: {last_error}")
+        raise RuntimeError(
+            f"Gemini did not produce a case that passed validation after "
+            f"{MAX_CASE_GENERATION_ATTEMPTS} attempts: {last_error}"
+        )
 
     state = {
         "active": True,
@@ -1007,15 +1359,29 @@ Ensure "stages" has EXACTLY 5 stages (stage 1 through stage 5) and each stage's 
         "theme_name": theme["name"],
         "difficulty": difficulty,
         "difficulty_name": diff["name"],
+        "stage_count": stage_count,
+        "case_id": uuid.uuid4().hex,
+        "started_at": _utc_now(),
         "max_lives": max_lives,
         "lives_left": max_lives,
-        "current_stage": 0,  # 0-indexed (0..4)
+        "current_stage": 0,
         "hint_index": 0,
         "villain_name": villain["name"],
-        "case": case_data
+        "case": case_data,
     }
     save_state(state)
     return state
+
+
+def failure_ending_for_case(state):
+    endings = state["case"].get("failure_endings")
+    if isinstance(endings, list):
+        endings = [ending for ending in endings if isinstance(ending, str) and ending.strip()]
+        if endings:
+            return random.choice(endings)
+    return state["case"].get("bad_ending_villain") or (
+        f"{state['villain_name']} laughs darkly down the telephone as the mystery slips away."
+    )
 
 
 # =============================================================================
@@ -1127,9 +1493,11 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             stage = state["case"]["stages"][state["current_stage"]]
             theme = THEMES[state["theme_code"]]
             message = (
-                f"Welcome back, Vicky and Andy. Resuming stage {state['current_stage'] + 1} of five."
+                f"Welcome back, Vicky and Andy. Resuming stage {state['current_stage'] + 1} "
+                f"of {len(state['case']['stages'])}."
                 if was_paused else
-                f"Your case is still active, Vicky and Andy. Repeating stage {state['current_stage'] + 1}."
+                f"Your case is still active, Vicky and Andy. Repeating stage "
+                f"{state['current_stage'] + 1} of {len(state['case']['stages'])}."
             )
             render_response(
                 api_key,
@@ -1201,7 +1569,7 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
     if code == "0303":
         recap = stage.get("recap") or stage["caller_speech"]
         op_line = (
-            f"Switchboard Recap for Vicky and Andy. You are on Stage {idx + 1} of 5 of "
+            f"Switchboard Recap for Vicky and Andy. You are on Stage {idx + 1} of {len(stages)} of "
             f"{state['case'].get('case_title', state['theme_name'])}, with {state['lives_left']} "
             f"chances remaining on this clue. {recap}"
         )
@@ -1215,9 +1583,8 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             f"Oh dear, Vicky and Andy—closing the case file. The number you needed for Stage {idx + 1} "
             f"was {ans_spoken}. Brace yourselves, someone else has just seized the line!"
         )
-        bad_speech = state["case"].get("bad_ending_villain") or (
-            f"{state['villain_name']} laughs darkly down the telephone as the mystery slips away."
-        )
+        bad_speech = failure_ending_for_case(state)
+        record_case_history(state, "failure", _utc_now())
         clear_state()
         render_response(
             api_key,
@@ -1241,6 +1608,7 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             caller_win = state["case"].get("victory_caller") or (
                 "Magnificent deduction, Vicky and Andy! You solved every single clue and saved the day!"
             )
+            record_case_history(state, "success", _utc_now())
             clear_state()
             render_response(
                 api_key,
@@ -1280,9 +1648,8 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
                 f"Oh no, Vicky and Andy, that was your final chance on Stage {idx + 1}! "
                 f"The right exchange was {ans_spoken}. Hold on—the line has been hijacked!"
             )
-            bad_speech = state["case"].get("bad_ending_villain") or (
-                f"{state['villain_name']} seizes the line in triumph!"
-            )
+            bad_speech = failure_ending_for_case(state)
+            record_case_history(state, "failure", _utc_now())
             clear_state()
             render_response(
                 api_key,
