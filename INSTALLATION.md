@@ -25,8 +25,9 @@ The TECH7Fox Asterisk add-on uses the shared media folder and host networking. T
 3. Merge the contexts in this repository's `extensions.conf` into that custom file. Keep all existing settings and dialplan entries. If it already has a `[globals]` context, add the `MYSTERY_PHONE_TOKEN` line there instead of creating a second `[globals]` section.
 4. Replace the example value for `MYSTERY_PHONE_TOKEN` with the exact request token from the mystery-phone add-on.
 5. Make sure the PAP2 phone's Asterisk endpoint uses the `mystery-dial` context. Keep the existing endpoint and registration details; only change its context if it is safe for this phone.
-6. In `mystery_phone_automation.yaml`, replace `REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID` with the exact Webhook ID from the add-on configuration. Add this automation and the `ring_mystery_phone.yaml` script in Home Assistant using their YAML editors. Do not replace unrelated scripts or automations.
-7. Restart the Asterisk add-on so it loads the new dialplan.
+6. Make sure the TECH7Fox Asterisk integration is installed and connected to the Asterisk add-on. In HACS, add `https://github.com/TECH7Fox/Asterisk-integration` as an **Integration** custom repository, install it, and restart Home Assistant. Then go to **Settings → Devices & Services → Add Integration → Asterisk** and connect with host `localhost`, port `5038`, username `admin`, and the AMI password configured in the Asterisk add-on. This integration is required for the return-call script's `asterisk.send_action` service; installing the Asterisk add-on alone does not provide that service.
+7. In `mystery_phone_automation.yaml`, replace `REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID` with the exact Webhook ID from the add-on configuration. Add this automation and the `ring_mystery_phone.yaml` script in Home Assistant using their YAML editors. Do not replace unrelated scripts or automations.
+8. Restart the Asterisk add-on so it loads the new dialplan.
 
 The return-call script targets `PJSIP/8000`, matching the original project. If your PAP2 extension is not `8000`, change the `Channel` value in `ring_mystery_phone.yaml` to the extension registered by your adapter.
 
