@@ -7,6 +7,7 @@ Runs in the Home Assistant add-on worker (Python standard library only).
 import base64
 import io
 import json
+import logging
 import math
 import os
 import random
@@ -18,12 +19,15 @@ import sys
 import urllib.error
 import urllib.request
 import wave
+import uuid
+from datetime import datetime, timezone
 
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 BASE_DIR = os.environ.get("MYSTERY_BASE_DIR", "/config/mystery_phone")
 STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
+HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
 ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
@@ -37,6 +41,29 @@ UNAVAILABLE_AUDIO = os.environ.get(
 STORY_MODEL = "gemini-3.8-flash"
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
+LOGGER = logging.getLogger(__name__)
+MAX_CASE_GENERATION_ATTEMPTS = 2
+MAX_HISTORY_ENTRIES = 100
+
+STAGE_COUNT_WEIGHTS = {
+    1: {5: 8, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
+    2: {5: 6, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
+    3: {5: 1, 6: 3, 7: 4, 8: 4, 9: 3, 10: 1},
+    4: {5: 1, 6: 1, 7: 2, 8: 4, 9: 5, 10: 5},
+    5: {5: 1, 6: 1, 7: 2, 8: 4, 9: 5, 10: 6},
+}
+
+PUZZLE_STYLES = (
+    "witness_contradiction",
+    "alibi_timeline",
+    "telephone_message",
+    "coded_telegram",
+    "sound_or_earlier_detail",
+    "cross_stage_deduction",
+    "logical_elimination",
+    "number_conversion",
+    "investigative_discovery",
+)
 
 OPERATOR_VOICE = "Kore"
 OPERATOR_STYLE = (
@@ -480,6 +507,300 @@ THEMES = {
     }
 }
 
+# Additional antagonists retain theme-specific motivations, escalation and
+# consequences; established characters are constrained to their source roles.
+ADDITIONAL_VILLAINS = {
+    "11": [
+        {
+            "name": "The Mislabelled Parcel Inspector",
+            "motivation": "A meticulous depot inspector diverts the final sleigh parcels to conceal a dishonest shipment count.",
+            "escalation": "A stamp thumps against the line, followed by rustling manifests and the inspector's clipped demand to identify the parcel bearing a deliberately swapped label.",
+            "bad_ending": "The inspector seals the corrected manifest inside the wrong dispatch sack. The sleigh takes the decoy route, leaving the genuine presents stranded at the North Pole depot and Santa to explain an empty Christmas morning.",
+        },
+        {
+            "name": "The North Pole Timekeeper",
+            "motivation": "A disgruntled clockmaker wants to stop the sleigh run until Santa publicly credits the workshop that repaired the master clock.",
+            "escalation": "A regulator clock ticks faster in the receiver while the timekeeper announces that another minute has been stolen from the sleigh schedule.",
+            "bad_ending": "The timekeeper advances the master clock to dawn and locks the sleigh launch until next year. The reindeer stamp impatiently in the snow while the presents remain neatly wrapped and entirely undelivered.",
+        },
+    ],
+    "12": [
+        {
+            "name": "The Snowbound Magistrate",
+            "motivation": "A compromised magistrate wants the snowbound guests to accept a forged succession order before the real papers reach the coast.",
+            "escalation": "A court seal presses into wax, then the magistrate reads a hurried order aloud and insists that the storm has made verification impossible.",
+            "bad_ending": "The magistrate stamps the forged succession order and has the estate witnesses sent away before dawn. The true heir loses the house, and the dead guest's final evidence disappears into the magistrate's locked case.",
+        },
+        {
+            "name": "The Midnight Porter",
+            "motivation": "The porter has hidden a passenger's warning telegram to protect a friend who stole the victim's identity.",
+            "escalation": "A luggage trolley rattles closer as the porter whispers platform numbers and claims the missing telegram was never delivered.",
+            "bad_ending": "The porter puts the false name on the last train's passenger list and feeds the warning telegram to the station stove. The impersonator slips away in the snow while the household is left with a murder and no witness.",
+        },
+        {
+            "name": "The Missing Heir's Solicitor",
+            "motivation": "The solicitor fabricated the heir's disappearance to take control of a disputed coastal estate.",
+            "escalation": "A fountain pen scratches over a will as the solicitor quietly corrects each witness's account to match the forged signature.",
+            "bad_ending": "The solicitor burns the authentic codicil in the dining-room grate and files the forged will at first light. The estate passes into the wrong hands, and the family never learns that its missing heir was alive.",
+        },
+    ],
+    "13": [
+        {
+            "name": "The Quarry Caretaker's Ghost",
+            "motivation": "The apparition repeats a warning about an unsafe sealed passage, hoping the living will recover the name erased from the quarry memorial.",
+            "escalation": "A caretaker's keys scrape stone and a distant warning bell rings nearer whenever the callers mistake a remembered date.",
+            "bad_ending": "The last warning is drowned beneath the quarry bell. The sealed passage gives way in the winter rain, burying the memorial and the caretaker's name for another generation.",
+        },
+        {
+            "name": "The Bell-Ringer's Widow",
+            "motivation": "She has altered the church peal to expose the person who covered up her husband's fatal accident.",
+            "escalation": "A rope creaks above the line and a measured peal sounds one note short as the widow challenges each witness's account of that night.",
+            "bad_ending": "The widow rings the false alarm that sends the village searching the wrong cliff path. The evidence is washed from the true site, and her husband's death remains officially an accident.",
+        },
+        {
+            "name": "The Unnamed Passenger",
+            "motivation": "A ghostly passenger is trying to recover the name and destination omitted from a long-lost Christmas rail ledger.",
+            "escalation": "A train whistle echoes through the static while the passenger recites an incomplete ticket and asks who was left behind.",
+            "bad_ending": "The midnight train takes the passenger's empty seat once more. The final page of the railway ledger blows over the cliff, leaving the forgotten traveller without a name or a homecoming.",
+        },
+    ],
+    "21": [
+        {
+            "name": "Black Dog",
+            "motivation": "The evasive pirate seeks the map fragment he once carried for Flint and will betray any crew to get it back.",
+            "escalation": "A cutlass scrapes against the receiver as Black Dog leaves hurried clues about the missing map and threatens to vanish before the tide turns.",
+            "bad_ending": "Black Dog snatches the map fragment and disappears through the smugglers' passage before the tide exposes the entrance. The treasure remains hidden, and the rival crews begin searching the coast for Vicky and Andy's notes.",
+        },
+        {
+            "name": "Israel Hands",
+            "motivation": "Flint's former gunner wants to seize the ship and its buried silver, using the crew's quarrel to stage a mutiny.",
+            "escalation": "A pistol cocks beneath the creak of the rigging while Hands barks contradictory orders from the quarterdeck.",
+            "bad_ending": "Hands turns the helm toward the reef and takes the chart below while the mutineers fight over the deck. The vessel founders before the cove can be reached, scattering the treasure map across the waves.",
+        },
+        {
+            "name": "Blind Pew",
+            "motivation": "The blind pirate is delivering Flint's black spot to force the map-holder to surrender the chart before the crew closes in.",
+            "escalation": "Pew's staff taps along the stones, punctuated by the rasp of paper as he announces that the black spot has been issued.",
+            "bad_ending": "Pew delivers the black spot to the wrong cabin and the crew descends on the innocent map-holder. The real conspirator escapes with the chart while the pirates tear the cove apart.",
+        },
+    ],
+    "22": [
+        {
+            "name": "The Lighthouse Warden",
+            "motivation": "The warden extinguished the beacon to hide an illegal salvage landing and now wants the witnesses blamed for the wreck.",
+            "escalation": "The lamp mechanism grinds between gusts as the warden reports each missed signal and the foghorn answers from closer offshore.",
+            "bad_ending": "The warden leaves the lens dark for one more tide. The salvage boat strikes the reef, the stolen cargo vanishes beneath the fog, and the harbour records blame the missing beacon on the rescuers.",
+        },
+        {
+            "name": "The Salvage Captain",
+            "motivation": "A ruthless captain is searching for a lost cargo manifest that proves the shipwreck was deliberately caused.",
+            "escalation": "Wet boots cross the deck and a winch chain tightens as the captain demands the callers identify which wreck locker holds the manifest.",
+            "bad_ending": "The captain cuts the buoy line and dives for the wreck alone. By morning the tide has dragged the manifest into the deep channel, and the captain sails away with the only surviving witness aboard.",
+        },
+        {
+            "name": "The Fog-Signal Keeper",
+            "motivation": "The keeper has been sending false bell patterns to guide a smuggling boat through the fog without alerting the coastguard.",
+            "escalation": "A hand bell tolls in a deliberate pattern over the telephone, then the keeper changes it whenever the callers repeat the wrong sequence.",
+            "bad_ending": "The false signal guides the smuggling boat safely into the hidden inlet and sends the coastguard toward the open sea. The cargo disappears into the fog before anyone can prove the keeper altered the warning.",
+        },
+    ],
+    "23": [
+        {
+            "name": "The Room 217 Presence",
+            "motivation": "A supernatural presence uses the hotel's room number and a guest's buried guilt to lure the night clerk away from the locked wing.",
+            "escalation": "A bathroom tap runs behind the line and a wet footprint is heard crossing the corridor after each wrong answer.",
+            "bad_ending": "The hotel doors lock on the wrong room. The presence draws the caretaker into the flooded bathroom, and the guests wake to find the corridor empty and the room key hanging from the telephone.",
+        },
+        {
+            "name": "The Quarry Caller",
+            "motivation": "A voice from the sealed quarry imitates missing townspeople to persuade rescuers to open a dangerous shaft.",
+            "escalation": "A familiar voice calls from beneath the floorboards, repeating private details before the quarry chain begins to clink.",
+            "bad_ending": "The imitation leads the search party to the unstable shaft. The warning bell gives way to a collapse, sealing the caller below and leaving the genuine missing person undiscovered.",
+        },
+    ],
+    "24": [
+        {
+            "name": "The Local Registrar",
+            "motivation": "A petty official has rewritten the town's records to erase a family and claim its shop, and wants the callers entered as residents in their place.",
+            "escalation": "A stamp hammers the desk while the registrar reads increasingly absurd amendments to the birth and shop registers.",
+            "bad_ending": "The registrar files the forged entries before the visiting inspector arrives. The family disappears from the town's official history, and Vicky and Andy receive matching forms ordering them to report as new locals.",
+        },
+    ],
+    "25": [
+        {
+            "name": "The Portrait Restorer",
+            "motivation": "The restorer has concealed a deed behind a portrait and is altering the painting to make the rightful owner appear to be a thief.",
+            "escalation": "A palette knife scrapes at canvas as the restorer describes a new face appearing in the portrait whenever the callers get closer to the hidden deed.",
+            "bad_ending": "The restorer paints over the last identifying mark and seals the deed inside the frame. The manor's rightful heir is accused of theft, while the false portrait watches from the staircase.",
+        },
+        {
+            "name": "The Chapel Caretaker",
+            "motivation": "The caretaker has hidden the chapel key to prevent the family from opening a tomb containing proof of an old betrayal.",
+            "escalation": "A ring of keys jingles in the crypt and the caretaker counts the chapel bells down toward the locked door.",
+            "bad_ending": "The caretaker bars the chapel before the final bell and returns the key to the sealed crypt. The evidence stays entombed, and the family curse is allowed to pass to another generation.",
+        },
+        {
+            "name": "The Crypt Physician",
+            "motivation": "A physician falsified a death certificate to hide that a patient was buried alive and is now searching for the original treatment ledger.",
+            "escalation": "A medical case clicks open as the physician recites incompatible times of death and asks which witness signed the certificate.",
+            "bad_ending": "The physician destroys the original ledger and certifies the final witness dead as well. The patient remains sealed in the family crypt, while the false certificate becomes the manor's official record.",
+        },
+    ],
+    "31": [
+        {
+            "name": "John Clay",
+            "motivation": "The polished criminal mastermind is using the respectable Red-Headed League scheme's kind of deception to occupy a building while accomplices reach its strongroom.",
+            "escalation": "A courteous voice reports the strongroom clock and the faint scrape of a tunnel beneath the floor, treating the investigation as a contest of wits.",
+            "bad_ending": "Clay's accomplices finish the tunnel while the false league keeps the street distracted. He leaves by carriage with the stolen papers, offering Holmes a polite note that the game was admirably played.",
+        },
+        {
+            "name": "Baron Gruner",
+            "motivation": "The dangerous aristocrat is concealing a record of his past crimes and manipulating a vulnerable witness to keep it buried.",
+            "escalation": "A gloved hand turns the pages of a private diary as Gruner calmly reminds the witness that no one will believe a scandalous account.",
+            "bad_ending": "Gruner retrieves the diary and leaves the witness discredited before Holmes can intervene. His influence closes the inquiry, and the evidence of his crimes is locked away behind another respectable drawing-room door.",
+        },
+    ],
+    "32": [
+        {
+            "name": "Leslie Garland",
+            "motivation": "Garland seeks revenge against Julia and William Murdoch and uses a false trail to make the station doubt its own investigators.",
+            "escalation": "A taunting message arrives in Gillies's name, followed by Garland's own calm voice correcting Murdoch's chronology.",
+            "bad_ending": "Garland's forged threats are accepted as genuine evidence, and suspicion turns toward Murdoch and Julia. Garland slips away while Station House No. 4 is ordered to suspend its investigation.",
+        },
+        {
+            "name": "Harlan Orgill",
+            "motivation": "The brutal serial killer, travelling under the identity of Scotland Yard Inspector Edward Scanlon, is trying to divert Murdoch from his trail.",
+            "escalation": "A formal Scotland Yard report is read over the line, but small forensic details contradict the supposed inspector's account as he grows more urgent.",
+            "bad_ending": "Orgill's false identity survives the final check and he leaves Toronto before Murdoch can expose him. Another woman is placed in danger, and the station is left with a forged report instead of a suspect.",
+        },
+    ],
+    "33": [
+        {
+            "name": "The Poisoned Violinist",
+            "motivation": "A celebrated performer poisoned a rival to keep a stolen composition and the concert's prize commission.",
+            "escalation": "A violin string snaps between rehearsal notes as the performer insists that the final movement was never played.",
+            "bad_ending": "The violinist performs the stolen finale at the midnight concert and burns the original score backstage. The rival's death is ruled an accident, and the audience applauds a lie.",
+        },
+        {
+            "name": "The Snowbound Chauffeur",
+            "motivation": "The chauffeur changed the estate car's route and timetable to create a false alibi for the passenger who paid him.",
+            "escalation": "An engine idles outside the telephone room while the chauffeur recounts a journey whose mileage and clock times cannot agree.",
+            "bad_ending": "The chauffeur drives the suspect across the frozen bridge before the household can compare the logbook. The tracks vanish beneath fresh snow, leaving the false alibi as the only surviving account.",
+        },
+        {
+            "name": "The Family Solicitor",
+            "motivation": "The solicitor altered the inheritance papers and arranged the death to keep the fraud from being discovered at the reading of the will.",
+            "escalation": "A document case snaps shut after each question, and the solicitor carefully distinguishes the ink on the forged signature from the original.",
+            "bad_ending": "The solicitor substitutes the forged will during the confusion and takes the genuine codicil away in a locked case. The wrong heir inherits, and the family learns the truth too late.",
+        },
+    ],
+    "34": [
+        {
+            "name": "The Parcel-Obsessed Neighbour",
+            "motivation": "A neighbour keeps intercepting the Manor's deliveries to build a secret tower of boxes and hide the one parcel containing the missing clue.",
+            "escalation": "Cardboard scrapes across the porch and parcel labels are read aloud in the wrong order as another box thumps onto the stack.",
+            "bad_ending": "The neighbour seals the clue inside the bottom parcel and posts the entire tower to an unknown address. Mister Myers supervises the packing, while Spooky Boo makes off with the delivery receipt.",
+        },
+        {
+            "name": "The Pantry Phantom",
+            "motivation": "A household prankster is using the pantry's hidden hatch to steal treats and frame Spooky Boo for every raid.",
+            "escalation": "A cupboard door creaks, a pouch crinkles, and the phantom's footsteps cross the kitchen whenever the cats are heard elsewhere.",
+            "bad_ending": "The phantom empties the pantry through the hidden hatch and leaves a trail of torn packets leading to Spooky Boo's bed. The cats are wrongly blamed, and the real snack thief escapes under the floor.",
+        },
+        {
+            "name": "The Mysterious Treat Collector",
+            "motivation": "A well-meaning but overzealous collector is secretly gathering every cat treat in the village for a surprise animal-shelter donation.",
+            "escalation": "A tin rattles with each call as the collector cheerfully reports another cupboard emptied before anyone can explain the plan.",
+            "bad_ending": "The collector sends the whole village's treat supply to the wrong shelter by parcel post. Spooky Boo follows the delivery van, Mister Myers shreds the address labels, and the cats' charitable surprise is lost at the sorting depot.",
+        },
+    ],
+    "41": [
+        {
+            "name": "The Harbour Spy",
+            "motivation": "The spy is transmitting a false convoy position to a waiting enemy vessel before the coastal patrol changes watch.",
+            "escalation": "A Morse key taps through the static as the spy announces that the patrol has just altered course.",
+            "bad_ending": "The false convoy signal reaches the enemy trawler first. It slips through the darkened harbour while the coastal patrol guards an empty stretch of water and the spy abandons the transmitter.",
+        },
+        {
+            "name": "The Blackout Saboteur",
+            "motivation": "The saboteur cuts power to the listening post to conceal a stolen transmitter component and create a wartime panic.",
+            "escalation": "A fuse snaps and the wireless fades in and out as the saboteur reports each light going dark along the coast.",
+            "bad_ending": "The listening post loses power at the critical warning, and the patrol cannot relay the sighting before the vessel passes. The saboteur disappears into the blackout with the component and the only intact logbook.",
+        },
+        {
+            "name": "The False-Signal Officer",
+            "motivation": "A compromised signals officer is issuing contradictory orders to send the rescue launch away from the actual wreck.",
+            "escalation": "Two versions of the same official order arrive over the wireless, each signed with a different watch time.",
+            "bad_ending": "The launch obeys the false order and reaches the wrong cove after the survivors' flare has burned out. The officer destroys the duplicate log and leaves the coastguard searching an empty sea.",
+        },
+    ],
+    "42": [
+        {
+            "name": "The Lift Engineer",
+            "motivation": "The engineer has trapped a guest between floors to hide that the hotel's celebrated thirteenth floor was removed from the official plans.",
+            "escalation": "A lift cable groans and the engineer calls out floor numbers that do not match the indicator's brass bell.",
+            "bad_ending": "The engineer cuts the lift's emergency telephone and leaves the car suspended between floors. The hidden landing is sealed again, and the guest's account is dismissed as a storm-induced hallucination.",
+        },
+        {
+            "name": "The Locked-Room Guest",
+            "motivation": "A guest staged a locked-room disappearance to steal a rival's room key and access the hotel ledger.",
+            "escalation": "A bolt slides from inside a supposedly empty room while the guest's footsteps are heard on the opposite end of the corridor.",
+            "bad_ending": "The guest escapes through the service passage with the ledger and leaves the room bolted from within. The hotel blames the storm, and the missing guest's name is removed from the register.",
+        },
+        {
+            "name": "The Last Guest",
+            "motivation": "A stranded former guest is trying to keep the hotel open long enough to uncover the name of the person who vanished there in 1939.",
+            "escalation": "A room bell rings from an unlisted floor while the guest reads a register entry that disappears whenever the lights flicker.",
+            "bad_ending": "The hotel closes its doors before the vanished guest's name is read aloud. The last guest checks out alone, and the ballroom clock stops at the same minute for another year.",
+        },
+    ],
+    "43": [
+        {
+            "name": "The Moonlit Baroness",
+            "motivation": "A vampire aristocrat seeks to reclaim an ancestral portrait that reveals the location of her sealed crypt.",
+            "escalation": "A velvet curtain stirs and a carriage clock ticks toward moonrise as the baroness asks which portrait bears the family crest.",
+            "bad_ending": "The baroness takes the portrait before the moon reaches its height and returns to the crypt with its secret. The villagers wake to find the chapel empty and the first cellar door standing open.",
+        },
+        {
+            "name": "The Graveyard Physician",
+            "motivation": "A physician has been stealing bodies for unlawful experiments and falsifying the burial register to hide the missing graves.",
+            "escalation": "A metal instrument tray rattles beside the line as the physician calmly corrects the dates in the sexton's register.",
+            "bad_ending": "The physician removes the final marked grave from the register and escapes with the evidence in a black medical case. The villagers keep visiting empty plots, unaware the bodies were taken below the laboratory.",
+        },
+        {
+            "name": "The Black Chapel Abbot",
+            "motivation": "The abbot guards a forbidden ritual that would awaken the creature buried beneath the chapel before the full moon.",
+            "escalation": "A chain drags across the chapel stones while the abbot chants one verse closer to completing the ritual after each wrong dial.",
+            "bad_ending": "The final verse is spoken as the moon clears the tower. The chapel doors open from within, and the villagers hear the creature's first howl crossing the moor.",
+        },
+    ],
+    "44": [
+        {
+            "name": "The Marrow Thief",
+            "motivation": "A rival grower has swapped the prize marrow to stop the chairwoman exposing years of rigged village-fete judging.",
+            "escalation": "A wheelbarrow squeaks past the marquee as the thief insists the giant marrow has always belonged to his allotment.",
+            "bad_ending": "The swapped marrow wins the cup and the original is dumped in the compost heap. The judging ledger is soaked in tea before the committee can prove the show was fixed.",
+        },
+        {
+            "name": "The Scone-Swapper",
+            "motivation": "A baker has switched the fete's recipe cards to embarrass a competitor and claim the village baking prize.",
+            "escalation": "A tray clangs in the kitchen and the baker lists ingredients that do not match the handwritten recipe.",
+            "bad_ending": "The wrong recipe is read at the final judging and the competitor is disqualified for an inedible batch. The swapper takes the silver spoon while the real recipe burns in the marquee stove.",
+        },
+        {
+            "name": "The Fete Groundskeeper",
+            "motivation": "The groundskeeper has hidden the fete's prize ledger to force the committee to restore the old village green as a public space.",
+            "escalation": "A spade taps against the ground beneath the phone line as the groundskeeper gives misleading directions to the missing ledger.",
+            "bad_ending": "The committee cancels the fete when the ledger cannot be found, and the developer fences off the green before the protest can begin. The groundskeeper's evidence remains buried beneath the new car park.",
+        },
+    ],
+}
+
+for _theme_code, _villains in ADDITIONAL_VILLAINS.items():
+    _theme = THEMES[_theme_code]
+    _theme["villains"].extend(_villains)
+
+
 # =============================================================================
 # SECRET EASTER EGG NOVELTY NUMBERS (Always 1-call, never spoil active game!)
 # =============================================================================
@@ -865,14 +1186,120 @@ def load_state():
     return None
 
 
-def save_state(state):
-    os.makedirs(BASE_DIR, exist_ok=True)
-    temporary_path = f"{STATE_FILE}.tmp"
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_case_history():
+    if not os.path.exists(HISTORY_FILE):
+        return []
+    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        try:
+            history = json.load(f)
+        except json.JSONDecodeError as err:
+            raise RuntimeError(f"Investigation history is not valid JSON: {err}") from err
+    if not isinstance(history, list):
+        raise RuntimeError("Investigation history must be a JSON list")
+    if not all(
+        isinstance(entry, dict) and isinstance(entry.get("case_id"), str)
+        for entry in history
+    ):
+        raise RuntimeError("Investigation history contains an invalid case entry")
+    return history
+
+
+def _atomic_write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary_path = f"{path}.tmp"
     with open(temporary_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+        json.dump(value, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(temporary_path, STATE_FILE)
+    os.replace(temporary_path, path)
+
+
+def _ensure_case_metadata(state):
+    case = state.get("case")
+    if not isinstance(case, dict) or not isinstance(case.get("stages"), list):
+        return False
+    state.setdefault("case_id", uuid.uuid4().hex)
+    state.setdefault("started_at", _utc_now())
+    state["stage_count"] = state.get("stage_count") or len(case["stages"])
+    return True
+
+
+def record_case_history(state, status, completed_at=None):
+    if not _ensure_case_metadata(state):
+        return
+    case = state["case"]
+    stage_count = state["stage_count"]
+
+    answers = [s.get("answer") for s in case["stages"] if isinstance(s, dict)]
+
+    antagonist = state.get("villain_name") or ""
+    terminal = status in ("success", "failure")
+
+    def redact_archive_text(value):
+        for answer in answers:
+            if isinstance(answer, str) and answer:
+                value = value.replace(answer, "[redacted]")
+        if antagonist and not terminal:
+            value = re.sub(re.escape(antagonist), "[redacted]", value, flags=re.IGNORECASE)
+        return value
+
+    case_title = redact_archive_text(
+        case.get("case_title") or state.get("theme_name", "Mystery case")
+    )
+    summary = case.get("case_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        summary = f"A {state.get('theme_name', 'mystery')} investigation: {case_title}."
+    summary = redact_archive_text(summary)
+
+    supporting_characters = case.get("supporting_characters", [])
+    if not isinstance(supporting_characters, list):
+        supporting_characters = []
+    entry = {
+        "case_id": state["case_id"],
+        "title": case_title,
+        "theme_code": state.get("theme_code"),
+        "theme_name": state.get("theme_name"),
+        "difficulty": state.get("difficulty"),
+        "difficulty_name": state.get("difficulty_name"),
+        "stage_count": stage_count,
+        "principal_antagonist": antagonist if terminal else None,
+        "supporting_characters": [
+            redact_archive_text(item.strip()) for item in supporting_characters
+            if isinstance(item, str) and item.strip()
+        ][:8],
+        "started_at": state["started_at"],
+        "completed_at": completed_at,
+        "outcome": status,
+        "summary": summary.strip(),
+    }
+
+    history = load_case_history()
+    history = [item for item in history if item.get("case_id") != state["case_id"]]
+    history.append(entry)
+    _atomic_write_json(HISTORY_FILE, history[-MAX_HISTORY_ENTRIES:])
+
+
+def _record_case_history_best_effort(state, status, completed_at=None):
+    try:
+        record_case_history(state, status, completed_at)
+    except (OSError, RuntimeError, TypeError, ValueError) as err:
+        LOGGER.warning(
+            "Could not update investigation history; preserving game progress: %s",
+            err,
+        )
+
+
+def save_state(state):
+    _ensure_case_metadata(state)
+    _atomic_write_json(STATE_FILE, state)
+    _record_case_history_best_effort(
+        state,
+        "in_progress" if state.get("active") else "paused",
+    )
 
 
 def clear_state():
@@ -880,12 +1307,48 @@ def clear_state():
         os.remove(STATE_FILE)
 
 
-def validate_case_data(case_data, max_lives):
+def choose_stage_count(difficulty):
+    if difficulty not in STAGE_COUNT_WEIGHTS:
+        raise ValueError("difficulty must be between 1 and 5")
+    counts = tuple(STAGE_COUNT_WEIGHTS[difficulty])
+    weights = tuple(STAGE_COUNT_WEIGHTS[difficulty][count] for count in counts)
+    return random.choices(counts, weights=weights, k=1)[0]
+
+
+def _recent_case_history(limit=8):
+    try:
+        return load_case_history()[-limit:]
+    except (OSError, RuntimeError) as err:
+        LOGGER.warning(
+            "Could not read investigation history; continuing without replay context: %s",
+            err,
+        )
+        return []
+
+
+def choose_villain(theme, theme_code, recent_history=None):
+    recent_history = recent_history if recent_history is not None else _recent_case_history()
+    recent_names = [
+        item.get("principal_antagonist")
+        for item in recent_history
+        if item.get("theme_code") == theme_code
+    ]
+    villains = theme["villains"]
+    weights = [
+        1 / (1 + recent_names.count(villain["name"]) * 3)
+        for villain in villains
+    ]
+    return random.choices(villains, weights=weights, k=1)[0]
+
+
+def validate_case_data(case_data, max_lives, expected_stage_count=None):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
     stages = case_data.get("stages")
-    if not isinstance(stages, list) or len(stages) != 5:
-        raise ValueError("the case must contain exactly five stages")
+    if not isinstance(stages, list) or not 5 <= len(stages) <= 10:
+        raise ValueError("the case must contain between five and ten stages")
+    if expected_stage_count is not None and len(stages) != expected_stage_count:
+        raise ValueError(f"the case must contain exactly {expected_stage_count} stages")
 
     answers = set()
     reserved_suffixes = ("01", "02", "03", "04", "05")
@@ -904,8 +1367,12 @@ def validate_case_data(case_data, max_lives):
         speech = stage.get("caller_speech")
         if not isinstance(speech, str) or not 75 <= len(speech.split()) <= 115:
             raise ValueError(f"stage {index} dialogue must contain 75 to 115 words")
-        if not isinstance(stage.get("solvability_proof"), str) or not stage["solvability_proof"].strip():
-            raise ValueError(f"stage {index} is missing its solvability proof")
+        proof = stage.get("solvability_proof")
+        if not isinstance(proof, str) or answer not in proof:
+            raise ValueError(f"stage {index} proof must show the exact derived answer")
+        puzzle_style = stage.get("puzzle_style")
+        if puzzle_style not in PUZZLE_STYLES:
+            raise ValueError(f"stage {index} has an unsupported puzzle style")
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
             isinstance(hint, str) and hint.strip() for hint in hints
@@ -916,29 +1383,154 @@ def validate_case_data(case_data, max_lives):
             isinstance(reaction, str) and reaction.strip() for reaction in reactions
         ):
             raise ValueError(f"stage {index} is missing wrong-guess reactions")
-
     for field in ("case_title", "operator_intro", "victory_operator", "victory_caller", "bad_ending_villain"):
         if not isinstance(case_data.get(field), str) or not case_data[field].strip():
             raise ValueError(f"the case is missing {field}")
+    failure_endings = case_data.get("failure_endings")
+    if not isinstance(failure_endings, list) or len(failure_endings) < 3 or not all(
+        isinstance(ending, str) and ending.strip() for ending in failure_endings
+    ):
+        raise ValueError("the case must provide at least three failure endings")
+    if len(set(failure_endings)) < 3:
+        raise ValueError("the case must provide three distinct failure endings")
+    summary = case_data.get("case_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("the case is missing its non-spoiler summary")
+    characters = case_data.get("supporting_characters")
+    if not isinstance(characters, list) or not 1 <= len(characters) <= 6 or not all(
+        isinstance(character, str) and character.strip() for character in characters
+    ):
+        raise ValueError("the case must list one to six supporting characters")
     return case_data
 
 
-def generate_full_case(theme_code, difficulty, api_key):
+def validate_puzzle_review(review, case_data):
+    if not isinstance(review, dict) or not isinstance(review.get("stages"), list):
+        raise ValueError("the independent puzzle review must return a stages list")
+    assessments = review["stages"]
+    if len(assessments) != len(case_data["stages"]):
+        raise ValueError("the independent puzzle review must assess every stage")
+
+    required_checks = (
+        "answer_follows",
+        "sufficient_information",
+        "unique_solution",
+        "explanation_matches",
+        "internally_consistent",
+        "spoken_only",
+        "difficulty_appropriate",
+    )
+    for index, (assessment, stage) in enumerate(
+        zip(assessments, case_data["stages"]), start=1
+    ):
+        if not isinstance(assessment, dict) or assessment.get("stage") != index:
+            raise ValueError(f"the independent puzzle review is missing stage {index}")
+        if assessment.get("answer") != stage["answer"]:
+            raise ValueError(f"the independent puzzle review disagrees on stage {index}'s answer")
+        failed = [check for check in required_checks if assessment.get(check) is not True]
+        if failed:
+            issues = assessment.get("issues", [])
+            if not isinstance(issues, list):
+                raise ValueError(
+                    f"the independent puzzle review returned invalid issues for stage {index}"
+                )
+            issue_text = "; ".join(str(issue) for issue in issues if issue)
+            detail = f": {issue_text}" if issue_text else ""
+            raise ValueError(
+                f"the independent puzzle review rejected stage {index} "
+                f"({', '.join(failed)}){detail}"
+            )
+
+
+def _case_review_prompt(case_data, difficulty_name):
+    puzzle_payload = [
+        {
+            "stage": stage["stage"],
+            "answer": stage["answer"],
+            "proof": stage["solvability_proof"],
+            "spoken_clues": stage["caller_speech"],
+            "puzzle_style": stage["puzzle_style"],
+        }
+        for stage in case_data["stages"]
+    ]
+    return f"""
+Act as an independent puzzle editor. Check each puzzle using only the spoken_clues and
+ordinary knowledge explicitly stated there. Do not trust the supplied answer or proof:
+re-solve it, test plausible alternatives, check clue consistency, and verify that the
+explanation derives exactly the same four digits. Reject outside trivia and anything
+requiring a screen, image, map, or other visual access. Judge difficulty for {difficulty_name}.
+This review is a fallible editorial check, not a mathematical proof.
+
+Return ONLY JSON in this shape, with one assessment for every stage:
+{{"stages":[{{"stage":1,"answer":"1234","answer_follows":true,
+"sufficient_information":true,"unique_solution":true,"explanation_matches":true,
+"internally_consistent":true,"spoken_only":true,"difficulty_appropriate":true,
+"issues":[]}}]}}
+
+Puzzles:
+{json.dumps(puzzle_payload, ensure_ascii=False)}
+"""
+
+
+def _history_context(history=None):
+    rows = []
+    cases = history if history is not None else _recent_case_history()
+    for entry in cases:
+        rows.append(
+            "- "
+            + json.dumps(
+                {
+                    "theme": entry.get("theme_name"),
+                    "title": entry.get("title"),
+                    "antagonist": entry.get("principal_antagonist"),
+                    "supporting_characters": entry.get("supporting_characters", []),
+                    "summary": entry.get("summary"),
+                },
+                ensure_ascii=False,
+            )
+        )
+    return "\n".join(rows) if rows else "No previous cases are recorded."
+
+
+def generate_full_case(theme_code, difficulty, api_key, stage_count=None):
     if theme_code == "50":
         theme_code = random.choice(list(THEMES.keys()))
     theme = THEMES[theme_code]
     diff = DIFFICULTY_PROFILES[difficulty]
-    villain = random.choice(theme["villains"])
+    if stage_count is None:
+        stage_count = choose_stage_count(difficulty)
+    if not isinstance(stage_count, int) or not 5 <= stage_count <= 10:
+        raise ValueError("stage_count must be between five and ten")
+
+    previous_state = load_state()
+    recent_history = _recent_case_history()
+    if previous_state and previous_state.get("villain_name"):
+        recent_history.append(
+            {
+                "theme_code": previous_state.get("theme_code"),
+                "principal_antagonist": previous_state["villain_name"],
+                "theme_name": previous_state.get("theme_name"),
+                "title": previous_state.get("case", {}).get("case_title"),
+                "supporting_characters": previous_state.get("case", {}).get(
+                    "supporting_characters", []
+                ),
+                "summary": previous_state.get("case", {}).get("case_summary"),
+            }
+        )
+        recent_history = recent_history[-8:]
+    villain = choose_villain(theme, theme_code, recent_history)
     max_lives = diff["lives"]
+    style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
 
     prompt = f"""
-You are designing a complete, atmospheric, 5-stage interactive audio mystery played over a vintage
+You are designing a complete, atmospheric, {stage_count}-stage interactive audio mystery played over a vintage
 rotary telephone by Vicky and Andy (ALWAYS address them as "Vicky and Andy", with Vicky first).
 
 THEME: {theme['name']}
 SETTING & CHARACTERS: {theme['setting']}
 ACTIVE ANTAGONIST FOR THIS ENTIRE STORY (stay strictly faithful to this villain—never mix in villains from other themes):
 - Villain: {villain['name']}
+- Motivation and source-character direction: {villain.get('motivation', 'Keep the antagonist consistent with the named theme and the supplied escalation and ending.')}
 - Wrong-guess escalation feel: {villain['escalation']}
 - Bad-ending direction: {villain['bad_ending']}
 
@@ -949,57 +1541,86 @@ LIVES PER CLUE: {max_lives}
 PERSONAL EASTER EGGS:
 Naturally weave in playful touches of Vicky and Andy, BooMyers Manor, Stonelea Court, their coastal
 cliffside location, and (where natural to the theme) their cats Mister Myers and Spooky Boo.
+Use canon characters and relationships accurately when known; otherwise use original supporting
+characters rather than inventing false canon. Give this case a fresh setting, motive, supporting cast,
+clue structure, story progression, and dramatic consequences. Earlier discoveries must influence later
+events, and the final discovery must resolve the central mystery. Avoid repeating these recent non-spoiler
+case configurations where possible; previously used themes and characters are still allowed:
+{_history_context(recent_history)}
 
 STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
 2. NEVER use any of these reserved codes as an answer: {sorted(RESERVED_CODES)} or any code ending in 01, 02, 03, 04, or 05.
-3. Every single 4-digit answer MUST be 100% deducible SOLELY from the spoken dialogue of that stage (or standard rotary telephone dial letters: 2=ABC, 3=DEF, 4=GHI, 5=JKL, 6=MNO, 7=PQRS, 8=TUV, 9=WXYZ). NEVER rely on obscure outside trivia or vague guesswork.
+3. Every answer MUST be uniquely deducible from information Vicky and Andy hear. Players must not need
+outside trivia, a screen, image, or an unspoken convention other than standard telephone dial letters.
 4. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
-5. Stage dialogues should be vivid, immersive, and 75 to 115 words each—long enough to give crystal-clear, fair clues while staying punchy over the phone.
-6. Provide exactly {max_lives - 1} escalating wrong-guess threat reactions ("wrong_reactions") for each stage, steadily raising the tension from {villain['name']} with every mistake.
-7. Provide 3 escalating hints per stage (hint 1: gentle nudge; hint 2: explains the exact method; hint 3: guides them almost all the way to the digits without stating them outright).
+5. Stage dialogue must be vivid, immersive, and 75 to 115 words, with all necessary clues spoken aloud.
+6. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
+7. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
+8. Vary puzzle approaches naturally where it strengthens the story. Styles may include witness
+contradictions, alibis and timelines, telephone messages, coded telegrams, sounds or earlier details,
+cross-stage clues, logical deductions, number conversions, and investigative discoveries. Do not assign
+required types to stages, impose a distribution, or follow a fixed sequence. Coherent cases may revisit
+a style. Optional style inspirations for this case: {style_inspiration}.
+9. Each solvability_proof must show the exact four-digit result and the derivation. Spoken clues must
+support that derivation and rule out reasonable alternatives.
 
-Return ONLY valid JSON matching this exact schema:
+Return ONLY valid JSON matching this schema:
 {{
-  "case_title": "Short evocative title",
-  "operator_intro": "Warm 1940s Switchboard Operator greeting Vicky and Andy by name, reminding them to grab a pen and notepad before she connects this urgent call (under 45 words).",
+  "case_title": "Short evocative, non-spoiler title; do not identify the antagonist or solution",
+  "case_summary": "One or two non-spoiler sentences describing the setting and threat; no answers, culprit identity, or solutions",
+  "supporting_characters": ["One to six named witnesses, suspects, or allies"],
+  "operator_intro": "Warm greeting for Vicky and Andy, under 45 words",
   "stages": [
     {{
       "stage": 1,
+      "puzzle_style": "one value from: {', '.join(PUZZLE_STYLES)}",
       "answer": "4-digit string",
-      "solvability_proof": "Brief internal explanation proving how the 4 digits are derived strictly from caller_speech",
-      "caller_speech": "In-character spoken story & clue ending with a clear reason to dial the 4-digit number",
-      "recap": "Short 40-word Operator summary of this stage and its clue",
+      "solvability_proof": "Internal derivation with exact answer digits and why clues uniquely support them",
+      "caller_speech": "In-character spoken story and clue",
+      "recap": "Short operator summary of this stage and its clue",
       "hints": ["Hint 1", "Hint 2", "Hint 3"],
-      "wrong_reactions": [
-        "Strike 1 in-character tension beat from {villain['name']} (25-40 words)",
-        "Strike 2 escalating tension beat (25-40 words)"
-      ]
+      "wrong_reactions": ["Distinct escalating in-character reactions"]
     }}
   ],
-  "victory_operator": "Brief warm congratulation from the Switchboard Operator (under 25 words).",
-  "victory_caller": "Heartwarming or triumphant 80-100 word grand finale celebrating Vicky and Andy solving the case.",
-  "bad_ending_villain": "Dramatic, memorable 75-95 word failure finale delivered by {villain['name']} matching the theme's bad-ending direction."
+  "victory_operator": "Brief warm congratulation",
+  "victory_caller": "Story-specific triumphant finale resolving the central mystery",
+  "bad_ending_villain": "A story-specific failure finale for {villain['name']}",
+  "failure_endings": ["At least three distinct theme- and plot-appropriate failure finales"]
 }}
-Ensure "stages" has EXACTLY 5 stages (stage 1 through stage 5) and each stage's "wrong_reactions" has at least {max_lives - 1} distinct escalating entries.
+Return exactly {stage_count} stages numbered in order. Include a suitable puzzle_style tag on each
+stage, but do not force variety targets or a fixed distribution. Include at least three varied
+failure_endings. The victory ending resolves the mystery; each failure ending is dramatic and faithful
+to the theme.
 """
 
     last_error = None
     case_data = None
-    for attempt in range(2):
+    for attempt in range(MAX_CASE_GENERATION_ATTEMPTS):
         retry_note = (
-            f"\nThe previous response failed validation: {last_error}. Return a corrected complete case."
+            f"\nThe previous response failed validation or independent review: {last_error}. "
+            "Correct every identified problem and return the complete case."
             if last_error else ""
         )
         try:
             case_data = validate_case_data(
-                gemini_text_json(prompt + retry_note, api_key), max_lives
+                gemini_text_json(prompt + retry_note, api_key),
+                max_lives,
+                expected_stage_count=stage_count,
             )
+            review = gemini_text_json(
+                _case_review_prompt(case_data, diff["name"]), api_key
+            )
+            validate_puzzle_review(review, case_data)
             break
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as err:
             last_error = str(err)
+            case_data = None
     if case_data is None:
-        raise RuntimeError(f"Gemini did not produce a valid mystery case: {last_error}")
+        raise RuntimeError(
+            f"Gemini did not produce a case that passed validation after "
+            f"{MAX_CASE_GENERATION_ATTEMPTS} attempts: {last_error}"
+        )
 
     state = {
         "active": True,
@@ -1007,15 +1628,29 @@ Ensure "stages" has EXACTLY 5 stages (stage 1 through stage 5) and each stage's 
         "theme_name": theme["name"],
         "difficulty": difficulty,
         "difficulty_name": diff["name"],
+        "stage_count": stage_count,
+        "case_id": uuid.uuid4().hex,
+        "started_at": _utc_now(),
         "max_lives": max_lives,
         "lives_left": max_lives,
-        "current_stage": 0,  # 0-indexed (0..4)
+        "current_stage": 0,
         "hint_index": 0,
         "villain_name": villain["name"],
-        "case": case_data
+        "case": case_data,
     }
     save_state(state)
     return state
+
+
+def failure_ending_for_case(state):
+    endings = state["case"].get("failure_endings")
+    if isinstance(endings, list):
+        endings = [ending for ending in endings if isinstance(ending, str) and ending.strip()]
+        if endings:
+            return random.choice(endings)
+    return state["case"].get("bad_ending_villain") or (
+        f"{state['villain_name']} laughs darkly down the telephone as the mystery slips away."
+    )
 
 
 # =============================================================================
@@ -1127,9 +1762,11 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             stage = state["case"]["stages"][state["current_stage"]]
             theme = THEMES[state["theme_code"]]
             message = (
-                f"Welcome back, Vicky and Andy. Resuming stage {state['current_stage'] + 1} of five."
+                f"Welcome back, Vicky and Andy. Resuming stage {state['current_stage'] + 1} "
+                f"of {len(state['case']['stages'])}."
                 if was_paused else
-                f"Your case is still active, Vicky and Andy. Repeating stage {state['current_stage'] + 1}."
+                f"Your case is still active, Vicky and Andy. Repeating stage "
+                f"{state['current_stage'] + 1} of {len(state['case']['stages'])}."
             )
             render_response(
                 api_key,
@@ -1201,7 +1838,7 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
     if code == "0303":
         recap = stage.get("recap") or stage["caller_speech"]
         op_line = (
-            f"Switchboard Recap for Vicky and Andy. You are on Stage {idx + 1} of 5 of "
+            f"Switchboard Recap for Vicky and Andy. You are on Stage {idx + 1} of {len(stages)} of "
             f"{state['case'].get('case_title', state['theme_name'])}, with {state['lives_left']} "
             f"chances remaining on this clue. {recap}"
         )
@@ -1215,9 +1852,8 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             f"Oh dear, Vicky and Andy—closing the case file. The number you needed for Stage {idx + 1} "
             f"was {ans_spoken}. Brace yourselves, someone else has just seized the line!"
         )
-        bad_speech = state["case"].get("bad_ending_villain") or (
-            f"{state['villain_name']} laughs darkly down the telephone as the mystery slips away."
-        )
+        bad_speech = failure_ending_for_case(state)
+        _record_case_history_best_effort(state, "failure", _utc_now())
         clear_state()
         render_response(
             api_key,
@@ -1241,6 +1877,7 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
             caller_win = state["case"].get("victory_caller") or (
                 "Magnificent deduction, Vicky and Andy! You solved every single clue and saved the day!"
             )
+            _record_case_history_best_effort(state, "success", _utc_now())
             clear_state()
             render_response(
                 api_key,
@@ -1280,9 +1917,8 @@ def handle_dial(raw_code, output_wav=OUTPUT_WAV):
                 f"Oh no, Vicky and Andy, that was your final chance on Stage {idx + 1}! "
                 f"The right exchange was {ans_spoken}. Hold on—the line has been hijacked!"
             )
-            bad_speech = state["case"].get("bad_ending_villain") or (
-                f"{state['villain_name']} seizes the line in triumph!"
-            )
+            bad_speech = failure_ending_for_case(state)
+            _record_case_history_best_effort(state, "failure", _utc_now())
             clear_state()
             render_response(
                 api_key,

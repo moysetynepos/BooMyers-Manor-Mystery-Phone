@@ -10,9 +10,13 @@ The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.doc
 - `extensions.conf`: Asterisk dial and ring-back contexts. Merge these into the Asterisk add-on's custom dialplan; do not replace unrelated configuration.
 - `mystery_phone_automation.yaml` and `ring_mystery_phone.yaml`: return-call automation and script.
 - `configuration_snippet.yaml` and `christmas_eve_2026.yaml`: optional Home Assistant request command and Christmas Eve trigger.
-- `tests/`: standard-library unit tests for reserved answers, state persistence and offline demo playback.
+- `tests/`: standard-library unit tests for puzzle validation, variable-length cases, game state, audio playback and add-on startup.
 
 The phone can dial `0001` for the first physical test without an internet connection or Gemini key. After that works, add a Gemini API key to the add-on options and start a theme with its existing theme/difficulty code. The game retains its themes, characters, Easter eggs, lives, hints, endings and personal details.
+
+New cases contain 5–10 stages, with stage length weighted by difficulty and saved when the case is created. The engine validates the case structure and asks Gemini for a separate editorial review of each puzzle before play; review checks answer derivation, uniqueness, spoken-only clues, consistency and difficulty. This is a fallible AI review, not a proof of correctness. Generation is bounded to two attempts and reports failure rather than serving a case that did not pass. An existing active or paused case is only replaced after the new case passes validation. This adds a Gemini review request per generation attempt and can consume additional quota on the existing API plan. The separate `case_history.json` archive keeps recent non-solution case metadata while `case_state.json` remains the active save; unfinished cases omit their antagonist from the archive, and history errors are logged without blocking game-state saves. Existing five-stage saves remain playable.
+
+The change preserves the current add-on startup configuration, including `init: false`. Automated tests do not establish compatibility with a particular Home Assistant OS/Supervisor installation or telephone hardware; validate there before upgrading.
 
 ## Important
 
