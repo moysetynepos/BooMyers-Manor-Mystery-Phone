@@ -18,7 +18,7 @@ The add-on stores game progress in its private persistent data directory and sha
 
 ### Update an existing installation
 
-After this startup fix is merged, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.1` from **Settings → Apps**. The update rebuilds the add-on with its s6-managed startup service; it does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`.
+After this startup fix is merged, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.2` from **Settings → Apps**. This release disables Docker's extra init wrapper: Home Assistant's base image already runs s6-overlay as PID 1, and nesting the wrapper prevents s6 from starting. The update does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`.
 
 ## 2. Add the Asterisk dialplan
 
