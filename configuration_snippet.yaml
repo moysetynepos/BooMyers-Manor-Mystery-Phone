@@ -1,0 +1,2 @@
+shell_command:
+  mystery_phone_engine: 'python3 /config/mystery_phone/engine.py "{{ code }}"'

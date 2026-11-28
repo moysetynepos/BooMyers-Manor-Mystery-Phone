@@ -1,0 +1,16 @@
+alias: Mystery Phone - One-Shot Christmas Eve 2026
+mode: single
+trigger:
+  - platform: time
+    at: "20:00:00"
+condition:
+  - condition: template
+    value_template: "{{ now().year == 2026 and now().month == 12 and now().day == 24 }}"
+action:
+  - action: shell_command.mystery_phone_engine
+    data:
+      code: "SURPRISE_CHRISTMAS"
+  - action: script.ring_mystery_phone
+  - action: automation.turn_off
+    target:
+      entity_id: automation.mystery_phone_one_shot_christmas_eve_2026

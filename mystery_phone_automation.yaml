@@ -1,0 +1,18 @@
+alias: Mystery Phone - Game Master Loop
+mode: single
+trigger:
+  - platform: webhook
+    webhook_id: mystery_phone_dialed
+    allowed_methods:
+      - POST
+    local_only: true
+action:
+  - variables:
+      dialed_code: >-
+        {{ trigger.json.digits | string if trigger is defined and trigger.json is defined and trigger.json.digits is defined else '0000' }}
+  - action: shell_command.mystery_phone_engine
+    data:
+      code: "{{ dialed_code }}"
+  - delay:
+      seconds: 3
+  - action: script.ring_mystery_phone

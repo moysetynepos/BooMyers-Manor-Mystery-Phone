@@ -1,0 +1,12 @@
+alias: Ring Mystery Phone
+sequence:
+  - action: asterisk.send_action
+    data:
+      action: Originate
+      parameters:
+        Channel: PJSIP/8000
+        Context: mystery-ring
+        Exten: "123"
+        Priority: 1
+        CallerID: "Switchboard <0000>"
+        Timeout: 60000
