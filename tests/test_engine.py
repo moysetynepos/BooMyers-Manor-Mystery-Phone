@@ -125,12 +125,19 @@ class MysteryEngineTests(unittest.TestCase):
         self.output_patcher = patch.object(
             engine, "OUTPUT_WAV", str(Path(self.temporary_directory.name) / "last_call.wav")
         )
+        self.fallback_patcher = patch.object(
+            engine,
+            "FALLBACK_TXT",
+            str(Path(self.temporary_directory.name) / "last_fallback.txt"),
+        )
         self.base_patcher.start()
         self.media_patcher.start()
         self.output_patcher.start()
+        self.fallback_patcher.start()
         self.addCleanup(self.base_patcher.stop)
         self.addCleanup(self.media_patcher.stop)
         self.addCleanup(self.output_patcher.stop)
+        self.addCleanup(self.fallback_patcher.stop)
         with wave.open(engine.OUTPUT_WAV, "wb") as audio_file:
             audio_file.setnchannels(1)
             audio_file.setsampwidth(2)
@@ -589,6 +596,22 @@ class MysteryEngineTests(unittest.TestCase):
         response = tts_response(pcm_frames)
         with patch.object(engine, "api_post", return_value=response):
             self.assertEqual(engine.gemini_tts_pcm24k("Hello", "Kore", "", "test-key"), pcm_frames)
+
+    def test_render_call_writes_fallback_text_under_test_media_directory(self):
+        pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
+        with (
+            patch.object(engine, "gemini_tts_pcm24k", return_value=pcm_frames),
+            patch.object(engine.shutil, "which", return_value=None),
+        ):
+            engine.render_call(
+                "test-key",
+                caller_text="A test message.",
+                output_wav=engine.OUTPUT_WAV,
+            )
+
+        fallback_path = Path(engine.FALLBACK_TXT)
+        self.assertEqual(fallback_path.parent, Path(self.temporary_directory.name))
+        self.assertEqual(fallback_path.read_text(encoding="utf-8"), "A test message.")
 
     def test_two_speaker_gemini_audio_uses_supported_schema_and_telephone_wav(self):
         turns = valid_case()["stages"][0]["dialogue_turns"]
