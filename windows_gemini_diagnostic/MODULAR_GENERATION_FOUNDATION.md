@@ -59,8 +59,28 @@ The Story Architect request uses the documented `generateContent` shape:
 JSON mode, and High thinking without the response schema. Google's current
 documentation lists Gemini 3.5 Flash-Lite as supporting structured output and
 thinking, and lists the schema keywords currently used by the Story Bible
-contract as supported. This does not rule out schema interaction/complexity,
-the request's long prompt, or an account/model-specific issue.
+contract as supported. The canonical schema is 3,872 bytes, with 64 schema
+nodes, maximum depth 7, 19 top-level properties, and 11 array-bound keywords;
+its three `maxItems` values are 5, 5, and 6. All 52 declared object
+properties are required and all 25 enum values match their schema types. The
+local inspection reports no unsupported keywords or malformed shapes.
+
+The subsequent owner-confirmed isolation returned HTTP 200 for minimal JSON
+and a minimal formal schema, then HTTP 400 `INVALID_ARGUMENT` for the full
+Story Bible schema with a short prompt. Probe 4, the exact Story Architect
+request, was not attempted. This localizes the observed failure to the full
+schema or its structured-output interaction, rather than the long prompt. It
+does not identify a particular field or prove that schema complexity is the
+cause. Google's documentation warns that large or deeply nested schemas can
+fail but does not publish an applicable numerical threshold. The provider
+error body was not retained, so its specific rejection reason is unknown.
+
+The separate `--story-schema-constraint-isolation-35-flash-lite` diagnostic
+offers one confirmed request with all `minItems` and `maxItems` keywords
+removed from a temporary copy of the response schema. It does not alter the
+versioned Story Bible contract or weaken deterministic local validation. A
+pass implicates array-bound interactions as a group; a failure leaves schema
+structure/complexity or provider-specific interactions unresolved.
 
 Use the opt-in `--story-request-isolation-35-flash-lite` mode documented in
 [`README.md`](README.md) to compare a known-shape JSON + High-thinking request,

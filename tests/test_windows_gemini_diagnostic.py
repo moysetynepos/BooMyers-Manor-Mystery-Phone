@@ -1503,8 +1503,23 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             "additionalProperties", "enum", "items", "maxItems", "minItems",
             "properties", "required", "type",
         } <= set(inspection["used_keywords"]))
-        self.assertGreater(inspection["schema_nodes"], 1)
-        self.assertGreater(inspection["maximum_depth"], 1)
+        self.assertEqual(inspection["schema_nodes"], 64)
+        self.assertEqual(inspection["maximum_depth"], 7)
+        self.assertEqual(inspection["array_constraint_count"], 11)
+        self.assertEqual(inspection["max_items_values"], [5, 5, 6])
+        self.assertEqual(len(story_schema["properties"]), 19)
+        self.assertEqual(inspection["enum_count"], 6)
+        self.assertEqual(inspection["enum_value_count"], 25)
+        self.assertGreater(inspection["object_property_count"], 1)
+        self.assertGreater(inspection["required_property_count"], 1)
+        self.assertEqual(
+            inspection["required_property_count"],
+            inspection["object_property_count"],
+        )
+        canonical_schema = json.dumps(
+            story_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        self.assertEqual(len(canonical_schema), 3872)
 
         malformed = diagnostic._inspect_gemini_json_schema({
             "type": "object",
@@ -1521,6 +1536,146 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         })
         self.assertTrue(unsupported["valid"])
         self.assertEqual(unsupported["unsupported_keywords"], ["pattern"])
+
+        mismatched_enum = diagnostic._inspect_gemini_json_schema({
+            "type": "object",
+            "properties": {
+                "value": {"type": "integer", "enum": ["1"]},
+            },
+            "required": ["value"],
+        })
+        self.assertFalse(mismatched_enum["valid"])
+
+    def test_array_constraint_isolation_uses_a_copy_and_preserves_local_limits(self):
+        story_schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        original = json.loads(json.dumps(story_schema))
+        unconstrained_schema = diagnostic._without_array_constraints(story_schema)
+        inspection = diagnostic._inspect_gemini_json_schema(unconstrained_schema)
+
+        self.assertEqual(story_schema, original)
+        self.assertTrue(inspection["valid"])
+        self.assertEqual(inspection["unsupported_keywords"], [])
+        self.assertEqual(inspection["array_constraint_count"], 0)
+        self.assertEqual(inspection["schema_nodes"], 64)
+        self.assertEqual(inspection["maximum_depth"], 7)
+
+        story = valid_story_bible()
+        story["story_facts"].extend(
+            {
+                "fact_id": f"fact_isolation_extra_{index:02d}",
+                "statement": f"Additional fact {index}.",
+                "first_revealed_stage": 0,
+                "first_revealed_moment": "before_case",
+            }
+            for index in range(40)
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(raised.exception.category, "invalid_story_facts")
+
+    def test_array_constraint_isolation_makes_one_confirmed_mock_request(self):
+        secret_key = "array-isolation-secret"
+        private_theme = "Private Array Constraint Theme"
+        requests = []
+        confirmations = []
+
+        def opener(request, timeout):
+            requests.append((request, timeout, json.loads(request.data)))
+            return FakeResponse({
+                "candidates": [{
+                    "content": {"parts": [{"text": '{"ok":"ready"}'}]}
+                }],
+                "usageMetadata": {"totalTokenCount": 13},
+            })
+
+        client = diagnostic.GeminiClient(
+            secret_key,
+            opener=opener,
+            clock=lambda: 0.0,
+            sleeper=lambda _seconds: None,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_request_isolation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                300,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=private_theme,
+                difficulty=4,
+                without_array_constraints_only=True,
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["pipeline"], "story_architect_array_constraint_isolation")
+        self.assertEqual(report["max_requests"], 1)
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(len(confirmations), 1)
+        self.assertIn("one", confirmations[0])
+        self.assertEqual(len(requests), 1)
+        request, timeout, payload = requests[0]
+        self.assertEqual(timeout, 300)
+        self.assertEqual(
+            request.full_url,
+            diagnostic.API_URL.format(
+                model=diagnostic.FLASH_LITE_35_STORY_MODEL
+            ),
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), secret_key)
+        self.assertEqual(
+            payload["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "high"},
+        )
+        self.assertEqual(
+            payload["generationConfig"]["responseMimeType"],
+            "application/json",
+        )
+        original_schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            payload["generationConfig"]["responseJsonSchema"],
+            diagnostic._without_array_constraints(original_schema),
+        )
+        self.assertEqual(
+            report["schema_inspection"]["story_bible"]["array_constraint_count"],
+            11,
+        )
+        self.assertEqual(
+            report["schema_inspection"][
+                "without_array_constraints_probe_schema"
+            ]["array_constraint_count"],
+            0,
+        )
+        self.assertEqual(
+            report["schema_inspection"]["array_constraint_keywords_removed"],
+            11,
+        )
+        self.assertNotEqual(
+            report["schema_inspection"]["schema_sha256"],
+            report["schema_inspection"][
+                "without_array_constraints_schema_sha256"
+            ],
+        )
+        report_text = json.dumps(saved_report)
+        for sensitive_value in (
+            secret_key,
+            private_theme,
+            "PRIVATE_MODEL_OUTPUT",
+            "You are Stage A, the Story Architect",
+        ):
+            self.assertNotIn(sensitive_value, report_text)
 
     def test_google_error_metadata_is_allowlisted_and_field_path_is_sanitised(self):
         schema = json.loads(
@@ -2331,6 +2486,57 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 diagnostic.main([
                     "--story-request-isolation-35-flash-lite",
+                    "--story-timeout-seconds",
+                    "29",
+                ])
+        getpass_mock.assert_not_called()
+
+    def test_array_constraint_isolation_cli_dispatch_and_timeout_validation(self):
+        success_report = {
+            "status": "success",
+            "requests_made": 1,
+            "report_file": "safe-schema-report.json",
+        }
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="mock-key"),
+            patch.object(diagnostic, "GeminiClient") as client_class,
+            patch.object(
+                diagnostic,
+                "run_story_request_isolation_test",
+                return_value=success_report,
+            ) as isolation_runner,
+            patch("builtins.print"),
+        ):
+            diagnostic.main([
+                "--story-schema-constraint-isolation-35-flash-lite",
+                "--theme",
+                "A fictional telephone mystery",
+                "--difficulty",
+                "4",
+            ])
+
+        client_class.assert_called_once_with("mock-key")
+        isolation_runner.assert_called_once()
+        self.assertEqual(
+            isolation_runner.call_args.args[2:4],
+            (diagnostic.FLASH_LITE_35_STORY_MODEL, 600),
+        )
+        self.assertEqual(
+            isolation_runner.call_args.kwargs,
+            {
+                "theme": "A fictional telephone mystery",
+                "difficulty": 4,
+                "without_array_constraints_only": True,
+            },
+        )
+
+        with (
+            patch.object(diagnostic.getpass, "getpass") as getpass_mock,
+            patch("builtins.print"),
+        ):
+            with self.assertRaises(SystemExit):
+                diagnostic.main([
+                    "--story-schema-constraint-isolation-35-flash-lite",
                     "--story-timeout-seconds",
                     "29",
                 ])

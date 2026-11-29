@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import copy
 import getpass
 import hashlib
 import io
@@ -1392,9 +1393,32 @@ def _inspect_gemini_json_schema(schema):
     maximum_depth = 0
     max_items_values = []
     array_constraint_count = 0
+    array_count = 0
+    object_property_count = 0
+    required_property_count = 0
+    enum_count = 0
+    enum_value_count = 0
+    type_counts = {}
+
+    def enum_value_matches_type(value, value_type):
+        if value_type == "string":
+            return isinstance(value, str)
+        if value_type == "integer":
+            return type(value) is int
+        if value_type == "number":
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        if value_type == "boolean":
+            return type(value) is bool
+        if value_type == "object":
+            return isinstance(value, dict)
+        if value_type == "array":
+            return isinstance(value, list)
+        return False
 
     def visit(node, depth):
-        nonlocal malformed, schema_nodes, maximum_depth, array_constraint_count
+        nonlocal malformed, schema_nodes, maximum_depth
+        nonlocal array_constraint_count, array_count, object_property_count
+        nonlocal required_property_count, enum_count, enum_value_count
         if not isinstance(node, dict):
             malformed = True
             return
@@ -1406,6 +1430,12 @@ def _inspect_gemini_json_schema(schema):
         }
         if not isinstance(node_type, str) or node_type not in supported_types:
             malformed = True
+        else:
+            type_counts[node_type] = type_counts.get(node_type, 0) + 1
+            if node_type == "array":
+                array_count += 1
+            elif node_type == "object" and isinstance(node.get("properties"), dict):
+                object_property_count += len(node["properties"])
         for key, value in node.items():
             if key not in GEMINI_JSON_SCHEMA_KEYWORDS:
                 unsupported_keywords.add(key)
@@ -1432,6 +1462,7 @@ def _inspect_gemini_json_schema(schema):
                     malformed = True
                 elif not set(value).issubset(node["properties"]):
                     malformed = True
+                required_property_count += len(value) if isinstance(value, list) else 0
             elif key == "items":
                 if node_type != "array" or not isinstance(value, dict):
                     malformed = True
@@ -1445,7 +1476,13 @@ def _inspect_gemini_json_schema(schema):
                 elif not isinstance(value, bool):
                     malformed = True
             elif key == "enum":
+                enum_count += 1
+                enum_value_count += len(value) if isinstance(value, list) else 0
                 if not isinstance(value, list) or not value:
+                    malformed = True
+                elif not all(
+                    enum_value_matches_type(item, node_type) for item in value
+                ):
                     malformed = True
             elif key in {"minItems", "maxItems"}:
                 array_constraint_count += 1
@@ -1473,7 +1510,37 @@ def _inspect_gemini_json_schema(schema):
         "maximum_depth": maximum_depth,
         "array_constraint_count": array_constraint_count,
         "max_items_values": sorted(max_items_values),
+        "array_count": array_count,
+        "object_property_count": object_property_count,
+        "required_property_count": required_property_count,
+        "enum_count": enum_count,
+        "enum_value_count": enum_value_count,
+        "type_counts": dict(sorted(type_counts.items())),
     }
+
+
+def _without_array_constraints(schema):
+    schema = copy.deepcopy(schema)
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "array":
+            node.pop("minItems", None)
+            node.pop("maxItems", None)
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for child in properties.values():
+                visit(child)
+        items = node.get("items")
+        if isinstance(items, dict):
+            visit(items)
+        additional_properties = node.get("additionalProperties")
+        if isinstance(additional_properties, dict):
+            visit(additional_properties)
+
+    visit(schema)
+    return schema
 
 
 def _story_bible_prompt(theme, difficulty):
@@ -1567,6 +1634,10 @@ STORY_REQUEST_ISOLATION_PROBES = (
         "Exact Story Architect prompt, schema, and High thinking request",
     ),
 )
+STORY_SCHEMA_CONSTRAINT_ISOLATION_PROBE = (
+    "story_schema_without_array_constraints",
+    "Full Story Bible schema copy without minItems/maxItems array bounds",
+)
 
 
 def _story_request_isolation_payload(
@@ -1587,6 +1658,17 @@ def _story_request_isolation_payload(
             "a request-acceptance probe."
         )
         return _pipeline_json_payload(prompt, story_schema)
+    if probe_id == "story_schema_without_array_constraints":
+        if not isinstance(story_schema, dict):
+            raise ValueError("The schema isolation probe requires a local schema.")
+        prompt = (
+            "Return the smallest valid JSON object matching the supplied schema. "
+            "Use brief strings and empty arrays. This is only a request-acceptance "
+            "probe."
+        )
+        return _pipeline_json_payload(
+            prompt, _without_array_constraints(story_schema)
+        )
     if probe_id == "exact_story_architect":
         if not isinstance(story_schema, dict):
             raise ValueError("The exact request probe requires a local schema.")
@@ -4079,8 +4161,9 @@ def run_story_request_isolation_test(
     say=print,
     theme="BooMyers Manor Mystery",
     difficulty=3,
+    without_array_constraints_only=False,
 ):
-    """Run up to four individually confirmed request-isolation probes."""
+    """Run four isolation probes or one array-constraint control probe."""
     if model != FLASH_LITE_35_STORY_MODEL:
         raise ValueError("Request isolation is restricted to Gemini 3.5 Flash Lite.")
     if type(timeout) is not int or not 30 <= timeout <= 3600:
@@ -4089,6 +4172,8 @@ def run_story_request_isolation_test(
         raise ValueError("Theme must contain 1 to 100 non-space characters.")
     if type(difficulty) is not int or not 1 <= difficulty <= 5:
         raise ValueError("Difficulty must be an integer from one through five.")
+    if type(without_array_constraints_only) is not bool:
+        raise ValueError("Array-constraint isolation selection must be a boolean.")
 
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -4097,14 +4182,27 @@ def run_story_request_isolation_test(
         + "_"
         + uuid.uuid4().hex[:8]
     )
-    report_filename = f"story_request_isolation_report_{run_id}.json"
+    probe_specs = (
+        (STORY_SCHEMA_CONSTRAINT_ISOLATION_PROBE,)
+        if without_array_constraints_only
+        else STORY_REQUEST_ISOLATION_PROBES
+    )
+    report_filename = (
+        f"story_schema_constraint_report_{run_id}.json"
+        if without_array_constraints_only
+        else f"story_request_isolation_report_{run_id}.json"
+    )
     report_path = output_directory / report_filename
     report = {
-        "pipeline": "story_architect_request_isolation",
+        "pipeline": (
+            "story_architect_array_constraint_isolation"
+            if without_array_constraints_only
+            else "story_architect_request_isolation"
+        ),
         "run_id": run_id,
         "model": model,
         "endpoint": API_URL.format(model=model),
-        "max_requests": ISOLATION_MAX_REQUESTS,
+        "max_requests": len(probe_specs),
         "requests_made": 0,
         "status": "running",
         "failed_probe": None,
@@ -4124,6 +4222,10 @@ def run_story_request_isolation_test(
     try:
         story_schema = _load_response_schema(STORY_BIBLE_SCHEMA)
         story_inspection = _inspect_gemini_json_schema(story_schema)
+        unconstrained_schema = _without_array_constraints(story_schema)
+        unconstrained_inspection = _inspect_gemini_json_schema(
+            unconstrained_schema
+        )
         minimal_inspection = _inspect_gemini_json_schema(
             MINIMAL_ISOLATION_SCHEMA
         )
@@ -4137,18 +4239,37 @@ def run_story_request_isolation_test(
     canonical_schema = json.dumps(
         story_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
+    canonical_unconstrained_schema = json.dumps(
+        unconstrained_schema,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     report["schema_inspection"] = {
         "schema_file": STORY_BIBLE_SCHEMA.name,
         "schema_sha256": hashlib.sha256(canonical_schema).hexdigest(),
         "schema_size_bytes": len(canonical_schema),
+        "without_array_constraints_schema_sha256": hashlib.sha256(
+            canonical_unconstrained_schema
+        ).hexdigest(),
+        "without_array_constraints_schema_size_bytes": len(
+            canonical_unconstrained_schema
+        ),
+        "array_constraint_keywords_removed": (
+            story_inspection["array_constraint_count"]
+            - unconstrained_inspection["array_constraint_count"]
+        ),
         "story_bible": story_inspection,
         "minimal_probe_schema": minimal_inspection,
+        "without_array_constraints_probe_schema": unconstrained_inspection,
         "inspection_scope": "documented_keyword_subset_and_local_shape_only",
     }
     if (
         not story_inspection["valid"]
+        or not unconstrained_inspection["valid"]
         or not minimal_inspection["valid"]
         or story_inspection["unsupported_keywords"]
+        or unconstrained_inspection["unsupported_keywords"]
         or minimal_inspection["unsupported_keywords"]
     ):
         report["status"] = "failure"
@@ -4156,6 +4277,7 @@ def run_story_request_isolation_test(
             "unsupported_local_schema_keyword"
             if (
                 story_inspection["unsupported_keywords"]
+                or unconstrained_inspection["unsupported_keywords"]
                 or minimal_inspection["unsupported_keywords"]
             )
             else "malformed_local_schema"
@@ -4171,7 +4293,7 @@ def run_story_request_isolation_test(
     _write_json_atomically(report_path, report)
     requests_before = client.request_count
     for index, (probe_id, probe_label) in enumerate(
-        STORY_REQUEST_ISOLATION_PROBES, start=1
+        probe_specs, start=1
     ):
         record = {
             "probe": probe_id,
@@ -4186,7 +4308,7 @@ def run_story_request_isolation_test(
         }
         report["probes"].append(record)
         confirmation = (
-            f"Probe {index} of {ISOLATION_MAX_REQUESTS}: {probe_label}; "
+            f"Probe {index} of {len(probe_specs)}: {probe_label}; "
             f"one {model} request, {timeout}s timeout, no retry"
         )
         if not confirm(confirmation):
@@ -4194,7 +4316,7 @@ def run_story_request_isolation_test(
             report["status"] = "cancelled"
             report["cancelled_probe"] = probe_id
             break
-        if client.request_count - requests_before >= ISOLATION_MAX_REQUESTS:
+        if client.request_count - requests_before >= len(probe_specs):
             record["status"] = "failure"
             record["error_category"] = "probe_request_limit"
             report["status"] = "failure"
@@ -4287,7 +4409,10 @@ def run_story_request_isolation_test(
         report["status"] = "success"
     _write_json_atomically(report_path, report)
     say(f"Request-isolation status: {report['status']}")
-    say(f"Requests made: {report['requests_made']} of {ISOLATION_MAX_REQUESTS} maximum.")
+    say(
+        f"Requests made: {report['requests_made']} of "
+        f"{len(probe_specs)} maximum."
+    )
     say("Only HTTP, timing, token-count, and allowlisted error metadata are saved.")
     return report
 
@@ -4345,6 +4470,14 @@ def main(argv=None):
         help=(
             "inspect the Story Bible schema locally, then offer up to four "
             "individually confirmed Gemini request-isolation probes"
+        ),
+    )
+    story_mode.add_argument(
+        "--story-schema-constraint-isolation-35-flash-lite",
+        action="store_true",
+        help=(
+            "offer one confirmed request using a Story Bible schema copy "
+            "without minItems/maxItems array bounds"
         ),
     )
     parser.add_argument(
@@ -4416,7 +4549,10 @@ def main(argv=None):
     ):
         parser.error("Foundation stage timeouts must each be between 30 and 3600 seconds.")
     if (
-        args.story_request_isolation_35_flash_lite
+        (
+            args.story_request_isolation_35_flash_lite
+            or args.story_schema_constraint_isolation_35_flash_lite
+        )
         and not 30 <= args.story_timeout_seconds <= 3600
     ):
         parser.error("Isolation timeout must be between 30 and 3600 seconds.")
@@ -4463,6 +4599,12 @@ def main(argv=None):
             f"up to {ISOLATION_MAX_REQUESTS} probes, each individually confirmed; "
             "local schema inspection runs first; no retries, TTS, or story artifacts."
         )
+    if args.story_schema_constraint_isolation_35_flash_lite:
+        print(
+            "Array-constraint isolation mode: Gemini 3.5 Flash Lite at High "
+            "thinking; one confirmed request using a temporary schema copy with "
+            "array bounds removed; no retries, TTS, or story artifacts."
+        )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
     if args.multi_stage_mystery_35_flash_lite:
@@ -4487,6 +4629,34 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.story_schema_constraint_isolation_35_flash_lite:
+        report = run_story_request_isolation_test(
+            client,
+            OUTPUT_DIRECTORY,
+            FLASH_LITE_35_STORY_MODEL,
+            args.story_timeout_seconds,
+            _confirm_from_console,
+            theme=args.theme.strip(),
+            difficulty=args.difficulty,
+            without_array_constraints_only=True,
+        )
+        if report["status"] == "failure":
+            print(
+                f"Array-constraint isolation failed at "
+                f"{report['failed_probe'] or 'local inspection'}. "
+                f"Sanitised category: {report['error_category']}"
+            )
+        elif report["status"] == "cancelled":
+            print(
+                f"Array-constraint isolation cancelled at "
+                f"{report['cancelled_probe']}."
+            )
+        else:
+            print(
+                "Array-constraint isolation completed. The temporary schema "
+                "was used only for this acceptance probe; no story was saved."
+            )
+        return
     if args.story_request_isolation_35_flash_lite:
         report = run_story_request_isolation_test(
             client,
