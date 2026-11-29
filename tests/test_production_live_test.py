@@ -87,9 +87,9 @@ class ProductionLiveTestControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.object(
-                    production_live_test.tempfile,
-                    "mkdtemp",
-                    return_value=directory,
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
                 ),
                 patch.object(
                     production_live_test.engine,
@@ -112,23 +112,34 @@ class ProductionLiveTestControls(unittest.TestCase):
             })
             self.assertEqual(report["stage_count"], 5)
             self.assertEqual(report["tts_request_count"], 0)
+            self.assertIsNone(report["error_category"])
+            self.assertEqual(report["validation_failures"], [])
             self.assertEqual(post.call_count, 2)
             self.assertTrue((Path(directory) / "case_state.json").exists())
             self.assertTrue((Path(directory) / "model-response-01.txt").exists())
             self.assertTrue((Path(directory) / "model-response-02.txt").exists())
+            self.assertEqual(
+                json.loads(
+                    (Path(directory) / "model-response-01.txt").read_text(
+                        encoding="utf-8"
+                    )
+                ),
+                case,
+            )
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("The Test Case", saved_report)
             self.assertNotIn("3000", saved_report)
             self.assertNotIn("private-test-key", saved_report)
+            self.assertNotIn(str(directory), saved_report)
 
     def test_failed_live_generation_does_not_retry_or_expose_model_text(self):
-        response = model_response({"invalid": "private generated text"}, (4, 3, 1))
+        response = model_response("private generated text", (4, 3, 1))
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.object(
-                    production_live_test.tempfile,
-                    "mkdtemp",
-                    return_value=directory,
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
                 ),
                 patch.object(
                     production_live_test.engine,
@@ -143,11 +154,176 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertEqual(report["status"], "failed")
             self.assertEqual(report["actual_request_count"], 1)
             self.assertEqual(report["errors"], [{"category": "generation_failed"}])
+            self.assertEqual(report["error_category"], "case_response_not_object")
+            self.assertEqual(
+                report["validation_failures"], ["case_response_not_object"]
+            )
+            self.assertFalse(report["case_structure_validated"])
+            self.assertFalse(report["puzzle_review_passed"])
             self.assertEqual(post.call_count, 1)
             self.assertTrue((Path(directory) / "model-response-01.txt").exists())
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("private generated text", saved_report)
             self.assertNotIn("private-test-key", saved_report)
+
+    def test_saved_response_can_be_validated_offline_without_exposing_story(self):
+        case = valid_case()
+        case["stages"][1]["answer"] = case["stages"][0]["answer"]
+        private_marker = "private story detail"
+        case["case_title"] = private_marker
+        with tempfile.TemporaryDirectory() as directory:
+            response_path = Path(directory) / "model-response-01.txt"
+            response_path.write_text(json.dumps(case), encoding="utf-8")
+            with patch.object(
+                production_live_test.engine,
+                "api_post",
+                side_effect=AssertionError("offline validation must not call Gemini"),
+            ) as post:
+                report = production_live_test._validate_saved_response(response_path)
+
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["error_category"], "stage_answer_duplicate")
+            self.assertEqual(
+                report["validation_failures"], ["stage_answer_duplicate"]
+            )
+            self.assertNotIn(private_marker, json.dumps(report))
+            post.assert_not_called()
+
+    def test_failure_categories_cover_independent_production_rules(self):
+        cases = (
+            (
+                "stage_answer_reserved",
+                lambda case: case["stages"][0].update(answer="1101"),
+            ),
+            (
+                "stage_answer_duplicate",
+                lambda case: case["stages"][1].update(
+                    answer=case["stages"][0]["answer"]
+                ),
+            ),
+            (
+                "stage_dialogue_word_count",
+                lambda case: case["stages"][0]["dialogue_turns"][0].update(
+                    text="private dialogue marker"
+                ),
+            ),
+            (
+                "stage_puzzle_style_unsupported",
+                lambda case: case["stages"][0].update(puzzle_style="unknown_style"),
+            ),
+            (
+                "stage_wrong_reactions_insufficient",
+                lambda case: case["stages"][0].update(wrong_reactions=[]),
+            ),
+            (
+                "case_summary_missing",
+                lambda case: case.pop("case_summary"),
+            ),
+            (
+                "case_title_missing",
+                lambda case: case.pop("case_title"),
+            ),
+            (
+                "case_failure_endings_not_distinct",
+                lambda case: case.update(
+                    failure_endings=[
+                        "A distinct failure.",
+                        "Another distinct failure.",
+                        "A distinct failure.",
+                    ]
+                ),
+            ),
+        )
+        for expected_category, invalidate in cases:
+            with self.subTest(category=expected_category):
+                case = valid_case()
+                invalidate(case)
+                response = model_response(case, (4, 3, 1))
+                with tempfile.TemporaryDirectory() as directory:
+                    with (
+                        patch.object(
+                            production_live_test,
+                            "_create_artifact_directory",
+                            return_value=Path(directory),
+                        ),
+                        patch.object(
+                            production_live_test.engine,
+                            "api_post",
+                            return_value=response,
+                        ),
+                    ):
+                        report, report_path = (
+                            production_live_test.run_confirmed_live_test(
+                                "private-test-key", confirmation="RUN"
+                            )
+                        )
+
+                    self.assertEqual(report["error_category"], expected_category)
+                    self.assertEqual(
+                        report["validation_failures"], [expected_category]
+                    )
+                    self.assertFalse(report["case_structure_validated"])
+                    saved_report = report_path.read_text(encoding="utf-8")
+                    self.assertNotIn("private-test-key", saved_report)
+                    self.assertNotIn("private dialogue marker", saved_report)
+
+    def test_review_failure_keeps_structure_status_and_only_reports_safe_check(self):
+        case = valid_case()
+        review = valid_review(case)
+        review["stages"][0]["unique_solution"] = False
+        review["stages"][0]["issues"] = ["spoiler-only private review text"]
+        responses = [
+            model_response(case, (4, 3, 1)),
+            model_response(review, (4, 3, 1)),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
+                ),
+                patch.object(
+                    production_live_test.engine,
+                    "api_post",
+                    side_effect=responses,
+                ),
+            ):
+                report, report_path = production_live_test.run_confirmed_live_test(
+                    "private-test-key", confirmation="RUN"
+                )
+
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(report["case_structure_validated"])
+            self.assertFalse(report["puzzle_review_passed"])
+            self.assertEqual(
+                report["error_category"],
+                "puzzle_review_unique_solution_failed",
+            )
+            self.assertEqual(
+                report["validation_failures"],
+                ["puzzle_review_unique_solution_failed"],
+            )
+            saved_report = report_path.read_text(encoding="utf-8")
+            self.assertNotIn("spoiler-only private review text", saved_report)
+            self.assertNotIn("private-test-key", saved_report)
+
+    def test_artifacts_use_unique_timestamped_desktop_result_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            desktop = Path(directory) / "Desktop"
+            with patch.object(
+                production_live_test, "_desktop_directory", return_value=desktop
+            ):
+                first = production_live_test._create_artifact_directory()
+                second = production_live_test._create_artifact_directory()
+
+            self.assertEqual(
+                first.parent, desktop / "BooMyers-Test-Results"
+            )
+            self.assertNotEqual(first, second)
+            self.assertRegex(first.name, r"^production-test-\d{8}-\d{6}-\d{6}$")
+            self.assertTrue(first.is_dir())
+            self.assertTrue(second.is_dir())
 
 
 if __name__ == "__main__":

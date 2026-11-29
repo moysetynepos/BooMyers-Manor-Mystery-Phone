@@ -2378,19 +2378,20 @@ allowed:{_history_context(recent_history)}
 
 STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
-2. NEVER use any of these reserved codes as an answer: {sorted(RESERVED_CODES)} or any code ending in 01, 02, 03, 04, or 05.
-3. Every answer MUST be uniquely deducible from information the callers hear. Players must not need
+2. Every stage MUST use a different answer; never repeat an answer from an earlier stage.
+3. NEVER use any of these reserved codes as an answer: {sorted(RESERVED_CODES)} or any code ending in 01, 02, 03, 04, or 05.
+4. Every answer MUST be uniquely deducible from information the callers hear. Players must not need
 outside trivia, a screen, image, or an unspoken convention other than standard telephone dial letters.
-4. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
-5. Each stage's speaker-tagged dialogue must total {word_range} words, with all necessary clues spoken aloud.
-6. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
-7. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
-8. Vary puzzle approaches naturally where it strengthens the story. Styles may include witness
+5. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
+6. Each stage's speaker-tagged dialogue must total {word_range} words, with all necessary clues spoken aloud.
+7. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
+8. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
+9. Vary puzzle approaches naturally where it strengthens the story. Styles may include witness
 contradictions, alibis and timelines, telephone messages, coded telegrams, sounds or earlier details,
 cross-stage clues, logical deductions, number conversions, and investigative discoveries. Do not assign
 required types to stages, impose a distribution, or follow a fixed sequence. Coherent cases may revisit
 a style. Optional style inspirations for this case: {style_inspiration}.
-9. Each solvability_proof must show the exact four-digit result and the derivation. Spoken clues must
+10. Each solvability_proof must show the exact four-digit result and the derivation. Spoken clues must
 support that derivation and rule out reasonable alternatives.
 
 Return ONLY valid JSON matching this schema:
@@ -2418,8 +2419,8 @@ Return ONLY valid JSON matching this schema:
   "bad_ending_villain": "A story-specific failure finale for {villain['name']}",
   "failure_endings": ["At least three distinct theme- and plot-appropriate failure finales"]
 }}
-Return exactly {stage_count} stages numbered in order. Include a suitable puzzle_style tag on each
-stage, but do not force variety targets or a fixed distribution. Include at least three varied
+Return exactly {stage_count} stages numbered 1 through {stage_count} in order. Include a suitable puzzle_style tag on each
+stage, but do not force variety targets or a fixed distribution. Include at least three distinct, varied
 failure_endings. The victory ending resolves the mystery; each failure ending is dramatic and faithful
 to the theme.
 """
