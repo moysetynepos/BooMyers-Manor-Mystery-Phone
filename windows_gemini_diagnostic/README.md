@@ -26,6 +26,13 @@ are not required.
    When finished, delete the copied folder to remove the utility and its local
    output. This does not affect the repository or Home Assistant.
 
+To make one additional, owner-confirmed story-only check after the first
+diagnostic, open Command Prompt in this folder and run
+`py -3 diagnostic.py --story-only` (or `python diagnostic.py --story-only`).
+Enter the existing key at the hidden prompt and confirm the single story
+request. This mode skips every voice test, never retries, and makes no request
+if you decline confirmation. The same test report is updated locally.
+
 The script asks for Python 3. No extra packages are installed. If the launcher
 reports that Python is missing, install it as above and run the launcher again.
 
@@ -45,6 +52,7 @@ At most five API requests are made in the default full sequence: one story
 request and four TTS requests. Skipping tests reduces that count. Every report
 records the model per test and the total requests attempted. The displayed AI
 Studio limits do not guarantee that a model is available to this API key.
+Story-only mode is limited to one story request and makes no TTS requests.
 
 ## Recordings and report
 
@@ -62,7 +70,10 @@ successful speech test saves:
 success/failure and sanitised error category, request/audio durations, actual
 audio format, request count, and telephone conversion result. It contains no
 key, prompts, generated story text, full request/response bodies, or HTTP error
-details. The report is safe to share for review.
+details. Network timeouts, connection failures, general HTTP errors, quota
+exhaustion, rate limits, authentication errors, unavailable models, and invalid
+responses receive distinct sanitized categories. The report is safe to share
+for review.
 
 ## Automated tests and limits
 

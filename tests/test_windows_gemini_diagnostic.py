@@ -104,17 +104,71 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
     def test_error_classification_is_sanitised(self):
         cases = (
-            (429, b'{"message":"quota exceeded"}', "rate_limit"),
+            (429, b'{"message":"quota exceeded"}', "quota_exhausted"),
+            (429, b'{"message":"too many requests"}', "rate_limit"),
             (402, b'{"message":"billing account required"}', "billing"),
             (401, b'{"message":"invalid key"}', "authentication"),
-            (404, b'{"message":"model not found"}', "model_availability"),
-            (503, b'{"message":"temporary"}', "service"),
-            (400, b'{"message":"bad input"}', "request_rejected"),
+            (403, b'{"message":"model is not found"}', "model_unavailable"),
+            (403, b'{"message":"model is not available"}', "model_unavailable"),
+            (404, b'{"message":"not supported for this model"}', "model_unavailable"),
+            (503, b'{"message":"temporary"}', "http_error"),
+            (400, b'{"message":"bad input"}', "http_error"),
             (None, b"", "other"),
         )
         for status, body, expected in cases:
             with self.subTest(status=status):
                 self.assertEqual(diagnostic.classify_error(status, body), expected)
+
+    def test_timeout_and_connection_failures_are_distinguished(self):
+        cases = (
+            (TimeoutError("secret details"), "timeout"),
+            (urllib.error.URLError(TimeoutError("secret details")), "timeout"),
+            (urllib.error.URLError("secret connection details"), "connection_failure"),
+            (ConnectionError("secret connection details"), "connection_failure"),
+        )
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual(diagnostic._network_error_category(error), expected)
+
+    def test_client_reports_timeout_without_exposing_exception_details(self):
+        def opener(_request, timeout):
+            self.assertEqual(timeout, 60)
+            raise TimeoutError("private diagnostic detail")
+
+        client = diagnostic.GeminiClient("test-key", opener=opener)
+        with self.assertRaises(diagnostic.DiagnosticError) as raised:
+            client.generate(diagnostic.STORY_MODEL, diagnostic._story_payload())
+
+        self.assertEqual(raised.exception.category, "timeout")
+        self.assertNotIn("private diagnostic detail", str(raised.exception))
+
+    def test_invalid_story_json_and_shape_are_reported_as_invalid_response(self):
+        class InvalidResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"title": 4}'
+
+        client = diagnostic.GeminiClient(
+            "test-key",
+            opener=lambda *_args, **_kwargs: InvalidResponse(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_diagnostics(
+                client,
+                directory,
+                confirm=lambda label: label.startswith("Small fictional"),
+                say=lambda _message: None,
+                story_only=True,
+            )
+
+        self.assertEqual(report["tests"][0]["status"], "failure")
+        self.assertEqual(report["tests"][0]["error_category"], "invalid_response")
+        self.assertEqual(client.request_count, 1)
 
     def test_audio_validation_and_telephone_conversion(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -222,8 +276,51 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
         self.assertEqual(client.request_count, 1)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(report["tests"][0]["error_category"], "rate_limit")
+        self.assertEqual(report["tests"][0]["error_category"], "quota_exhausted")
         self.assertEqual(len(report["tests"]), 1)
+
+    def test_story_only_makes_at_most_one_confirmed_story_request_and_no_tts(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(story_response())
+
+        client = diagnostic.GeminiClient("mock-key", opener=opener)
+        confirmations = []
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_diagnostics(
+                client,
+                directory,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                story_only=True,
+            )
+
+        self.assertEqual(client.request_count, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(diagnostic.STORY_MODEL, calls[0].full_url)
+        self.assertEqual(len(confirmations), 1)
+        self.assertIn("one request; no TTS or retries", confirmations[0])
+        self.assertEqual([item["test"] for item in report["tests"]], ["story"])
+
+    def test_story_only_confirmation_decline_makes_no_request(self):
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=lambda *_args, **_kwargs: self.fail("declined story test must not call API"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_diagnostics(
+                client,
+                directory,
+                confirm=lambda _label: False,
+                say=lambda _message: None,
+                story_only=True,
+            )
+
+        self.assertEqual(client.request_count, 0)
+        self.assertEqual(report["requests_made"], 0)
+        self.assertEqual([item["test"] for item in report["tests"]], ["story"])
 
     def test_full_mocked_sequence_uses_five_requests_and_engine_multispeaker_shape(self):
         calls = []
@@ -309,6 +406,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 patch.object(diagnostic.getpass, "getpass", return_value=secret) as hidden_input,
                 patch.object(diagnostic, "_confirm_from_console", return_value=False),
                 patch("sys.stdout", captured),
+                patch("sys.argv", ["diagnostic.py"]),
             ):
                 diagnostic.main()
 

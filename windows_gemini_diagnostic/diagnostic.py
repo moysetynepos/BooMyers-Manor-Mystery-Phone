@@ -1,10 +1,12 @@
 """A standalone, standard-library-only Gemini diagnostic for BooMyers Manor."""
 
+import argparse
 import base64
 import getpass
 import io
 import json
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -26,7 +28,13 @@ TELEPHONE_AUDIO_FILTER = (
     "volume=1.15"
 )
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-STOP_CATEGORIES = {"authentication", "billing", "rate_limit", "model_availability"}
+STOP_CATEGORIES = {
+    "authentication",
+    "billing",
+    "quota_exhausted",
+    "rate_limit",
+    "model_unavailable",
+}
 OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
 
 OPERATOR = {
@@ -114,22 +122,48 @@ def classify_error(status=None, response_body=b""):
     else:
         text = str(response_body)[:65536].casefold()
 
-    if status == 429 or any(term in text for term in ("quota", "rate limit", "resource_exhausted")):
+    if any(term in text for term in ("quota", "resource_exhausted")):
+        return "quota_exhausted"
+    if status == 429 or "rate limit" in text:
         return "rate_limit"
     if status == 402 or any(term in text for term in ("billing", "payment required", "billing account")):
         return "billing"
+    if any(term in text for term in (
+        "model not found",
+        "model is not found",
+        "model not available",
+        "model is not available",
+        "model unavailable",
+        "not supported for",
+    )):
+        return "model_unavailable"
     if status == 401 or status == 403 or any(
-        term in text for term in ("api key not valid", "unauthenticated", "permission denied")
+        term in text for term in (
+            "api key not valid",
+            "unauthenticated",
+            "permission denied",
+            "invalid api key",
+        )
     ):
         return "authentication"
-    if status == 404 or any(
-        term in text for term in ("model not found", "model is not found", "not supported for")
-    ):
-        return "model_availability"
-    if status is not None and status >= 500:
-        return "service"
+    if status == 404:
+        return "model_unavailable"
     if status is not None:
-        return "request_rejected"
+        return "http_error"
+    return "other"
+
+
+def _network_error_category(error):
+    """Return a fixed category without including exception or request details."""
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(error, urllib.error.URLError):
+        reason = error.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "timeout"
+        return "connection_failure"
+    if isinstance(error, (ConnectionError, OSError)):
+        return "connection_failure"
     return "other"
 
 
@@ -183,8 +217,8 @@ class GeminiClient:
             except Exception:
                 body = b""
             raise DiagnosticError(classify_error(error.code, body)) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise DiagnosticError("network") from None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError) as error:
+            raise DiagnosticError(_network_error_category(error)) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise DiagnosticError("invalid_response") from None
         except DiagnosticError:
@@ -422,7 +456,7 @@ def _record_result(test_id, label, model, status, category=None, duration=None):
     }
 
 
-def run_diagnostics(client, output_directory, confirm, say=print):
+def run_diagnostics(client, output_directory, confirm, say=print, story_only=False):
     """Run only individually confirmed tests; never retries or silently falls back."""
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -431,12 +465,20 @@ def run_diagnostics(client, output_directory, confirm, say=print):
     stop = False
 
     story_label = "Small fictional story-model JSON test"
+    if story_only:
+        story_label += " (story only; one request; no TTS or retries)"
     say(f"{story_label} ({STORY_MODEL})")
     if confirm(story_label):
         try:
             response = client.generate(STORY_MODEL, _story_payload())
             text = _extract_text(response)
-            json.loads(text)
+            story = json.loads(text)
+            if (
+                not isinstance(story, dict)
+                or not isinstance(story.get("title"), str)
+                or not isinstance(story.get("opening"), str)
+            ):
+                raise DiagnosticError("invalid_response")
             results.append(_record_result(
                 "story", story_label, STORY_MODEL, "success",
                 duration=client.last_request_duration,
@@ -455,7 +497,7 @@ def run_diagnostics(client, output_directory, confirm, say=print):
     else:
         results.append(_record_result("story", story_label, STORY_MODEL, "skipped"))
 
-    if not stop:
+    if not stop and not story_only:
         for test in TESTS:
             say(f"{test['label']} ({test['model']})")
             if not confirm(test["label"]):
@@ -531,9 +573,18 @@ def _confirm_from_console(label):
     return answer == "y"
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the standalone BooMyers Gemini diagnostic.")
+    parser.add_argument(
+        "--story-only",
+        action="store_true",
+        help="offer exactly one confirmed story JSON request and skip all TTS tests",
+    )
+    args = parser.parse_args(argv)
     print("BooMyers Manor - standalone Gemini diagnostic")
     print("No Home Assistant files are read or changed. API requests are never retried.")
+    if args.story_only:
+        print("Story-only mode: at most one confirmed story request; no TTS requests.")
     print("Output folder: diagnostic_output (inside this utility folder)")
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required. Install a current Python 3 release.")
@@ -548,6 +599,7 @@ def main():
             client,
             OUTPUT_DIRECTORY,
             _confirm_from_console,
+            story_only=args.story_only,
         )
         failures = [
             item for item in report["tests"]
