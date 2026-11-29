@@ -208,6 +208,9 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertIn("The Operator", prompt)
                 self.assertIn("Never provide her real identity, biography, origin", prompt)
                 self.assertIn("dialogue_turns", prompt)
+                self.assertIn("Every stage MUST use a different answer", prompt)
+                self.assertIn("numbered 1 through 5 in order", prompt)
+                self.assertIn("three distinct, varied\nfailure_endings", prompt)
                 self.assertNotIn("Fictional Resident One", prompt)
                 self.assertNotIn("Placeholder House", prompt)
 
