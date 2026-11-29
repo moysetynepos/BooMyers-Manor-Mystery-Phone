@@ -46,6 +46,84 @@ remain on Gemini 3.8 Flash. The request uses Google's documented
 [Gemini 3.1 Flash-Lite model identifier and JSON output configuration](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite)
 and [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
 
+## Full five-stage mystery test
+
+This opt-in test is the assignment's full story-generation comparison. In
+Command Prompt, from this folder, run exactly:
+
+```text
+py -3 diagnostic.py --mystery-35-flash-lite
+```
+
+The test uses Google's exact `gemini-3.5-flash-lite` API model ID with
+`thinkingConfig.thinkingLevel` set to `high`. The model page lists thinking and
+structured JSON output as supported; Google's Gemini 3 thinking documentation
+recommends `thinkingLevel` and defines the High setting:
+[model details](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite),
+[thinking settings](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
+There is no model or thinking-level fallback. The hidden API-key prompt is
+unchanged. The utility asks for confirmation immediately before its one API
+request. Declining makes no request. No TTS, automatic retries, or editorial
+review request is made.
+
+The default request timeout is 600 seconds. To choose another timeout, run,
+for example, `py -3 diagnostic.py --mystery-35-flash-lite --timeout-seconds
+900`. Allowed values are 30 through 3600 seconds. A timeout does not retry the
+request.
+
+The prompt uses the production case fields, dialogue format, puzzle style
+labels, spoken-clue requirements, answer rules, hints, reactions, and endings.
+It generates exactly five stages using generic fictional details (never
+household personalization), and asks for the production-style recurring
+Operator, distinct supporting voices, an antagonist motive, and consequences.
+It additionally requires at least four distinct puzzle styles and every
+listed supporting character to speak. Antagonist details are supplemental
+JSON fields. These additions are diagnostic-only; the production engine is
+not imported or changed.
+
+The diagnostic checks the production-compatible JSON structure: ordered
+stages, speaker-tagged dialogue word count and bounds, four-digit unique
+non-reserved answers, proof fields, supported puzzle styles, hints, wrong-guess
+reactions, case metadata, and distinct failure endings. It also checks the
+assignment's five-stage, four-style, Operator, supporting-speaker, and
+antagonist requirements. A passing result means **structural validation
+passed**; it does not establish that clues are actually sound. **Editorial
+review is not run** because that would be another API request and needs
+separate owner confirmation. **Human review is still required**; Gemini must
+not be treated as proof of its own puzzles.
+
+To run the optional comparison only after the Gemini 3.5 test succeeds, issue
+this separate command:
+
+```text
+py -3 diagnostic.py --mystery-31-flash-lite
+```
+
+It uses the same prompt and High thinking with `gemini-3.1-flash-lite`, makes
+at most one independently confirmed request, and has the same 600-second
+default timeout. The small-response `--flash-lite-story-only` option and all
+existing Gemini 3.8 options remain available and unchanged. Compare the saved
+cases for story and puzzle quality, and the reports for duration and token
+usage. Do not run this option automatically or unless the first test succeeds.
+
+Each run saves `generated_case_*.json` (or a text response if JSON parsing
+fails) and `mystery_report_*.json` under `diagnostic_output`. The output folder
+is Git-ignored. Reports contain model, thinking level, configured timeout,
+duration, HTTP status, token counts when returned, structural/editorial/human
+review status, and a fixed error category. They never contain the API key,
+prompt, generated story text, or raw HTTP error body. If the owner accepts both
+generation prompts, the expected maximum is two API requests total: one for
+each selected model. The first run alone makes at most one.
+
+The assignment notes a 500-request/day free-tier allowance for both models.
+Actual availability and whether a request is free depend on the owner's
+current project, quota, and billing configuration. This diagnostic does not
+change billing. If paid usage applies, cost is token-based and can vary with
+input, generated output, and thinking tokens; check Google's current
+[Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) and the
+saved usage counts. The request is deliberately bounded to one call and its
+timeout, but generated token usage is not predictable in advance.
+
 The script asks for Python 3. No extra packages are installed. If the launcher
 reports that Python is missing, install it as above and run the launcher again.
 
