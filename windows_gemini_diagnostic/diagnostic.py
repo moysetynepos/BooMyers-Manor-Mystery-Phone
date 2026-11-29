@@ -1596,6 +1596,17 @@ becomes available before the case, during that stage's investigation, or only
 after that stage's correct answer. Do not put puzzle clues, puzzle mechanisms,
 answers, or codes in this catalog.
 
+Match narrative tone and complexity to the selected theme. For a light
+Christmas adventure about Santa and mischievous cats, a cute, funny,
+whimsical story with a simple motivation and satisfying resolution is
+appropriate; do not add elaborate villain psychology, dramatic twists, or
+backstory unless the theme benefits from them. Puzzle difficulty controls
+reasoning complexity, not how dark or elaborate the plot must be. In every
+theme, keep the story coherent, make each solved stage contribute to progress,
+reveal information at the right time, keep character behavior consistent, and
+make the conclusion follow from player discoveries and actions. Write for
+entertaining spoken telephone gameplay.
+
 Provide 1 to 6 supporting characters, exactly five ordered discoveries, at
 least three distinct failure endings, and exactly five knowledge_ledger
 entries, one per stage. At each stage, players_know_at_start must list exactly
@@ -1610,7 +1621,11 @@ must never state it before the story makes it available. Each discovery must
 cite one or more discovery_fact_ids that are first revealed only after its
 matching correct answer. Keep IDs and statements consistent across the
 catalog, discoveries, and ledger. Do not reveal a later discovery in an
-earlier stage's knowledge or investigation.
+earlier stage's knowledge or investigation. The diagnostic derives each
+discovery_id from its validated stage number. Include a distinct, non-empty
+temporary discovery_id for each discovery, but do not use that value as a
+reference anywhere else; the diagnostic replaces it with discovery_1 through
+discovery_5 before strict local validation.
 """
 
 
@@ -1620,11 +1635,21 @@ You are an independent story editor. Inspect the supplied version-1 story
 bible; do not rewrite it, fix it, approve it, assign a quality score, or return
 replacement story text. Report only concrete, material issues supported by
 specific source paths in the submitted JSON. Check chronology and cause/effect,
-whether each discovery changes the situation, escalating stakes, character
-motivation and knowledge continuity, theme fit, and whether a later fact leaks
-before its recorded reveal time. Do not manufacture concerns to fill a quota.
+whether each discovery changes the situation, whether stakes remain clear and
+theme-appropriate, character motivation and knowledge continuity, and whether
+a later fact leaks before its recorded reveal time. Do not manufacture
+concerns to fill a quota.
 If you find no concrete issue, return an empty issues array; this is not proof
 of quality or owner approval.
+
+Judge the story against its selected theme and spoken telephone-gameplay
+context, not against literary complexity. A cute, funny, whimsical Christmas
+adventure may have a simple or silly motivation and a straightforward plot;
+do not report simplicity or lack of dramatic twists as an issue by itself.
+Puzzle difficulty concerns reasoning, not darker tone or a more elaborate
+narrative. Report only concrete problems that undermine coherence, progress,
+reveal timing, character consistency, a satisfying resolution, theme fit, or
+player enjoyment.
 
 Each issue must state the observable contradiction, omission, or weakness and
 its narrative impact. Cite one or more exact JSON Pointer paths into the story
@@ -2086,6 +2111,108 @@ def _pipeline_payload_for_stage(
 
 def _pipeline_string(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_story_discovery_ids(story):
+    """Derive canonical IDs from ordered stages without changing story content."""
+    if not isinstance(story, dict):
+        raise MysteryStructureError("response_not_object")
+    discoveries = story.get("discovery_sequence")
+    if not isinstance(discoveries, list) or len(discoveries) != 5:
+        raise MysteryStructureError(
+            "story_discovery_count",
+            {
+                "field": "/discovery_sequence",
+                "stage": min(
+                    len(discoveries) + 1 if isinstance(discoveries, list) else 1,
+                    5,
+                ),
+                "reason": "must_contain_exactly_five_discoveries",
+                "expected_count": 5,
+            },
+        )
+
+    normalized_story = copy.deepcopy(story)
+    seen_identifiers = {}
+    normalizations = []
+    for stage_number, (discovery, normalized_discovery) in enumerate(
+        zip(discoveries, normalized_story["discovery_sequence"]), start=1
+    ):
+        base_pointer = f"/discovery_sequence/{stage_number - 1}"
+        if not isinstance(discovery, dict):
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": base_pointer,
+                    "stage": stage_number,
+                    "reason": "must_be_an_object",
+                },
+            )
+        if type(discovery.get("stage")) is not int or discovery["stage"] != stage_number:
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/stage",
+                    "stage": stage_number,
+                    "reason": "must_match_discovery_order",
+                    "expected": stage_number,
+                },
+            )
+
+        source_id = discovery.get("discovery_id")
+        if (
+            not _pipeline_string(source_id)
+            or source_id != source_id.strip()
+        ):
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/discovery_id",
+                    "stage": stage_number,
+                    "reason": "must_be_a_nonempty_unpadded_identifier",
+                },
+            )
+
+        folded_id = source_id.casefold()
+        if folded_id in seen_identifiers:
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/discovery_id",
+                    "stage": stage_number,
+                    "reason": "identifier_is_ambiguous",
+                    "related_stage": seen_identifiers[folded_id],
+                },
+            )
+        seen_identifiers[folded_id] = stage_number
+
+        canonical_stage_match = re.fullmatch(
+            r"discovery_([1-5])", source_id, re.IGNORECASE
+        )
+        if (
+            canonical_stage_match is not None
+            and int(canonical_stage_match.group(1)) != stage_number
+        ):
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/discovery_id",
+                    "stage": stage_number,
+                    "reason": "identifier_conflicts_with_stage",
+                    "expected": f"discovery_{stage_number}",
+                },
+            )
+
+        canonical_id = f"discovery_{stage_number}"
+        normalized_discovery["discovery_id"] = canonical_id
+        if source_id != canonical_id:
+            normalizations.append({
+                "stage": stage_number,
+                "source_id": source_id,
+                "canonical_id": canonical_id,
+            })
+
+    return normalized_story, normalizations
 
 
 def load_puzzle_difficulty_reference():
@@ -4072,6 +4199,9 @@ def run_story_foundation_test(
             "error_category": None,
             "validation_error": None,
             "validation_details": None,
+            "discovery_id_normalization_count": 0,
+            "normalization_file": None,
+            "original_response_file": None,
             "output_file": None,
             "rejected_output_file": None,
         }
@@ -4148,7 +4278,35 @@ def run_story_foundation_test(
 
                 artifact_id = stage_artifact_ids[stage_id]
                 if stage_id == "story_architect":
+                    generated, normalizations = _normalize_story_discovery_ids(
+                        generated
+                    )
+                    stage_record["discovery_id_normalization_count"] = len(
+                        normalizations
+                    )
+                    if normalizations:
+                        normalization_filename = (
+                            f"story_architect_id_normalization_{run_id}.json"
+                        )
+                        _save_pipeline_json(
+                            output_directory,
+                            normalization_filename,
+                            {
+                                "schema_version": 1,
+                                "normalizations": normalizations,
+                            },
+                        )
+                        stage_record["normalization_file"] = (
+                            normalization_filename
+                        )
                     _validate_story_bible(generated, theme, difficulty)
+                    original_filename = (
+                        f"story_architect_original_response_{run_id}.txt"
+                    )
+                    _save_pipeline_text(
+                        output_directory, original_filename, stage_response_text
+                    )
+                    stage_record["original_response_file"] = original_filename
                     story_bible = generated
                     dependency_hashes = {}
                     artifact_status = "validated_pending_owner_approval"
@@ -4242,6 +4400,20 @@ def run_story_foundation_test(
                 report["status"] = "failure"
                 report["failed_stage"] = stage_id
                 report["error_category"] = "local_output_error"
+                if (
+                    stage_id == "story_architect"
+                    and isinstance(stage_response_text, str)
+                    and stage_record["original_response_file"] is None
+                ):
+                    rejected_filename = f"rejected_{stage_id}_{run_id}.txt"
+                    try:
+                        _save_pipeline_text(
+                            output_directory, rejected_filename, stage_response_text
+                        )
+                    except OSError:
+                        say("Architect response could not be preserved locally.")
+                    else:
+                        stage_record["rejected_output_file"] = rejected_filename
                 break
             finally:
                 stage_record["response_status"] = client.last_response_status
@@ -4845,6 +5017,8 @@ def main(argv=None):
                     detail += f", expected {details['expected']}"
                 elif "expected_count" in details:
                     detail += f", expected count {details['expected_count']}"
+                if "related_stage" in details:
+                    detail += f", related stage {details['related_stage']}"
                 print(detail + ".")
         elif report["status"] == "cancelled":
             print(f"Story foundation cancelled at {report['cancelled_stage']}.")

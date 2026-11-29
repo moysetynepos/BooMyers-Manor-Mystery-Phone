@@ -37,6 +37,15 @@ narrative fields used by the existing story blueprint and adds:
 - A mapping from each approved discovery to facts revealed only after that
   stage's correct answer.
 
+The Architect writes a distinct, non-empty temporary `discovery_id` for each
+discovery. After validating the required five ordered stage numbers, the
+diagnostic derives the canonical `discovery_1` through `discovery_5` IDs.
+Duplicate, missing, case-ambiguous, stage-conflicting IDs and invalid stages
+are rejected. This metadata-only normalization changes no narrative text and
+does not touch `discovery_fact_ids`; the original response and a separate
+normalization map are retained locally, while the strict Story Bible validator
+checks the normalized object before the Editor request.
+
 Local validation checks the ledger against the fact catalog, prevents a later
 fact from appearing in an earlier stage's player knowledge, verifies every
 fact reference, and requires each discovery to be withheld until its answer.
@@ -87,6 +96,13 @@ The Story Architect prompt states the same list-size requirements explicitly.
 This keeps model guidance aligned with local validation even though the
 structured-output schema no longer encodes array bounds.
 
+Narrative depth is theme-appropriate rather than difficulty-driven. A light
+Santa-and-cats Christmas mystery may be cute, funny, whimsical, and simple;
+neither the Architect nor the Editor should add or demand elaborate villain
+psychology or dramatic twists without a theme-based reason. The Editor flags
+only concrete issues that affect coherence, meaningful progress, reveal
+timing, character consistency, resolution, theme fit, or spoken gameplay.
+
 The confirmed HTTP status does not establish which individual bound or
 interaction caused rejection. Keep the bounds out of the API-facing Story
 Bible schema and preserve the local validation; do not remove local
@@ -133,6 +149,10 @@ manifest follows `schemas/artifact_manifest.v1.json`. The manifest records
 schema version, run ID, model/thinking metadata, relative artifact filenames,
 SHA-256 hashes, dependency hashes, node statuses, and pending owner approval.
 It does not contain API keys, prompts, HTTP headers, or generated story text.
+The original successful Architect response and any discovery-ID normalization
+map are separate local development files, not substituted for the validated
+Story Bible. They and the detailed Editor review may contain spoilers; the
+technical run report contains filenames and fixed status metadata only.
 The per-run report contains fixed statuses, issue counts, request timing,
 token usage where returned, and artifact filenames—not the story or raw error
 details. Rejected response text is quarantined as a separate local text file,

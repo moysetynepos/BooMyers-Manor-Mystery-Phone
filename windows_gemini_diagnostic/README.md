@@ -148,6 +148,18 @@ startup (normally the Git-ignored `diagnostic_output`; on Windows long paths,
 `%TEMP%\BooMyersDiagnostic`). No live Gemini request was made during
 development of the Assignment 11A foundation or this isolation diagnostic.
 
+The Architect still writes all narrative content. The diagnostic validates the
+five ordered stage numbers, rejects missing, duplicate, or conflicting
+discovery identifiers, then derives `discovery_1` through `discovery_5` from
+those stages before running the unchanged strict Story Bible validator. Fact
+references, chronology, the knowledge ledger, and narrative fields are never
+repaired. A successful Stage A run keeps the original response and any ID
+normalization map as separate local development artifacts; Stage B receives
+only the normalized Story Bible. The Story Bible, original response,
+normalization map, and detailed Editor review may contain spoilers. The
+technical run report stays spoiler-free, and the owner and Vicky do not need to
+open generated story or review artifacts before playing.
+
 ### Investigate the Story Architect HTTP 400
 
 The owner reported that the Story Architect still returned HTTP 400 after the
@@ -289,14 +301,17 @@ The output is saved locally under the selected output folder with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `puzzle_quality_review_*.json`, `generated_case_*.json`,
 `evidence_review_*.json`, `rejected_stage_b_*.json`,
-`rejected_stage_c_*.txt`, and
+`rejected_stage_c_*.txt`, `story_architect_original_response_*.txt`,
+`story_architect_id_normalization_*.json`, and
 `generation_report_*.json`. The story and puzzle blueprints contain private
 design material, including answers and proofs; keep them local. The report
 contains per-stage request duration, response status, token usage when
 provided, validation status, and a sanitized failure category. Story Bible
 validation failures also identify the failing JSON Pointer, story stage, and
-fixed validation reason; canonical-ID failures include the expected ID. These
-details never echo generated values. The report contains no API key,
+fixed validation reason; conflicting IDs include the expected stage ID or
+related stage when applicable. It records only the normalization count and
+separate artifact filenames, not descriptive source IDs. These details never
+echo generated narrative values. The report contains no API key,
 authentication header, prompt, or generated story text. Runs use
 unique filenames and do not overwrite a previous successful case or modify
 active game saves.
@@ -316,8 +331,10 @@ identifier matches the safe stage-specific ID format, the affected puzzle
 stage, referenced stage, and evidence identifier. It never copies model text,
 dependency explanations, prompts, credentials, or generated values into the
 report. Story Bible validation failures record the failed field, story stage,
-fixed reason, and expected canonical discovery ID when applicable. Review the
-report alongside quarantined output to identify what needs owner attention.
+fixed reason, and expected stage ID or related stage when applicable. The
+normalization map and original response are separate spoiler-bearing files;
+the report never copies their contents. Review the report alongside
+quarantined output to identify what needs owner attention.
 On success, the local `evidence_review_*.json` pairs each approved
 discovery/clue with the quoted spoken text and marks any paraphrase needing
 owner review. Reports contain only fixed categories and validation metadata,

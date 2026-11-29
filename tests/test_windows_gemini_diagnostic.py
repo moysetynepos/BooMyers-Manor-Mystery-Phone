@@ -1898,6 +1898,144 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         )
         self.assertNotIn("schema_field_locations", unknown_field)
 
+    def test_story_discovery_ids_are_canonical_when_already_valid(self):
+        story = valid_story_bible()
+
+        normalized, normalizations = diagnostic._normalize_story_discovery_ids(
+            story
+        )
+
+        self.assertEqual(normalized, story)
+        self.assertEqual(normalizations, [])
+
+    def test_story_discovery_aliases_normalize_without_changing_content(self):
+        story = valid_story_bible()
+        original = json.loads(json.dumps(story))
+        aliases = [
+            "disc_secret_access",
+            "disc_reindeer_override",
+            "disc_vent_bypass",
+            "disc_guard_bypass",
+            "disc_final_liberation",
+        ]
+        for discovery, alias in zip(story["discovery_sequence"], aliases):
+            discovery["discovery_id"] = alias
+
+        normalized, normalizations = diagnostic._normalize_story_discovery_ids(
+            story
+        )
+
+        self.assertEqual(
+            [
+                discovery["discovery_id"]
+                for discovery in normalized["discovery_sequence"]
+            ],
+            [f"discovery_{stage}" for stage in range(1, 6)],
+        )
+        self.assertEqual(
+            [
+                (item["stage"], item["source_id"], item["canonical_id"])
+                for item in normalizations
+            ],
+            [
+                (stage, alias, f"discovery_{stage}")
+                for stage, alias in enumerate(aliases, start=1)
+            ],
+        )
+        self.assertEqual(story["discovery_sequence"][0]["discovery_id"], aliases[0])
+        for index, discovery in enumerate(normalized["discovery_sequence"]):
+            self.assertEqual(
+                {
+                    key: value
+                    for key, value in discovery.items()
+                    if key != "discovery_id"
+                },
+                {
+                    key: value
+                    for key, value in original["discovery_sequence"][index].items()
+                    if key != "discovery_id"
+                },
+            )
+        self.assertEqual(
+            {
+                key: value
+                for key, value in normalized.items()
+                if key != "discovery_sequence"
+            },
+            {
+                key: value
+                for key, value in original.items()
+                if key != "discovery_sequence"
+            },
+        )
+
+    def test_story_discovery_normalization_rejects_ambiguous_or_conflicting_ids(self):
+        duplicate = valid_story_bible()
+        duplicate["discovery_sequence"][0]["discovery_id"] = "same-label"
+        duplicate["discovery_sequence"][1]["discovery_id"] = "SAME-LABEL"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._normalize_story_discovery_ids(duplicate)
+        self.assertEqual(raised.exception.category, "invalid_story_discovery")
+        self.assertEqual(
+            raised.exception.validation_details["reason"],
+            "identifier_is_ambiguous",
+        )
+
+        conflicting = valid_story_bible()
+        conflicting["discovery_sequence"][0]["discovery_id"] = "discovery_2"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._normalize_story_discovery_ids(conflicting)
+        self.assertEqual(raised.exception.category, "invalid_story_discovery")
+        self.assertEqual(
+            raised.exception.validation_details["reason"],
+            "identifier_conflicts_with_stage",
+        )
+
+    def test_story_discovery_normalization_rejects_missing_ids_and_invalid_stages(self):
+        missing = valid_story_bible()
+        del missing["discovery_sequence"][0]["discovery_id"]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._normalize_story_discovery_ids(missing)
+        self.assertEqual(raised.exception.category, "invalid_story_discovery")
+        self.assertEqual(
+            raised.exception.validation_details["reason"],
+            "must_be_a_nonempty_unpadded_identifier",
+        )
+
+        invalid_stage = valid_story_bible()
+        invalid_stage["discovery_sequence"][1]["stage"] = 3
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._normalize_story_discovery_ids(invalid_stage)
+        self.assertEqual(raised.exception.category, "invalid_story_discovery")
+        self.assertEqual(
+            raised.exception.validation_details["reason"],
+            "must_match_discovery_order",
+        )
+
+    def test_story_discovery_normalization_does_not_rewrite_fact_references(self):
+        story = valid_story_bible()
+        for index, discovery in enumerate(story["discovery_sequence"], start=1):
+            discovery["discovery_id"] = f"descriptive_stage_{index}"
+        story["discovery_sequence"][0]["discovery_fact_ids"] = [
+            "fact_discovery_2"
+        ]
+
+        normalized, _normalizations = diagnostic._normalize_story_discovery_ids(
+            story
+        )
+
+        self.assertEqual(
+            normalized["discovery_sequence"][0]["discovery_fact_ids"],
+            ["fact_discovery_2"],
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                normalized, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(
+            raised.exception.category, "invalid_discovery_fact_references"
+        )
+
     def test_story_foundation_payloads_use_versioned_structured_json_schemas(self):
         story = valid_story_bible()
         architect_payload = diagnostic._foundation_payload_for_stage(
@@ -1914,6 +2052,14 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertIn("11 to 50 significant story facts", architect_prompt)
         self.assertIn("1 to 6 supporting characters", architect_prompt)
         self.assertIn("exactly five ordered discoveries", architect_prompt)
+        self.assertIn(
+            "the diagnostic replaces it with discovery_1 through",
+            architect_prompt,
+        )
+        self.assertIn("whimsical story with a simple motivation", architect_prompt)
+        self.assertIn(
+            "not how dark or elaborate the plot must be", architect_prompt
+        )
         self.assertRegex(
             architect_prompt, r"at\s+least three distinct failure endings"
         )
@@ -1963,6 +2109,11 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         )
         self.assertIn("do not rewrite it", editor_prompt)
         self.assertIn("JSON Pointer paths", editor_prompt)
+        self.assertIn(
+            "do not report simplicity or lack of",
+            editor_prompt,
+        )
+        self.assertIn("spoken telephone-gameplay", editor_prompt)
         self.assertIn(
             json.dumps(story, ensure_ascii=False, sort_keys=True),
             editor_prompt,
@@ -2088,7 +2239,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 )
             )
             self.assertFalse(any(".tmp." in path.name for path in Path(directory).iterdir()))
-            self.assertEqual(len(list(Path(directory).iterdir())), 4)
+            self.assertEqual(len(list(Path(directory).iterdir())), 5)
 
         self.assertEqual(report["status"], "requires_owner_review")
         self.assertEqual(report["requests_made"], 2)
@@ -2147,6 +2298,99 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             self.assertNotIn("speechConfig", payload["generationConfig"])
             self.assertEqual(request.get_header("X-goog-api-key"), secret)
         self.assertNotIn(secret, requests[1][2]["contents"][0]["parts"][0]["text"])
+
+    def test_story_foundation_normalizes_ids_before_editor_and_preserves_source(self):
+        architect_story = valid_story_bible()
+        aliases = [
+            "disc_secret_access",
+            "disc_reindeer_override",
+            "disc_vent_bypass",
+            "disc_guard_bypass",
+            "disc_final_liberation",
+        ]
+        for discovery, alias in zip(
+            architect_story["discovery_sequence"], aliases
+        ):
+            discovery["discovery_id"] = alias
+        raw_architect_response = json.dumps(architect_story)
+        review = {"schema_version": 1, "issues": []}
+        responses = [
+            full_mystery_response(architect_story),
+            full_mystery_response(review),
+        ]
+        requests = []
+
+        def opener(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            requests.append((request, timeout, payload))
+            return FakeResponse(responses[len(requests) - 1])
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=architect_story["theme"],
+                difficulty=architect_story["difficulty"],
+            )
+            story_envelope = json.loads(
+                (Path(directory) / report["story_bible_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            normalization = json.loads(
+                (
+                    Path(directory)
+                    / report["stages"][0]["normalization_file"]
+                ).read_text(encoding="utf-8")
+            )
+            original_response = (
+                Path(directory) / report["stages"][0]["original_response_file"]
+            ).read_text(encoding="utf-8")
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(report["status"], "requires_owner_review")
+        self.assertEqual(report["requests_made"], 2)
+        self.assertEqual(report["stages"][0]["status"], "success")
+        self.assertEqual(
+            report["stages"][0]["discovery_id_normalization_count"], 5
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(
+            [
+                discovery["discovery_id"]
+                for discovery in story_envelope["payload"]["discovery_sequence"]
+            ],
+            [f"discovery_{stage}" for stage in range(1, 6)],
+        )
+        self.assertEqual(original_response, raw_architect_response)
+        self.assertEqual(
+            normalization["normalizations"][0],
+            {
+                "stage": 1,
+                "source_id": aliases[0],
+                "canonical_id": "discovery_1",
+            },
+        )
+        editor_prompt = requests[1][2]["contents"][0]["parts"][0]["text"]
+        self.assertIn('"discovery_id": "discovery_1"', editor_prompt)
+        self.assertNotIn(aliases[0], editor_prompt)
+        self.assertNotIn(aliases[0], json.dumps(saved_report))
+        self.assertNotIn(architect_story["case_title"], json.dumps(saved_report))
 
     def test_story_foundation_http_400_report_excludes_request_and_response_secrets(self):
         secret_key = "private-foundation-api-key"
@@ -2763,6 +3007,10 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
     def test_story_foundation_structural_failure_stops_and_quarantines_response(self):
         invalid_story = valid_story_bible()
+        for index, discovery in enumerate(
+            invalid_story["discovery_sequence"], start=1
+        ):
+            discovery["discovery_id"] = f"descriptive_stage_{index}"
         invalid_story["knowledge_ledger"][0]["players_know_at_start"].append(
             "fact_discovery_2"
         )
@@ -2798,8 +3046,18 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             )
             rejected = Path(directory) / report["stages"][0]["rejected_output_file"]
             self.assertTrue(rejected.is_file())
+            normalization = json.loads(
+                (
+                    Path(directory)
+                    / report["stages"][0]["normalization_file"]
+                ).read_text(encoding="utf-8")
+            )
             self.assertEqual(len(calls), 1)
             self.assertEqual(len(confirmations), 1)
+            self.assertEqual(
+                report["stages"][0]["discovery_id_normalization_count"], 5
+            )
+            self.assertEqual(len(normalization["normalizations"]), 5)
             self.assertNotIn("story_bible", manifest["artifacts"])
             self.assertNotIn("story_editor_review", manifest["artifacts"])
             self.assertNotIn("mock-key", json.dumps(report))
@@ -2858,9 +3116,8 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
     def test_story_foundation_reports_exact_invalid_discovery_and_stops_before_editor(self):
         invalid_story = valid_story_bible()
-        invalid_story["discovery_sequence"][0]["discovery_id"] = (
-            "disc_secret_access"
-        )
+        invalid_story["discovery_sequence"][0]["discovery_id"] = "duplicate_alias"
+        invalid_story["discovery_sequence"][1]["discovery_id"] = "duplicate_alias"
         calls = []
 
         def opener(request, timeout):
@@ -2891,10 +3148,10 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             )
 
         expected_details = {
-            "field": "/discovery_sequence/0/discovery_id",
-            "stage": 1,
-            "reason": "must_match_canonical_stage_identifier",
-            "expected": "discovery_1",
+            "field": "/discovery_sequence/1/discovery_id",
+            "stage": 2,
+            "reason": "identifier_is_ambiguous",
+            "related_stage": 1,
         }
         self.assertEqual(report["status"], "failure")
         self.assertEqual(report["failed_stage"], "story_architect")
@@ -2911,7 +3168,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             saved_report["stages"][0]["validation_details"],
             expected_details,
         )
-        self.assertNotIn("disc_secret_access", json.dumps(saved_report))
+        self.assertNotIn("duplicate_alias", json.dumps(saved_report))
 
     def test_empty_story_editor_report_is_not_promoted_to_approval(self):
         story = valid_story_bible()
@@ -4144,10 +4401,10 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             "stages": [{
                 "stage": "story_architect",
                 "validation_details": {
-                    "field": "/discovery_sequence/0/discovery_id",
-                    "stage": 1,
-                    "reason": "must_match_canonical_stage_identifier",
-                    "expected": "discovery_1",
+                    "field": "/discovery_sequence/1/discovery_id",
+                    "stage": 2,
+                    "reason": "identifier_is_ambiguous",
+                    "related_stage": 1,
                 },
             }],
         }
@@ -4164,9 +4421,9 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             diagnostic.main(["--story-foundation-35-flash-lite"])
 
         self.assertIn(
-            "Validation detail: story stage 1, field "
-            "/discovery_sequence/0/discovery_id, reason "
-            "must_match_canonical_stage_identifier, expected discovery_1.",
+            "Validation detail: story stage 2, field "
+            "/discovery_sequence/1/discovery_id, reason "
+            "identifier_is_ambiguous, related stage 1.",
             captured.getvalue(),
         )
         self.assertNotIn("hidden-key", captured.getvalue())
