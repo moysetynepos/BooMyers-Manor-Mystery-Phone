@@ -51,19 +51,47 @@ def valid_full_mystery():
             "stage": index,
             "puzzle_style": style,
             "answer": answer,
-            "solvability_proof": f"The spoken clues derive the exact four digits {answer}.",
+            "solvability_proof": (
+                "The spoken clues identify the ordered digits "
+                + ", ".join(answer[:-1])
+                + ", and "
+                + answer[-1]
+                + "."
+            ),
             "dialogue_turns": [
                 {"speaker": "The Operator", "text": operator_text},
                 {"speaker": "Mara Vale", "text": witness_text},
+            ],
+            "narrative_consequence": (
+                f"Discovery {index} establishes a new fact about the lantern."
+            ),
+            "success_transition": [
+                {
+                    "speaker": "Mara Vale",
+                    "text": f"After discovery {index}, the lantern gives a quiet response.",
+                }
             ],
             "recap": "The witness places the lantern beside the east door.",
             "hints": ["Recall the clue.", "Order the details.", "Read the four digits."],
             "wrong_reactions": ["The call grows tense."] * 4,
         })
     return {
+        "theme": "BooMyers Manor Mystery",
+        "difficulty": 3,
         "case_title": "The Lantern at Low Tide",
         "case_summary": "A storm traps several visitors at a fictional coastal manor.",
         "supporting_characters": ["Mara Vale"],
+        "story_arc": {
+            "central_mystery": "Who moved the lantern from the east door?",
+            "initial_knowledge": "The lantern was found burning after the storm.",
+            "stakes": "A trapped visitor may not find the safe passage.",
+            "escalation": "Each discovery reveals more about the sealed passage.",
+            "resolution": "The group follows the evidence to the safe passage.",
+            "character_motivations": [{
+                "character": "Mara Vale",
+                "motivation": "She wants to guide the visitors safely out.",
+            }],
+        },
         "antagonist": {
             "name": "Elias Wren",
             "motivation": "He wants to conceal a forged inheritance record.",
@@ -303,6 +331,8 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             self.assertNotIn("caller_speech", generated_case["stages"][0])
             self.assertNotIn("voice_profiles", generated_case)
             self.assertIn("antagonist", generated_case)
+            self.assertIn("success_transition", generated_case["stages"][0])
+            transition_text = generated_case["stages"][0]["success_transition"][0]["text"]
             self.assertEqual(
                 len({stage["puzzle_style"] for stage in generated_case["stages"]}),
                 1,
@@ -316,6 +346,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 max_dialogue_words=115,
             )
             self.assertIn("caller_speech", generated_case["stages"][0])
+            self.assertNotIn(transition_text, generated_case["stages"][0]["caller_speech"])
             saved_report = json.loads(
                 (Path(directory) / report["report_file"]).read_text(encoding="utf-8")
             )
@@ -351,6 +382,8 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         )
         self.assertEqual(report["human_review"], "required")
         self.assertEqual(report["status"], "success")
+        self.assertEqual(report["theme"], "BooMyers Manor Mystery")
+        self.assertEqual(report["difficulty"], 3)
         self.assertNotIn(secret, json.dumps(saved_report))
         self.assertNotIn("case_title", json.dumps(saved_report))
 
@@ -398,6 +431,118 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         with self.assertRaises(diagnostic.MysteryStructureError) as raised:
             diagnostic.validate_full_mystery(case)
         self.assertEqual(raised.exception.category, "invalid_puzzle_style")
+
+    def test_previous_solvability_proof_format_failure_is_accepted_and_normalized(self):
+        case = valid_full_mystery()
+        stage = case["stages"][0]
+        self.assertNotIn(stage["answer"], stage["solvability_proof"])
+        self.assertIn("2, 0, 0, and 0", stage["solvability_proof"])
+
+        self.assertIs(diagnostic.validate_full_mystery(case), case)
+        self.assertIn(stage["answer"], stage["solvability_proof"])
+        production_engine.validate_case_data(
+            case,
+            max_lives=5,
+            expected_stage_count=5,
+            require_speaker_dialogue=True,
+            min_dialogue_words=75,
+            max_dialogue_words=115,
+        )
+
+        case = valid_full_mystery()
+        case["stages"][0]["solvability_proof"] = (
+            "The spoken clues identify the ordered digits 2, 0, 0, 1."
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_solvability_proof")
+
+    def test_existing_spoken_dialogue_word_limit_remains_enforced(self):
+        case = valid_full_mystery()
+        case["stages"][4]["dialogue_turns"][1]["text"] = "A short clue."
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "dialogue_word_count")
+
+    def test_success_transitions_allow_different_scene_lengths_and_forms(self):
+        case = valid_full_mystery()
+        case["stages"][0]["success_transition"] = [
+            {"speaker": "Mara Vale", "text": "The lantern flickers twice."},
+            {"speaker": "The Operator", "text": "Did you hear that click?"},
+            {"speaker": "Mara Vale", "text": "Someone has opened the west passage."},
+        ]
+        case["stages"][1]["success_transition"] = [
+            {"speaker": "Mara Vale", "text": "The line falls quiet."},
+        ]
+
+        self.assertIs(diagnostic.validate_full_mystery(case), case)
+        self.assertNotIn("transition_type", case["stages"][0]["success_transition"][0])
+
+    def test_success_transition_requires_known_speaker_tagged_dialogue(self):
+        case = valid_full_mystery()
+        case["stages"][0]["success_transition"] = [
+            {"speaker": "Unlisted Caller", "text": "The signal fades."},
+        ]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "unknown_dialogue_speaker")
+
+        case = valid_full_mystery()
+        case["stages"][0]["success_transition"] = [{"speaker": "Mara Vale"}]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_success_transition")
+
+    def test_hints_are_progressive_and_must_not_reveal_the_answer(self):
+        case = valid_full_mystery()
+        self.assertIs(diagnostic.validate_full_mystery(case), case)
+        prompt = " ".join(diagnostic._full_mystery_prompt("Save Santa", 1).split())
+        self.assertIn("Hint 1 draws attention to a relevant detail", prompt)
+        self.assertIn("Hint 2 suggests a useful connection", prompt)
+        self.assertIn("Hint 3 clearly explains the general method", prompt)
+        self.assertIn("Hints never change an ending or impose a performance penalty", prompt)
+
+        case["stages"][0]["hints"][2] = "The digits are 2, 0, 0, 0."
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "hint_reveals_answer")
+
+    def test_theme_and_difficulty_are_prompted_and_validated(self):
+        theme = "The Vanishing Village"
+        payload = diagnostic._mystery_payload(theme, 5)
+        prompt = " ".join(payload["contents"][0]["parts"][0]["text"].split())
+        self.assertIn(f'The requested theme is "{theme}"', prompt)
+        self.assertIn("do not assume every story is a murder investigation", prompt)
+        self.assertIn("future themes", prompt)
+        self.assertIn("selected difficulty is 5 of 5", prompt)
+
+        case = valid_full_mystery()
+        case["theme"] = theme
+        case["difficulty"] = 5
+        self.assertIs(
+            diagnostic.validate_full_mystery(
+                case, expected_theme=theme, expected_difficulty=5
+            ),
+            case,
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case, expected_theme="Another Theme")
+        self.assertEqual(raised.exception.category, "invalid_theme")
+
+    def test_narrative_fields_and_cast_consistency_are_structurally_required(self):
+        case = valid_full_mystery()
+        case["stages"][1]["narrative_consequence"] = (
+            case["stages"][0]["narrative_consequence"]
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_narrative_progression")
+
+        case = valid_full_mystery()
+        case["story_arc"]["character_motivations"][0]["character"] = "Unknown"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_character_motivations")
 
     def test_full_mystery_rejects_reserved_answers(self):
         case = valid_full_mystery()
@@ -748,10 +893,21 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                     ) as run_mystery,
                     patch("sys.stdout", io.StringIO()),
                 ):
-                    diagnostic.main([option])
+                    diagnostic.main([
+                        option,
+                        "--theme",
+                        "Save Santa and the Mischief Cats",
+                        "--difficulty",
+                        "1",
+                    ])
 
                 self.assertEqual(run_mystery.call_args.args[2], expected_model)
                 self.assertEqual(run_mystery.call_args.args[3], 600)
+                self.assertEqual(
+                    run_mystery.call_args.kwargs["theme"],
+                    "Save Santa and the Mischief Cats",
+                )
+                self.assertEqual(run_mystery.call_args.kwargs["difficulty"], 1)
 
 
 if __name__ == "__main__":

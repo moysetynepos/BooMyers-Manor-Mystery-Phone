@@ -481,40 +481,105 @@ def _story_payload():
     }
 
 
-def _full_mystery_prompt():
+def _full_mystery_prompt(theme="BooMyers Manor Mystery", difficulty=3):
+    difficulty_guidance = {
+        1: (
+            "Approachable, particularly for a welcoming introduction: use one clear "
+            "deduction step, but still require players to interpret evidence."
+        ),
+        2: "Use a fair, light two-step deduction from clearly spoken evidence.",
+        3: "Use several clues or a contradiction that rewards note-taking.",
+        4: "Use layered evidence or conflicting testimony, with every conflict fairly resolvable.",
+        5: (
+            "Use demanding multi-step or cross-stage deduction, with misleading but fair "
+            "evidence and no obscure trivia or deliberately confusing wording."
+        ),
+    }[difficulty]
     return f"""
-Create one complete, original BooMyers Manor interactive mystery for a fictional
-vintage-telephone game. Use only invented people and fictional locations. Use
-generic personalisation: do not refer to a real household, address, neighbour,
+Create one complete, original interactive radio drama for a fictional
+telephone mystery game. The requested theme is {json.dumps(theme)}. Respect
+that theme's identity and genre; do not assume every story is a murder
+investigation or force a manor setting onto it. This approach must work for
+Save Santa and other Christmas adventures, Murdoch Mysteries, Sherlock Holmes,
+Agatha Christie, pirates and Ghost Ship Pirates, Stephen King horror, Gothic
+haunted mansions, wartime coastal wireless, haunted hotels, Hammer Horror,
+Royston Vasey-style village comedy, and future themes such as a haunted seaside
+pier, vanishing village, supernatural midnight crossing, fog survival mystery,
+Silent Hill-inspired fog mystery, or Resident Evil-inspired survival horror.
+Preserve a named existing theme's identity,
+tone, established character variety, and antagonist choices; use its
+established fictional cast when that theme calls for it, and do not replace
+them with a generic murder plot. For unspecified future themes, invent an
+original cast and details. Never refer to a real household, address, neighbour,
 private profile, or sensitive personal information.
 
-Write a coherent beginning, development, and conclusion across exactly five
-connected stages. Keep character names, locations, chronology, evidence, and
-the antagonist consistent. Earlier evidence must matter later. The recurring
-switchboard voice is a woman known only as The Operator: professional,
-authoritative, brisk, dryly humorous, and occasionally impatient, with crisp
-1940s British G.P.O.-style diction. She usually stays composed around
-supernatural events, connects calls, introduces scenes, and gives concise
-assistance without dominating, revealing answers, or disclosing an identity,
-biography, or origin. Never imitate a real performer. Supporting characters
-need distinct, consistent voices and motives. Introduce a suitable antagonist
-with a credible motive and concrete consequences; the victory ending must
-resolve the mystery, and failure endings must show distinct consequences.
+First plan the whole five-stage adventure, then present it as JSON. Plan its
+central mystery or threat, what the players initially know, important
+characters and their motivations, an opposing force where appropriate, how
+evidence accumulates, how the situation escalates, and a fitting confrontation,
+resolution, or failure. Keep names, locations, chronology, evidence, and
+motivations consistent. Each solved stage must change what the players know or
+can do; give every stage a distinct, concrete narrative consequence. Make
+earlier evidence matter where natural, build understanding and tension, and
+vary the incident, cast, locations, motives, discoveries, reversals, puzzle
+reasoning, and outcomes. Do not require a betrayal, false suspect, interruption,
+supernatural revelation, or any other fixed beat. Do not reveal an unknown
+opposing force at the beginning unless this particular story benefits from
+that choice. Do not impose a murder-investigation structure on a theme that
+calls for rescue, navigation, survival, or another kind of adventure.
 
-Every stage must be a playable telephone puzzle. Each answer is a unique,
-derivable four-digit string, with all necessary evidence spoken aloud. Do not
-rely on outside trivia, visual information, or unstated conventions other than
-standard telephone dial letters. Use puzzle approaches from the supported
-styles below where they naturally serve the story; variety is encouraged, not
-required, and styles may recur when coherent. Do not follow a fixed sequence
-or distribution. Each stage's dialogue must contain 75 to 115 spoken words
-total, in one to six
-speaker-tagged turns, with The Operator present in at least three stages.
-Give every stage three useful hints, at least four distinct escalating
-wrong-answer reactions, and an
-internal derivation that shows the exact answer and why the spoken clues rule
-out reasonable alternatives. Every listed supporting character must speak in
-at least one stage and have a distinct voice.
+The recurring switchboard voice is a woman known only as The Operator: a
+professional, brisk, authoritative 1940s British G.P.O.-style operator, dryly
+funny, occasionally impatient, and increasingly suspicious of strange exchange
+activity. Keep her identity undisclosed. She reacts naturally to what she has
+heard; she is not a puzzle instructor and must not explain the solving method
+in ordinary scene dialogue. Her reaction may be a dry aside or brisk
+observation (for example, wondering what a caller means or suggesting the
+players make sense of the rambling themselves); treat examples as tone, not
+reusable lines. She may make an occasional natural observation,
+especially at this difficulty, but never give away a solution before a hint is
+requested. Keep her concise and let the other characters speak and develop the
+story. Never imitate a real performer. Give supporting characters distinct,
+consistent voices and motivations.
+
+The selected difficulty is {difficulty} of 5. {difficulty_guidance} Difficulty
+changes reasoning complexity, not story richness. Every puzzle must still be
+fair, uniquely solvable from spoken clues, use a four-digit answer, and require
+genuine deduction. Do not use obscure trivia, confusing wording, or missing
+information. Do not rely on visual information or unstated conventions other
+than standard telephone dial letters. Supported puzzle labels are
+{', '.join(PUZZLE_STYLES)}; use any label that fits, repeat styles when useful,
+and do not target a fixed style sequence or distribution.
+
+Every stage's investigation dialogue must contain 75 to 115 spoken words in
+one to six speaker-tagged turns, with The Operator in at least three stages.
+Every listed supporting character must speak at least once. After every
+correct answer, play that stage's "success_transition" scene before starting
+the next investigation; after stage five it plays before the victory ending.
+Let the story choose whether the scene continues a conversation, connects a
+caller, interrupts, reveals a discovery, warns of danger, loses a connection,
+or takes a quieter turn. Do not assign a fixed transition type, duration, or
+sequence. Transitions are prerecorded-ready dialogue, not instructions to
+generate audio live during playback. Use speaker-tagged turns, and keep every
+speaker consistent with the declared cast.
+
+Give each stage a recap, three progressively more useful hints, at least four
+distinct escalating wrong-answer reactions, a concrete narrative consequence,
+and an internal derivation. Hint 1 draws attention to a relevant detail;
+Hint 2 suggests a useful connection or line of reasoning; Hint 3 clearly
+explains the general method while leaving the four-digit answer to the players.
+Do not put the answer in a hint. Hints never change an ending or impose a
+performance penalty. If a future profile supplies more hints, continue the
+same progression from gentle observation toward useful reasoning without
+giving away the answer.
+
+The internal proof must show the exact answer and why spoken clues rule out
+reasonable alternatives. Include the exact four answer digits together in
+the proof so it remains compatible with existing production validation. All
+clues needed to solve each answer must appear in that stage's spoken
+investigation dialogue; neither the transition, recap, proof, nor hints may
+introduce missing evidence. The victory ending must resolve the adventure;
+failure endings must show distinct, theme-appropriate consequences.
 
 Do not use a four-digit answer in this reserved set:
 {sorted(RESERVED_CODES)}. Also do not use any answer ending in 01, 02, 03,
@@ -523,13 +588,25 @@ Do not use a four-digit answer in this reserved set:
 Return ONLY valid JSON with this shape. Do not use markdown or add text outside
 the JSON:
 {{
+  "theme": {json.dumps(theme)},
+  "difficulty": {difficulty},
   "case_title": "Short evocative non-spoiler title",
   "case_summary": "One or two non-spoiler sentences describing the setting and threat",
   "supporting_characters": ["One to six named witnesses, suspects, or allies"],
+  "story_arc": {{
+    "central_mystery": "The central question, danger, or objective",
+    "initial_knowledge": "What the players know at the start",
+    "stakes": "What is at risk",
+    "escalation": "How the situation develops across the adventure",
+    "resolution": "The intended confrontation or resolution",
+    "character_motivations": [
+      {{"character": "A listed supporting character", "motivation": "Their motivation"}}
+    ]
+  }},
   "antagonist": {{
-    "name": "The antagonist's name",
-    "motivation": "The antagonist's motive",
-    "consequences": "What happens if the antagonist succeeds"
+    "name": "The opposing force's name or identifying description",
+    "motivation": "Its motive, purpose, or driving cause",
+    "consequences": "What happens if it succeeds"
   }},
   "operator_intro": "Brief warm, brisk opening from The Operator, under 45 words",
   "stages": [
@@ -537,12 +614,16 @@ the JSON:
       "stage": 1,
       "puzzle_style": "one value from: {', '.join(PUZZLE_STYLES)}",
       "answer": "4-digit string",
-      "solvability_proof": "Internal derivation with exact answer digits",
+      "solvability_proof": "Internal derivation containing the exact four answer digits together",
       "dialogue_turns": [
         {{"speaker": "The Operator", "text": "Natural spoken dialogue"}}
       ],
+      "narrative_consequence": "What solving this stage changes or reveals",
+      "success_transition": [
+        {{"speaker": "A declared character", "text": "The post-solution radio-drama scene"}}
+      ],
       "recap": "Short operator summary of the stage and clue",
-      "hints": ["Gentle nudge", "Method", "Near-solution guidance"],
+      "hints": ["Relevant detail", "Useful connection", "General method, not the answer"],
       "wrong_reactions": ["At least four distinct escalating reactions"]
     }}
   ],
@@ -554,16 +635,21 @@ the JSON:
   ]
 }}
 Return exactly five stages numbered 1 to 5. All clues needed for each answer
-must appear in its spoken dialogue; solvability_proof is internal and must not
-contain a clue absent from the dialogue. Use no fixed puzzle sequence.
+must appear in its spoken investigation dialogue. The internal story plan and
+narrative consequences describe the whole arc; success_transition is the
+speaker-tagged scene played after that stage's correct answer and before the
+next stage (or the final victory). No transition field is required to have a
+fixed type, length, or order beyond that placement. Return the requested theme
+and difficulty exactly. Do not let the proof, hints, recap, or transition
+contain a clue absent from the investigation dialogue.
 """
 
 
-def _mystery_payload():
+def _mystery_payload(theme="BooMyers Manor Mystery", difficulty=3):
     return {
         "contents": [{
             "role": "user",
-            "parts": [{"text": _full_mystery_prompt()}],
+            "parts": [{"text": _full_mystery_prompt(theme, difficulty)}],
         }],
         "generationConfig": {
             "responseMimeType": "application/json",
@@ -576,10 +662,59 @@ def _required_string(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def validate_full_mystery(case_data):
+def _proof_contains_answer_digits(proof, answer):
+    """Accept the exact answer or its digits separated in the same order."""
+    if answer in proof:
+        return True
+    separator = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)"
+    pattern = r"(?<!\d)" + separator.join(re.escape(digit) for digit in answer) + r"(?!\d)"
+    return re.search(pattern, proof, flags=re.IGNORECASE) is not None
+
+
+def _validate_dialogue_turns(turns, category, known_speakers):
+    if not isinstance(turns, list) or not turns:
+        raise MysteryStructureError(category)
+    speakers = set()
+    for turn in turns:
+        if (
+            not isinstance(turn, dict)
+            or set(turn) != {"speaker", "text"}
+            or not _required_string(turn.get("speaker"))
+            or len(turn["speaker"]) > 80
+            or not _required_string(turn.get("text"))
+            or len(turn["text"]) > 800
+            or any(
+                ord(character) < 32 and character not in "\t\n\r"
+                for character in turn["speaker"] + turn["text"]
+            )
+        ):
+            raise MysteryStructureError(category)
+        speaker = turn["speaker"].casefold()
+        if speaker not in known_speakers and speaker != "the operator":
+            raise MysteryStructureError("unknown_dialogue_speaker")
+        speakers.add(speaker)
+    return speakers
+
+
+def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=None):
     """Mirror production case checks and enforce the diagnostic's five-stage brief."""
     if not isinstance(case_data, dict):
         raise MysteryStructureError("response_not_object")
+
+    theme = case_data.get("theme")
+    difficulty = case_data.get("difficulty")
+    if (
+        not _required_string(theme)
+        or len(theme.strip()) > 100
+        or (expected_theme is not None and theme != expected_theme)
+    ):
+        raise MysteryStructureError("invalid_theme")
+    if (
+        type(difficulty) is not int
+        or not 1 <= difficulty <= 5
+        or (expected_difficulty is not None and difficulty != expected_difficulty)
+    ):
+        raise MysteryStructureError("invalid_difficulty")
 
     required_fields = (
         "case_title", "case_summary", "operator_intro", "victory_operator",
@@ -600,6 +735,33 @@ def validate_full_mystery(case_data):
         _required_string(character) for character in characters
     ):
         raise MysteryStructureError("invalid_supporting_characters")
+    normalized_characters = [character.casefold() for character in characters]
+    if len(set(normalized_characters)) != len(normalized_characters):
+        raise MysteryStructureError("invalid_supporting_characters")
+
+    story_arc = case_data.get("story_arc")
+    if not isinstance(story_arc, dict) or any(
+        not _required_string(story_arc.get(field))
+        for field in (
+            "central_mystery", "initial_knowledge", "stakes", "escalation",
+            "resolution",
+        )
+    ):
+        raise MysteryStructureError("invalid_story_arc")
+    motivations = story_arc.get("character_motivations")
+    if (
+        not isinstance(motivations, list)
+        or len(motivations) != len(characters)
+        or any(
+            not isinstance(item, dict)
+            or set(item) != {"character", "motivation"}
+            or not _required_string(item.get("character"))
+            or not _required_string(item.get("motivation"))
+            for item in motivations
+        )
+        or {item["character"].casefold() for item in motivations} != set(normalized_characters)
+    ):
+        raise MysteryStructureError("invalid_character_motivations")
 
     endings = case_data.get("failure_endings")
     if (
@@ -617,6 +779,9 @@ def validate_full_mystery(case_data):
     answers = set()
     operator_stages = 0
     supporting_speakers = set()
+    consequences = set()
+    known_speakers = set(normalized_characters)
+    known_speakers.add(antagonist["name"].casefold())
     for index, stage in enumerate(stages, start=1):
         if not isinstance(stage, dict) or type(stage.get("stage")) is not int or stage["stage"] != index:
             raise MysteryStructureError("stage_order")
@@ -636,43 +801,52 @@ def validate_full_mystery(case_data):
             raise MysteryStructureError("invalid_puzzle_style")
 
         proof = stage.get("solvability_proof")
-        if not _required_string(proof) or answer not in proof:
+        if not _required_string(proof) or not _proof_contains_answer_digits(proof, answer):
             raise MysteryStructureError("invalid_solvability_proof")
+        if answer not in proof:
+            stage["solvability_proof"] = (
+                f"{proof.rstrip()} Derived four-digit answer: {answer}."
+            )
 
         turns = stage.get("dialogue_turns")
         if not isinstance(turns, list) or not 1 <= len(turns) <= 6:
             raise MysteryStructureError("invalid_dialogue_turns")
+        stage_speakers = _validate_dialogue_turns(
+            turns, "invalid_dialogue_turn", known_speakers
+        )
         spoken_text = []
         stage_has_operator = False
         for turn in turns:
-            if (
-                not isinstance(turn, dict)
-                or set(turn) != {"speaker", "text"}
-                or not _required_string(turn.get("speaker"))
-                or len(turn["speaker"]) > 80
-                or not _required_string(turn.get("text"))
-                or len(turn["text"]) > 800
-                or any(
-                    ord(character) < 32 and character not in "\t\n\r"
-                    for character in turn["speaker"] + turn["text"]
-                )
-            ):
-                raise MysteryStructureError("invalid_dialogue_turn")
             spoken_text.append(turn["text"].strip())
             speaker = turn["speaker"].casefold()
             if speaker == "the operator":
                 stage_has_operator = True
-            if any(speaker == character.casefold() for character in characters):
+            if speaker in normalized_characters:
                 supporting_speakers.add(speaker)
+        supporting_speakers.update(stage_speakers & set(normalized_characters))
         if not 75 <= len(" ".join(spoken_text).split()) <= 115:
             raise MysteryStructureError("dialogue_word_count")
         operator_stages += int(stage_has_operator)
+
+        consequence = stage.get("narrative_consequence")
+        if not _required_string(consequence) or consequence.casefold() in consequences:
+            raise MysteryStructureError("invalid_narrative_progression")
+        consequences.add(consequence.casefold())
+
+        transition_speakers = _validate_dialogue_turns(
+            stage.get("success_transition"),
+            "invalid_success_transition",
+            known_speakers,
+        )
+        supporting_speakers.update(transition_speakers & set(normalized_characters))
 
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
             _required_string(hint) for hint in hints
         ):
             raise MysteryStructureError("invalid_hints")
+        if any(_proof_contains_answer_digits(hint, answer) for hint in hints):
+            raise MysteryStructureError("hint_reveals_answer")
         reactions = stage.get("wrong_reactions")
         if not isinstance(reactions, list) or len(reactions) < 4 or not all(
             _required_string(reaction) for reaction in reactions
@@ -683,7 +857,7 @@ def validate_full_mystery(case_data):
 
     if (
         operator_stages < 3
-        or supporting_speakers != {character.casefold() for character in characters}
+        or supporting_speakers != set(normalized_characters)
     ):
         raise MysteryStructureError("missing_recurring_dialogue")
     return case_data
@@ -856,7 +1030,8 @@ def run_diagnostics(
 
 
 def run_full_mystery_test(
-    client, output_directory, model, timeout, confirm, say=print
+    client, output_directory, model, timeout, confirm, say=print,
+    theme="BooMyers Manor Mystery", difficulty=3,
 ):
     """Make at most one confirmed full-case request and save local review artifacts."""
     output_directory = Path(output_directory)
@@ -864,11 +1039,14 @@ def run_full_mystery_test(
     run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     label = (
         f"Complete five-stage mystery ({model}, high thinking, "
+        f"theme: {theme}, difficulty: {difficulty}, "
         "one request; no TTS, editorial request, or retries)"
     )
     report = {
         "test_date_time": datetime.now().astimezone().isoformat(timespec="seconds"),
         "model": model,
+        "theme": theme,
+        "difficulty": difficulty,
         "thinking_level": MYSTERY_THINKING_LEVEL,
         "timeout_seconds": timeout,
         "requests_made": 0,
@@ -888,7 +1066,7 @@ def run_full_mystery_test(
         requests_before = client.request_count
         try:
             response = client.generate(
-                model, _mystery_payload(), timeout=timeout
+                model, _mystery_payload(theme, difficulty), timeout=timeout
             )
             text = _extract_text(response)
             report["response_status"] = client.last_response_status
@@ -908,13 +1086,21 @@ def run_full_mystery_test(
             )
             report["generated_case_file"] = case_name
             try:
-                validate_full_mystery(case_data)
+                validate_full_mystery(
+                    case_data,
+                    expected_theme=theme,
+                    expected_difficulty=difficulty,
+                )
             except MysteryStructureError as error:
                 report["structural_validation"] = "failed"
                 report["error_category"] = "invalid_case_structure"
                 report["structural_validation_error"] = error.category
                 report["status"] = "failure"
             else:
+                (output_directory / case_name).write_text(
+                    json.dumps(case_data, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
                 report["structural_validation"] = "passed"
                 report["status"] = "success"
         except DiagnosticError as error:
@@ -986,12 +1172,26 @@ def main(argv=None):
             f"{DEFAULT_MYSTERY_TIMEOUT_SECONDS}; allowed: 30-3600)"
         ),
     )
+    parser.add_argument(
+        "--theme",
+        default="BooMyers Manor Mystery",
+        help="fictional theme name for a full mystery (up to 100 characters)",
+    )
+    parser.add_argument(
+        "--difficulty",
+        type=int,
+        choices=range(1, 6),
+        default=3,
+        help="reasoning difficulty from 1 (approachable) to 5 (challenging); default: 3",
+    )
     args = parser.parse_args(argv)
     if (
         (args.mystery_35_flash_lite or args.mystery_31_flash_lite)
         and not 30 <= args.timeout_seconds <= 3600
     ):
         parser.error("--timeout-seconds must be between 30 and 3600 for a full mystery.")
+    if not args.theme.strip() or len(args.theme.strip()) > 100:
+        parser.error("--theme must contain 1 to 100 non-space characters.")
     print("BooMyers Manor - standalone Gemini diagnostic")
     print("No Home Assistant files are read or changed. API requests are never retried.")
     if args.story_only:
@@ -1004,12 +1204,14 @@ def main(argv=None):
     if args.mystery_35_flash_lite:
         print(
             "Full-mystery mode: Gemini 3.5 Flash Lite at High thinking; "
-            "at most one confirmed request; no TTS, editorial request, or retries."
+            f"theme {args.theme!r}, difficulty {args.difficulty}; at most one "
+            "confirmed request; no TTS, editorial request, or retries."
         )
     if args.mystery_31_flash_lite:
         print(
             "Full-mystery comparison mode: Gemini 3.1 Flash Lite at High thinking; "
-            "at most one confirmed request; no TTS, editorial request, or retries."
+            f"theme {args.theme!r}, difficulty {args.difficulty}; at most one "
+            "confirmed request; no TTS, editorial request, or retries."
         )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
@@ -1034,6 +1236,8 @@ def main(argv=None):
             model,
             args.timeout_seconds,
             _confirm_from_console,
+            theme=args.theme.strip(),
+            difficulty=args.difficulty,
         )
         if report["status"] == "failure":
             print(f"Full-mystery test failed. Sanitised category: {report['error_category']}")
