@@ -149,8 +149,9 @@ class DiagnosticError(Exception):
 class MysteryStructureError(ValueError):
     """A fixed, sanitized reason a generated case failed structural validation."""
 
-    def __init__(self, category):
+    def __init__(self, category, validation_details=None):
         self.category = category
+        self.validation_details = validation_details or {}
         super().__init__(category)
 
 
@@ -299,10 +300,10 @@ def _response_parts(response):
     return parts
 
 
-def _extract_text(response):
+def _extract_text(response, strip=True):
     for part in _response_parts(response):
         if isinstance(part, dict) and isinstance(part.get("text"), str):
-            return part["text"].strip()
+            return part["text"].strip() if strip else part["text"]
     raise DiagnosticError("invalid_response")
 
 
@@ -1850,24 +1851,54 @@ def _validate_puzzle_blueprint(puzzles, story):
         ):
             raise MysteryStructureError("invalid_solution_proof")
 
-        def valid_prior_reference(reference):
-            return (
-                isinstance(reference, dict)
-                and set(reference) == {"stage", "evidence_id"}
-                and type(reference.get("stage")) is int
-                and 1 <= reference["stage"] < index
-                and _pipeline_string(reference.get("evidence_id"))
-                and reference["evidence_id"]
-                in evidence_by_stage.get(reference["stage"], set())
-            )
+        def prior_reference_validation_rule(reference):
+            if (
+                not isinstance(reference, dict)
+                or not {"stage", "evidence_id"}.issubset(reference)
+                or not _pipeline_string(reference.get("evidence_id"))
+            ):
+                return "prior_reference_requires_stage_and_evidence_id"
+            prior_stage = reference.get("stage")
+            if type(prior_stage) is not int or not 1 <= prior_stage < index:
+                return "prior_reference_must_name_a_strictly_earlier_stage"
+            if reference["evidence_id"] not in evidence_by_stage.get(prior_stage, set()):
+                return "prior_evidence_id_must_exist_in_named_earlier_stage"
+            return None
+
+        def prior_reference_details(reference, rule):
+            details = {
+                "validation_rule": rule,
+                "puzzle_stage": index,
+            }
+            if isinstance(reference, dict):
+                prior_stage = reference.get("stage")
+                if type(prior_stage) is int and 1 <= prior_stage <= 5:
+                    details["dependency_stage"] = prior_stage
+                evidence_id = reference.get("evidence_id")
+                if (
+                    isinstance(evidence_id, str)
+                    and re.fullmatch(r"s[1-5]_[A-Za-z0-9_]{1,48}", evidence_id)
+                ):
+                    details["dependency_identifier"] = evidence_id
+            return details
 
         required_prior_keys = []
         for reference in required_prior:
-            if not valid_prior_reference(reference):
-                raise MysteryStructureError("invalid_cross_stage_dependency")
+            validation_rule = prior_reference_validation_rule(reference)
+            if validation_rule:
+                raise MysteryStructureError(
+                    "invalid_cross_stage_dependency",
+                    prior_reference_details(reference, validation_rule),
+                )
             reference_key = (reference["stage"], reference["evidence_id"])
             if reference_key in required_prior_keys:
-                raise MysteryStructureError("invalid_cross_stage_dependency")
+                raise MysteryStructureError(
+                    "invalid_cross_stage_dependency",
+                    prior_reference_details(
+                        reference,
+                        "required_prior_stage_evidence_must_be_unique",
+                    ),
+                )
             required_prior_keys.append(reference_key)
 
         cited_ids = set()
@@ -1886,13 +1917,20 @@ def _validate_puzzle_blueprint(puzzles, story):
                 else None
             )
             step_id = step.get("step_id") if isinstance(step, dict) else None
+            if isinstance(step_prior, list):
+                for reference in step_prior:
+                    validation_rule = prior_reference_validation_rule(reference)
+                    if validation_rule:
+                        raise MysteryStructureError(
+                            "invalid_cross_stage_dependency",
+                            prior_reference_details(reference, validation_rule),
+                        )
             if (
                 not isinstance(step, dict)
                 or not isinstance(step_ids, list)
                 or not all(_pipeline_string(evidence_id) for evidence_id in step_ids)
                 or len(set(step_ids)) != len(step_ids)
                 or not isinstance(step_prior, list)
-                or not all(valid_prior_reference(reference) for reference in step_prior)
                 or len({
                     (reference["stage"], reference["evidence_id"])
                     for reference in step_prior
@@ -2314,7 +2352,7 @@ def _save_pipeline_json(output_directory, filename, data):
 
 def _save_pipeline_text(output_directory, filename, text):
     path = output_directory / filename
-    with path.open("x", encoding="utf-8") as output:
+    with path.open("x", encoding="utf-8", newline="") as output:
         output.write(text)
     return path
 
@@ -2331,6 +2369,24 @@ def _preserve_rejected_stage_c_output(
         return
     report["rejected_stage_c_output_file"] = filename
     report["rejected_stage_c_output_persistence"] = (
+        "saved_locally_for_inspection_not_accepted"
+    )
+    stage_record["rejected_output_file"] = filename
+    stage_record["rejected_output_persistence"] = "saved"
+
+
+def _preserve_rejected_stage_b_output(
+    output_directory, filename, text, report, stage_record, say,
+):
+    try:
+        _save_pipeline_text(output_directory, filename, text)
+    except OSError:
+        report["rejected_stage_b_output_persistence"] = "failed"
+        stage_record["rejected_output_persistence"] = "failed"
+        say("Rejected Stage B output could not be preserved locally.")
+        return
+    report["rejected_stage_b_output_file"] = filename
+    report["rejected_stage_b_output_persistence"] = (
         "saved_locally_for_inspection_not_accepted"
     )
     stage_record["rejected_output_file"] = filename
@@ -2366,6 +2422,7 @@ def run_multistage_mystery_test(
             ("generated_case", "json"),
             ("evidence_review", "json"),
             ("puzzle_quality_review", "json"),
+            ("rejected_stage_b", "json"),
             ("rejected_stage_c", "txt"),
         )
     ):
@@ -2393,6 +2450,10 @@ def run_multistage_mystery_test(
             "structural_validation": "not_run",
             "error_category": None,
             "validation_error": None,
+            "validation_rule": None,
+            "puzzle_stage": None,
+            "dependency_stage": None,
+            "dependency_identifier": None,
             "evidence_coverage": "not_run",
             "output_file": None,
             "rejected_output_file": None,
@@ -2421,6 +2482,8 @@ def run_multistage_mystery_test(
         "puzzle_quality_human_review_flags": [],
         "difficulty_reference_examples": [],
         "generated_case_file": None,
+        "rejected_stage_b_output_file": None,
+        "rejected_stage_b_output_persistence": "not_needed",
         "rejected_stage_c_output_file": None,
         "rejected_stage_c_output_persistence": "not_needed",
         "evidence_review_file": None,
@@ -2437,6 +2500,7 @@ def run_multistage_mystery_test(
         "puzzle_quality_review": f"puzzle_quality_review_{run_stamp}.json",
         "radio_drama_writer": f"generated_case_{run_stamp}.json",
         "evidence_review": f"evidence_review_{run_stamp}.json",
+        "rejected_stage_b": f"rejected_stage_b_{run_stamp}.json",
         "rejected_stage_c": f"rejected_stage_c_{run_stamp}.txt",
     }
 
@@ -2491,7 +2555,7 @@ def run_multistage_mystery_test(
                     timeout=timeouts[stage_id],
                     min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
                 )
-                stage_response_text = _extract_text(response)
+                stage_response_text = _extract_text(response, strip=False)
                 try:
                     generated = json.loads(stage_response_text)
                 except (TypeError, ValueError):
@@ -2511,10 +2575,6 @@ def run_multistage_mystery_test(
                     _validate_puzzle_blueprint(
                         generated, artifacts["story_architect"]
                     )
-                    filename = output_filenames[stage_id]
-                    _save_pipeline_json(output_directory, filename, generated)
-                    report["puzzle_blueprint_file"] = filename
-                    stage_record["output_file"] = filename
                     quality_review = _assess_puzzle_blueprint(
                         generated, artifacts["story_architect"]
                     )
@@ -2528,7 +2588,29 @@ def run_multistage_mystery_test(
                         quality_review["human_review_flags"]
                     )
                     if quality_review["blockers"]:
+                        style_blocker = next(
+                            (
+                                blocker for blocker in quality_review["blockers"]
+                                if blocker["code"] == "puzzle_style_dependency_mismatch"
+                            ),
+                            None,
+                        )
+                        if style_blocker:
+                            raise MysteryStructureError(
+                                "puzzle_quality_gate_failed",
+                                {
+                                    "validation_rule": (
+                                        "cross_stage_deduction_requires_cited_"
+                                        "earlier_stage_evidence"
+                                    ),
+                                    "puzzle_stage": style_blocker["stage"],
+                                },
+                            )
                         raise MysteryStructureError("puzzle_quality_gate_failed")
+                    filename = output_filenames[stage_id]
+                    _save_pipeline_json(output_directory, filename, generated)
+                    report["puzzle_blueprint_file"] = filename
+                    stage_record["output_file"] = filename
                 else:
                     final_case, evidence_review = _validate_radio_script(
                         generated,
@@ -2567,6 +2649,18 @@ def run_multistage_mystery_test(
                 report["failed_stage"] = stage_id
                 report["error_category"] = error.category
                 if (
+                    stage_id == "puzzle_designer"
+                    and isinstance(stage_response_text, str)
+                ):
+                    _preserve_rejected_stage_b_output(
+                        output_directory,
+                        output_filenames["rejected_stage_b"],
+                        stage_response_text,
+                        report,
+                        stage_record,
+                        say,
+                    )
+                if (
                     stage_id == "radio_drama_writer"
                     and isinstance(stage_response_text, str)
                 ):
@@ -2584,10 +2678,28 @@ def run_multistage_mystery_test(
                 stage_record["structural_validation"] = "failed"
                 stage_record["validation_error"] = error.category
                 stage_record["error_category"] = "invalid_stage_structure"
+                for key in (
+                    "validation_rule", "puzzle_stage", "dependency_stage",
+                    "dependency_identifier",
+                ):
+                    if key in error.validation_details:
+                        stage_record[key] = error.validation_details[key]
                 report["status"] = "failure"
                 report["failed_stage"] = stage_id
                 report["error_category"] = "invalid_stage_structure"
                 report["structural_validation"] = "failed"
+                if (
+                    stage_id == "puzzle_designer"
+                    and isinstance(stage_response_text, str)
+                ):
+                    _preserve_rejected_stage_b_output(
+                        output_directory,
+                        output_filenames["rejected_stage_b"],
+                        stage_response_text,
+                        report,
+                        stage_record,
+                        say,
+                    )
                 if (
                     stage_id == "radio_drama_writer"
                     and isinstance(stage_response_text, str)
