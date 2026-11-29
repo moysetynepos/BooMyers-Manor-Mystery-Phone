@@ -1,5 +1,6 @@
 import ast
 import base64
+import hashlib
 import io
 import json
 import struct
@@ -181,6 +182,67 @@ def valid_story_blueprint():
             ],
         },
     }
+
+
+def valid_story_bible():
+    story = valid_story_blueprint()
+    story["schema_version"] = 1
+    story["story_facts"] = [
+        {
+            "fact_id": "fact_initial",
+            "statement": "The lantern was found burning after the storm.",
+            "first_revealed_stage": 0,
+            "first_revealed_moment": "before_case",
+        }
+    ]
+    for index in range(1, 6):
+        story["story_facts"].extend([
+            {
+                "fact_id": f"fact_investigation_{index}",
+                "statement": f"Mara notices a new detail during stage {index}.",
+                "first_revealed_stage": index,
+                "first_revealed_moment": "investigation",
+            },
+            {
+                "fact_id": f"fact_discovery_{index}",
+                "statement": f"Discovery {index} establishes a new fact about the lantern.",
+                "first_revealed_stage": index,
+                "first_revealed_moment": "after_correct_answer",
+            },
+        ])
+        story["discovery_sequence"][index - 1]["discovery_fact_ids"] = [
+            f"fact_discovery_{index}"
+        ]
+    story["knowledge_ledger"] = []
+    for index in range(1, 6):
+        story["knowledge_ledger"].append({
+            "stage": index,
+            "players_know_at_start": [
+                fact["fact_id"]
+                for fact in story["story_facts"]
+                if fact["first_revealed_stage"] == 0
+                or fact["first_revealed_stage"] < index
+            ],
+            "facts_available_during_investigation": [
+                f"fact_investigation_{index}"
+            ],
+            "facts_revealed_only_after_correct_answer": [
+                f"fact_discovery_{index}"
+            ],
+            "character_knowledge_at_start": [{
+                "character": "Mara Vale",
+                "known_fact_ids": [
+                    fact["fact_id"]
+                    for fact in story["story_facts"]
+                    if fact["first_revealed_stage"] == 0
+                    or fact["first_revealed_stage"] < index
+                ],
+            }],
+            "continuity_note": (
+                f"Mara begins stage {index} knowing the events established so far."
+            ),
+        })
+    return story
 
 
 def valid_puzzle_blueprint(story=None):
@@ -999,7 +1061,13 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             requests.append((request, timeout))
             return FakeResponse(story_response())
 
-        client = diagnostic.GeminiClient("mock-key", opener=opener)
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
         with tempfile.TemporaryDirectory() as directory:
             report = diagnostic.run_diagnostics(
                 client,
@@ -1336,6 +1404,535 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["error_category"], "quota_exhausted")
         self.assertNotIn("private quota details", json.dumps(report))
         self.assertNotIn("secret-key", json.dumps(report))
+
+    def test_story_bible_validator_enforces_reveal_order_and_fact_references(self):
+        story = valid_story_bible()
+        self.assertIs(
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            ),
+            story,
+        )
+
+        story = valid_story_bible()
+        story["knowledge_ledger"][0]["players_know_at_start"].append(
+            "fact_discovery_2"
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(raised.exception.category, "inconsistent_knowledge_ledger")
+
+        story = valid_story_bible()
+        story["discovery_sequence"][0]["discovery_fact_ids"] = [
+            "fact_investigation_1"
+        ]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(
+            raised.exception.category, "invalid_discovery_fact_references"
+        )
+
+        story = valid_story_bible()
+        story["story_facts"] = story["story_facts"][1:]
+        for entry in story["knowledge_ledger"]:
+            entry["players_know_at_start"] = [
+                fact_id
+                for fact_id in entry["players_know_at_start"]
+                if fact_id != "fact_initial"
+            ]
+            entry["character_knowledge_at_start"][0]["known_fact_ids"] = [
+                fact_id
+                for fact_id in entry["character_knowledge_at_start"][0]["known_fact_ids"]
+                if fact_id != "fact_initial"
+            ]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(raised.exception.category, "missing_initial_story_fact")
+
+    def test_story_foundation_payloads_use_versioned_structured_json_schemas(self):
+        story = valid_story_bible()
+        architect_payload = diagnostic._foundation_payload_for_stage(
+            "story_architect", story["theme"], story["difficulty"]
+        )
+        architect_prompt = architect_payload["contents"][0]["parts"][0]["text"]
+        self.assertEqual(
+            architect_payload["generationConfig"]["responseJsonSchema"],
+            json.loads(diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")),
+        )
+        self.assertIn("knowledge_ledger", architect_prompt)
+        self.assertIn("after_correct_answer", architect_prompt)
+        self.assertIn("Do not put puzzle clues", architect_prompt)
+        story_schema = architect_payload["generationConfig"]["responseJsonSchema"]
+        self.assertEqual(
+            story_schema["properties"]["story_facts"]["minItems"], 11
+        )
+        self.assertEqual(
+            story_schema["properties"]["story_facts"]["maxItems"], 50
+        )
+        self.assertEqual(
+            story_schema["properties"]["knowledge_ledger"]["minItems"], 5
+        )
+        self.assertEqual(
+            story_schema["properties"]["knowledge_ledger"]["maxItems"], 5
+        )
+        self.assertIn("first_revealed_moment", story_schema["properties"]["story_facts"]["items"]["properties"])
+
+        editor_payload = diagnostic._foundation_payload_for_stage(
+            "story_editor", story["theme"], story["difficulty"], story
+        )
+        editor_prompt = editor_payload["contents"][0]["parts"][0]["text"]
+        self.assertEqual(
+            editor_payload["generationConfig"]["responseJsonSchema"],
+            json.loads(
+                diagnostic.STORY_EDITOR_REVIEW_SCHEMA.read_text(encoding="utf-8")
+            ),
+        )
+        self.assertIn("do not rewrite it", editor_prompt)
+        self.assertIn("JSON Pointer paths", editor_prompt)
+        self.assertIn(
+            json.dumps(story, ensure_ascii=False, sort_keys=True),
+            editor_prompt,
+        )
+
+        for schema_path in (
+            diagnostic.STORY_BIBLE_SCHEMA,
+            diagnostic.STORY_EDITOR_REVIEW_SCHEMA,
+            diagnostic.ARTIFACT_ENVELOPE_SCHEMA,
+            diagnostic.ARTIFACT_MANIFEST_SCHEMA,
+        ):
+            with self.subTest(schema=schema_path.name):
+                schema = json.loads(schema_path.read_text(encoding="utf-8"))
+                self.assertEqual(schema["type"], "object")
+
+    def test_story_editor_review_requires_concrete_paths_and_cannot_rewrite(self):
+        story = valid_story_bible()
+        review = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_stage_two_causality",
+                "category": "causal_progression",
+                "severity": "major",
+                "source_paths": [
+                    "/discovery_sequence/1/discovery",
+                    "/discovery_sequence/1/meaningful_consequence",
+                ],
+                "related_fact_ids": ["fact_discovery_2"],
+                "observation": (
+                    "The stage-two discovery does not follow from the preceding event."
+                ),
+                "impact": (
+                    "The next action appears without a story cause."
+                ),
+            }],
+        }
+        self.assertIs(
+            diagnostic._validate_story_editor_review(review, story), review
+        )
+
+        invalid = json.loads(json.dumps(review))
+        invalid["issues"][0]["source_paths"] = ["/missing/path"]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_editor_review(invalid, story)
+        self.assertEqual(
+            raised.exception.category, "invalid_story_editor_source_path"
+        )
+
+        invalid = json.loads(json.dumps(review))
+        invalid["issues"][0]["replacement_text"] = "Silently replace this fact."
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_editor_review(invalid, story)
+        self.assertEqual(raised.exception.category, "invalid_story_editor_issue")
+
+        no_issues = {"schema_version": 1, "issues": []}
+        self.assertIs(
+            diagnostic._validate_story_editor_review(no_issues, story), no_issues
+        )
+
+    def test_story_foundation_pipeline_confirms_saves_and_reports_without_approval(self):
+        secret = "foundation-runtime-key"
+        story = valid_story_bible()
+        review = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_stage_two_causality",
+                "category": "causal_progression",
+                "severity": "major",
+                "source_paths": [
+                    "/discovery_sequence/1/meaningful_consequence"
+                ],
+                "related_fact_ids": ["fact_discovery_2"],
+                "observation": "The stage-two consequence lacks a stated cause.",
+                "impact": "The next development may feel unearned.",
+            }],
+        }
+        generated = [story, review]
+        requests = []
+        confirmations = []
+
+        def opener(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            requests.append((request, timeout, payload))
+            return FakeResponse(full_mystery_response(generated[len(requests) - 1]))
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            secret,
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        timeouts = {"story_architect": 123, "story_editor": 234}
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                timeouts,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+            manifest = json.loads(
+                (Path(directory) / report["artifact_manifest_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            story_envelope = json.loads(
+                (Path(directory) / report["story_bible_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            review_envelope = json.loads(
+                (Path(directory) / report["story_editor_review_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertFalse(any(".tmp." in path.name for path in Path(directory).iterdir()))
+            self.assertEqual(len(list(Path(directory).iterdir())), 4)
+
+        self.assertEqual(report["status"], "requires_owner_review")
+        self.assertEqual(report["requests_made"], 2)
+        self.assertEqual(report["owner_approval"], "pending")
+        self.assertEqual(report["editor_review"], "issues_reported_requires_owner_decision")
+        self.assertEqual(report["editor_issue_count"], 1)
+        self.assertEqual(report["editor_severity_counts"], {"major": 1})
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(confirmations), 2)
+        self.assertIn("Story Architect", confirmations[0])
+        self.assertIn("Independent Story Editor", confirmations[1])
+        self.assertIn("no story rewrites", confirmations[1])
+        self.assertEqual(
+            fake_clock.sleeps,
+            [diagnostic.MIN_GENERATION_INTERVAL_SECONDS],
+        )
+        self.assertEqual(story_envelope["artifact_type"], "story_bible")
+        self.assertEqual(story_envelope["artifact_schema_version"], 1)
+        self.assertEqual(story_envelope["payload"], story)
+        self.assertEqual(
+            review_envelope["dependency_hashes"]["story_bible"],
+            manifest["artifacts"]["story_bible"]["sha256"],
+        )
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(
+            manifest["artifacts"]["story_editor_review"]["status"],
+            "review_complete_pending_owner_decision",
+        )
+        self.assertEqual(manifest["status"], "awaiting_owner_story_review")
+        self.assertNotIn(secret, json.dumps(manifest))
+        self.assertNotIn(secret, json.dumps(saved_report))
+        self.assertNotIn(story["case_title"], json.dumps(saved_report))
+        for index, (request, timeout, payload) in enumerate(requests):
+            stage_id = ("story_architect", "story_editor")[index]
+            schema_path = (
+                diagnostic.STORY_BIBLE_SCHEMA
+                if index == 0
+                else diagnostic.STORY_EDITOR_REVIEW_SCHEMA
+            )
+            self.assertEqual(timeout, timeouts[stage_id])
+            self.assertEqual(
+                payload["generationConfig"]["responseMimeType"],
+                "application/json",
+            )
+            self.assertEqual(
+                payload["generationConfig"]["thinkingConfig"],
+                {"thinkingLevel": "high"},
+            )
+            self.assertEqual(
+                payload["generationConfig"]["responseJsonSchema"],
+                json.loads(schema_path.read_text(encoding="utf-8")),
+            )
+            self.assertNotIn("speechConfig", payload["generationConfig"])
+            self.assertEqual(request.get_header("X-goog-api-key"), secret)
+        self.assertNotIn(secret, requests[1][2]["contents"][0]["parts"][0]["text"])
+
+    def test_story_foundation_cancellation_never_requests_unconfirmed_stage(self):
+        for confirmed_requests in (0, 1):
+            with self.subTest(confirmed_requests=confirmed_requests), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_bible()
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    return FakeResponse(full_mystery_response(story))
+
+                client = diagnostic.GeminiClient(
+                    "mock-key",
+                    opener=opener,
+                    clock=lambda: 0.0,
+                    sleeper=lambda _seconds: None,
+                )
+                confirmations = []
+                report = diagnostic.run_story_foundation_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                    confirm=lambda label: (
+                        confirmations.append(label)
+                        or len(confirmations) <= confirmed_requests
+                    ),
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+                manifest = json.loads(
+                    (Path(directory) / report["artifact_manifest_file"]).read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+                self.assertEqual(report["status"], "cancelled")
+                self.assertEqual(report["requests_made"], confirmed_requests)
+                self.assertEqual(len(calls), confirmed_requests)
+                self.assertEqual(len(confirmations), confirmed_requests + 1)
+                self.assertEqual(report["owner_approval"], "pending")
+                if confirmed_requests == 0:
+                    self.assertIsNone(report["story_bible_file"])
+                else:
+                    self.assertIsNotNone(report["story_bible_file"])
+                    self.assertNotIn(
+                        "story_editor_review", manifest["artifacts"]
+                    )
+
+    def test_story_foundation_structural_failure_stops_and_quarantines_response(self):
+        invalid_story = valid_story_bible()
+        invalid_story["knowledge_ledger"][0]["players_know_at_start"].append(
+            "fact_discovery_2"
+        )
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(full_mystery_response(invalid_story))
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        confirmations = []
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=invalid_story["theme"],
+                difficulty=invalid_story["difficulty"],
+            )
+            manifest = json.loads(
+                (Path(directory) / report["artifact_manifest_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            rejected = Path(directory) / report["stages"][0]["rejected_output_file"]
+            self.assertTrue(rejected.is_file())
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(confirmations), 1)
+            self.assertNotIn("story_bible", manifest["artifacts"])
+            self.assertNotIn("story_editor_review", manifest["artifacts"])
+            self.assertNotIn("mock-key", json.dumps(report))
+            self.assertNotIn("mock-key", rejected.read_text(encoding="utf-8"))
+
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["failed_stage"], "story_architect")
+        self.assertEqual(report["structural_validation"], "failed")
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["owner_approval"], "pending")
+
+    def test_empty_story_editor_report_is_not_promoted_to_approval(self):
+        story = valid_story_bible()
+        responses = [story, {"schema_version": 1, "issues": []}]
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(full_mystery_response(responses[len(calls) - 1]))
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+            manifest = json.loads(
+                (Path(directory) / report["artifact_manifest_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(report["status"], "requires_owner_review")
+        self.assertEqual(report["editor_review"], "no_issues_reported_not_an_approval")
+        self.assertEqual(report["editor_issue_count"], 0)
+        self.assertEqual(report["owner_approval"], "pending")
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_artifact_manifest_invalidation_is_dependency_selective(self):
+        manifest = diagnostic._new_artifact_manifest(
+            "run-one", "mock-model", "Fictional Mystery", 3, stage_count=5
+        )
+
+        def register(artifact_id, suffix):
+            dependencies = manifest["dependency_graph"][artifact_id]
+            dependency_hashes = {
+                dependency: manifest["artifacts"][dependency]["sha256"]
+                for dependency in dependencies
+                if dependency in manifest["artifacts"]
+            }
+            return diagnostic._register_manifest_artifact(
+                manifest,
+                artifact_id,
+                artifact_id + ".json",
+                hashlib.sha256(suffix.encode("utf-8")).hexdigest(),
+                "validated_pending_owner_approval",
+                dependency_hashes,
+            )
+
+        for artifact_id in manifest["dependency_graph"]:
+            if artifact_id == "story_approval":
+                continue
+            register(artifact_id, artifact_id)
+
+        manifest["approvals"]["story_bible"]["status"] = "approved"
+        old_story_hash = manifest["artifacts"]["story_bible"]["sha256"]
+        register("puzzle_stage_1", "revised puzzle stage one")
+
+        self.assertEqual(
+            manifest["artifacts"]["puzzle_stage_1"]["status"],
+            "validated_pending_owner_approval",
+        )
+        for stale_id in (
+            "blind_review_stage_1",
+            "puzzle_quality_gate_stage_1",
+            "radio_scene_stage_1",
+            "dialogue_continuity_review",
+            "final_case",
+        ):
+            self.assertEqual(manifest["artifacts"][stale_id]["status"], "stale")
+            self.assertEqual(
+                manifest["artifacts"][stale_id]["invalidated_by"],
+                "puzzle_stage_1",
+            )
+        self.assertEqual(
+            manifest["artifacts"]["puzzle_stage_2"]["status"],
+            "validated_pending_owner_approval",
+        )
+        self.assertEqual(
+            manifest["artifacts"]["radio_scene_stage_2"]["status"],
+            "validated_pending_owner_approval",
+        )
+        self.assertEqual(
+            manifest["artifacts"]["story_bible"]["sha256"], old_story_hash
+        )
+
+        new_story_hash = hashlib.sha256(b"approved story fact changed").hexdigest()
+        diagnostic._register_manifest_artifact(
+            manifest,
+            "story_bible",
+            "story_bible_revision_2.json",
+            new_story_hash,
+            "validated_pending_owner_approval",
+        )
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["story_bible_sha256"],
+            new_story_hash,
+        )
+        self.assertIsNone(
+            manifest["approvals"]["story_bible"]["story_editor_review_sha256"]
+        )
+        self.assertEqual(manifest["artifacts"]["story_editor_review"]["status"], "stale")
+        self.assertEqual(manifest["artifacts"]["radio_scene_stage_2"]["status"], "stale")
+        self.assertEqual(
+            diagnostic._validate_artifact_manifest(manifest), manifest
+        )
+
+    def test_artifact_manifest_rejects_cycles_and_paths_outside_run_folder(self):
+        manifest = diagnostic._new_artifact_manifest(
+            "run-one", "mock-model", "Fictional Mystery", 3
+        )
+        manifest["dependency_graph"]["story_bible"] = ["final_case"]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_artifact_manifest(manifest)
+        self.assertEqual(
+            raised.exception.category, "cyclic_artifact_dependency_graph"
+        )
+
+        manifest = diagnostic._new_artifact_manifest(
+            "run-two", "mock-model", "Fictional Mystery", 3
+        )
+        manifest["artifacts"]["story_bible"] = {
+            "artifact_type": "story_bible",
+            "artifact_schema_version": 1,
+            "file": "../story.json",
+            "sha256": "a" * 64,
+            "status": "validated_pending_owner_approval",
+            "depends_on": [],
+            "dependency_hashes": {},
+        }
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_artifact_manifest(manifest)
+        self.assertEqual(
+            raised.exception.category, "invalid_artifact_manifest_entry"
+        )
 
     def test_multistage_pipeline_runs_three_confirmed_high_thinking_requests_in_order(self):
         secret = "pipeline-runtime-key"
@@ -2368,6 +2965,42 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             "Save Santa and the Mischief Cats",
         )
         self.assertEqual(run_pipeline.call_args.kwargs["difficulty"], 1)
+
+    def test_story_foundation_command_selects_story_and_editor_stages(self):
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+            patch.object(
+                diagnostic,
+                "run_story_foundation_test",
+                return_value={"status": "requires_owner_review"},
+            ) as run_foundation,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            diagnostic.main([
+                "--story-foundation-35-flash-lite",
+                "--theme",
+                "Save Santa and the Mischief Cats",
+                "--difficulty",
+                "1",
+                "--story-timeout-seconds",
+                "321",
+                "--story-editor-timeout-seconds",
+                "432",
+            ])
+
+        self.assertEqual(
+            run_foundation.call_args.args[2],
+            diagnostic.FLASH_LITE_35_STORY_MODEL,
+        )
+        self.assertEqual(
+            run_foundation.call_args.args[3],
+            {"story_architect": 321, "story_editor": 432},
+        )
+        self.assertEqual(
+            run_foundation.call_args.kwargs["theme"],
+            "Save Santa and the Mischief Cats",
+        )
+        self.assertEqual(run_foundation.call_args.kwargs["difficulty"], 1)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import argparse
 import base64
 import getpass
+import hashlib
 import io
 import json
 import random
@@ -33,6 +34,10 @@ DEFAULT_PIPELINE_TIMEOUTS = {
     "puzzle_designer": 600,
     "radio_drama_writer": 900,
 }
+DEFAULT_FOUNDATION_TIMEOUTS = {
+    "story_architect": 600,
+    "story_editor": 600,
+}
 MIN_GENERATION_INTERVAL_SECONDS = 22
 MIN_TTS_INTERVAL_SECONDS = 22
 TELEPHONE_AUDIO_FILTER = (
@@ -52,6 +57,18 @@ OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
 PUZZLE_DIFFICULTY_REFERENCE = Path(__file__).with_name(
     "puzzle_difficulty_reference.json"
 )
+ARTIFACT_SCHEMAS_DIRECTORY = Path(__file__).with_name("schemas")
+STORY_BIBLE_SCHEMA = ARTIFACT_SCHEMAS_DIRECTORY / "story_bible.v1.json"
+STORY_EDITOR_REVIEW_SCHEMA = (
+    ARTIFACT_SCHEMAS_DIRECTORY / "story_editor_review.v1.json"
+)
+ARTIFACT_ENVELOPE_SCHEMA = (
+    ARTIFACT_SCHEMAS_DIRECTORY / "artifact_envelope.v1.json"
+)
+ARTIFACT_MANIFEST_SCHEMA = (
+    ARTIFACT_SCHEMAS_DIRECTORY / "artifact_manifest.v1.json"
+)
+ARTIFACT_SCHEMA_VERSION = 1
 PUZZLE_STYLES = (
     "witness_contradiction",
     "alibi_timeline",
@@ -1162,14 +1179,96 @@ def run_full_mystery_test(
     return report
 
 
-def _pipeline_json_payload(prompt):
+def _pipeline_json_payload(prompt, response_schema=None):
+    generation_config = {
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingLevel": MYSTERY_THINKING_LEVEL},
+    }
+    if response_schema is not None:
+        generation_config["responseJsonSchema"] = response_schema
     return {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingLevel": MYSTERY_THINKING_LEVEL},
-        },
+        "generationConfig": generation_config,
     }
+
+
+def _load_response_schema(path):
+    try:
+        schema = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        raise ValueError("A required response schema could not be read.") from None
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError("A required response schema is invalid JSON.") from None
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ValueError("A required response schema is not an object schema.")
+    return schema
+
+
+def _story_bible_prompt(theme, difficulty):
+    base_prompt = _story_architect_prompt(theme, difficulty)
+    prompt_body = base_prompt.split("Return ONLY JSON matching this shape:", 1)[0]
+    return f"""{prompt_body}
+
+Return ONLY JSON matching the supplied version-1 story-bible response schema.
+Include schema_version 1 and every narrative field described above. Add a
+story_facts catalog for significant story facts, with stable unique IDs in the
+form fact_<short_name>, their exact statement, the first stage when players can
+learn each fact (0 means before the case begins), and whether it first becomes
+available before the case, during that stage's investigation, or only after
+that stage's correct answer. Do not put puzzle clues, puzzle mechanisms,
+answers, or codes in this catalog.
+
+Return exactly five knowledge_ledger entries, one per stage. At each stage,
+players_know_at_start must list the IDs first revealed before that stage;
+facts_available_during_investigation lists facts first revealed in that
+stage's investigation; and facts_revealed_only_after_correct_answer lists
+facts withheld until that stage is solved. List every supporting character
+exactly once in character_knowledge_at_start and record only facts that
+character knows when the stage opens. A character can know a secret the
+players do not, but must never state it before the story makes it available.
+Each discovery must cite one or more discovery_fact_ids that are first
+revealed only after its matching correct answer. Keep IDs and statements
+consistent across the catalog, discoveries, and ledger. Do not reveal a later
+discovery in an earlier stage's knowledge or investigation.
+"""
+
+
+def _story_editor_prompt(story_bible):
+    return f"""
+You are an independent story editor. Inspect the supplied version-1 story
+bible; do not rewrite it, fix it, approve it, assign a quality score, or return
+replacement story text. Report only concrete, material issues supported by
+specific source paths in the submitted JSON. Check chronology and cause/effect,
+whether each discovery changes the situation, escalating stakes, character
+motivation and knowledge continuity, theme fit, and whether a later fact leaks
+before its recorded reveal time. Do not manufacture concerns to fill a quota.
+If you find no concrete issue, return an empty issues array; this is not proof
+of quality or owner approval.
+
+Each issue must state the observable contradiction, omission, or weakness and
+its narrative impact. Cite one or more exact JSON Pointer paths into the story
+bible (for example /discovery_sequence/2/meaningful_consequence) and any
+related fact IDs. Do not suggest wording, rewrite, or silently change a fact.
+Use only the supplied issue categories and severities. Return only JSON
+matching the supplied version-1 story-editor-review schema.
+
+STORY BIBLE:
+{json.dumps(story_bible, ensure_ascii=False, sort_keys=True)}
+"""
+
+
+def _foundation_payload_for_stage(stage, theme, difficulty, story_bible=None):
+    if stage == "story_architect":
+        prompt = _story_bible_prompt(theme, difficulty)
+        schema = _load_response_schema(STORY_BIBLE_SCHEMA)
+    elif stage == "story_editor":
+        if not isinstance(story_bible, dict):
+            raise ValueError("The story editor requires a validated story bible.")
+        prompt = _story_editor_prompt(story_bible)
+        schema = _load_response_schema(STORY_EDITOR_REVIEW_SCHEMA)
+    else:
+        raise ValueError("Unknown story-foundation stage.")
+    return _pipeline_json_payload(prompt, schema)
 
 
 def _story_architect_prompt(theme, difficulty):
@@ -1760,6 +1859,281 @@ def _validate_story_blueprint(story, expected_theme, expected_difficulty):
     ):
         raise MysteryStructureError("invalid_story_endings")
     return story
+
+
+def _unique_string_list(value):
+    return (
+        isinstance(value, list)
+        and all(_pipeline_string(item) for item in value)
+        and len(value) == len(set(value))
+    )
+
+
+def _has_exact_fields(value, fields):
+    return isinstance(value, dict) and set(value) == set(fields)
+
+
+def _validate_story_bible(story, expected_theme, expected_difficulty):
+    if (
+        not isinstance(story, dict)
+        or type(story.get("schema_version")) is not int
+        or story["schema_version"] != ARTIFACT_SCHEMA_VERSION
+    ):
+        raise MysteryStructureError("invalid_story_bible_version")
+    legacy_fields = {
+        "theme", "difficulty", "case_title", "case_summary", "setting",
+        "atmosphere", "intended_difficulty", "central_mystery_or_threat",
+        "conflict_or_threat", "characters", "opposing_force",
+        "initial_player_knowledge", "escalation_overview", "discovery_sequence",
+        "final_confrontation", "possible_outcomes",
+    }
+    story_fields = legacy_fields | {
+        "schema_version", "story_facts", "knowledge_ledger",
+    }
+    if set(story) != story_fields:
+        raise MysteryStructureError("invalid_story_bible_fields")
+    _validate_story_blueprint(
+        {field: story.get(field) for field in legacy_fields},
+        expected_theme,
+        expected_difficulty,
+    )
+
+    character_fields = {
+        "name", "role", "motivation", "personality", "speech_style",
+        "what_they_know",
+    }
+    if any(not _has_exact_fields(character, character_fields) for character in story["characters"]):
+        raise MysteryStructureError("invalid_story_characters")
+    if not _has_exact_fields(
+        story["opposing_force"],
+        {
+            "name", "kind", "actual_objective_or_drive", "development",
+            "consequences_if_successful",
+        },
+    ):
+        raise MysteryStructureError("invalid_story_opposition")
+    discovery_fields = {
+        "stage", "discovery_id", "discovery", "discovery_fact_ids",
+        "meaningful_consequence", "new_understanding_or_option",
+        "tension_change", "post_solution_scene_opportunity",
+    }
+    if any(
+        not _has_exact_fields(discovery, discovery_fields)
+        for discovery in story["discovery_sequence"]
+    ):
+        raise MysteryStructureError("invalid_story_discovery")
+    if not _has_exact_fields(
+        story["possible_outcomes"], {"success", "failure_endings"}
+    ):
+        raise MysteryStructureError("invalid_story_endings")
+
+    facts = story.get("story_facts")
+    if not isinstance(facts, list) or not 6 <= len(facts) <= 50:
+        raise MysteryStructureError("invalid_story_facts")
+    fact_by_id = {}
+    fact_id_pattern = re.compile(r"fact_[A-Za-z0-9_]{1,48}")
+    for fact in facts:
+        if (
+            not _has_exact_fields(
+                fact,
+                {
+                    "fact_id", "statement", "first_revealed_stage",
+                    "first_revealed_moment",
+                },
+            )
+            or not _pipeline_string(fact.get("fact_id"))
+            or fact_id_pattern.fullmatch(fact["fact_id"]) is None
+            or not _pipeline_string(fact.get("statement"))
+            or type(fact.get("first_revealed_stage")) is not int
+            or not 0 <= fact["first_revealed_stage"] <= 5
+            or fact.get("first_revealed_moment") not in {
+                "before_case", "investigation", "after_correct_answer",
+            }
+            or fact["fact_id"] in fact_by_id
+            or (
+                fact["first_revealed_stage"] == 0
+                and fact["first_revealed_moment"] != "before_case"
+            )
+            or (
+                fact["first_revealed_stage"] > 0
+                and fact["first_revealed_moment"] == "before_case"
+            )
+        ):
+            raise MysteryStructureError("invalid_story_facts")
+        fact_by_id[fact["fact_id"]] = fact
+    if not any(
+        fact["first_revealed_stage"] == 0
+        and fact["first_revealed_moment"] == "before_case"
+        for fact in fact_by_id.values()
+    ):
+        raise MysteryStructureError("missing_initial_story_fact")
+
+    ledger = story.get("knowledge_ledger")
+    discoveries = story["discovery_sequence"]
+    characters = story["characters"]
+    if not isinstance(ledger, list) or len(ledger) != 5:
+        raise MysteryStructureError("invalid_knowledge_ledger")
+    for stage_number, (entry, discovery) in enumerate(
+        zip(ledger, discoveries), start=1
+    ):
+        if (
+            not _has_exact_fields(
+                entry,
+                {
+                    "stage", "players_know_at_start",
+                    "facts_available_during_investigation",
+                    "facts_revealed_only_after_correct_answer",
+                    "character_knowledge_at_start", "continuity_note",
+                },
+            )
+            or type(entry.get("stage")) is not int
+            or entry["stage"] != stage_number
+            or not _unique_string_list(entry.get("players_know_at_start"))
+            or not _unique_string_list(
+                entry.get("facts_available_during_investigation")
+            )
+            or not _unique_string_list(
+                entry.get("facts_revealed_only_after_correct_answer")
+            )
+            or not _pipeline_string(entry.get("continuity_note"))
+        ):
+            raise MysteryStructureError("invalid_knowledge_ledger")
+
+        known_at_start = {
+            fact_id
+            for fact_id, fact in fact_by_id.items()
+            if fact["first_revealed_stage"] == 0
+            or fact["first_revealed_stage"] < stage_number
+        }
+        available_during_investigation = {
+            fact_id
+            for fact_id, fact in fact_by_id.items()
+            if fact["first_revealed_stage"] == stage_number
+            and fact["first_revealed_moment"] == "investigation"
+        }
+        revealed_after_answer = {
+            fact_id
+            for fact_id, fact in fact_by_id.items()
+            if fact["first_revealed_stage"] == stage_number
+            and fact["first_revealed_moment"] == "after_correct_answer"
+        }
+        if (
+            set(entry["players_know_at_start"]) != known_at_start
+            or set(entry["facts_available_during_investigation"])
+            != available_during_investigation
+            or set(entry["facts_revealed_only_after_correct_answer"])
+            != revealed_after_answer
+            or not available_during_investigation
+            or not revealed_after_answer
+        ):
+            raise MysteryStructureError("inconsistent_knowledge_ledger")
+
+        discovery_fact_ids = discovery.get("discovery_fact_ids")
+        if (
+            not _unique_string_list(discovery_fact_ids)
+            or not discovery_fact_ids
+            or not set(discovery_fact_ids).issubset(revealed_after_answer)
+        ):
+            raise MysteryStructureError("invalid_discovery_fact_references")
+
+        character_knowledge = entry.get("character_knowledge_at_start")
+        expected_characters = {character["name"].casefold() for character in characters}
+        actual_characters = set()
+        if not isinstance(character_knowledge, list) or len(character_knowledge) != len(characters):
+            raise MysteryStructureError("invalid_character_knowledge_ledger")
+        for character_entry in character_knowledge:
+            if (
+                not _has_exact_fields(
+                    character_entry, {"character", "known_fact_ids"}
+                )
+                or not _pipeline_string(character_entry.get("character"))
+                or not _unique_string_list(character_entry.get("known_fact_ids"))
+                or character_entry["character"].casefold() in actual_characters
+                or not set(character_entry["known_fact_ids"]).issubset(fact_by_id)
+            ):
+                raise MysteryStructureError("invalid_character_knowledge_ledger")
+            actual_characters.add(character_entry["character"].casefold())
+        if actual_characters != expected_characters:
+            raise MysteryStructureError("invalid_character_knowledge_ledger")
+    return story
+
+
+def _json_pointer_value(document, pointer):
+    if not isinstance(pointer, str) or not pointer.startswith("/"):
+        raise KeyError("invalid_pointer")
+    current = document
+    for token in pointer[1:].split("/"):
+        if re.search(r"~(?![01])", token):
+            raise KeyError("invalid_pointer")
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, list):
+            if re.fullmatch(r"0|[1-9][0-9]*", token) is None:
+                raise KeyError("invalid_pointer")
+            index = int(token)
+            if index >= len(current):
+                raise KeyError("invalid_pointer")
+            current = current[index]
+        elif isinstance(current, dict) and token in current:
+            current = current[token]
+        else:
+            raise KeyError("invalid_pointer")
+    return current
+
+
+STORY_EDITOR_CATEGORIES = {
+    "chronology",
+    "causal_progression",
+    "character_motivation",
+    "character_knowledge",
+    "escalation",
+    "discovery_consequence",
+    "theme_fit",
+    "continuity",
+    "spoiler_timing",
+    "ending_coherence",
+    "other_specific",
+}
+STORY_EDITOR_SEVERITIES = {"blocker", "major", "minor", "note"}
+
+
+def _validate_story_editor_review(review, story_bible):
+    if (
+        not _has_exact_fields(review, {"schema_version", "issues"})
+        or type(review.get("schema_version")) is not int
+        or review["schema_version"] != ARTIFACT_SCHEMA_VERSION
+        or not isinstance(review.get("issues"), list)
+    ):
+        raise MysteryStructureError("invalid_story_editor_review")
+    fact_ids = {fact["fact_id"] for fact in story_bible["story_facts"]}
+    issue_ids = set()
+    required_fields = {
+        "issue_id", "category", "severity", "source_paths",
+        "related_fact_ids", "observation", "impact",
+    }
+    for issue in review["issues"]:
+        if (
+            not isinstance(issue, dict)
+            or set(issue) != required_fields
+            or not _pipeline_string(issue.get("issue_id"))
+            or re.fullmatch(r"issue_[A-Za-z0-9_]{1,48}", issue["issue_id"]) is None
+            or issue["issue_id"] in issue_ids
+            or issue.get("category") not in STORY_EDITOR_CATEGORIES
+            or issue.get("severity") not in STORY_EDITOR_SEVERITIES
+            or not _unique_string_list(issue.get("source_paths"))
+            or not issue["source_paths"]
+            or not _unique_string_list(issue.get("related_fact_ids"))
+            or not set(issue["related_fact_ids"]).issubset(fact_ids)
+            or not _pipeline_string(issue.get("observation"))
+            or not _pipeline_string(issue.get("impact"))
+        ):
+            raise MysteryStructureError("invalid_story_editor_issue")
+        try:
+            for source_path in issue["source_paths"]:
+                _json_pointer_value(story_bible, source_path)
+        except KeyError:
+            raise MysteryStructureError("invalid_story_editor_source_path") from None
+        issue_ids.add(issue["issue_id"])
+    return review
 
 
 def _valid_pipeline_answer(answer, answers):
@@ -2357,6 +2731,365 @@ def _save_pipeline_text(output_directory, filename, text):
     return path
 
 
+def _artifact_dependency_graph(stage_count=5):
+    if type(stage_count) is not int or not 5 <= stage_count <= 10:
+        raise ValueError("Artifact stage count must be between five and ten.")
+    graph = {
+        "story_bible": [],
+        "story_editor_review": ["story_bible"],
+        "story_approval": ["story_bible", "story_editor_review"],
+        "mechanism_plan": ["story_bible", "story_approval"],
+        "puzzle_plan": ["story_bible", "mechanism_plan", "story_approval"],
+    }
+    puzzle_gates = []
+    scenes = []
+    for stage_number in range(1, stage_count + 1):
+        puzzle_id = f"puzzle_stage_{stage_number}"
+        blind_review_id = f"blind_review_stage_{stage_number}"
+        quality_gate_id = f"puzzle_quality_gate_stage_{stage_number}"
+        scene_id = f"radio_scene_stage_{stage_number}"
+        graph[puzzle_id] = [
+            "story_bible", "mechanism_plan", "puzzle_plan", "story_approval",
+        ]
+        graph[blind_review_id] = ["story_bible", puzzle_id]
+        graph[quality_gate_id] = [puzzle_id, blind_review_id]
+        graph[scene_id] = ["story_bible", quality_gate_id, "story_approval"]
+        puzzle_gates.append(quality_gate_id)
+        scenes.append(scene_id)
+    graph["dialogue_continuity_review"] = [
+        "story_bible", *puzzle_gates, *scenes,
+    ]
+    graph["final_case"] = [
+        "story_bible",
+        "story_approval",
+        *puzzle_gates,
+        *scenes,
+        "dialogue_continuity_review",
+    ]
+    return graph
+
+
+def _new_artifact_manifest(run_id, model, theme, difficulty, stage_count=5):
+    return {
+        "manifest_schema_version": ARTIFACT_SCHEMA_VERSION,
+        "run_id": run_id,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "theme": theme,
+        "difficulty": difficulty,
+        "status": "in_progress",
+        "dependency_graph": _artifact_dependency_graph(stage_count),
+        "artifacts": {},
+        "approvals": {
+            "story_bible": {
+                "status": "pending_owner_review",
+                "story_bible_sha256": None,
+                "story_editor_review_sha256": None,
+            }
+        },
+    }
+
+
+def _validate_artifact_manifest(manifest):
+    if (
+        not _has_exact_fields(
+            manifest,
+            {
+                "manifest_schema_version", "run_id", "created_at", "model",
+                "thinking_level", "theme", "difficulty", "status",
+                "dependency_graph", "artifacts", "approvals",
+            },
+        )
+        or type(manifest.get("manifest_schema_version")) is not int
+        or manifest["manifest_schema_version"] != ARTIFACT_SCHEMA_VERSION
+        or not _pipeline_string(manifest.get("run_id"))
+        or not _pipeline_string(manifest.get("created_at"))
+        or not _pipeline_string(manifest.get("model"))
+        or manifest.get("thinking_level") != MYSTERY_THINKING_LEVEL
+        or not _pipeline_string(manifest.get("theme"))
+        or not 1 <= len(manifest["theme"]) <= 100
+        or type(manifest.get("difficulty")) is not int
+        or not 1 <= manifest["difficulty"] <= 5
+        or manifest.get("status") not in {
+            "in_progress", "awaiting_owner_story_review", "cancelled",
+            "failure",
+        }
+        or not isinstance(manifest.get("dependency_graph"), dict)
+        or not isinstance(manifest.get("artifacts"), dict)
+        or not _has_exact_fields(manifest.get("approvals"), {"story_bible"})
+    ):
+        raise MysteryStructureError("invalid_artifact_manifest")
+    graph = manifest["dependency_graph"]
+    for node, dependencies in graph.items():
+        if (
+            not _pipeline_string(node)
+            or not isinstance(dependencies, list)
+            or not all(_pipeline_string(dependency) for dependency in dependencies)
+            or len(dependencies) != len(set(dependencies))
+            or any(dependency not in graph for dependency in dependencies)
+        ):
+            raise MysteryStructureError("invalid_artifact_dependency_graph")
+
+    visited = set()
+    active = set()
+
+    def visit(node):
+        if node in active:
+            raise MysteryStructureError("cyclic_artifact_dependency_graph")
+        if node in visited:
+            return
+        active.add(node)
+        for dependency in graph[node]:
+            visit(dependency)
+        active.remove(node)
+        visited.add(node)
+
+    for node in graph:
+        visit(node)
+
+    for artifact_id, artifact in manifest["artifacts"].items():
+        expected_fields = {
+            "artifact_type", "artifact_schema_version", "file", "sha256",
+            "status", "depends_on", "dependency_hashes",
+        }
+        stale_entry = (
+            isinstance(artifact, dict) and artifact.get("status") == "stale"
+        )
+        expected_dependency_hashes = (
+            set(graph.get(artifact_id, ()))
+            & set(manifest["artifacts"])
+        )
+        if (
+            artifact_id not in graph
+            or not isinstance(artifact, dict)
+            or not expected_fields.issubset(artifact)
+            or (
+                set(artifact) != expected_fields
+                and not (
+                    stale_entry
+                    and set(artifact) == expected_fields | {"invalidated_by"}
+                )
+            )
+            or not _pipeline_string(artifact.get("file"))
+            or Path(artifact["file"]).name != artifact["file"]
+            or "/" in artifact["file"]
+            or "\\" in artifact["file"]
+            or re.fullmatch(r"[A-Za-z0-9._-]+", artifact["file"]) is None
+            or artifact.get("artifact_type") != artifact_id
+            or type(artifact.get("artifact_schema_version")) is not int
+            or artifact["artifact_schema_version"] != ARTIFACT_SCHEMA_VERSION
+            or not _pipeline_string(artifact.get("sha256"))
+            or re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) is None
+            or artifact.get("status") not in {
+                "validated_pending_owner_approval",
+                "review_complete_pending_owner_decision",
+                "approved",
+                "rejected",
+                "stale",
+            }
+            or artifact.get("depends_on") != graph[artifact_id]
+            or not isinstance(artifact.get("dependency_hashes"), dict)
+            or not set(artifact["dependency_hashes"]).issubset(graph[artifact_id])
+            or set(artifact["dependency_hashes"]) != expected_dependency_hashes
+            or any(
+                not isinstance(value, str)
+                or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                for value in artifact["dependency_hashes"].values()
+            )
+            or (
+                stale_entry
+                and artifact.get("invalidated_by") not in graph
+            )
+            or (
+                not stale_entry
+                and any(
+                    manifest["artifacts"][dependency]["status"] == "stale"
+                    or manifest["artifacts"][dependency]["sha256"] != digest
+                    for dependency, digest in artifact["dependency_hashes"].items()
+                )
+            )
+        ):
+            raise MysteryStructureError("invalid_artifact_manifest_entry")
+    approval = manifest["approvals"].get("story_bible")
+    if (
+        not _has_exact_fields(
+            approval,
+            {
+                "status", "story_bible_sha256",
+                "story_editor_review_sha256",
+            },
+        )
+        or approval.get("status") not in {
+            "pending_owner_review", "approved", "rejected", "stale",
+        }
+        or any(
+            approval.get(field) is not None
+            and (
+                not isinstance(approval.get(field), str)
+                or re.fullmatch(r"[0-9a-f]{64}", approval[field]) is None
+            )
+            for field in ("story_bible_sha256", "story_editor_review_sha256")
+        )
+        or (
+            approval["status"] == "approved"
+            and (
+                approval.get("story_bible_sha256")
+                != manifest["artifacts"].get("story_bible", {}).get("sha256")
+                or approval.get("story_editor_review_sha256")
+                != manifest["artifacts"].get("story_editor_review", {}).get("sha256")
+                or any(
+                    manifest["artifacts"].get(artifact_id, {}).get("status")
+                    == "stale"
+                    for artifact_id in ("story_bible", "story_editor_review")
+                )
+            )
+        )
+    ):
+        raise MysteryStructureError("invalid_artifact_approval")
+    return manifest
+
+
+def _invalidate_manifest_dependents(manifest, changed_artifact_id):
+    graph = manifest["dependency_graph"]
+    if changed_artifact_id not in graph:
+        raise ValueError("Cannot invalidate an unknown artifact dependency.")
+    affected = {changed_artifact_id}
+    changed = True
+    while changed:
+        changed = False
+        for node, dependencies in graph.items():
+            if node not in affected and any(
+                dependency in affected for dependency in dependencies
+            ):
+                affected.add(node)
+                changed = True
+    invalidated = affected - {changed_artifact_id}
+    approval = manifest["approvals"]["story_bible"]
+    if "story_approval" in invalidated:
+        approval["status"] = "pending_owner_review"
+        approval["story_editor_review_sha256"] = None
+    for artifact_id in invalidated:
+        artifact = manifest["artifacts"].get(artifact_id)
+        if artifact is not None:
+            artifact["status"] = "stale"
+            artifact["invalidated_by"] = changed_artifact_id
+    return sorted(invalidated)
+
+
+def _register_manifest_artifact(
+    manifest,
+    artifact_id,
+    filename,
+    digest,
+    status,
+    dependency_hashes=None,
+):
+    graph = manifest["dependency_graph"]
+    if artifact_id not in graph:
+        raise ValueError("Cannot register an unknown artifact.")
+    dependencies = graph[artifact_id]
+    dependency_hashes = dependency_hashes or {}
+    expected_hash_dependencies = set(dependencies) & set(manifest["artifacts"])
+    if (
+        not set(dependency_hashes).issubset(dependencies)
+        or set(dependency_hashes) != expected_hash_dependencies
+        or status not in {
+            "validated_pending_owner_approval",
+            "review_complete_pending_owner_decision",
+            "approved",
+            "rejected",
+        }
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+    ):
+        raise ValueError("Artifact hashes include an undeclared dependency.")
+    for dependency, dependency_hash in dependency_hashes.items():
+        if (
+            not isinstance(dependency_hash, str)
+            or re.fullmatch(r"[0-9a-f]{64}", dependency_hash) is None
+            or (
+                dependency in manifest["artifacts"]
+                and (
+                    manifest["artifacts"][dependency]["sha256"] != dependency_hash
+                    or manifest["artifacts"][dependency]["status"] == "stale"
+                )
+            )
+        ):
+            raise ValueError("Artifact dependency hash is missing or stale.")
+    previous = manifest["artifacts"].get(artifact_id)
+    if previous is not None and previous["sha256"] != digest:
+        _invalidate_manifest_dependents(manifest, artifact_id)
+    manifest["artifacts"][artifact_id] = {
+        "artifact_type": artifact_id,
+        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
+        "file": filename,
+        "sha256": digest,
+        "status": status,
+        "depends_on": list(dependencies),
+        "dependency_hashes": dict(dependency_hashes),
+    }
+    if artifact_id == "story_bible":
+        manifest["approvals"]["story_bible"] = {
+            "status": "pending_owner_review",
+            "story_bible_sha256": digest,
+            "story_editor_review_sha256": None,
+        }
+    elif artifact_id == "story_editor_review":
+        story_artifact = manifest["artifacts"].get("story_bible")
+        if story_artifact is None or story_artifact["status"] == "stale":
+            raise ValueError("A current story bible is required for its review.")
+        manifest["approvals"]["story_bible"] = {
+            "status": "pending_owner_review",
+            "story_bible_sha256": story_artifact["sha256"],
+            "story_editor_review_sha256": digest,
+        }
+    _validate_artifact_manifest(manifest)
+    return manifest["artifacts"][artifact_id]
+
+
+def _save_foundation_artifact(
+    output_directory,
+    artifact_id,
+    run_id,
+    payload,
+    dependency_hashes=None,
+):
+    filename = f"{artifact_id}_{run_id}.json"
+    envelope = {
+        "artifact_type": artifact_id,
+        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
+        "run_id": run_id,
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "dependency_hashes": dependency_hashes or {},
+        "payload": payload,
+    }
+    path = _save_pipeline_json(output_directory, filename, envelope)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return filename, digest, envelope
+
+
+def _write_json_atomically(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=path.name + ".tmp.",
+            delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            json.dump(data, output, indent=2, ensure_ascii=False)
+            output.write("\n")
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _preserve_rejected_stage_c_output(
     output_directory, filename, text, report, stage_record, say,
 ):
@@ -2752,6 +3485,266 @@ def run_multistage_mystery_test(
     return report
 
 
+def run_story_foundation_test(
+    client,
+    output_directory,
+    model,
+    timeouts,
+    confirm,
+    say=print,
+    theme="BooMyers Manor Mystery",
+    difficulty=3,
+):
+    """Create a story bible and a separately reviewed, non-mutating editorial report."""
+    if (
+        not isinstance(timeouts, dict)
+        or set(timeouts) != set(DEFAULT_FOUNDATION_TIMEOUTS)
+        or any(
+            type(value) is not int or not 30 <= value <= 3600
+            for value in timeouts.values()
+        )
+    ):
+        raise ValueError("Foundation timeouts must be integers between 30 and 3600 seconds.")
+    if not isinstance(theme, str) or not theme.strip() or len(theme.strip()) > 100:
+        raise ValueError("Theme must contain 1 to 100 non-space characters.")
+    if type(difficulty) is not int or not 1 <= difficulty <= 5:
+        raise ValueError("Difficulty must be an integer from one through five.")
+
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    run_id = (
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        + "_"
+        + uuid.uuid4().hex[:8]
+    )
+    manifest_filename = f"artifact_manifest_{run_id}.json"
+    report_filename = f"story_foundation_report_{run_id}.json"
+    manifest_path = output_directory / manifest_filename
+    manifest = _new_artifact_manifest(run_id, model, theme, difficulty)
+    _validate_artifact_manifest(manifest)
+    _write_json_atomically(manifest_path, manifest)
+
+    stage_specs = (
+        ("story_architect", "Stage A - Story Architect"),
+        ("story_editor", "Stage B - Independent Story Editor"),
+    )
+    stage_records = [
+        {
+            "stage": stage_id,
+            "label": label,
+            "model": model,
+            "thinking_level": MYSTERY_THINKING_LEVEL,
+            "timeout_seconds": timeouts[stage_id],
+            "minimum_request_interval_seconds": MIN_GENERATION_INTERVAL_SECONDS,
+            "status": "not_started",
+            "request_duration_seconds": None,
+            "response_status": None,
+            "token_usage": None,
+            "structural_validation": "not_run",
+            "error_category": None,
+            "validation_error": None,
+            "output_file": None,
+            "rejected_output_file": None,
+        }
+        for stage_id, label in stage_specs
+    ]
+    report = {
+        "test_date_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pipeline": "story_foundation_with_independent_editor",
+        "run_id": run_id,
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "requests_made": 0,
+        "status": "running",
+        "failed_stage": None,
+        "cancelled_stage": None,
+        "error_category": None,
+        "structural_validation": "not_run",
+        "editor_review": "not_run",
+        "editor_issue_count": 0,
+        "editor_severity_counts": {},
+        "owner_approval": "pending",
+        "story_bible_file": None,
+        "story_editor_review_file": None,
+        "artifact_manifest_file": manifest_filename,
+        "report_file": report_filename,
+        "stages": stage_records,
+    }
+    story_bible = None
+    requests_before = client.request_count
+    stage_artifact_ids = {
+        "story_architect": "story_bible",
+        "story_editor": "story_editor_review",
+    }
+
+    try:
+        for index, (stage_id, label) in enumerate(stage_specs):
+            stage_record = stage_records[index]
+            stage_response_text = None
+            response = None
+            say(f"Current foundation stage: {label} ({index + 1} of 2)")
+            confirmation = (
+                f"{label} - {model}, High thinking, "
+                f"{timeouts[stage_id]} second timeout, one request, no retry or TTS"
+            )
+            if stage_id == "story_editor":
+                confirmation += (
+                    "; read-only review, no story rewrites; owner approval remains required"
+                )
+            if not confirm(confirmation):
+                stage_record["status"] = "cancelled"
+                report["status"] = "cancelled"
+                report["cancelled_stage"] = stage_id
+                say("Foundation run cancelled; no request was made for this stage.")
+                break
+
+            try:
+                payload = _foundation_payload_for_stage(
+                    stage_id,
+                    theme,
+                    difficulty,
+                    story_bible=story_bible,
+                )
+                response = client.generate(
+                    model,
+                    payload,
+                    timeout=timeouts[stage_id],
+                    min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
+                )
+                stage_response_text = _extract_text(response, strip=False)
+                try:
+                    generated = json.loads(stage_response_text)
+                except (TypeError, ValueError):
+                    raise DiagnosticError("invalid_response") from None
+
+                artifact_id = stage_artifact_ids[stage_id]
+                if stage_id == "story_architect":
+                    _validate_story_bible(generated, theme, difficulty)
+                    story_bible = generated
+                    dependency_hashes = {}
+                    artifact_status = "validated_pending_owner_approval"
+                else:
+                    _validate_story_editor_review(generated, story_bible)
+                    dependency_hashes = {
+                        "story_bible": manifest["artifacts"]["story_bible"]["sha256"]
+                    }
+                    artifact_status = "review_complete_pending_owner_decision"
+
+                filename, digest, _envelope = _save_foundation_artifact(
+                    output_directory,
+                    artifact_id,
+                    run_id,
+                    generated,
+                    dependency_hashes,
+                )
+                _register_manifest_artifact(
+                    manifest,
+                    artifact_id,
+                    filename,
+                    digest,
+                    artifact_status,
+                    dependency_hashes,
+                )
+                _write_json_atomically(manifest_path, manifest)
+                stage_record["output_file"] = filename
+                stage_record["status"] = "success"
+                stage_record["structural_validation"] = "passed"
+                if stage_id == "story_architect":
+                    report["story_bible_file"] = filename
+                else:
+                    severity_counts = {}
+                    for issue in generated["issues"]:
+                        severity = issue["severity"]
+                        severity_counts[severity] = severity_counts.get(severity, 0) + 1
+                    report["story_editor_review_file"] = filename
+                    report["editor_issue_count"] = len(generated["issues"])
+                    report["editor_severity_counts"] = severity_counts
+                    report["editor_review"] = (
+                        "issues_reported_requires_owner_decision"
+                        if generated["issues"]
+                        else "no_issues_reported_not_an_approval"
+                    )
+                    report["structural_validation"] = "passed"
+                    report["status"] = "requires_owner_review"
+                    manifest["status"] = "awaiting_owner_story_review"
+            except DiagnosticError as error:
+                stage_record["status"] = "failure"
+                stage_record["error_category"] = error.category
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = error.category
+                if isinstance(stage_response_text, str):
+                    rejected_filename = f"rejected_{stage_id}_{run_id}.txt"
+                    try:
+                        _save_pipeline_text(
+                            output_directory, rejected_filename, stage_response_text
+                        )
+                    except OSError:
+                        say("Rejected response could not be preserved locally.")
+                    else:
+                        stage_record["rejected_output_file"] = rejected_filename
+                break
+            except MysteryStructureError as error:
+                stage_record["status"] = "failure"
+                stage_record["structural_validation"] = "failed"
+                stage_record["validation_error"] = error.category
+                stage_record["error_category"] = "invalid_stage_structure"
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = "invalid_stage_structure"
+                report["structural_validation"] = "failed"
+                if isinstance(stage_response_text, str):
+                    rejected_filename = f"rejected_{stage_id}_{run_id}.txt"
+                    try:
+                        _save_pipeline_text(
+                            output_directory, rejected_filename, stage_response_text
+                        )
+                    except OSError:
+                        say("Rejected response could not be preserved locally.")
+                    else:
+                        stage_record["rejected_output_file"] = rejected_filename
+                break
+            except OSError:
+                stage_record["status"] = "failure"
+                stage_record["error_category"] = "local_output_error"
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = "local_output_error"
+                break
+            finally:
+                stage_record["response_status"] = client.last_response_status
+                stage_record["request_duration_seconds"] = (
+                    round(client.last_request_duration, 2)
+                    if client.last_request_duration is not None
+                    else None
+                )
+                if isinstance(response, dict):
+                    stage_record["token_usage"] = _extract_token_usage(response)
+                response = None
+
+            if stage_record["status"] != "success":
+                break
+
+        if report["status"] == "running":
+            report["status"] = "requires_owner_review"
+            report["structural_validation"] = "passed"
+            manifest["status"] = "awaiting_owner_story_review"
+    finally:
+        report["requests_made"] = client.request_count - requests_before
+        if report["status"] in {"failure", "cancelled"}:
+            manifest["status"] = report["status"]
+        _validate_artifact_manifest(manifest)
+        _write_json_atomically(manifest_path, manifest)
+        _write_json_atomically(output_directory / report_filename, report)
+
+    say(f"Foundation status: {report['status']}")
+    say(f"Requests made: {report['requests_made']}")
+    say(f"Owner approval: {report['owner_approval']}")
+    say(f"Local artifacts and sanitised report: {output_directory}")
+    say("An empty editor issue list is not proof of quality or owner approval.")
+    return report
+
+
 def _confirm_from_console(label):
     answer = input(f"Make this request? {label} [y/N]: ").strip().casefold()
     return answer == "y"
@@ -2791,6 +3784,14 @@ def main(argv=None):
             "radio-drama requests using Gemini 3.5 Flash Lite at High thinking"
         ),
     )
+    story_mode.add_argument(
+        "--story-foundation-35-flash-lite",
+        action="store_true",
+        help=(
+            "offer a confirmed canonical story-bible request followed by a "
+            "separately confirmed independent story-editor review"
+        ),
+    )
     parser.add_argument(
         "--timeout-seconds",
         type=int,
@@ -2819,6 +3820,12 @@ def main(argv=None):
         help="pipeline Stage C timeout in seconds (default: 900; allowed: 30-3600)",
     )
     parser.add_argument(
+        "--story-editor-timeout-seconds",
+        type=int,
+        default=DEFAULT_FOUNDATION_TIMEOUTS["story_editor"],
+        help="foundation story-editor timeout (default: 600; allowed: 30-3600)",
+    )
+    parser.add_argument(
         "--theme",
         default="BooMyers Manor Mystery",
         help="fictional theme name for a full mystery (up to 100 characters)",
@@ -2845,6 +3852,14 @@ def main(argv=None):
         )
     ):
         parser.error("Pipeline stage timeouts must each be between 30 and 3600 seconds.")
+    if args.story_foundation_35_flash_lite and any(
+        not 30 <= value <= 3600
+        for value in (
+            args.story_timeout_seconds,
+            args.story_editor_timeout_seconds,
+        )
+    ):
+        parser.error("Foundation stage timeouts must each be between 30 and 3600 seconds.")
     if not args.theme.strip() or len(args.theme.strip()) > 100:
         parser.error("--theme must contain 1 to 100 non-space characters.")
     print("BooMyers Manor - standalone Gemini diagnostic")
@@ -2875,6 +3890,13 @@ def main(argv=None):
             "sequential requests on success, each separately confirmed; "
             "no TTS, editorial request, or retries."
         )
+    if args.story_foundation_35_flash_lite:
+        print(
+            "Story-foundation mode: Gemini 3.5 Flash Lite at High thinking; "
+            f"theme {args.theme!r}, difficulty {args.difficulty}; at most two "
+            "sequential requests, each separately confirmed; no TTS or retries. "
+            "The editor reports issues but does not rewrite or approve the story."
+        )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
     if args.multi_stage_mystery_35_flash_lite:
@@ -2883,6 +3905,12 @@ def main(argv=None):
             f"A {args.story_timeout_seconds}s, "
             f"B {args.puzzle_timeout_seconds}s, "
             f"C {args.script_timeout_seconds}s."
+        )
+    if args.story_foundation_35_flash_lite:
+        print(
+            "Foundation timeouts: "
+            f"Story Architect {args.story_timeout_seconds}s, "
+            f"Story Editor {args.story_editor_timeout_seconds}s."
         )
     print("Output folder: diagnostic_output (inside this utility folder)")
     if sys.version_info < (3, 8):
@@ -2893,6 +3921,32 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.story_foundation_35_flash_lite:
+        report = run_story_foundation_test(
+            client,
+            OUTPUT_DIRECTORY,
+            FLASH_LITE_35_STORY_MODEL,
+            {
+                "story_architect": args.story_timeout_seconds,
+                "story_editor": args.story_editor_timeout_seconds,
+            },
+            _confirm_from_console,
+            theme=args.theme.strip(),
+            difficulty=args.difficulty,
+        )
+        if report["status"] == "failure":
+            print(
+                f"Story foundation failed at {report['failed_stage']}. "
+                f"Sanitised category: {report['error_category']}"
+            )
+        elif report["status"] == "cancelled":
+            print(f"Story foundation cancelled at {report['cancelled_stage']}.")
+        else:
+            print(
+                "Story foundation is awaiting owner review; no puzzles, dialogue, "
+                "case, or audio were generated."
+            )
+        return
     if args.multi_stage_mystery_35_flash_lite:
         report = run_multistage_mystery_test(
             client,

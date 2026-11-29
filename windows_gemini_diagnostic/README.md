@@ -108,6 +108,37 @@ substantial structured-generation task. No live Gemini call was used to test
 completion reliability or literary quality; the configured timeout does not
 guarantee that the model will meet every structural requirement.
 
+## Assignment 11A story foundation
+
+The story-foundation experiment adds a canonical story bible and a separate,
+non-mutating editorial review without replacing the existing three-request
+baseline. Run it from this folder:
+
+```text
+py -3 diagnostic.py --story-foundation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 1
+```
+
+The mode uses Gemini 3.5 Flash Lite at High thinking and makes at most two
+sequential text-generation requests: one for the validated story bible and one
+for an independent editor report. Each request requires a separate `y`
+confirmation. Both requests use versioned `responseJsonSchema` contracts and
+local deterministic validation. No retries, TTS, puzzles, radio-drama scenes,
+production writes, or telephone operations occur. The mode stops after
+editorial review and always requires owner approval; an empty issue list is
+not an approval or a quality guarantee.
+
+The story bible includes a stable fact catalog, a five-stage player-knowledge
+ledger, each supporting character's opening knowledge, and facts withheld until
+the correct answer. The editor can report only concrete, cited issues. It
+cannot return replacement facts or mutate the approved story. Versioned
+schemas, artifact envelopes, the local dependency manifest, the proposed
+telephone acknowledgement/readiness/callback state machine, and the separate
+story-model/TTS quota analysis are described in
+[`MODULAR_GENERATION_FOUNDATION.md`](MODULAR_GENERATION_FOUNDATION.md).
+Intermediate artifacts remain local under the Git-ignored
+`diagnostic_output` folder. No live Gemini request was made for Assignment
+11A.
+
 The output is saved locally under `diagnostic_output` with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `puzzle_quality_review_*.json`, `generated_case_*.json`,
