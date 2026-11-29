@@ -44,7 +44,8 @@ UNAVAILABLE_AUDIO = os.environ.get(
     "MYSTERY_UNAVAILABLE_AUDIO", "/app/assets/unavailable_message.wav"
 )
 
-STORY_MODEL = "gemini-3.8-flash"
+STORY_MODEL = "gemini-3.5-flash-lite"
+STORY_THINKING_LEVEL = "high"
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
@@ -1305,7 +1306,10 @@ def api_post(model, payload, api_key, timeout=55):
 def gemini_text_json(prompt, api_key):
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"}
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": STORY_THINKING_LEVEL},
+        },
     }
     resp = api_post(STORY_MODEL, payload, api_key, timeout=55)
     raw = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
@@ -1314,7 +1318,12 @@ def gemini_text_json(prompt, api_key):
 
 
 def gemini_text_plain(prompt, api_key):
-    payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "thinkingConfig": {"thinkingLevel": STORY_THINKING_LEVEL}
+        },
+    }
     resp = api_post(STORY_MODEL, payload, api_key, timeout=30)
     return clean_spoken(resp["candidates"][0]["content"]["parts"][0]["text"])
 

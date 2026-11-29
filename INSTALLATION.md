@@ -26,7 +26,37 @@ For the personalized Christmas opening, put the preferred first addressee first 
 
 ### Update an existing installation
 
-After the owner reviews and merges the assignment PR, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.3` from **Settings → Apps**. The update preserves the existing `init: false` startup configuration and does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`. Do not install this draft branch or change the running system during development.
+After the owner reviews and merges the assignment PR, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.4` from **Settings → Apps**. The update preserves the existing `init: false` startup configuration and does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`. Do not install this draft branch or change the running system during development.
+
+## Software-only rehearsal readiness (Monday 30 November and Tuesday 1 December)
+
+The production case and puzzle-review requests use `gemini-3.5-flash-lite` with `generationConfig.thinkingConfig.thinkingLevel` set to `"high"`, matching Google's [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking). The configured TTS models and voices are unchanged. The production readiness tests use mocked responses and make no Gemini or TTS requests.
+
+### Monday: verify the source on Windows
+
+1. After reviewing the draft PR, use the exact approved commit on a Windows checkout. From the repository root, run:
+
+   ```powershell
+   py -3 -m unittest discover -s tests -v
+   py -3 -m compileall -q .
+   git diff --check origin/main...HEAD
+   ```
+
+   The test suite exercises complete mocked case generation and puzzle review, structural validation, saved game-state transitions and endings, plus mocked audio generation and caching. It does not contain a generated case in its normal output and does not call Gemini, TTS, Home Assistant, Asterisk, or the telephone.
+2. Optional, only if the owner chooses to spend up to two Gemini text requests, run `py -3 production_live_test.py`. It prints the model and maximum request count before asking for the exact confirmation `RUN`; any other answer exits without reading credentials or making requests. It uses `GEMINI_API_KEY` or the existing local credential source, falling back to hidden console input without displaying or saving the key. It allows one generation attempt, never switches models or retries, and makes no TTS or telephone calls.
+3. The live test stores the private case responses and isolated save under the current Windows user's temporary directory (`%TEMP%\boomy-production-test-*`). Only the spoiler-free report is printed; the private files contain the full case and answers. Review them locally and remove that specific temporary directory when finished. Do not share or commit those files. If validation fails, use the sanitized report and stop; a second run requires a fresh owner confirmation and may consume up to two more requests.
+
+### Tuesday: verify the installed software
+
+1. Only after owner review and merge, refresh the add-on repository and update the installed add-on. In **Settings → Apps → BooMyers Mystery Phone → Info**, verify the installed version is `0.1.4`; this version bump distinguishes the reviewed build from the previous `0.1.3`. Confirm the existing add-on options remain intact, `init: false` is preserved, and the startup log reports port `8765`.
+2. Keep both Christmas automations Off. Do not change their YAML, schedule, or state for this rehearsal. The repository copies remain disabled by default.
+3. Do not dial a game code or initiate a telephone action. The isolated Windows live test can verify the configured production model and real case/puzzle-review validation without the installed Home Assistant, Asterisk, or PAP2. Do not repeat it unless needed and explicitly approved.
+
+### Remaining Wednesday blockers
+
+- The PAP2 cannot be installed until Wednesday. Its registration, dialplan routing, return-call path, handset audio and physical dialing remain unverified and require the planned hardware rehearsal.
+- No live TTS requests were made. The existing primary/fallback TTS model access, quota, audio generation, local WAV preparation and Asterisk playback still need owner verification. TTS generation can make multiple requests and uses the existing quota; the two-request live story test does not warm or prepare audio.
+- No live Gemini request was made during development. Model access, account-specific quota, actual response quality and the target installation's network/configuration compatibility remain unverified. The optional live test validates one temporary five-stage case and editorial review only; it is not proof that every puzzle is fair or that the full phone path works.
 
 ## 2. Add the Asterisk dialplan
 
@@ -65,9 +95,9 @@ Theme generation and speech require internet access and a working Gemini API key
 
 ## 5. Prepare and rehearse the Christmas Eve surprise
 
-These are instructions for the owner's stated Home Assistant OS `18.4`, Core `2026.11.3`, Supervisor `2026.11.0`, Frontend `20261028.8`, and current add-on `0.1.2`. The PR raises the repository add-on version to `0.1.3`; it has not been installed or validated on the owner's Supervisor. Do this only after the owner reviews and approves the PR. No automation in this repository is enabled automatically.
+These are instructions for the owner's stated Home Assistant OS `18.4`, Core `2026.11.3`, Supervisor `2026.11.0`, Frontend `20261028.8`, and current add-on `0.1.2`. The PR raises the repository add-on version to `0.1.4`; it has not been installed or validated on the owner's Supervisor. Do this only after the owner reviews and approves the PR. No automation in this repository is enabled automatically.
 
-1. Update the add-on to `0.1.3` after merge. Keep its existing Gemini key, request token, webhook ID, and other configuration. Keep the matching Asterisk `MYSTERY_PHONE_TOKEN`; do not rotate credentials for this change.
+1. Update the add-on to `0.1.4` after merge. Keep its existing Gemini key, request token, webhook ID, and other configuration. Keep the matching Asterisk `MYSTERY_PHONE_TOKEN`; do not rotate credentials for this change.
 2. Merge the `rest_command` and `rest` sections from `configuration_snippet.yaml` into `configuration.yaml`. Replace `<HOME_ASSISTANT_LAN_IP>` with the existing Home Assistant LAN IP, and merge rather than replace any existing `rest_command:` or `rest:` configuration. The single REST sensor is `sensor.mystery_phone_christmas_status`; its status and diagnostic attributes contain no case, answer, personal profile, or credentials.
 3. Keep the `mystery_phone_authorization` secret already used for dialling. The sensor and the new add-on endpoints, including the one-time per-originate claim, reuse that bearer token; Asterisk's callback uses the existing matching request token. Keep the webhook ID already configured in `mystery_phone_automation.yaml`.
 4. Merge the added Christmas-only lines from `extensions.conf` into the existing Asterisk custom dialplan. Do not replace contexts, credentials, or unrelated settings. The callback uses Asterisk's existing `CURL()` dialplan function. Restarting Asterisk applies the edited dialplan; do not make this change until the rehearsal is planned.
