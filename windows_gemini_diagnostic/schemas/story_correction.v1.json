@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [1]
+    },
+    "corrections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "source_path": {"type": "string"},
+          "replacement_text": {"type": "string"},
+          "supporting_fact_ids": {
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "required": [
+          "issue_id",
+          "source_path",
+          "replacement_text",
+          "supporting_fact_ids"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["schema_version", "corrections"],
+  "additionalProperties": false
+}

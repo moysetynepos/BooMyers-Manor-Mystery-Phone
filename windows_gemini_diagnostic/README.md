@@ -138,7 +138,7 @@ not an approval or a quality guarantee.
 The story bible includes a stable fact catalog, a five-stage player-knowledge
 ledger, each supporting character's opening knowledge, and facts withheld until
 the correct answer. The editor can report only concrete, cited issues. It
-cannot return replacement facts or mutate the approved story. Versioned
+cannot return replacement facts or mutate the source story. Versioned
 schemas, artifact envelopes, the local dependency manifest, the proposed
 telephone acknowledgement/readiness/callback state machine, and the separate
 story-model/TTS quota analysis are described in
@@ -148,17 +148,45 @@ startup (normally the Git-ignored `diagnostic_output`; on Windows long paths,
 `%TEMP%\BooMyersDiagnostic`). No live Gemini request was made during
 development of the Assignment 11A foundation or this isolation diagnostic.
 
-The Architect still writes all narrative content. The diagnostic validates the
-five ordered stage numbers, rejects missing, duplicate, or conflicting
-discovery identifiers, then derives `discovery_1` through `discovery_5` from
-those stages before running the unchanged strict Story Bible validator. Fact
-references, chronology, the knowledge ledger, and narrative fields are never
-repaired. A successful Stage A run keeps the original response and any ID
+The Architect still writes all narrative content. During Stage A, the
+diagnostic validates the five ordered stage numbers, rejects missing,
+duplicate, or conflicting discovery identifiers, then derives `discovery_1`
+through `discovery_5` from those stages before running the unchanged strict
+Story Bible validator. Fact references, chronology, the knowledge ledger, and
+narrative fields are never silently repaired during generation. A successful
+Stage A run keeps the original response and any ID
 normalization map as separate local development artifacts; Stage B receives
 only the normalized Story Bible. The Story Bible, original response,
 normalization map, and detailed Editor review may contain spoilers. The
 technical run report stays spoiler-free, and the owner and Vicky do not need to
 open generated story or review artifacts before playing.
+
+### Assignment 11B targeted Story Foundation corrections
+
+Run this from Windows Command Prompt in `windows_gemini_diagnostic`, replacing
+`<run-id>` with the identifier in the original Story Foundation manifest
+filename:
+
+```text
+py -3 diagnostic.py --story-correction-35-flash-lite --story-bible-manifest "artifact_manifest_<run-id>.json"
+```
+
+The correction mode validates and snapshots the original Story Bible, Editor
+review, and manifest without editing them. It deterministically rebuilds the
+player knowledge and per-character knowledge carry-forward fields from the
+validated fact chronology and already-recorded character knowledge; it does not
+write narrative prose or invent facts. A character-availability contradiction
+requires creative judgment, so one narrowly scoped Gemini patch request may
+replace only a cited discovery string, using existing fact IDs. The
+correction and a fresh independent Editor review each require a separate `y`
+confirmation. No entire-adventure regeneration, puzzle generation, TTS, or
+production/telephone operation occurs.
+
+Outputs are versioned and include source hashes, dependency hashes, and a
+correction history. Reports remain spoiler-free. Owner approval stays pending;
+if the fresh review still reports blocker/major issues, the correction is not
+accepted for approval. Minor notes do not block owner review. No live Gemini
+requests were made during development or testing.
 
 ### Investigate the Story Architect HTTP 400
 

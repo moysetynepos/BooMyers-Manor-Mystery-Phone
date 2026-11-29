@@ -137,6 +137,52 @@ replacement-text or rewrite field, and the editor prompt expressly forbids
 rewriting or scoring the story. Its report is saved separately; the
 story-bible artifact is not mutated.
 
+## Assignment 11B targeted corrections
+
+The correction mode reuses an existing current Story Bible, independent Editor
+review, and manifest. Run it from Windows Command Prompt in
+`windows_gemini_diagnostic`, substituting the original manifest's actual run
+identifier:
+
+```text
+py -3 diagnostic.py --story-correction-35-flash-lite --story-bible-manifest "artifact_manifest_<run-id>.json"
+```
+
+It does not regenerate the adventure. The source manifest, Story Bible, and
+Editor review are validated locally and copied byte-for-byte into a new,
+versioned correction run. Their hashes are recorded as dependencies; the new
+manifest, revised Story Bible, fresh Editor review, and correction history are
+separate artifacts. The original source files are never overwritten.
+
+The knowledge-ledger repairs are deterministic: player knowledge and
+investigation/after-answer availability are rebuilt from each fact's recorded
+first-reveal stage and moment. For each character, facts already recorded as
+known at an earlier stage are carried forward, without adding newly learned
+facts. Narrative continuity notes and character knowledge not already
+recorded are not guessed or synthesized.
+
+A character-availability contradiction is not mechanically inferable. For
+blocker/major chronology, continuity, or character-knowledge issues that cite
+a discovery string, a separately
+confirmed Gemini request may return only a patch for that exact cited
+discovery field. The response must cite existing fact IDs, and local
+validation rejects any other path, unknown fact ID, incomplete patch set, or
+unchanged text. The model is instructed not to add facts, characters, clues,
+motives, outcomes, or other story text. The output is then structurally
+validated and sent to a separately confirmed, read-only independent Editor.
+That review sees the revised Story Bible, not the original Editor's
+conclusions.
+
+The technical report contains only statuses, counts, filenames, hashes, and
+sanitized failure categories; it does not contain theme-specific narrative,
+issue observations, or replacement text. Approval is never automatic and
+remains pending after a successful review. A new blocker/major finding leaves
+the correction in `requires_further_correction`; minor notes do not prevent
+owner review. Every correction attempt—including cancellation and failed
+patches—gets a separate history/manifest and preserves source artifacts.
+Development and tests use mocked responses only; no live Gemini request is
+made.
+
 ## Artifacts and dependency tracking
 
 Generated artifacts are written only under the selected output folder printed
@@ -169,10 +215,11 @@ downstream puzzle and dialogue artifact. A changed story must be reviewed and
 approved again before downstream work can proceed.
 
 This is a dependency and invalidation contract, not a resumable production
-job runner. The current mode creates a unique run, persists validated
-intermediates, and stops for owner review. It does not expose a command for
-editing an artifact, recording human approval, resuming a partial run, or
-repairing downstream artifacts.
+job runner. The correction mode creates a unique run, persists versioned
+intermediates, and stops for owner review. Changing a corrected Story Bible
+invalidates its Editor review and correction history through dependency
+hashes. It does not expose a command for recording human approval, resuming a
+partial run, or repairing downstream puzzle/dialogue artifacts.
 
 ## Quality and acceptance contract
 
@@ -191,8 +238,9 @@ An empty issue list means “the editor reported no concrete issue,” not “th
 story passed.” The editor is fallible and is not independent human review.
 Later assignments should use the owner-approved story bible as immutable input
 to mechanism planning, puzzle construction, blind solving, and scene writing.
-Repairs should modify only an explicitly rejected artifact and invalidate
-only its dependants.
+Corrections create a new revision from an explicitly reviewed source and keep
+the original artifacts unchanged; downstream dependants are invalidated by
+hash when their inputs change.
 
 The three-request baseline remains unchanged for paired evaluation. The
 approved target architecture is approximately **11 text requests for a normal
