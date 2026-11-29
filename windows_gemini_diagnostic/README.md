@@ -46,7 +46,102 @@ remain on Gemini 3.8 Flash. The request uses Google's documented
 [Gemini 3.1 Flash-Lite model identifier and JSON output configuration](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite)
 and [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
 
-## Full five-stage mystery test
+## Experimental three-stage generation pipeline
+
+This opt-in experiment builds the story first, then its puzzles, then the
+complete radio drama. It does not replace or change the existing
+single-request diagnostic mode below. Start it from this folder in Command
+Prompt with this exact Windows command:
+
+```text
+py -3 diagnostic.py --multi-stage-mystery-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 1
+```
+
+The pipeline uses Google's exact `gemini-3.5-flash-lite` model identifier and
+`thinkingConfig.thinkingLevel` set to `high`. The hidden API-key prompt is
+unchanged. Before **each** of the three requests, the diagnostic displays the
+current stage and asks for a separate `y` confirmation; any other response
+cancels the pipeline at that point. Each request is sequential. A successful
+run makes exactly three Gemini generation requests: one per stage. There are
+no automatic retries, TTS requests, editorial-review requests, or model
+fallbacks. Text requests are spaced at least 22 seconds apart, a conservative
+three-requests-per-minute ceiling. The default stage timeouts are 600 seconds
+for the Story Architect, 600 seconds for the Puzzle Designer, and 900 seconds
+for the Radio Drama Writer. Each can be set independently with
+`--story-timeout-seconds`, `--puzzle-timeout-seconds`, or
+`--script-timeout-seconds` (30-3600 seconds).
+
+1. **Story Architect** creates and structurally validates the complete
+   narrative blueprint, including character motivations and voices, the
+   opposing force's objective, the five discoveries and their consequences,
+   escalation, confrontation, and outcomes. It does not design puzzles.
+2. **Puzzle Designer** receives that validated blueprint. It must create
+   exactly five deduction puzzles tied to the approved discoveries, with
+   spoken evidence plans, reserved-code checks, private solution proofs, and
+   ordered hint intentions. A puzzle that would require rewriting the story
+   should be reported as a design problem, not silently retcon the blueprint.
+3. **Radio Drama Writer** receives both validated blueprints and writes the
+   complete case: speaker-tagged scenes, clues, progressive hints,
+   acknowledgements, post-solution transitions, and endings. The diagnostic
+   checks that required evidence occurs in the spoken dialogue and that the
+   script agrees with the approved plans.
+
+The output is saved locally under `diagnostic_output` with a unique run
+identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
+`generated_case_*.json`, and `generation_report_*.json`. The story and puzzle
+blueprints contain private design material, including answers and proofs; keep
+them local. The report contains per-stage request duration, response status,
+token usage when provided, validation status, and a sanitized failure
+category. It contains no API key, authentication header, prompt, or generated
+story text. Runs use unique filenames and do not overwrite a previous
+successful case or modify active game saves.
+
+If a request or validation fails, the pipeline stops without retrying or
+requesting a later stage. Previously validated blueprint files are preserved.
+The report names the failed stage and sanitized category (and, for structural
+failures, a fixed validation category); review it alongside the local
+blueprints to identify what needs owner attention. Do not send API keys or
+authentication details when asking for help.
+
+To compare with the prior one-request full-mystery method, run the same theme
+and difficulty separately:
+
+```text
+py -3 diagnostic.py --mystery-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 1
+```
+
+That retained mode makes at most one owner-confirmed full-case request. The
+older story-only, 3.1 comparison, default diagnostic, and voice tests also
+remain available. Do not run any comparison automatically.
+
+Automated checks enforce required fields and discovery order, exactly five
+distinct non-reserved four-digit answers, puzzle-to-story IDs, solution-proof
+references, valid speaker tags and dialogue lengths, answer-free and
+progressively longer hints, evidence appearing in spoken dialogue, and
+consistency between the final script and approved blueprints. Final-case
+validation reuses the diagnostic's production-compatible structural checks.
+These are structural checks only: they cannot prove that a deduction is
+logically unique, that a proof is correct, or that a story is compelling,
+coherent, or well acted. A model-generated proof is not verification. Human
+review of every puzzle and the complete drama is required before any use.
+
+**Production limits:** the saved final case is a diagnostic case JSON, not a
+complete active production save, and direct save loading is not tested. The
+pipeline-only evidence map is removed before saving the case. Existing
+diagnostic fields such as `theme`, `difficulty`, `story_arc`, `antagonist`,
+`narrative_consequence`, and `success_transition` are not new production
+features; see the compatibility notes below. No production gameplay,
+telephone integration, Home Assistant, installed system, or Christmas
+preparation files are changed.
+
+Future production work remains separate: generate speaker-specific audio;
+prerecord and play success transitions; persist transition progress for
+pause/resume; support replay and audio caching; prepare all required audio
+before Christmas call windows; and plan difficulty-weighted production games
+with 5-10 stages. None of those production changes are implemented by this
+diagnostic pipeline.
+
+## Existing one-request full-mystery test
 
 This opt-in test is the assignment's full story-generation comparison. In
 Command Prompt, from this folder, run exactly:

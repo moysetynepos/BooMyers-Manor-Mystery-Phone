@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 import wave
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +27,12 @@ FLASH_LITE_35_STORY_MODEL = "gemini-3.5-flash-lite"
 TTS_MODEL = "gemini-3.8-flash-tts"
 MYSTERY_THINKING_LEVEL = "high"
 DEFAULT_MYSTERY_TIMEOUT_SECONDS = 600
+DEFAULT_PIPELINE_TIMEOUTS = {
+    "story_architect": 600,
+    "puzzle_designer": 600,
+    "radio_drama_writer": 900,
+}
+MIN_GENERATION_INTERVAL_SECONDS = 22
 MIN_TTS_INTERVAL_SECONDS = 22
 TELEPHONE_AUDIO_FILTER = (
     "highpass=f=280,lowpass=f=3350,"
@@ -210,6 +217,7 @@ class GeminiClient:
         self._sleep = sleeper or time.sleep
         self.request_count = 0
         self._last_tts_request = None
+        self._last_generation_request = None
         self.last_request_duration = None
         self.last_response_status = None
 
@@ -220,10 +228,22 @@ class GeminiClient:
             if remaining > 0:
                 self._sleep(remaining)
 
-    def generate(self, model, payload, is_tts=False, timeout=60):
+    def _pace_generation(self, minimum_interval):
+        if self._last_generation_request is not None:
+            elapsed = self._clock() - self._last_generation_request
+            remaining = minimum_interval - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+
+    def generate(
+        self, model, payload, is_tts=False, timeout=60, min_interval_seconds=0
+    ):
         if is_tts:
             self._pace_tts()
             self._last_tts_request = self._clock()
+        elif min_interval_seconds > 0:
+            self._pace_generation(min_interval_seconds)
+            self._last_generation_request = self._clock()
 
         self.last_response_status = None
         request = urllib.request.Request(
@@ -1132,6 +1152,824 @@ def run_full_mystery_test(
     return report
 
 
+def _pipeline_json_payload(prompt):
+    return {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": MYSTERY_THINKING_LEVEL},
+        },
+    }
+
+
+def _story_architect_prompt(theme, difficulty):
+    difficulty_guidance = {
+        1: "Use approachable deductions, but still require interpretation of evidence.",
+        2: "Use light deductions from clearly communicated evidence.",
+        3: "Use layered discoveries while keeping every inference fair.",
+        4: "Use challenging but fully supported discoveries and consequences.",
+        5: "Use demanding, multi-step development without obscure trivia or confusion.",
+    }[difficulty]
+    return f"""
+You are Stage A, the Story Architect. Design a complete narrative blueprint
+before any puzzles are designed. The requested fictional theme is
+{json.dumps(theme)} and the requested difficulty is {difficulty} of 5.
+{difficulty_guidance}
+
+Adapt naturally to the theme: Christmas rescue, detective story, horror,
+dark comedy, pirates, supernatural adventure, or another genre are all valid.
+Do not force a murder investigation, a manor, a fixed number of suspects,
+betrayals, twists, or interruptions. The story must work as a coherent radio
+drama before any puzzles exist. Give the opposing force an actual objective
+and development when the story has an agent; for a natural hazard or
+circumstance, describe its driving cause without pretending it is a person.
+Give every discovery a meaningful consequence and a natural opportunity for
+follow-up drama. The five discoveries are the five beats this diagnostic will
+later connect to puzzles; they must not be five unrelated locked objects or
+obstacles. Keep chronology, motivations, character knowledge, tension, and
+outcomes coherent.
+
+Use only fictional names and details. Do not use real people, locations,
+households, addresses, neighbours, private profiles, API keys, or sensitive
+personal information. Provide 1-6 supporting characters. For each, establish
+their role, motivation, personality, speech style, and what they know at the
+start so later dialogue can remain consistent. Do not write puzzles, answers,
+codes, clues, hints, or player-facing dialogue.
+
+Return ONLY JSON matching this shape:
+{{
+  "theme": {json.dumps(theme)},
+  "difficulty": {difficulty},
+  "case_title": "Short evocative title",
+  "case_summary": "One or two non-spoiler sentences",
+  "setting": "Where and when the story takes place",
+  "atmosphere": "The intended dramatic atmosphere",
+  "intended_difficulty": "How the selected difficulty should feel",
+  "central_mystery_or_threat": "The central question, conflict, or threat",
+  "conflict_or_threat": "What is in opposition and what is at risk",
+  "characters": [
+    {{
+      "name": "Character name",
+      "role": "Narrative role",
+      "motivation": "What they want",
+      "personality": "Stable personality traits",
+      "speech_style": "Distinctive, speakable style",
+      "what_they_know": "Their starting knowledge"
+    }}
+  ],
+  "opposing_force": {{
+    "name": "Antagonist, force, hazard, or circumstance",
+    "kind": "Person, group, phenomenon, or circumstance",
+    "actual_objective_or_drive": "Its actual objective or driving cause",
+    "development": "How this opposition develops through the story",
+    "consequences_if_successful": "What is at stake if it prevails"
+  }},
+  "initial_player_knowledge": "What players know before the first discovery",
+  "escalation_overview": "How tension, danger, or uncertainty develops",
+  "discovery_sequence": [
+    {{
+      "stage": 1,
+      "discovery_id": "discovery_1",
+      "discovery": "A specific meaningful discovery",
+      "meaningful_consequence": "What changes because it is learned",
+      "new_understanding_or_option": "What players learn or can now do",
+      "tension_change": "How this affects uncertainty, urgency, or danger",
+      "post_solution_scene_opportunity": "A natural dramatic development after this discovery"
+    }}
+  ],
+  "final_confrontation": "How the story reaches its climactic decision or confrontation",
+  "possible_outcomes": {{
+    "success": "A satisfying, theme-appropriate resolution",
+    "failure_endings": [
+      "A distinct plausible failure consequence",
+      "A second distinct failure consequence",
+      "A third distinct failure consequence"
+    ]
+  }}
+}}
+Return exactly five discoveries, numbered 1 to 5, with IDs discovery_1 through
+discovery_5. Do not prescribe a transition format or duration.
+"""
+
+
+def _puzzle_designer_prompt(story_blueprint):
+    return f"""
+You are Stage B, the Puzzle Designer. The following JSON is the validated,
+approved story blueprint. It is authoritative: do not rewrite its plot,
+characters, motivations, opposition, discovery sequence, or consequences.
+If a discovery cannot fairly support a puzzle, return
+{{"design_problem":"...","puzzles":[]}} rather than changing the story.
+
+STORY BLUEPRINT:
+{json.dumps(story_blueprint, ensure_ascii=False, sort_keys=True)}
+
+Create exactly five puzzles, one for each approved discovery, in order. Each
+must advance that discovery, require actual deduction even at difficulty 1,
+and have one uniquely derivable four-digit answer. Every required fact must
+be expressible as a short spoken evidence statement. Use only facts in your
+evidence plan; no visual clues, obscure outside knowledge, unstated
+conventions, or clues that merely read four digits in answer order. Avoid
+repeating the same number sorting/counting method across all five. Do not
+force any style distribution. Never change the central plot to accommodate a
+puzzle. The evidence statements are private design data for Stage C to speak
+naturally, not player-facing dialogue. Keep the answer and proof private.
+
+The private proof must cite precisely the evidence IDs required, show the
+deduction, and explain uniqueness rather than merely claiming the puzzle is
+solvable. Include three ordered hint-design intentions: subtle observation,
+useful connection, clearer method (never the answer). Use valid puzzle labels
+from {', '.join(PUZZLE_STYLES)}. Never use reserved telephone control codes:
+{sorted(RESERVED_CODES)}, or answers ending in 01, 02, 03, 04, or 05.
+
+Return ONLY JSON matching this shape:
+{{
+  "theme": "Copy the approved theme exactly",
+  "difficulty": 1,
+  "puzzles": [
+    {{
+      "stage": 1,
+      "discovery_id": "Copy the matching discovery ID",
+      "discovery": "Copy the approved discovery text exactly",
+      "narrative_consequence": "Copy the approved consequence exactly",
+      "puzzle_style": "A supported puzzle label",
+      "answer": "Four digits",
+      "evidence": [
+        {{"evidence_id": "s1_e1", "fact": "A precise, speakable fact"}},
+        {{"evidence_id": "s1_e2", "fact": "Another precise, speakable fact"}}
+      ],
+      "solution_proof": {{
+        "answer": "Same four digits",
+        "required_evidence_ids": ["s1_e1", "s1_e2"],
+        "derivation_steps": [
+          {{"evidence_ids": ["s1_e1", "s1_e2"], "deduction": "What follows from these facts"}}
+        ],
+        "uniqueness_explanation": "Why alternatives are ruled out"
+      }},
+      "hint_plan": [
+        {{"level": "subtle_observation", "guidance": "What detail to notice"}},
+        {{"level": "useful_connection", "guidance": "What facts to connect"}},
+        {{"level": "clearer_method", "guidance": "The method without the answer"}}
+      ]
+    }}
+  ]
+}}
+Return exactly five puzzles in discovery order. Evidence items must be exactly
+the evidence required by the proof. A model's assertion of uniqueness is not
+external verification; never invent missing story facts.
+"""
+
+
+def _radio_drama_writer_prompt(story_blueprint, puzzle_blueprint):
+    return f"""
+You are Stage C, the Radio Drama Writer. Write the complete player-facing
+radio drama using only the validated story and puzzle blueprints below. Both
+are authoritative. Do not change the plot, cast, motivations, discoveries,
+consequences, puzzle styles, answers, or proof. Do not introduce evidence
+needed for a solution except the approved evidence statements. Include every
+required evidence fact naturally in spoken investigation dialogue and quote
+the exact spoken wording in evidence_dialogue_map so it can be checked.
+
+APPROVED STORY BLUEPRINT:
+{json.dumps(story_blueprint, ensure_ascii=False, sort_keys=True)}
+
+APPROVED PUZZLE BLUEPRINT:
+{json.dumps(puzzle_blueprint, ensure_ascii=False, sort_keys=True)}
+
+The recurring Operator is an original 1940s British G.P.O. switchboard
+operator: professional, brisk, occasionally stern, dryly funny, curious or
+unsettled as events warrant. She is not a puzzle instructor and must not
+automatically explain evidence. Other characters must not give away methods.
+Dialogue must be natural and suitable for prerecorded, speaker-specific
+speech. Include stage introductions, conversations, Operator reactions,
+progressive hints, correct-answer acknowledgements, dramatic success
+transitions, natural subsequent-stage introductions, and the approved
+success/failure endings. Every successful answer must cause a meaningful
+revelation or development before the next investigation. The fifth transition
+must lead naturally into the approved success ending. Do not force a
+transition format, length, or duration.
+
+For each stage use 75-115 spoken words in 1-6 speaker-tagged dialogue turns.
+Include The Operator in at least three stages and have every listed supporting
+character speak. Include three progressively clearer, answer-free hints;
+the last may explain the method but not state the answer. Preserve each
+approved narrative_consequence exactly. Keep answers and proof private in
+the case fields. Never say or write an answer in any player-facing field.
+
+Return ONLY JSON with this shape. The outer wrapper is diagnostic-only; the
+saved final case will contain only "case", not "evidence_dialogue_map".
+{{
+  "case": {{
+    "theme": "Approved theme",
+    "difficulty": 1,
+    "case_title": "Approved title",
+    "case_summary": "Approved summary",
+    "supporting_characters": ["Approved character names"],
+    "story_arc": {{
+      "central_mystery": "Approved central mystery or threat",
+      "initial_knowledge": "Approved initial player knowledge",
+      "stakes": "Approved conflict or threat",
+      "escalation": "Approved escalation overview",
+      "resolution": "Approved final confrontation",
+      "character_motivations": [
+        {{"character": "Approved character name", "motivation": "Approved motivation"}}
+      ]
+    }},
+    "antagonist": {{
+      "name": "Approved opposing force name",
+      "motivation": "Approved actual objective or drive",
+      "consequences": "Approved consequences if successful"
+    }},
+    "operator_intro": "Short opening",
+    "stages": [
+      {{
+        "stage": 1,
+        "puzzle_style": "Approved style",
+        "answer": "Approved private answer",
+        "solvability_proof": "Private proof with the approved answer and derivation",
+        "dialogue_turns": [{{"speaker": "The Operator", "text": "Spoken scene"}}],
+        "narrative_consequence": "Approved consequence exactly",
+        "success_transition": [{{"speaker": "Character", "text": "Natural post-solution scene"}}],
+        "recap": "Brief spoken recap",
+        "hints": ["Subtle observation", "Useful connection", "Clear method, no answer"],
+        "wrong_reactions": ["At least four distinct escalating reactions"]
+      }}
+    ],
+    "victory_operator": "Brief operator acknowledgement",
+    "victory_caller": "Approved success outcome",
+    "bad_ending_villain": "Approved failure consequence",
+    "failure_endings": ["The approved distinct failure endings"]
+  }},
+  "evidence_dialogue_map": [
+    {{"stage": 1, "evidence_id": "s1_e1", "spoken_quote": "Exact words in that stage's dialogue"}}
+  ]
+}}
+The final case must contain exactly five stages. Do not include blueprint-only
+fields in the case. Return valid JSON only, with no markdown or explanation.
+"""
+
+
+def _pipeline_payload_for_stage(stage, theme, difficulty, story=None, puzzles=None):
+    if stage == "story_architect":
+        prompt = _story_architect_prompt(theme, difficulty)
+    elif stage == "puzzle_designer":
+        prompt = _puzzle_designer_prompt(story)
+    elif stage == "radio_drama_writer":
+        prompt = _radio_drama_writer_prompt(story, puzzles)
+    else:
+        raise ValueError("Unknown pipeline stage.")
+    return _pipeline_json_payload(prompt)
+
+
+def _pipeline_string(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_story_blueprint(story, expected_theme, expected_difficulty):
+    if not isinstance(story, dict):
+        raise MysteryStructureError("response_not_object")
+    if story.get("theme") != expected_theme:
+        raise MysteryStructureError("invalid_theme")
+    if type(story.get("difficulty")) is not int or story["difficulty"] != expected_difficulty:
+        raise MysteryStructureError("invalid_difficulty")
+    for field in (
+        "case_title", "case_summary", "setting", "atmosphere",
+        "intended_difficulty", "central_mystery_or_threat", "conflict_or_threat",
+        "initial_player_knowledge", "escalation_overview", "final_confrontation",
+    ):
+        if not _pipeline_string(story.get(field)):
+            raise MysteryStructureError("incomplete_story_blueprint")
+
+    characters = story.get("characters")
+    character_fields = (
+        "name", "role", "motivation", "personality", "speech_style", "what_they_know",
+    )
+    if (
+        not isinstance(characters, list)
+        or not 1 <= len(characters) <= 6
+        or any(
+            not isinstance(character, dict)
+            or any(not _pipeline_string(character.get(field)) for field in character_fields)
+            for character in characters
+        )
+    ):
+        raise MysteryStructureError("invalid_story_characters")
+    character_names = [character["name"].casefold() for character in characters]
+    if len(set(character_names)) != len(character_names):
+        raise MysteryStructureError("invalid_story_characters")
+
+    opposition = story.get("opposing_force")
+    if (
+        not isinstance(opposition, dict)
+        or any(
+            not _pipeline_string(opposition.get(field))
+            for field in (
+                "name", "kind", "actual_objective_or_drive", "development",
+                "consequences_if_successful",
+            )
+        )
+    ):
+        raise MysteryStructureError("invalid_story_opposition")
+
+    discoveries = story.get("discovery_sequence")
+    discovery_fields = (
+        "discovery_id", "discovery", "meaningful_consequence",
+        "new_understanding_or_option", "tension_change",
+        "post_solution_scene_opportunity",
+    )
+    if not isinstance(discoveries, list) or len(discoveries) != 5:
+        raise MysteryStructureError("story_discovery_count")
+    for index, discovery in enumerate(discoveries, start=1):
+        if (
+            not isinstance(discovery, dict)
+            or type(discovery.get("stage")) is not int
+            or discovery["stage"] != index
+            or discovery.get("discovery_id") != f"discovery_{index}"
+            or any(not _pipeline_string(discovery.get(field)) for field in discovery_fields)
+        ):
+            raise MysteryStructureError("invalid_story_discovery")
+    consequences = [
+        discovery["meaningful_consequence"].casefold() for discovery in discoveries
+    ]
+    if len(set(consequences)) != len(consequences):
+        raise MysteryStructureError("invalid_story_progression")
+
+    outcomes = story.get("possible_outcomes")
+    endings = outcomes.get("failure_endings") if isinstance(outcomes, dict) else None
+    if (
+        not isinstance(outcomes, dict)
+        or not _pipeline_string(outcomes.get("success"))
+        or not isinstance(endings, list)
+        or len(endings) < 3
+        or not all(_pipeline_string(ending) for ending in endings)
+        or len({ending.casefold() for ending in endings}) < 3
+    ):
+        raise MysteryStructureError("invalid_story_endings")
+    return story
+
+
+def _valid_pipeline_answer(answer, answers):
+    return (
+        isinstance(answer, str)
+        and re.fullmatch(r"[0-9]{4}", answer) is not None
+        and answer not in RESERVED_CODES
+        and not answer.endswith(("01", "02", "03", "04", "05"))
+        and answer not in answers
+    )
+
+
+def _validate_puzzle_blueprint(puzzles, story):
+    if not isinstance(puzzles, dict):
+        raise MysteryStructureError("response_not_object")
+    if (
+        puzzles.get("theme") != story["theme"]
+        or type(puzzles.get("difficulty")) is not int
+        or puzzles.get("difficulty") != story["difficulty"]
+    ):
+        raise MysteryStructureError("puzzle_blueprint_metadata_mismatch")
+    planned = puzzles.get("puzzles")
+    discoveries = story["discovery_sequence"]
+    if not isinstance(planned, list) or len(planned) != 5:
+        raise MysteryStructureError("puzzle_count")
+
+    answers = set()
+    evidence_ids = set()
+    required_fields = (
+        "discovery_id", "discovery", "narrative_consequence", "answer",
+    )
+    for index, puzzle in enumerate(planned, start=1):
+        approved_discovery = discoveries[index - 1]
+        if (
+            not isinstance(puzzle, dict)
+            or type(puzzle.get("stage")) is not int
+            or puzzle["stage"] != index
+            or any(not _pipeline_string(puzzle.get(field)) for field in required_fields)
+            or puzzle["discovery_id"] != approved_discovery["discovery_id"]
+            or puzzle["discovery"] != approved_discovery["discovery"]
+            or puzzle["narrative_consequence"] != approved_discovery["meaningful_consequence"]
+        ):
+            raise MysteryStructureError("puzzle_story_mismatch")
+        if puzzle.get("puzzle_style") not in PUZZLE_STYLES:
+            raise MysteryStructureError("invalid_puzzle_style")
+        answer = puzzle["answer"]
+        if not _valid_pipeline_answer(answer, answers):
+            raise MysteryStructureError("invalid_answer")
+        answers.add(answer)
+
+        evidence = puzzle.get("evidence")
+        if not isinstance(evidence, list) or not 2 <= len(evidence) <= 6:
+            raise MysteryStructureError("invalid_puzzle_evidence")
+        current_ids = []
+        for item in evidence:
+            if (
+                not isinstance(item, dict)
+                or not _pipeline_string(item.get("evidence_id"))
+                or not _pipeline_string(item.get("fact"))
+                or item["evidence_id"] in evidence_ids
+                or _answer_leaks(item["fact"], answer)
+            ):
+                raise MysteryStructureError("invalid_puzzle_evidence")
+            current_ids.append(item["evidence_id"])
+            evidence_ids.add(item["evidence_id"])
+
+        proof = puzzle.get("solution_proof")
+        required_ids = proof.get("required_evidence_ids") if isinstance(proof, dict) else None
+        steps = proof.get("derivation_steps") if isinstance(proof, dict) else None
+        if (
+            not isinstance(proof, dict)
+            or proof.get("answer") != answer
+            or not isinstance(required_ids, list)
+            or len(required_ids) != len(current_ids)
+            or set(required_ids) != set(current_ids)
+            or not isinstance(steps, list)
+            or not steps
+            or not _pipeline_string(proof.get("uniqueness_explanation"))
+        ):
+            raise MysteryStructureError("invalid_solution_proof")
+        cited_ids = set()
+        for step in steps:
+            step_ids = step.get("evidence_ids") if isinstance(step, dict) else None
+            if (
+                not isinstance(step, dict)
+                or not isinstance(step_ids, list)
+                or not step_ids
+                or not _pipeline_string(step.get("deduction"))
+                or any(evidence_id not in current_ids for evidence_id in step_ids)
+            ):
+                raise MysteryStructureError("invalid_solution_proof")
+            cited_ids.update(step_ids)
+        if cited_ids != set(required_ids):
+            raise MysteryStructureError("invalid_solution_proof")
+
+        hint_plan = puzzle.get("hint_plan")
+        expected_levels = (
+            "subtle_observation", "useful_connection", "clearer_method",
+        )
+        if (
+            not isinstance(hint_plan, list)
+            or len(hint_plan) != len(expected_levels)
+            or any(
+                not isinstance(hint, dict)
+                or hint.get("level") != level
+                or not _pipeline_string(hint.get("guidance"))
+                for hint, level in zip(hint_plan, expected_levels)
+            )
+        ):
+            raise MysteryStructureError("invalid_hint_plan")
+    return puzzles
+
+
+def _answer_leaks(text, answer):
+    if not isinstance(text, str):
+        return False
+    if _proof_contains_answer_digits(text, answer):
+        return True
+    separator = r"[^0-9]{0,8}"
+    pattern = r"(?<!\d)" + separator.join(re.escape(digit) for digit in answer) + r"(?!\d)"
+    return re.search(pattern, text) is not None
+
+
+def _normalized_spoken_text(text):
+    return " ".join(text.casefold().split())
+
+
+def _validate_radio_script(script, story, puzzles):
+    if not isinstance(script, dict) or set(script) != {"case", "evidence_dialogue_map"}:
+        raise MysteryStructureError("invalid_radio_script_wrapper")
+    case = script["case"]
+    evidence_map = script["evidence_dialogue_map"]
+    if not isinstance(case, dict):
+        raise MysteryStructureError("response_not_object")
+    validate_full_mystery(
+        case,
+        expected_theme=story["theme"],
+        expected_difficulty=story["difficulty"],
+    )
+
+    if (
+        case.get("case_title") != story["case_title"]
+        or case.get("case_summary") != story["case_summary"]
+        or case.get("supporting_characters")
+        != [character["name"] for character in story["characters"]]
+    ):
+        raise MysteryStructureError("radio_script_story_mismatch")
+
+    arc = case["story_arc"]
+    arc_mapping = {
+        "central_mystery": story["central_mystery_or_threat"],
+        "initial_knowledge": story["initial_player_knowledge"],
+        "stakes": story["conflict_or_threat"],
+        "escalation": story["escalation_overview"],
+        "resolution": story["final_confrontation"],
+    }
+    if any(arc.get(field) != approved for field, approved in arc_mapping.items()):
+        raise MysteryStructureError("radio_script_story_mismatch")
+    expected_motivations = {
+        character["name"].casefold(): character["motivation"]
+        for character in story["characters"]
+    }
+    actual_motivations = {
+        item["character"].casefold(): item["motivation"]
+        for item in arc["character_motivations"]
+    }
+    if actual_motivations != expected_motivations:
+        raise MysteryStructureError("radio_script_story_mismatch")
+    opposition = story["opposing_force"]
+    if case.get("antagonist") != {
+        "name": opposition["name"],
+        "motivation": opposition["actual_objective_or_drive"],
+        "consequences": opposition["consequences_if_successful"],
+    }:
+        raise MysteryStructureError("radio_script_story_mismatch")
+    outcomes = story["possible_outcomes"]
+    if (
+        case.get("victory_caller") != outcomes["success"]
+        or case.get("failure_endings") != outcomes["failure_endings"]
+        or case.get("bad_ending_villain") != outcomes["failure_endings"][0]
+    ):
+        raise MysteryStructureError("radio_script_story_mismatch")
+    global_player_text = [
+        case["case_title"],
+        case["case_summary"],
+        case["operator_intro"],
+        case["victory_operator"],
+        case["victory_caller"],
+        case["bad_ending_villain"],
+        *case["failure_endings"],
+    ]
+
+    planned = puzzles["puzzles"]
+    evidence_lookup = {}
+    for puzzle in planned:
+        evidence_lookup[puzzle["stage"]] = {
+            item["evidence_id"]: item["fact"] for item in puzzle["evidence"]
+        }
+    if not isinstance(evidence_map, list):
+        raise MysteryStructureError("invalid_evidence_dialogue_map")
+    expected_map_size = sum(len(items) for items in evidence_lookup.values())
+    if len(evidence_map) != expected_map_size:
+        raise MysteryStructureError("invalid_evidence_dialogue_map")
+    map_entries = {}
+    for entry in evidence_map:
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("stage")) is not int
+            or not _pipeline_string(entry.get("evidence_id"))
+            or not _pipeline_string(entry.get("spoken_quote"))
+        ):
+            raise MysteryStructureError("invalid_evidence_dialogue_map")
+        key = (entry["stage"], entry["evidence_id"])
+        if key in map_entries or entry["evidence_id"] not in evidence_lookup.get(entry["stage"], {}):
+            raise MysteryStructureError("invalid_evidence_dialogue_map")
+        map_entries[key] = entry["spoken_quote"]
+
+    for index, (stage, puzzle, discovery) in enumerate(
+        zip(case["stages"], planned, story["discovery_sequence"]), start=1
+    ):
+        if (
+            stage["puzzle_style"] != puzzle["puzzle_style"]
+            or stage["answer"] != puzzle["answer"]
+            or stage["narrative_consequence"] != discovery["meaningful_consequence"]
+        ):
+            raise MysteryStructureError("radio_script_puzzle_mismatch")
+        proof = stage["solvability_proof"]
+        if any(
+            step["deduction"] not in proof
+            for step in puzzle["solution_proof"]["derivation_steps"]
+        ):
+            raise MysteryStructureError("radio_script_puzzle_mismatch")
+
+        spoken = _normalized_spoken_text(
+            " ".join(turn["text"] for turn in stage["dialogue_turns"])
+        )
+        all_player_text = [
+            turn["text"] for turn in stage["dialogue_turns"]
+        ] + [
+            turn["text"] for turn in stage["success_transition"]
+        ] + list(stage["hints"]) + list(stage["wrong_reactions"]) + [
+            stage["recap"], stage["narrative_consequence"],
+        ]
+        if any(_answer_leaks(text, stage["answer"]) for text in all_player_text + global_player_text):
+            raise MysteryStructureError("answer_leakage")
+        hints = stage["hints"]
+        hint_word_counts = [len(hint.split()) for hint in hints]
+        if (
+            len({_normalized_spoken_text(hint) for hint in hints}) != 3
+            or not hint_word_counts[0] < hint_word_counts[1] < hint_word_counts[2]
+        ):
+            raise MysteryStructureError("non_progressive_hints")
+
+        for evidence_id, fact in evidence_lookup[index].items():
+            quote = map_entries.get((index, evidence_id))
+            if (
+                quote is None
+                or _normalized_spoken_text(quote) not in spoken
+                or _normalized_spoken_text(fact) not in spoken
+            ):
+                raise MysteryStructureError("required_evidence_not_spoken")
+    return case
+
+
+def _save_pipeline_json(output_directory, filename, data):
+    path = output_directory / filename
+    with path.open("x", encoding="utf-8") as output:
+        json.dump(data, output, indent=2, ensure_ascii=False)
+        output.write("\n")
+    return path
+
+
+def run_multistage_mystery_test(
+    client, output_directory, model, timeouts, confirm, say=print,
+    theme="BooMyers Manor Mystery", difficulty=3,
+):
+    """Run three sequential, individually confirmed and validated generation stages."""
+    if (
+        not isinstance(timeouts, dict)
+        or set(timeouts) != set(DEFAULT_PIPELINE_TIMEOUTS)
+        or any(type(value) is not int or not 30 <= value <= 3600 for value in timeouts.values())
+    ):
+        raise ValueError("Pipeline timeouts must be integers between 30 and 3600 seconds.")
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    run_stamp = (
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        + "_"
+        + uuid.uuid4().hex[:8]
+    )
+    report_name = f"generation_report_{run_stamp}.json"
+    report_path = output_directory / report_name
+    stage_specs = (
+        ("story_architect", "Stage A - Story Architect"),
+        ("puzzle_designer", "Stage B - Puzzle Designer"),
+        ("radio_drama_writer", "Stage C - Radio Drama Writer"),
+    )
+    stage_records = [
+        {
+            "stage": stage_id,
+            "label": label,
+            "model": model,
+            "thinking_level": MYSTERY_THINKING_LEVEL,
+            "timeout_seconds": timeouts[stage_id],
+            "minimum_request_interval_seconds": MIN_GENERATION_INTERVAL_SECONDS,
+            "status": "not_started",
+            "request_duration_seconds": None,
+            "response_status": None,
+            "token_usage": None,
+            "structural_validation": "not_run",
+            "error_category": None,
+            "validation_error": None,
+            "output_file": None,
+        }
+        for stage_id, label in stage_specs
+    ]
+    report = {
+        "test_date_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pipeline": "three_stage_mystery_generation",
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "requests_made": 0,
+        "status": "running",
+        "failed_stage": None,
+        "cancelled_stage": None,
+        "error_category": None,
+        "structural_validation": "not_run",
+        "editorial_review": "not_run_requires_separate_owner_confirmation",
+        "human_review": "required",
+        "story_blueprint_file": None,
+        "puzzle_blueprint_file": None,
+        "generated_case_file": None,
+        "report_file": report_name,
+        "stages": stage_records,
+    }
+    artifacts = {}
+    requests_before = client.request_count
+    output_filenames = {
+        "story_architect": f"story_blueprint_{run_stamp}.json",
+        "puzzle_designer": f"puzzle_blueprint_{run_stamp}.json",
+        "radio_drama_writer": f"generated_case_{run_stamp}.json",
+    }
+
+    try:
+        for index, (stage_id, label) in enumerate(stage_specs):
+            stage_record = stage_records[index]
+            say(f"Current pipeline stage: {label} ({index + 1} of 3)")
+            confirmation = (
+                f"{label} - {model}, High thinking, "
+                f"{timeouts[stage_id]} second timeout, one request, no retry or TTS"
+            )
+            if not confirm(confirmation):
+                stage_record["status"] = "cancelled"
+                report["status"] = "cancelled"
+                report["cancelled_stage"] = stage_id
+                say("Pipeline cancelled; no request was made for this stage.")
+                break
+
+            try:
+                payload = _pipeline_payload_for_stage(
+                    stage_id,
+                    theme,
+                    difficulty,
+                    story=artifacts.get("story_architect"),
+                    puzzles=artifacts.get("puzzle_designer"),
+                )
+                response = client.generate(
+                    model,
+                    payload,
+                    timeout=timeouts[stage_id],
+                    min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
+                )
+                text = _extract_text(response)
+                try:
+                    generated = json.loads(text)
+                except (TypeError, ValueError):
+                    raise DiagnosticError("invalid_response") from None
+
+                if stage_id == "story_architect":
+                    _validate_story_blueprint(generated, theme, difficulty)
+                    filename = output_filenames[stage_id]
+                    _save_pipeline_json(output_directory, filename, generated)
+                    report["story_blueprint_file"] = filename
+                elif stage_id == "puzzle_designer":
+                    if (
+                        isinstance(generated, dict)
+                        and _pipeline_string(generated.get("design_problem"))
+                    ):
+                        raise MysteryStructureError("story_puzzle_design_problem")
+                    _validate_puzzle_blueprint(
+                        generated, artifacts["story_architect"]
+                    )
+                    filename = output_filenames[stage_id]
+                    _save_pipeline_json(output_directory, filename, generated)
+                    report["puzzle_blueprint_file"] = filename
+                else:
+                    final_case = _validate_radio_script(
+                        generated,
+                        artifacts["story_architect"],
+                        artifacts["puzzle_designer"],
+                    )
+                    filename = output_filenames[stage_id]
+                    _save_pipeline_json(output_directory, filename, final_case)
+                    report["generated_case_file"] = filename
+                artifacts[stage_id] = (
+                    final_case if stage_id == "radio_drama_writer" else generated
+                )
+                stage_record["output_file"] = filename
+                stage_record["status"] = "success"
+                stage_record["structural_validation"] = "passed"
+            except DiagnosticError as error:
+                stage_record["status"] = "failure"
+                stage_record["error_category"] = error.category
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = error.category
+                break
+            except MysteryStructureError as error:
+                stage_record["status"] = "failure"
+                stage_record["structural_validation"] = "failed"
+                stage_record["validation_error"] = error.category
+                stage_record["error_category"] = "invalid_stage_structure"
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = "invalid_stage_structure"
+                report["structural_validation"] = "failed"
+                break
+            except OSError:
+                stage_record["status"] = "failure"
+                stage_record["error_category"] = "local_output_error"
+                report["status"] = "failure"
+                report["failed_stage"] = stage_id
+                report["error_category"] = "local_output_error"
+                break
+            finally:
+                stage_record["response_status"] = client.last_response_status
+                stage_record["request_duration_seconds"] = (
+                    round(client.last_request_duration, 2)
+                    if client.last_request_duration is not None
+                    else None
+                )
+                if "response" in locals() and isinstance(response, dict):
+                    stage_record["token_usage"] = _extract_token_usage(response)
+                    del response
+
+            if stage_record["status"] != "success":
+                break
+
+        if report["status"] == "running":
+            report["status"] = "success"
+            report["structural_validation"] = "passed"
+    finally:
+        report["requests_made"] = client.request_count - requests_before
+        report_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    say(f"Pipeline status: {report['status']}")
+    say(f"Requests made: {report['requests_made']}")
+    say(f"Local outputs and sanitised report: {output_directory}")
+    say("Structural checks do not prove puzzle logic or literary quality; human review is required.")
+    return report
+
+
 def _confirm_from_console(label):
     answer = input(f"Make this request? {label} [y/N]: ").strip().casefold()
     return answer == "y"
@@ -1163,6 +2001,14 @@ def main(argv=None):
         action="store_true",
         help="offer one complete five-stage comparison request using Gemini 3.1 Flash Lite at High thinking",
     )
+    story_mode.add_argument(
+        "--multi-stage-mystery-35-flash-lite",
+        action="store_true",
+        help=(
+            "offer three sequential, individually confirmed story, puzzle, and "
+            "radio-drama requests using Gemini 3.5 Flash Lite at High thinking"
+        ),
+    )
     parser.add_argument(
         "--timeout-seconds",
         type=int,
@@ -1171,6 +2017,24 @@ def main(argv=None):
             "timeout for the full-mystery request (default: "
             f"{DEFAULT_MYSTERY_TIMEOUT_SECONDS}; allowed: 30-3600)"
         ),
+    )
+    parser.add_argument(
+        "--story-timeout-seconds",
+        type=int,
+        default=DEFAULT_PIPELINE_TIMEOUTS["story_architect"],
+        help="pipeline Stage A timeout in seconds (default: 600; allowed: 30-3600)",
+    )
+    parser.add_argument(
+        "--puzzle-timeout-seconds",
+        type=int,
+        default=DEFAULT_PIPELINE_TIMEOUTS["puzzle_designer"],
+        help="pipeline Stage B timeout in seconds (default: 600; allowed: 30-3600)",
+    )
+    parser.add_argument(
+        "--script-timeout-seconds",
+        type=int,
+        default=DEFAULT_PIPELINE_TIMEOUTS["radio_drama_writer"],
+        help="pipeline Stage C timeout in seconds (default: 900; allowed: 30-3600)",
     )
     parser.add_argument(
         "--theme",
@@ -1190,6 +2054,15 @@ def main(argv=None):
         and not 30 <= args.timeout_seconds <= 3600
     ):
         parser.error("--timeout-seconds must be between 30 and 3600 for a full mystery.")
+    if args.multi_stage_mystery_35_flash_lite and any(
+        not 30 <= value <= 3600
+        for value in (
+            args.story_timeout_seconds,
+            args.puzzle_timeout_seconds,
+            args.script_timeout_seconds,
+        )
+    ):
+        parser.error("Pipeline stage timeouts must each be between 30 and 3600 seconds.")
     if not args.theme.strip() or len(args.theme.strip()) > 100:
         parser.error("--theme must contain 1 to 100 non-space characters.")
     print("BooMyers Manor - standalone Gemini diagnostic")
@@ -1213,8 +2086,22 @@ def main(argv=None):
             f"theme {args.theme!r}, difficulty {args.difficulty}; at most one "
             "confirmed request; no TTS, editorial request, or retries."
         )
+    if args.multi_stage_mystery_35_flash_lite:
+        print(
+            "Multi-stage mode: Gemini 3.5 Flash Lite at High thinking; "
+            f"theme {args.theme!r}, difficulty {args.difficulty}; exactly three "
+            "sequential requests on success, each separately confirmed; "
+            "no TTS, editorial request, or retries."
+        )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
+    if args.multi_stage_mystery_35_flash_lite:
+        print(
+            "Stage timeouts: "
+            f"A {args.story_timeout_seconds}s, "
+            f"B {args.puzzle_timeout_seconds}s, "
+            f"C {args.script_timeout_seconds}s."
+        )
     print("Output folder: diagnostic_output (inside this utility folder)")
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required. Install a current Python 3 release.")
@@ -1224,6 +2111,28 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.multi_stage_mystery_35_flash_lite:
+        report = run_multistage_mystery_test(
+            client,
+            OUTPUT_DIRECTORY,
+            FLASH_LITE_35_STORY_MODEL,
+            {
+                "story_architect": args.story_timeout_seconds,
+                "puzzle_designer": args.puzzle_timeout_seconds,
+                "radio_drama_writer": args.script_timeout_seconds,
+            },
+            _confirm_from_console,
+            theme=args.theme.strip(),
+            difficulty=args.difficulty,
+        )
+        if report["status"] == "failure":
+            print(
+                f"Multi-stage generation failed at {report['failed_stage']}. "
+                f"Sanitised category: {report['error_category']}"
+            )
+        elif report["status"] == "cancelled":
+            print(f"Multi-stage generation cancelled at {report['cancelled_stage']}.")
+        return
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         model = (
             FLASH_LITE_35_STORY_MODEL
