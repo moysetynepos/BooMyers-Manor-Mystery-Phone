@@ -119,6 +119,51 @@ class MysteryEngineTests(unittest.TestCase):
                 state = engine.generate_full_case("50", 1, "test-key", stage_count=5)
             self.assertEqual(state["theme_code"], "11")
 
+    def test_story_generation_prompt_preserves_personalization_formatting(self):
+        for theme_code in engine.THEMES:
+            with self.subTest(theme_code=theme_code), tempfile.TemporaryDirectory() as directory:
+                case = valid_case()
+                villain_index = 1 if theme_code == "23" else 0
+                with (
+                    patch.object(
+                        engine.random,
+                        "choices",
+                        return_value=[engine.THEMES[theme_code]["villains"][villain_index]],
+                    ),
+                    patch.object(
+                        engine,
+                        "gemini_text_json",
+                        side_effect=[case, valid_review(case)],
+                    ) as generator,
+                    patch.object(engine, "BASE_DIR", directory),
+                    patch.object(engine, "STATE_FILE", str(Path(directory) / "case_state.json")),
+                    patch.object(engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")),
+                ):
+                    engine.generate_full_case(theme_code, 1, "test-key", stage_count=5)
+
+                prompt = generator.call_args_list[0].args[0]
+                self.assertIn(
+                    "LIVES PER CLUE: 5\n\nPERSONAL EASTER EGGS: Naturally weave",
+                    prompt,
+                )
+                self.assertNotIn('"  PERSONAL EASTER EGGS:', prompt)
+                self.assertNotIn("BooMyers Manor, BooMyers Manor", prompt)
+                self.assertNotIn("time is up down at BooMyers Manor", prompt)
+                self.assertNotIn("modeled at BooMyers Manor", prompt)
+                if theme_code == "23":
+                    self.assertIn("time is up at BooMyers Manor—and down here", prompt)
+                if theme_code == "25":
+                    self.assertIn("modeled on BooMyers Manor", prompt)
+                if theme_code == "34":
+                    self.assertIn(
+                        "right inside BooMyers Manor! Mister Myers",
+                        prompt,
+                    )
+                    self.assertNotIn(
+                        "inside BooMyers Manor at BooMyers Manor",
+                        prompt,
+                    )
+
     def test_valid_five_stage_case_passes_validation(self):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
