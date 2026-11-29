@@ -42,3 +42,7 @@ Existing saved cases remain playable without conversion. New cases use speaker-t
 - No changes are deployed to a Home Assistant installation by this repository.
 
 See [`INSTALLATION.md`](INSTALLATION.md) for a plain-English setup and first-test checklist.
+
+For a separate Windows-only Gemini model and character-voice diagnostic, see
+[`windows_gemini_diagnostic/README.md`](windows_gemini_diagnostic/README.md).
+The utility is independent of the installed Home Assistant system.
