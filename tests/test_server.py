@@ -33,6 +33,14 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.httpd.server_port}"
 
+    def test_persistent_addon_data_is_used_for_private_profile(self):
+        self.assertEqual(os.environ["MYSTERY_BASE_DIR"], "/data")
+        self.assertEqual(server.engine.BASE_DIR, "/data")
+        self.assertEqual(
+            os.path.join(server.engine.BASE_DIR, "private_profile.json"),
+            "/data/private_profile.json",
+        )
+
     def tearDown(self):
         self.httpd.shutdown()
         self.thread.join()

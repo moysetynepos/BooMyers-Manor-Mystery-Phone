@@ -1,0 +1,43 @@
+{
+  "residents": [
+    {
+      "name": "Fictional Resident One",
+      "personality": "An imaginative, sharp-eyed mystery enthusiast.",
+      "habits": "Keeps a notebook beside the telephone.",
+      "relationship": "The older of two fictional siblings."
+    },
+    {
+      "name": "Fictional Resident Two",
+      "personality": "Warm, practical and quietly witty.",
+      "habits": "Makes tea while listening to a case.",
+      "relationship": "The younger sibling; the first resident is addressed first."
+    }
+  ],
+  "home": {
+    "name": "Placeholder House",
+    "atmosphere": "A fictional Gothic home with candlelit corners and a welcoming kitchen.",
+    "creative_influence": "The residents enjoy shaping the house and garden with imaginative details.",
+    "landscape": "A fictional coast with historic paths, old stone buildings and open sea air."
+  },
+  "cats": [
+    {
+      "name": "Fictional Cat One",
+      "personality": "Calm, affectionate and fond of familiar routines.",
+      "habits": "Claims the warmest chair and watches the hallway."
+    },
+    {
+      "name": "Fictional Cat Two",
+      "personality": "Curious, playful and easily distracted by rustling paper.",
+      "habits": "Investigates boxes and occasionally steals a soft prop."
+    }
+  ],
+  "preferences": {
+    "genres": [
+      "Gothic mystery",
+      "coastal adventure",
+      "gentle British comedy"
+    ],
+    "humour": "Dry, affectionate humour without cruelty.",
+    "boundaries": "Keep peril fictional and non-graphic; avoid distressing personal subjects."
+  }
+}

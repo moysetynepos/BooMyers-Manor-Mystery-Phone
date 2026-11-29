@@ -1,3 +1,4 @@
+import copy
 import base64
 import io
 import json
@@ -17,12 +18,17 @@ def valid_case(answers=None, stage_count=5):
     answers = answers or [f"{3000 + index * 10:04d}" for index in range(stage_count)]
     stages = []
     for index, answer in enumerate(answers, start=1):
+        first_turn = " ".join(["The clue reveals a number."] * 8)
+        second_turn = " ".join(["I have checked the details."] * 8)
         stages.append({
             "stage": index,
             "puzzle_style": engine.PUZZLE_STYLES[(index - 1) % len(engine.PUZZLE_STYLES)],
             "answer": answer,
             "solvability_proof": f"The spoken clue derives the four digits {answer}.",
-            "caller_speech": " ".join(["The clue reveals a number."] * 16),
+            "dialogue_turns": [
+                {"speaker": "William Murdoch", "text": first_turn},
+                {"speaker": "Julia Ogden", "text": second_turn},
+            ],
             "recap": "Remember the four details in the caller's story.",
             "hints": ["Listen for the numbers.", "Use the numbers in order.", "Write all four digits down."],
             "wrong_reactions": ["The villain grows more impatient."] * 4,
@@ -30,8 +36,8 @@ def valid_case(answers=None, stage_count=5):
     return {
         "case_title": "The Test Case",
         "case_summary": "A caller reports a troubling disappearance at the manor.",
-        "supporting_characters": ["Constable Higgins", "Mrs. Bell"],
-        "operator_intro": "Good evening, Vicky and Andy.",
+        "supporting_characters": ["William Murdoch", "Julia Ogden"],
+        "operator_intro": "Good evening.",
         "stages": stages,
         "victory_operator": "Well done.",
         "victory_caller": "You solved the case.",
@@ -64,6 +70,34 @@ def valid_review(case):
     }
 
 
+def tts_response(pcm_frames):
+    response_audio = io.BytesIO()
+    with wave.open(response_audio, "wb") as audio_file:
+        audio_file.setnchannels(1)
+        audio_file.setsampwidth(2)
+        audio_file.setframerate(24000)
+        audio_file.writeframes(pcm_frames)
+    return {
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "inlineData": {
+                        "data": base64.b64encode(response_audio.getvalue()).decode("ascii")
+                    }
+                }]
+            }
+        }]
+    }
+
+
+def legacy_case(answers=None, stage_count=5):
+    case = valid_case(answers, stage_count)
+    for stage in case["stages"]:
+        stage.pop("dialogue_turns")
+        stage["caller_speech"] = " ".join(["The clue reveals a number."] * 16)
+    return case
+
+
 def active_state(case, theme_code="11", difficulty=1):
     profile = engine.DIFFICULTY_PROFILES[difficulty]
     return {
@@ -83,6 +117,33 @@ def active_state(case, theme_code="11", difficulty=1):
 
 
 class MysteryEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.base_patcher = patch.object(engine, "BASE_DIR", self.temporary_directory.name)
+        self.media_patcher = patch.object(engine, "MEDIA_DIR", self.temporary_directory.name)
+        self.output_patcher = patch.object(
+            engine, "OUTPUT_WAV", str(Path(self.temporary_directory.name) / "last_call.wav")
+        )
+        self.fallback_patcher = patch.object(
+            engine,
+            "FALLBACK_TXT",
+            str(Path(self.temporary_directory.name) / "last_fallback.txt"),
+        )
+        self.base_patcher.start()
+        self.media_patcher.start()
+        self.output_patcher.start()
+        self.fallback_patcher.start()
+        self.addCleanup(self.base_patcher.stop)
+        self.addCleanup(self.media_patcher.stop)
+        self.addCleanup(self.output_patcher.stop)
+        self.addCleanup(self.fallback_patcher.stop)
+        with wave.open(engine.OUTPUT_WAV, "wb") as audio_file:
+            audio_file.setnchannels(1)
+            audio_file.setsampwidth(2)
+            audio_file.setframerate(8000)
+            audio_file.writeframes(b"\x00\x00" * 80)
+
     def test_existing_creative_catalogues_are_preserved(self):
         self.assertEqual(len(engine.THEMES), 16)
         self.assertEqual(len(engine.EASTER_EGGS), 6)
@@ -142,31 +203,170 @@ class MysteryEngineTests(unittest.TestCase):
                     engine.generate_full_case(theme_code, 1, "test-key", stage_count=5)
 
                 prompt = generator.call_args_list[0].args[0]
-                self.assertIn(
-                    "LIVES PER CLUE: 5\n\nPERSONAL EASTER EGGS: Naturally weave",
-                    prompt,
-                )
-                self.assertNotIn('"  PERSONAL EASTER EGGS:', prompt)
-                self.assertNotIn("BooMyers Manor, BooMyers Manor", prompt)
-                self.assertNotIn("time is up down at BooMyers Manor", prompt)
-                self.assertNotIn("modeled at BooMyers Manor", prompt)
-                if theme_code == "23":
-                    self.assertIn("time is up at BooMyers Manor—and down here", prompt)
-                if theme_code == "25":
-                    self.assertIn("modeled on BooMyers Manor", prompt)
-                if theme_code == "34":
-                    self.assertIn(
-                        "right inside BooMyers Manor! Mister Myers",
-                        prompt,
-                    )
-                    self.assertNotIn(
-                        "inside BooMyers Manor at BooMyers Manor",
-                        prompt,
-                    )
+                self.assertIn("LIVES PER CLUE: 5", prompt)
+                self.assertIn("PRIVATE PERSONALIZATION CONTEXT", prompt)
+                self.assertIn("The Operator", prompt)
+                self.assertIn("Never provide her real identity, biography, origin", prompt)
+                self.assertIn("dialogue_turns", prompt)
+                self.assertNotIn("Fictional Resident One", prompt)
+                self.assertNotIn("Placeholder House", prompt)
 
     def test_valid_five_stage_case_passes_validation(self):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
+
+    def test_speaker_tagged_dialogue_supports_multiple_characters(self):
+        case = valid_case()
+        self.assertIs(
+            engine.validate_case_data(
+                case, max_lives=5, require_speaker_dialogue=True
+            ),
+            case,
+        )
+        self.assertEqual(
+            {turn["speaker"] for turn in case["stages"][0]["dialogue_turns"]},
+            {"William Murdoch", "Julia Ogden"},
+        )
+
+        invalid = valid_case()
+        invalid["stages"][0]["dialogue_turns"][0]["speaker"] = ""
+        with self.assertRaisesRegex(ValueError, "speaker-tagged"):
+            engine.validate_case_data(
+                invalid, max_lives=5, require_speaker_dialogue=True
+            )
+
+    def test_recurring_voice_profiles_are_distinct_and_stable_across_cases(self):
+        names = (
+            "William Murdoch",
+            "George Crabtree",
+            "Thomas Brackenreid",
+            "Julia Ogden",
+            "Henry Higgins",
+            "George Watts",
+        )
+        profiles = [engine.voice_profile_for_character(name) for name in names]
+        self.assertEqual(len({profile["voice"] for profile in profiles}), len(names))
+        self.assertTrue(all(profile["style"] for profile in profiles))
+        self.assertEqual(
+            engine.voice_profile_for_character("Watts"),
+            engine.voice_profile_for_character("George Watts"),
+        )
+        self.assertEqual(
+            engine.voice_profile_for_character("Dr. Julia Ogden"),
+            engine.voice_profile_for_character("Julia Ogden"),
+        )
+        for unrelated in ("Inspector Murdoch", "Miss Watts", "Crabtree's cousin"):
+            self.assertIsNone(engine._recurring_character_identity(unrelated))
+
+        first_case = engine._case_voice_profiles(valid_case(), "The Case Villain")
+        later_case = engine._case_voice_profiles(valid_case(), "A Different Villain")
+        self.assertEqual(
+            first_case["William Murdoch"], later_case["William Murdoch"]
+        )
+        self.assertEqual(first_case["Julia Ogden"], later_case["Julia Ogden"])
+
+    def test_incidental_cast_voices_are_distinct_and_reused_from_case_history(self):
+        case = valid_case()
+        case["supporting_characters"] = ["Witness Amber", "Caretaker Brown"]
+        case["stages"][0]["dialogue_turns"] = [
+            {"speaker": "Witness Amber", "text": "The witness explains the clue."},
+            {"speaker": "Caretaker Brown", "text": "The caretaker answers quietly."},
+        ]
+        profiles = engine._case_voice_profiles(case, "The Case Villain")
+        self.assertEqual(
+            len({profile["voice"] for profile in profiles.values()}),
+            len(profiles),
+        )
+
+        history = [{
+            "character_voice_profiles": {
+                engine._speaker_key("Witness Amber"): profiles["Witness Amber"]
+            }
+        }]
+        later_case = valid_case()
+        later_case["supporting_characters"] = ["Witness Amber", "Another Guest"]
+        reused = engine._case_voice_profiles(later_case, "Another Villain", history)
+        self.assertEqual(reused["Witness Amber"], profiles["Witness Amber"])
+
+        collision_history = [{
+            "character_voice_profiles": {
+                engine._speaker_key("Witness Amber"): {
+                    "voice": engine.voice_profile_for_character("The Operator")["voice"],
+                    "style": "A previously assigned incidental voice.",
+                }
+            }
+        }]
+        later_case["stages"][0]["dialogue_turns"] = [
+            {"speaker": "The Operator", "text": "The line is connected."},
+            {"speaker": "Witness Amber", "text": "The witness answers."},
+        ]
+        collision_safe = engine._case_voice_profiles(
+            later_case, "Another Villain", collision_history
+        )
+        self.assertNotEqual(
+            collision_safe["The Operator"]["voice"],
+            collision_safe["Witness Amber"]["voice"],
+        )
+
+    def test_operator_voice_is_consistent_and_keeps_identity_anonymous(self):
+        self.assertEqual(engine.OPERATOR_NAME, "The Operator")
+        self.assertEqual(engine.voice_profile_for_character("The Operator")["voice"], "Kore")
+        self.assertIn("1940s", engine.OPERATOR_STYLE)
+        self.assertIn("dry", engine.OPERATOR_STYLE)
+
+    def test_missing_and_malformed_private_profiles_use_generic_defaults(self):
+        profile_path = Path(engine.BASE_DIR) / "private_profile.json"
+        self.assertEqual(engine.load_private_profile(), engine.DEFAULT_PRIVATE_PROFILE)
+        with self.assertNoLogs(engine.LOGGER, level="WARNING"):
+            profile_path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(engine.load_private_profile(), engine.DEFAULT_PRIVATE_PROFILE)
+
+            profile_path.write_text(
+                json.dumps({"private_marker": "do-not-log-this"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(engine.load_private_profile(), engine.DEFAULT_PRIVATE_PROFILE)
+        source = (ROOT / "mystery_phone/engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("Fictional Resident One", source)
+
+    def test_private_context_includes_only_story_relevant_profile_fields(self):
+        profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        profile["residents"][0]["name"] = "Fictional Resident One"
+        profile["home"]["name"] = "Placeholder House"
+        profile["cats"][0]["name"] = "Fictional Cat One"
+        profile_path = Path(engine.BASE_DIR) / "private_profile.json"
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+
+        context = engine._profile_prompt_context(engine.load_private_profile(), "11")
+        self.assertIn("Fictional Resident One", context)
+        self.assertIn("Fictional Cat One", context)
+        self.assertNotIn("Placeholder House", context)
+        self.assertNotIn("landscape", context)
+
+    def test_private_profile_values_are_not_archived_or_logged(self):
+        profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        profile["residents"][0]["name"] = "Fictional Resident One"
+        profile["home"]["name"] = "Placeholder House"
+        profile_path = Path(engine.BASE_DIR) / "private_profile.json"
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+        state = active_state(valid_case())
+        state["case"]["case_title"] = "Fictional Resident One at Placeholder House"
+        state["case"]["case_summary"] = "Fictional Resident One hears a call from Placeholder House."
+        with patch.object(engine, "HISTORY_FILE", str(Path(engine.BASE_DIR) / "history.json")):
+            engine.record_case_history(state, "in_progress")
+            archived = engine.load_case_history()[-1]
+        self.assertNotIn("Fictional Resident One", json.dumps(archived))
+        self.assertNotIn("Placeholder House", json.dumps(archived))
+
+        with (
+            patch.object(
+                engine, "record_case_history",
+                side_effect=RuntimeError("Fictional Resident One"),
+            ),
+            self.assertLogs(engine.LOGGER, level="WARNING") as captured,
+        ):
+            engine._record_case_history_best_effort(state, "in_progress")
+        self.assertNotIn("Fictional Resident One", "\n".join(captured.output))
 
     def test_all_stage_counts_validate_and_are_persisted_at_case_creation(self):
         for stage_count in range(5, 11):
@@ -393,23 +593,141 @@ class MysteryEngineTests(unittest.TestCase):
 
     def test_gemini_wav_response_is_read_as_pcm_frames(self):
         pcm_frames = b"\x01\x00" * 24
-        response_audio = io.BytesIO()
-        with wave.open(response_audio, "wb") as audio_file:
-            audio_file.setnchannels(1)
-            audio_file.setsampwidth(2)
-            audio_file.setframerate(24000)
-            audio_file.writeframes(pcm_frames)
-        response = {
-            "candidates": [{
-                "content": {
-                    "parts": [{
-                        "inlineData": {"data": base64.b64encode(response_audio.getvalue()).decode("ascii")}
-                    }]
-                }
-            }]
-        }
+        response = tts_response(pcm_frames)
         with patch.object(engine, "api_post", return_value=response):
             self.assertEqual(engine.gemini_tts_pcm24k("Hello", "Kore", "", "test-key"), pcm_frames)
+
+    def test_render_call_writes_fallback_text_under_test_media_directory(self):
+        pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
+        with (
+            patch.object(engine, "gemini_tts_pcm24k", return_value=pcm_frames),
+            patch.object(engine.shutil, "which", return_value=None),
+        ):
+            engine.render_call(
+                "test-key",
+                caller_text="A test message.",
+                output_wav=engine.OUTPUT_WAV,
+            )
+
+        fallback_path = Path(engine.FALLBACK_TXT)
+        self.assertEqual(fallback_path.parent, Path(self.temporary_directory.name))
+        self.assertEqual(fallback_path.read_text(encoding="utf-8"), "A test message.")
+
+    def test_two_speaker_gemini_audio_uses_supported_schema_and_telephone_wav(self):
+        turns = valid_case()["stages"][0]["dialogue_turns"]
+        profiles = engine._case_voice_profiles(valid_case(), "The Case Villain")
+        response = tts_response(engine.synth_tone_pcm24k(440, 0.1))
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = Path(directory) / "two-speaker.wav"
+            with (
+                patch.object(engine, "MEDIA_DIR", directory),
+                patch.object(engine, "FALLBACK_TXT", str(Path(directory) / "fallback.txt")),
+                patch.object(engine, "OUTPUT_WAV", str(output_path)),
+                patch.object(engine, "api_post", return_value=response) as post,
+                patch.object(engine.shutil, "which", return_value=None),
+            ):
+                engine.render_call(
+                    "test-key",
+                    dialogue_turns=turns,
+                    speaker_profiles=profiles,
+                    output_wav=str(output_path),
+                )
+            payload = post.call_args.args[1]
+            config = payload["generationConfig"]["speechConfig"]["multiSpeakerVoiceConfig"]
+            parts = payload["contents"][0]["parts"]
+            self.assertEqual(len(post.call_args_list), 1)
+            self.assertEqual(set(payload), {"contents", "generationConfig"})
+            self.assertEqual(post.call_args.args[0], engine.TTS_PRIMARY_MODEL)
+            self.assertEqual(payload["generationConfig"]["responseModalities"], ["AUDIO"])
+            self.assertEqual(len(config["speakerVoiceConfigs"]), 2)
+            voice_names = {
+                item["speaker"]: item["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+                for item in config["speakerVoiceConfigs"]
+            }
+            self.assertEqual(voice_names, {
+                "Speaker1": profiles[turns[0]["speaker"]]["voice"],
+                "Speaker2": profiles[turns[1]["speaker"]]["voice"],
+            })
+            self.assertEqual(
+                [part["speechMetadata"]["speaker"] for part in parts],
+                ["Speaker1", "Speaker2"],
+            )
+            self.assertEqual(
+                [part["speechMetadata"]["style"] for part in parts],
+                [profiles[turn["speaker"]]["style"] for turn in turns],
+            )
+            self.assertTrue(all("text" in part for part in parts))
+            with wave.open(str(output_path), "rb") as audio_file:
+                self.assertEqual(
+                    (audio_file.getnchannels(), audio_file.getsampwidth(), audio_file.getframerate()),
+                    (1, 2, 8000),
+                )
+
+    def test_larger_cast_synthesizes_and_assembles_separate_turns(self):
+        turns = [
+            {"speaker": f"Speaker {index}", "text": f"Character {index} speaks."}
+            for index in range(1, 4)
+        ]
+        profiles = {
+            turn["speaker"]: engine.voice_profile_for_character(turn["speaker"])
+            for turn in turns
+        }
+        pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = Path(directory) / "large-cast.wav"
+            with (
+                patch.object(engine, "MEDIA_DIR", directory),
+                patch.object(engine, "FALLBACK_TXT", str(Path(directory) / "fallback.txt")),
+                patch.object(engine, "OUTPUT_WAV", str(output_path)),
+                patch.object(engine, "gemini_tts_multi_pcm24k") as multi,
+                patch.object(engine, "gemini_tts_pcm24k", return_value=pcm_frames) as single,
+                patch.object(engine.shutil, "which", return_value=None),
+            ):
+                engine.render_call(
+                    "test-key",
+                    dialogue_turns=turns,
+                    speaker_profiles=profiles,
+                    output_wav=str(output_path),
+                )
+            multi.assert_not_called()
+            self.assertEqual(single.call_count, 3)
+            self.assertTrue(all(call.kwargs["max_attempts"] == 2 for call in single.call_args_list))
+            with wave.open(str(output_path), "rb") as audio_file:
+                self.assertEqual(audio_file.getframerate(), 8000)
+
+    def test_multi_speaker_failure_falls_back_to_single_speaker_turns(self):
+        turns = valid_case()["stages"][0]["dialogue_turns"]
+        profiles = engine._case_voice_profiles(valid_case(), "The Case Villain")
+        pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = Path(directory) / "fallback.wav"
+            with (
+                patch.object(engine, "MEDIA_DIR", directory),
+                patch.object(engine, "FALLBACK_TXT", str(Path(directory) / "fallback.txt")),
+                patch.object(engine, "OUTPUT_WAV", str(output_path)),
+                patch.object(engine, "gemini_tts_multi_pcm24k", side_effect=RuntimeError("unavailable")),
+                patch.object(engine, "gemini_tts_pcm24k", return_value=pcm_frames) as single,
+                patch.object(engine.shutil, "which", return_value=None),
+                self.assertLogs(engine.LOGGER, level="WARNING") as captured,
+            ):
+                engine.render_call(
+                    "test-key",
+                    dialogue_turns=turns,
+                    speaker_profiles=profiles,
+                    caller_voice="Gacrux",
+                    output_wav=str(output_path),
+                )
+            self.assertEqual(single.call_count, len(turns))
+            self.assertEqual(
+                [call.args[0] for call in single.call_args_list],
+                [turn["text"] for turn in turns],
+            )
+            self.assertTrue(all(
+                call.kwargs["max_attempts"] == 2 for call in single.call_args_list
+            ))
+            self.assertNotIn("unavailable", "\n".join(captured.output))
+            with wave.open(str(output_path), "rb") as audio_file:
+                self.assertEqual(audio_file.getframerate(), 8000)
 
     def test_audio_assembly_writes_asterisk_compatible_wav_without_ffmpeg(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -441,7 +759,7 @@ class MysteryEngineTests(unittest.TestCase):
 
     def test_existing_five_stage_save_remains_playable_and_progresses(self):
         with tempfile.TemporaryDirectory() as directory:
-            state = active_state(valid_case())
+            state = active_state(legacy_case())
             state.pop("stage_count")
             state_path = Path(directory) / "case_state.json"
             with (
@@ -514,7 +832,84 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(engine.load_case_history()[-1]["outcome"], "paused")
                 engine.handle_dial("0505")
                 self.assertTrue(engine.load_state()["active"])
-                self.assertIn("stage 2 of 7", render.call_args.kwargs["op_text"])
+                stage_lines = [
+                    call.kwargs.get("op_text", "")
+                    for call in render.call_args_list
+                    if "Stage 2 of 7" in call.kwargs.get("op_text", "")
+                ]
+                self.assertTrue(stage_lines)
+
+    def test_resume_uses_current_operator_line_and_reuses_cached_dialogue(self):
+        state = active_state(valid_case())
+        state["case_id"] = "case-cache-test"
+        state_path = Path(engine.BASE_DIR) / "case_state.json"
+        history_path = Path(engine.BASE_DIR) / "case_history.json"
+        pcm = engine.synth_tone_pcm24k(440, 0.1)
+        operator_lines = []
+
+        def fake_tts(text, *args, **kwargs):
+            operator_lines.append(text)
+            return pcm
+
+        with (
+            patch.object(engine, "STATE_FILE", str(state_path)),
+            patch.object(engine, "HISTORY_FILE", str(history_path)),
+            patch.object(engine, "get_api_key", return_value="test-key"),
+            patch.object(engine, "gemini_tts_pcm24k", side_effect=fake_tts),
+            patch.object(engine, "gemini_tts_multi_pcm24k", return_value=pcm) as multi,
+            patch.object(engine.shutil, "which", return_value=None),
+        ):
+            engine.save_state(state)
+            engine.handle_dial("0505")
+            engine.handle_dial("0404")
+            engine.handle_dial("0505")
+
+        self.assertEqual(
+            operator_lines,
+            [
+                "Your case is still active. Repeating stage 1 of 5.",
+                "Your case is safely paused. Dial zero, five, zero, five whenever you are ready to resume.",
+                "Welcome back. Resuming stage 1 of 5.",
+            ],
+        )
+        multi.assert_called_once()
+
+    def test_stage_audio_cache_isolated_by_case_and_stage(self):
+        state = active_state(valid_case())
+        state["case_id"] = "first-case"
+        pcm = engine.synth_tone_pcm24k(440, 0.1)
+        with (
+            patch.object(engine, "gemini_tts_multi_pcm24k", return_value=pcm) as multi,
+            patch.object(engine, "gemini_tts_pcm24k", return_value=pcm),
+            patch.object(engine.shutil, "which", return_value=None),
+        ):
+            engine._render_case_stage(
+                state,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
+            )
+            other_case = copy.deepcopy(state)
+            other_case["case_id"] = "second-case"
+            engine._render_case_stage(
+                other_case,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
+            )
+            other_stage = copy.deepcopy(state)
+            other_stage["current_stage"] = 1
+            engine._render_case_stage(
+                other_stage,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
+            )
+
+        self.assertEqual(multi.call_count, 3)
 
     def test_five_lives_and_three_lives_remain_tied_to_difficulty(self):
         for difficulty in range(1, 6):
@@ -559,7 +954,7 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(loaded_state["current_stage"], 0)
                 self.assertEqual(archived["outcome"], "in_progress")
                 self.assertEqual(archived["stage_count"], 5)
-                self.assertEqual(archived["supporting_characters"], ["Constable Higgins", "Mrs. Bell"])
+                self.assertEqual(archived["supporting_characters"], ["William Murdoch", "Julia Ogden"])
                 self.assertIsNone(archived["principal_antagonist"])
                 self.assertIsNotNone(archived["started_at"])
                 self.assertNotIn("stages", archived)
