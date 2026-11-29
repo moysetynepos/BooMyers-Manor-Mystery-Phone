@@ -152,36 +152,54 @@ request (probe 4) was not attempted. This points to the full response schema
 or its interaction with structured output, not the long Story Architect
 prompt.
 
-The local schema contains 64 schema nodes, has a maximum depth of 7, uses 11
-`minItems`/`maxItems` array bounds, has 19 top-level properties, and is 3,872
-canonical JSON bytes. Its three `maxItems` values are 5, 5, and 6; 52 object
-properties are all required, and its six enums (25 values) match their declared
-types. It uses only the documented structured-output keywords: `type`,
-`properties`, `required`, `items`, `enum`, `additionalProperties`, `minItems`,
-and `maxItems`. Google documents numeric enum values as part of the supported
-JSON Schema subset. Google warns that large or deeply nested schemas can be
-rejected, but publishes no numerical limit that makes these measurements
-alone proof of excessive complexity. The HTTP status does not identify a field
-or constraint, so the response schema and all strict local story validation
-remain unchanged.
+The owner then tested the same full Story Bible schema after removing all 11
+`minItems`/`maxItems` array constraints from an in-memory copy. That request
+returned HTTP 200 in 3.71 seconds (28 prompt tokens, 153 candidate tokens,
+1,347 thinking tokens; 1,528 total). This strongly implicates the combined
+array-bound constraints or their interaction with the complete schema, but
+does not identify any individual constraint as the cause.
 
-To compare the same full schema after removing only array bounds from a
-temporary in-memory copy, run this single-probe diagnostic from this folder:
+The API-facing Story Bible schema now uses that successful configuration: it
+retains all 64 nodes, depth 7, 19 top-level properties, 52 required object
+properties, and six type-compatible enums (25 values), while omitting every
+array-size keyword. The deterministic local validator still requires 1-6
+characters, exactly five ordered discoveries and knowledge-ledger entries,
+at least three distinct failure endings, and 11-50 story facts. It also checks
+the fact catalog, non-empty stage investigation and after-answer discoveries,
+character knowledge coverage, discovery fact references, chronology and all
+existing exact-field requirements. Invalid or incomplete generated stories
+stop the workflow before the editor request; they are quarantined, not
+accepted. The Story Editor receives the same validated Story Bible JSON and
+its independent response schema is unchanged.
+
+Google documents these schema keywords but warns complex schemas can be
+rejected without publishing a numeric threshold. The live comparison is
+evidence for the combined array bounds, not proof about a specific one. The
+checked-in API schema does not weaken local story validation.
+
+The earlier one-request schema-constraint isolation option remains available
+as an acceptance probe against the current array-bound-free API schema:
 
 ```text
 py -3 diagnostic.py --story-schema-constraint-isolation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
 ```
 
-The probe requires one explicit confirmation and makes at most one request.
-It preserves every property, type, enum, required field, and object rule; it
-removes the 11 `minItems`/`maxItems` keywords only from the request copy. The
-versioned file, production schema, and strict local validators are not changed.
-If the probe succeeds, array-bound interactions are implicated as a group but
-no particular bound is identified. If it still fails, array bounds alone do
-not explain the rejection; the remaining uncertainty includes schema
-structure/complexity or a provider-specific interaction. In either case,
-inspect the sanitized local report and stop; it saves no request, response,
-prompt, theme, or credential.
+It still requires one explicit confirmation and makes at most one request.
+The successful earlier test used exactly this schema configuration. Reports
+remain sanitized and contain no request, response, prompt, theme, or
+credential.
+
+To retest the complete two-request Story Foundation workflow, run this command
+from `windows_gemini_diagnostic` in Windows Command Prompt:
+
+```text
+py -3 diagnostic.py --story-foundation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
+```
+
+Confirm the Story Architect request and, only after its complete response
+passes local validation, separately confirm the independent Story Editor.
+The mode makes at most these two requests, with no retries, puzzle generation,
+or additional stages.
 
 Run this opt-in isolation mode from the diagnostic folder in Windows Command
 Prompt:

@@ -1550,25 +1550,29 @@ def _story_bible_prompt(theme, difficulty):
 
 Return ONLY JSON matching the supplied version-1 story-bible response schema.
 Include schema_version 1 and every narrative field described above. Add a
-story_facts catalog for significant story facts, with stable unique IDs in the
-form fact_<short_name>, their exact statement, the first stage when players can
-learn each fact (0 means before the case begins), and whether it first becomes
-available before the case, during that stage's investigation, or only after
-that stage's correct answer. Do not put puzzle clues, puzzle mechanisms,
+story_facts catalog of 11 to 50 significant story facts, including at least
+one fact known before the case begins. Give facts stable unique IDs in the
+form fact_<short_name>, their exact statement, the first stage when players
+can learn each fact (0 means before the case begins), and whether it first
+becomes available before the case, during that stage's investigation, or only
+after that stage's correct answer. Do not put puzzle clues, puzzle mechanisms,
 answers, or codes in this catalog.
 
-Return exactly five knowledge_ledger entries, one per stage. At each stage,
-players_know_at_start must list the IDs first revealed before that stage;
-facts_available_during_investigation lists facts first revealed in that
-stage's investigation; and facts_revealed_only_after_correct_answer lists
-facts withheld until that stage is solved. List every supporting character
-exactly once in character_knowledge_at_start and record only facts that
-character knows when the stage opens. A character can know a secret the
-players do not, but must never state it before the story makes it available.
-Each discovery must cite one or more discovery_fact_ids that are first
-revealed only after its matching correct answer. Keep IDs and statements
-consistent across the catalog, discoveries, and ledger. Do not reveal a later
-discovery in an earlier stage's knowledge or investigation.
+Provide 1 to 6 supporting characters, exactly five ordered discoveries, at
+least three distinct failure endings, and exactly five knowledge_ledger
+entries, one per stage. At each stage, players_know_at_start must list exactly
+the IDs first revealed before that stage; facts_available_during_investigation
+must list the facts first revealed in that stage's investigation; and
+facts_revealed_only_after_correct_answer must list the facts withheld until
+that stage is solved. Each stage must have at least one investigation fact and
+at least one after-answer fact. List every supporting character exactly once
+in character_knowledge_at_start and record only facts that character knows
+when the stage opens. A character can know a secret the players do not, but
+must never state it before the story makes it available. Each discovery must
+cite one or more discovery_fact_ids that are first revealed only after its
+matching correct answer. Keep IDs and statements consistent across the
+catalog, discoveries, and ledger. Do not reveal a later discovery in an
+earlier stage's knowledge or investigation.
 """
 
 
@@ -1636,7 +1640,7 @@ STORY_REQUEST_ISOLATION_PROBES = (
 )
 STORY_SCHEMA_CONSTRAINT_ISOLATION_PROBE = (
     "story_schema_without_array_constraints",
-    "Full Story Bible schema copy without minItems/maxItems array bounds",
+    "Story Bible API schema with no minItems/maxItems array bounds",
 )
 
 
@@ -2335,7 +2339,7 @@ def _validate_story_bible(story, expected_theme, expected_difficulty):
         raise MysteryStructureError("invalid_story_endings")
 
     facts = story.get("story_facts")
-    if not isinstance(facts, list) or not 6 <= len(facts) <= 50:
+    if not isinstance(facts, list) or not 11 <= len(facts) <= 50:
         raise MysteryStructureError("invalid_story_facts")
     fact_by_id = {}
     fact_id_pattern = re.compile(r"fact_[A-Za-z0-9_]{1,48}")
@@ -4602,8 +4606,8 @@ def main(argv=None):
     if args.story_schema_constraint_isolation_35_flash_lite:
         print(
             "Array-constraint isolation mode: Gemini 3.5 Flash Lite at High "
-            "thinking; one confirmed request using a temporary schema copy with "
-            "array bounds removed; no retries, TTS, or story artifacts."
+            "thinking; one confirmed request using the Story Bible API schema "
+            "without array bounds; no retries, TTS, or story artifacts."
         )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
@@ -4653,8 +4657,8 @@ def main(argv=None):
             )
         else:
             print(
-                "Array-constraint isolation completed. The temporary schema "
-                "was used only for this acceptance probe; no story was saved."
+                "Array-constraint isolation completed using the current "
+                "array-bound-free schema; no story was saved."
             )
         return
     if args.story_request_isolation_35_flash_lite:

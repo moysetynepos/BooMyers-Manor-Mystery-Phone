@@ -44,43 +44,57 @@ These checks enforce chronology declarations and reference integrity; they
 cannot determine whether a story is emotionally compelling or whether a
 character would plausibly know a fact.
 
-### Story Architect HTTP 400 follow-up
+### Story Architect array-bound isolation and correction
 
-The owner reported two live Story Architect HTTP 400 failures: the original
-request and a second attempt after the three `maxItems: 50` bounds were removed
-from the API response schema. The unchanged result means schema complexity from
-those bounds is not an established cause. The reports do not retain Google's
-error body, so the actual rejection reason remains unknown. No further schema
-constraints or local story-validation rules should be changed speculatively.
+The owner reported that the original full Story Bible schema returned HTTP 400
+`INVALID_ARGUMENT`. Removing only the three `maxItems: 50` bounds did not
+change that outcome. Later, the owner-controlled isolation returned HTTP 200
+for minimal JSON and a minimal formal schema, then HTTP 400 for the full Story
+Bible schema with a short prompt. Probe 4 (the exact Story Architect request)
+was not attempted at that time.
 
 The Story Architect request uses the documented `generateContent` shape:
 `contents` and `generationConfig` with JSON response mode, High thinking, and
 `responseJsonSchema`. The three-request baseline uses the same model endpoint,
 JSON mode, and High thinking without the response schema. Google's current
 documentation lists Gemini 3.5 Flash-Lite as supporting structured output and
-thinking, and lists the schema keywords currently used by the Story Bible
-contract as supported. The canonical schema is 3,872 bytes, with 64 schema
-nodes, maximum depth 7, 19 top-level properties, and 11 array-bound keywords;
-its three `maxItems` values are 5, 5, and 6. All 52 declared object
-properties are required and all 25 enum values match their schema types. The
-local inspection reports no unsupported keywords or malformed shapes.
+thinking, and lists the schema keywords used by the Story Bible contract as
+supported. Before correction, the canonical schema was 3,872 bytes, with 64
+schema nodes, maximum depth 7, 19 top-level properties, and 11 array-bound
+keywords; its three `maxItems` values were 5, 5, and 6. All 52 declared object
+properties were required and all 25 enum values matched their schema types.
+The local inspection reported no unsupported keywords or malformed shapes.
 
-The subsequent owner-confirmed isolation returned HTTP 200 for minimal JSON
-and a minimal formal schema, then HTTP 400 `INVALID_ARGUMENT` for the full
-Story Bible schema with a short prompt. Probe 4, the exact Story Architect
-request, was not attempted. This localizes the observed failure to the full
-schema or its structured-output interaction, rather than the long prompt. It
-does not identify a particular field or prove that schema complexity is the
-cause. Google's documentation warns that large or deeply nested schemas can
-fail but does not publish an applicable numerical threshold. The provider
-error body was not retained, so its specific rejection reason is unknown.
+The owner then removed all 11 `minItems`/`maxItems` keywords from a temporary
+copy and retried the same full schema. That request returned HTTP 200 in 3.71
+seconds (28 prompt tokens, 153 candidate tokens, 1,347 thinking tokens; 1,528
+total). This strongly implicates the combined array-bound constraints or
+their interaction with the complete schema, but no individual constraint has
+been conclusively identified.
 
-The separate `--story-schema-constraint-isolation-35-flash-lite` diagnostic
-offers one confirmed request with all `minItems` and `maxItems` keywords
-removed from a temporary copy of the response schema. It does not alter the
-versioned Story Bible contract or weaken deterministic local validation. A
-pass implicates array-bound interactions as a group; a failure leaves schema
-structure/complexity or provider-specific interactions unresolved.
+The versioned API-facing Story Bible schema now matches that successful
+configuration and contains no array-size keywords. All intended size
+requirements remain in deterministic local Python validation: 1-6 characters,
+exactly five discoveries, at least three distinct failure endings, 11-50
+story facts, and exactly five knowledge-ledger entries. Ledger sets,
+character coverage, non-empty stage discoveries, fact references, chronology,
+and exact fields are still validated. The Story Foundation stops and
+quarantines a response that fails these checks, before requesting the
+independent Story Editor. The editor receives the same accepted Story Bible
+JSON; its own response schema and review contract are unchanged.
+
+The Story Architect prompt states the same list-size requirements explicitly.
+This keeps model guidance aligned with local validation even though the
+structured-output schema no longer encodes array bounds.
+
+The confirmed HTTP status does not establish which individual bound or
+interaction caused rejection. Keep the bounds out of the API-facing Story
+Bible schema and preserve the local validation; do not remove local
+requirements or infer which particular bound is responsible.
+
+The existing `--story-schema-constraint-isolation-35-flash-lite` opt-in
+acceptance probe and four-probe request-isolation diagnostic remain available.
+The one-request probe now uses the checked-in, array-bound-free schema.
 
 Use the opt-in `--story-request-isolation-35-flash-lite` mode documented in
 [`README.md`](README.md) to compare a known-shape JSON + High-thinking request,
