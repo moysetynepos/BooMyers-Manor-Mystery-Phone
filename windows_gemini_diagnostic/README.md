@@ -31,14 +31,18 @@ diagnostic, open Command Prompt in this folder and run
 `py -3 diagnostic.py --story-only` (or `python diagnostic.py --story-only`).
 Enter the existing key at the hidden prompt and confirm the single story
 request. This mode skips every voice test, never retries, and makes no request
-if you decline confirmation. The same test report is updated locally.
+if you decline confirmation. Its single request uses a 120-second timeout and
+Gemini's documented low thinking level for a simple response. The same test
+report is updated locally.
 
 The script asks for Python 3. No extra packages are installed. If the launcher
 reports that Python is missing, install it as above and run the launcher again.
 
 ## What it tests
 
-- One small JSON response from `gemini-3.8-flash`.
+- One small JSON response from `gemini-3.8-flash`, with JSON MIME output and
+  low thinking level. The story-only mode uses a 120-second timeout; the
+  default full diagnostic retains its 60-second timeout.
 - An original Operator sample using the engine's Kore voice and exact Operator
   style profile.
 - Samples using the engine's existing Algenib (Brackenreid) and Leda (Ogden)
