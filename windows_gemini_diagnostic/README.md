@@ -144,8 +144,44 @@ of the Assignment 11A foundation or this isolation diagnostic.
 The owner reported that the Story Architect still returned HTTP 400 after the
 three `maxItems: 50` bounds were removed from the API schema. That disproves
 the earlier bounds-only hypothesis; the rejected request's provider error body
-was not retained, so its root cause remains unknown. Do not edit the schema
-again based on status 400 alone.
+was not retained, so those removals did not establish the cause. The latest
+owner-confirmed isolation results are: minimal JSON returned HTTP 200, the
+minimal formal schema returned HTTP 200, and the full Story Bible schema with
+a short prompt returned HTTP 400 `INVALID_ARGUMENT`; the exact Story Architect
+request (probe 4) was not attempted. This points to the full response schema
+or its interaction with structured output, not the long Story Architect
+prompt.
+
+The local schema contains 64 schema nodes, has a maximum depth of 7, uses 11
+`minItems`/`maxItems` array bounds, has 19 top-level properties, and is 3,872
+canonical JSON bytes. Its three `maxItems` values are 5, 5, and 6; 52 object
+properties are all required, and its six enums (25 values) match their declared
+types. It uses only the documented structured-output keywords: `type`,
+`properties`, `required`, `items`, `enum`, `additionalProperties`, `minItems`,
+and `maxItems`. Google documents numeric enum values as part of the supported
+JSON Schema subset. Google warns that large or deeply nested schemas can be
+rejected, but publishes no numerical limit that makes these measurements
+alone proof of excessive complexity. The HTTP status does not identify a field
+or constraint, so the response schema and all strict local story validation
+remain unchanged.
+
+To compare the same full schema after removing only array bounds from a
+temporary in-memory copy, run this single-probe diagnostic from this folder:
+
+```text
+py -3 diagnostic.py --story-schema-constraint-isolation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
+```
+
+The probe requires one explicit confirmation and makes at most one request.
+It preserves every property, type, enum, required field, and object rule; it
+removes the 11 `minItems`/`maxItems` keywords only from the request copy. The
+versioned file, production schema, and strict local validators are not changed.
+If the probe succeeds, array-bound interactions are implicated as a group but
+no particular bound is identified. If it still fails, array bounds alone do
+not explain the rejection; the remaining uncertainty includes schema
+structure/complexity or a provider-specific interaction. In either case,
+inspect the sanitized local report and stop; it saves no request, response,
+prompt, theme, or credential.
 
 Run this opt-in isolation mode from the diagnostic folder in Windows Command
 Prompt:
