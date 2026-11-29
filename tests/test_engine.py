@@ -208,11 +208,55 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertIn("The Operator", prompt)
                 self.assertIn("Never provide her real identity, biography, origin", prompt)
                 self.assertIn("dialogue_turns", prompt)
+                self.assertIn("aim for 70 to 130 spoken words", prompt)
+                self.assertIn("hard limit is 50 to 200", prompt)
+                self.assertIn("shorter or longer scene", prompt)
+                self.assertIn("Do not pad scenes", prompt)
                 self.assertIn("Every stage MUST use a different answer", prompt)
                 self.assertIn("numbered 1 through 5 in order", prompt)
                 self.assertIn("three distinct, varied\nfailure_endings", prompt)
                 self.assertNotIn("Fictional Resident One", prompt)
                 self.assertNotIn("Placeholder House", prompt)
+
+    def test_christmas_generation_keeps_its_dialogue_prompt_and_validator_bounds(self):
+        case = valid_case()
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    engine.random,
+                    "choices",
+                    return_value=[engine.THEMES["11"]["villains"][0]],
+                ),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[case, valid_review(case)],
+                ) as generator,
+                patch.object(
+                    engine, "validate_case_data", wraps=engine.validate_case_data
+                ) as validator,
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "STATE_FILE", str(Path(directory) / "case_state.json")
+                ),
+                patch.object(
+                    engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
+                ),
+            ):
+                engine.generate_full_case(
+                    "11",
+                    1,
+                    "test-key",
+                    stage_count=5,
+                    persist_active=False,
+                    christmas=True,
+                )
+
+        prompt = generator.call_args_list[0].args[0]
+        self.assertIn("must contain 50 to 80 spoken words", prompt)
+        self.assertNotIn("aim for 70 to 130 spoken words", prompt)
+        self.assertEqual(validator.call_args.kwargs["min_dialogue_words"], 50)
+        self.assertEqual(validator.call_args.kwargs["max_dialogue_words"], 80)
 
     def test_complete_case_and_puzzle_review_use_flash_lite_with_high_thinking(self):
         case = valid_case()
@@ -291,6 +335,72 @@ class MysteryEngineTests(unittest.TestCase):
     def test_valid_five_stage_case_passes_validation(self):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
+
+    def test_ordinary_investigation_dialogue_hard_word_count_boundaries(self):
+        for word_count, accepted in (
+            (49, False),
+            (50, True),
+            (70, True),
+            (130, True),
+            (200, True),
+            (201, False),
+        ):
+            with self.subTest(word_count=word_count):
+                case = valid_case()
+                case["stages"][0]["dialogue_turns"] = [{
+                    "speaker": "William Murdoch",
+                    "text": " ".join(["x"] * word_count),
+                }]
+                if accepted:
+                    self.assertIs(
+                        engine.validate_case_data(
+                            case, max_lives=5, require_speaker_dialogue=True
+                        ),
+                        case,
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "dialogue must contain 50 to 200 words"
+                    ):
+                        engine.validate_case_data(
+                            case, max_lives=5, require_speaker_dialogue=True
+                        )
+
+    def test_christmas_dialogue_word_count_remains_50_to_80(self):
+        for word_count, accepted in (
+            (49, False),
+            (50, True),
+            (80, True),
+            (81, False),
+        ):
+            with self.subTest(word_count=word_count):
+                case = valid_case()
+                case["stages"][0]["dialogue_turns"] = [{
+                    "speaker": "William Murdoch",
+                    "text": " ".join(["x"] * word_count),
+                }]
+                if accepted:
+                    self.assertIs(
+                        engine.validate_case_data(
+                            case,
+                            max_lives=5,
+                            require_speaker_dialogue=True,
+                            min_dialogue_words=50,
+                            max_dialogue_words=80,
+                        ),
+                        case,
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "dialogue must contain 50 to 80 words"
+                    ):
+                        engine.validate_case_data(
+                            case,
+                            max_lives=5,
+                            require_speaker_dialogue=True,
+                            min_dialogue_words=50,
+                            max_dialogue_words=80,
+                        )
 
     def test_speaker_tagged_dialogue_supports_multiple_characters(self):
         case = valid_case()
