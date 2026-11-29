@@ -1,0 +1,21 @@
+alias: Ring Christmas Phone
+mode: single
+fields:
+  job_id:
+    description: Numeric ID of the prepared Christmas opening WAV
+    example: "123456789012"
+  rehearsal:
+    description: Set true only for the owner-started rehearsal
+    example: false
+sequence:
+  - action: asterisk.send_action
+    data:
+      action: Originate
+      parameters:
+        Channel: PJSIP/8000
+        Context: mystery-ring
+        Exten: "{{ job_id }}"
+        Priority: 1
+        CallerID: "Switchboard <0000>"
+        Timeout: 75000
+        Variable: "CHRISTMAS_MODE={{ 'rehearsal' if rehearsal | default(false) | bool else 'call' }}"

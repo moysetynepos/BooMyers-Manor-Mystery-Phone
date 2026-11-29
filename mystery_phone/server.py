@@ -12,6 +12,7 @@ import secrets
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +50,7 @@ engine = None
 work_queue = queue.Queue(maxsize=QUEUE_SIZE)
 pending_job_ids = set()
 job_ids_lock = threading.Lock()
+christmas_call_lock = threading.Lock()
 
 
 def configure(options_path=OPTIONS_PATH):
@@ -63,10 +65,15 @@ def configure(options_path=OPTIONS_PATH):
     engine = importlib.import_module("engine")
 
 
-def send_ready_webhook(job_id, used_fallback):
+def send_ready_webhook(job_id, used_fallback, christmas=False, rehearsal=False):
     target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
     payload = json.dumps(
-        {"job_id": job_id, "fallback": used_fallback}
+        {
+            "job_id": job_id,
+            "fallback": used_fallback,
+            "christmas": christmas,
+            "rehearsal": rehearsal,
+        }
     ).encode("utf-8")
     request = urllib.request.Request(
         target,
@@ -122,12 +129,62 @@ def cleanup_old_job_audio():
 def process_queue():
     while True:
         job_id, code = work_queue.get()
-        audio_path = os.path.join(engine.MEDIA_DIR, f"{job_id}.wav")
+        audio_path = (
+            os.path.join(engine.MEDIA_DIR, f"{job_id}.wav") if job_id else None
+        )
         used_fallback = False
+        christmas = code == "SURPRISE_CHRISTMAS"
+        rehearsal = code == "CHRISTMAS_REHEARSAL"
         try:
+            if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
+                engine.prepare_christmas_case(
+                    force=code == "CHRISTMAS_PREPARE_FORCE"
+                )
+                work_queue.task_done()
+                continue
+            if rehearsal:
+                engine.copy_christmas_opening(audio_path)
+                engine.set_christmas_status(
+                    "ready",
+                    rehearsal_status="queued",
+                    rehearsal_job_id=job_id,
+                )
+                try:
+                    send_ready_webhook(
+                        job_id, False, christmas=True, rehearsal=True
+                    )
+                finally:
+                    release_job_id(job_id)
+                    work_queue.task_done()
+                continue
             cleanup_old_job_audio()
             engine.handle_dial(code, audio_path)
         except Exception as err:
+            if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
+                LOG.error(
+                    "Christmas preparation failed (%s).", type(err).__name__
+                )
+                work_queue.task_done()
+                continue
+            if christmas:
+                LOG.error(
+                    "Could not load the prepared Christmas call (%s).",
+                    type(err).__name__,
+                )
+                engine.set_christmas_status(
+                    "failed", diagnostic=type(err).__name__
+                )
+                release_job_id(job_id)
+                work_queue.task_done()
+                continue
+            if rehearsal:
+                LOG.error(
+                    "Could not load rehearsal audio (%s).", type(err).__name__
+                )
+                engine.set_christmas_status("ready", rehearsal_status="failed")
+                release_job_id(job_id)
+                work_queue.task_done()
+                continue
             LOG.error(
                 "Could not prepare dialled code %s (%s); using the offline message.",
                 code,
@@ -147,7 +204,15 @@ def process_queue():
                 continue
         try:
             time.sleep(HANDSET_RELEASE_GRACE_SECONDS)
-            send_ready_webhook(job_id, used_fallback)
+            if christmas:
+                status = engine.load_christmas_status()
+                if status.get("status") == "cancelled":
+                    LOG.info("Prepared Christmas call was cancelled before ringing.")
+                else:
+                    engine.set_christmas_status("ready", job_id=job_id)
+                    send_ready_webhook(job_id, used_fallback, christmas=True)
+            else:
+                send_ready_webhook(job_id, used_fallback)
         finally:
             release_job_id(job_id)
             work_queue.task_done()
@@ -167,14 +232,72 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response_body)
 
+    def queue_scheduled_christmas_call(self):
+        with christmas_call_lock:
+            # The UK is on GMT on 24 December, so UTC is the local event time.
+            now = datetime.now(timezone.utc)
+            status = engine.load_christmas_status()
+            if (
+                now.year != 2026
+                or now.month != 12
+                or now.day != 24
+                or now.hour != 20
+            ):
+                self.send_json(403, {"error": "Christmas call is outside its window"})
+                return
+            if status.get("status") != "ready" or status.get(
+                "scheduled_started", False
+            ):
+                self.send_json(409, {"error": "Christmas preparation is not ready"})
+                return
+            try:
+                engine.load_christmas_prepared()
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
+                engine.set_christmas_status(
+                    "failed", diagnostic="prepared_audio_unavailable"
+                )
+                self.send_json(409, {"error": "Christmas preparation is not ready"})
+                return
+
+            job_id = allocate_job_id()
+            engine.set_christmas_status(
+                "preparing", job_id=job_id, scheduled_started=True
+            )
+            try:
+                work_queue.put_nowait((job_id, "SURPRISE_CHRISTMAS"))
+            except queue.Full:
+                release_job_id(job_id)
+                engine.set_christmas_status(
+                    "failed", diagnostic="worker_queue_full"
+                )
+                self.send_json(503, {"error": "telephone queue is full"})
+                return
+        self.send_json(202, {"job_id": job_id, "status": "queued"})
+
     def do_GET(self):
         if self.path == "/health":
             self.send_json(200, {"status": "ok"})
             return
+        if self.path == "/christmas/status":
+            authorization = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(
+                authorization, f"Bearer {REQUEST_TOKEN}"
+            ):
+                self.send_json(401, {"error": "unauthorized"})
+                return
+            self.send_json(200, engine.load_christmas_status())
+            return
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/dial":
+        if self.path not in {
+            "/dial",
+            "/christmas/prepare",
+            "/christmas/rehearse",
+            "/christmas/status",
+            "/christmas/answered",
+            "/christmas/cancel",
+        }:
             self.send_json(404, {"error": "not found"})
             return
         authorization = self.headers.get("Authorization", "")
@@ -183,16 +306,201 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             return
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < content_length <= 1024:
+            if content_length < 0 or content_length > 1024:
                 raise ValueError("invalid request size")
-            body = json.loads(self.rfile.read(content_length))
-            code = body.get("code") if isinstance(body, dict) else None
-            if not isinstance(code, str) or not (
-                re.fullmatch(r"\d{4}", code) or code == "SURPRISE_CHRISTMAS"
-            ):
-                raise ValueError("invalid dialled code")
+            body = json.loads(self.rfile.read(content_length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("invalid request")
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             self.send_json(400, {"error": "invalid request"})
+            return
+
+        if self.path == "/christmas/prepare":
+            status = engine.load_christmas_status()
+            if status.get("status") in {"answered", "completed", "cancelled"}:
+                self.send_json(409, {"error": "The one-time Christmas call is no longer available"})
+                return
+            engine.set_christmas_status("preparing")
+            try:
+                force = str(body.get("force", "")).lower() in {"true", "1"}
+                code = "CHRISTMAS_PREPARE_FORCE" if force else "CHRISTMAS_PREPARE"
+                work_queue.put_nowait((None, code))
+            except queue.Full:
+                engine.set_christmas_status(
+                    "failed", diagnostic="worker_queue_full"
+                )
+                self.send_json(503, {"error": "preparation queue is full"})
+                return
+            self.send_json(202, {"status": "preparing"})
+            return
+
+        if self.path == "/christmas/rehearse":
+            status = engine.load_christmas_status()
+            try:
+                engine.load_christmas_prepared()
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
+                self.send_json(409, {"error": "Christmas preparation is not ready"})
+                return
+            if status.get("status") != "ready" or status.get(
+                "rehearsal_status"
+            ) in {"queued", "ringing"}:
+                self.send_json(409, {"error": "Christmas rehearsal is unavailable"})
+                return
+            job_id = allocate_job_id()
+            engine.set_christmas_status(
+                "ready", rehearsal_status="queued", rehearsal_job_id=job_id
+            )
+            try:
+                work_queue.put_nowait((job_id, "CHRISTMAS_REHEARSAL"))
+            except queue.Full:
+                release_job_id(job_id)
+                engine.set_christmas_status(
+                    "ready", rehearsal_status="failed"
+                )
+                self.send_json(503, {"error": "telephone queue is full"})
+                return
+            self.send_json(202, {"status": "rehearsal_queued"})
+            return
+
+        if self.path == "/christmas/status":
+            event = body.get("event")
+            status = engine.load_christmas_status()
+            if event == "ringing":
+                if (
+                    body.get("job_id") != status.get("job_id")
+                    or status.get("status") != "ready"
+                ):
+                    self.send_json(409, {"error": "stale Christmas call request"})
+                    return
+                engine.set_christmas_status(
+                    "ringing", job_id=status.get("job_id")
+                )
+            elif event == "timeout":
+                if (
+                    body.get("job_id") != status.get("job_id")
+                    or status.get("status") != "ringing"
+                ):
+                    self.send_json(409, {"error": "stale Christmas call request"})
+                    return
+                engine.set_christmas_status(
+                    "ready", job_id=status.get("job_id")
+                )
+            elif event == "exhausted":
+                if (
+                    body.get("job_id") != status.get("job_id")
+                    or status.get("status") not in {"ready", "ringing"}
+                ):
+                    self.send_json(409, {"error": "stale Christmas call request"})
+                    return
+                engine.set_christmas_status(
+                    "failed",
+                    diagnostic="no_answer_before_window_closed",
+                    job_id=status.get("job_id"),
+                )
+            elif event == "rehearsal_ringing":
+                if (
+                    body.get("job_id") != status.get("rehearsal_job_id")
+                    or status.get("rehearsal_status") not in {"queued", "ready"}
+                ):
+                    self.send_json(409, {"error": "stale rehearsal call request"})
+                    return
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="ringing",
+                    rehearsal_job_id=status.get("rehearsal_job_id"),
+                )
+            elif event == "rehearsal_timeout":
+                if (
+                    body.get("job_id") != status.get("rehearsal_job_id")
+                    or status.get("rehearsal_status") != "ringing"
+                ):
+                    self.send_json(409, {"error": "stale rehearsal call request"})
+                    return
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="ready",
+                    rehearsal_job_id=status.get("rehearsal_job_id"),
+                )
+            elif event == "rehearsal_exhausted":
+                if body.get("job_id") != status.get("rehearsal_job_id"):
+                    self.send_json(409, {"error": "stale rehearsal call request"})
+                    return
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="no_answer",
+                    rehearsal_job_id=status.get("rehearsal_job_id"),
+                )
+            elif event == "cancel":
+                engine.set_christmas_status(
+                    "cancelled", job_id=status.get("job_id")
+                )
+            elif event == "rehearsal_cancel":
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="cancelled",
+                )
+            else:
+                self.send_json(400, {"error": "invalid status event"})
+                return
+            self.send_json(200, {"status": "ok"})
+            return
+
+        if self.path == "/christmas/answered":
+            job_id = body.get("job_id")
+            if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+                self.send_json(400, {"error": "invalid call identifier"})
+                return
+            status = engine.load_christmas_status()
+            if str(body.get("rehearsal", "")).lower() in {"true", "1"}:
+                if (
+                    status.get("rehearsal_job_id") != job_id
+                    or status.get("rehearsal_status") != "ringing"
+                ):
+                    self.send_json(409, {"error": "stale rehearsal call"})
+                    return
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="answered",
+                    rehearsal_job_id=job_id,
+                )
+            else:
+                if (
+                    status.get("job_id") != job_id
+                    or status.get("status") != "ringing"
+                ):
+                    self.send_json(409, {"error": "stale Christmas call"})
+                    return
+                engine.set_christmas_status("answered", job_id=job_id)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+
+        if self.path == "/christmas/cancel":
+            status = engine.load_christmas_status()
+            if str(body.get("rehearsal", "")).lower() in {"true", "1"}:
+                engine.set_christmas_status(
+                    status.get("status", "ready"),
+                    rehearsal_status="cancelled",
+                )
+                self.send_json(200, {"status": "rehearsal_cancelled"})
+            else:
+                engine.set_christmas_status(
+                    "cancelled", job_id=status.get("job_id")
+                )
+                self.send_json(200, {"status": "cancelled"})
+            return
+
+        code = body.get("code")
+        if not isinstance(code, str) or not (
+            re.fullmatch(r"\d{4}", code) or code == "SURPRISE_CHRISTMAS"
+        ):
+            self.send_json(400, {"error": "invalid dialled code"})
+            return
+        if code == "SURPRISE_CHRISTMAS":
+            self.queue_scheduled_christmas_call()
             return
 
         job_id = allocate_job_id()
@@ -200,6 +508,10 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             work_queue.put_nowait((job_id, code))
         except queue.Full:
             release_job_id(job_id)
+            if code == "SURPRISE_CHRISTMAS":
+                engine.set_christmas_status(
+                    "failed", diagnostic="worker_queue_full"
+                )
             self.send_json(503, {"error": "telephone queue is full"})
             return
         self.send_json(202, {"job_id": job_id, "status": "queued"})

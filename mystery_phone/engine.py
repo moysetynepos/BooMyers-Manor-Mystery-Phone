@@ -18,6 +18,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.error
 import urllib.request
 import wave
@@ -30,6 +32,9 @@ from datetime import datetime, timezone
 BASE_DIR = os.environ.get("MYSTERY_BASE_DIR", "/config/mystery_phone")
 STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
+CHRISTMAS_PREPARED_FILE = os.path.join(BASE_DIR, "christmas_prepared.json")
+CHRISTMAS_STATUS_FILE = os.path.join(BASE_DIR, "christmas_status.json")
+CHRISTMAS_STATE_FILE = os.path.join(BASE_DIR, "christmas_state.json")
 ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
@@ -44,7 +49,9 @@ STORY_MODEL = "gemini-3.8-flash"
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
+CHRISTMAS_STATUS_LOCK = threading.Lock()
 MAX_CASE_GENERATION_ATTEMPTS = 2
+MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
 MAX_DIALOGUE_TURNS = 6
 
@@ -1547,7 +1554,8 @@ def copy_audio(source, destination):
 def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                 caller_style="", sfx_tag=None, output_wav=OUTPUT_WAV,
                 dialogue_turns=None, speaker_profiles=None,
-                dialogue_cache_key=None, operator_cache_key=None):
+                dialogue_cache_key=None, operator_cache_key=None,
+                update_latest=True, write_fallback=True):
     """Synthesize a call with per-turn and single-voice fallbacks."""
     turns = dialogue_turns or []
     profiles = speaker_profiles or {
@@ -1560,8 +1568,9 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
     # Save plain text backup just in case
     fallback_lines = [t for t in [op_text, caller_text, spoken_dialogue] if t]
     os.makedirs(MEDIA_DIR, exist_ok=True)
-    with open(FALLBACK_TXT, "w", encoding="utf-8") as f:
-        f.write(" ".join(clean_spoken(x) for x in fallback_lines))
+    if write_fallback:
+        with open(FALLBACK_TXT, "w", encoding="utf-8") as f:
+            f.write(" ".join(clean_spoken(x) for x in fallback_lines))
 
     segments = []
     if op_text:
@@ -1593,7 +1602,7 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
         segments.append((c_pcm, bool(op_text)))
 
     build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=output_wav)
-    if output_wav != OUTPUT_WAV:
+    if update_latest and output_wav != OUTPUT_WAV:
         copy_audio(output_wav, OUTPUT_WAV)
 
 
@@ -1676,7 +1685,20 @@ def _cached_stage_pcm(cache_name, cache_key, render):
     return pcm
 
 
-def _render_case_stage(state, api_key, op_text, theme, output_wav=OUTPUT_WAV):
+def _render_case_stage(
+    state, api_key, op_text, theme, output_wav=OUTPUT_WAV, update_latest=True,
+    write_fallback=True
+):
+    if state.get("game_mode") == "christmas":
+        prepared = load_christmas_prepared()
+        stage_path = prepared["assets"].get(f"stage_{state['current_stage'] + 1}")
+        if not stage_path:
+            raise RuntimeError("Prepared Christmas stage audio is missing.")
+        copy_audio(stage_path, output_wav)
+        if update_latest and output_wav != OUTPUT_WAV:
+            copy_audio(output_wav, OUTPUT_WAV)
+        return
+
     case = state["case"]
     stage_index = state["current_stage"]
     stage = case["stages"][stage_index]
@@ -1737,6 +1759,8 @@ def _render_case_stage(state, api_key, op_text, theme, output_wav=OUTPUT_WAV):
         output_wav=output_wav,
         dialogue_cache_key=dialogue_key,
         operator_cache_key=operator_key,
+        update_latest=update_latest,
+        write_fallback=write_fallback,
     )
 
 
@@ -1744,8 +1768,12 @@ def _render_case_stage(state, api_key, op_text, theme, output_wav=OUTPUT_WAV):
 # CASE GENERATION & GAME STATE MANAGEMENT
 # =============================================================================
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
+    if os.path.exists(CHRISTMAS_STATE_FILE):
+        state_path = CHRISTMAS_STATE_FILE
+    else:
+        state_path = STATE_FILE
+    if os.path.exists(state_path):
+        with open(state_path, "r", encoding="utf-8") as f:
             try:
                 return json.load(f)
             except json.JSONDecodeError as err:
@@ -1783,6 +1811,119 @@ def _atomic_write_json(path, value):
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary_path, path)
+
+
+def load_christmas_status():
+    try:
+        with open(CHRISTMAS_STATUS_FILE, "r", encoding="utf-8") as status_file:
+            status = json.load(status_file)
+        if isinstance(status, dict):
+            return status
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return {
+        "status": "not_prepared",
+        "attempts": 0,
+        "updated": _utc_now(),
+        "diagnostic": None,
+        "job_id": None,
+        "rehearsal_status": "idle",
+        "rehearsal_job_id": None,
+        "scheduled_started": False,
+    }
+
+
+def set_christmas_status(
+    status, diagnostic=None, job_id=None, rehearsal_status=None, attempts=None,
+    rehearsal_job_id=None, scheduled_started=None
+):
+    with CHRISTMAS_STATUS_LOCK:
+        previous = load_christmas_status()
+        updated = {
+            "status": status,
+            "attempts": previous.get("attempts", 0) if attempts is None else attempts,
+            "updated": _utc_now(),
+            "diagnostic": diagnostic,
+            "job_id": job_id if job_id is not None else previous.get("job_id"),
+            "rehearsal_status": (
+                previous.get("rehearsal_status", "idle")
+                if rehearsal_status is None else rehearsal_status
+            ),
+            "rehearsal_job_id": (
+                previous.get("rehearsal_job_id")
+                if rehearsal_job_id is None else rehearsal_job_id
+            ),
+            "scheduled_started": (
+                previous.get("scheduled_started", False)
+                if scheduled_started is None else scheduled_started
+            ),
+        }
+        _atomic_write_json(CHRISTMAS_STATUS_FILE, updated)
+    return updated
+
+
+def _validate_asterisk_wav(path):
+    try:
+        with wave.open(path, "rb") as audio_file:
+            return (
+                audio_file.getnchannels() == 1
+                and audio_file.getsampwidth() == 2
+                and audio_file.getframerate() == 8000
+                and audio_file.getnframes() > 0
+            )
+    except (OSError, wave.Error):
+        return False
+
+
+def load_christmas_prepared():
+    with open(CHRISTMAS_PREPARED_FILE, "r", encoding="utf-8") as prepared_file:
+        prepared = json.load(prepared_file)
+    if not isinstance(prepared, dict) or not re.fullmatch(
+        r"[0-9a-f]{32}", str(prepared.get("id", ""))
+    ):
+        raise RuntimeError("The prepared Christmas case is invalid.")
+    state = prepared.get("state")
+    if (
+        not isinstance(state, dict)
+        or state.get("theme_code") != "11"
+        or state.get("difficulty") != 1
+        or state.get("stage_count") != 5
+    ):
+        raise RuntimeError("The prepared Christmas case is invalid.")
+    validate_case_data(
+        state.get("case"),
+        max_lives=DIFFICULTY_PROFILES[1]["lives"],
+        expected_stage_count=5,
+        require_speaker_dialogue=True,
+        min_dialogue_words=50,
+        max_dialogue_words=80,
+        minimum_distinct_styles=4,
+    )
+    asset_root = os.path.join(MEDIA_DIR, f"christmas-{prepared['id']}")
+    assets = prepared.get("assets")
+    required_assets = [
+        *(f"stage_{index}" for index in range(1, 6)),
+        *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
+        *(f"recap_{stage}" for stage in range(1, 6)),
+        "success",
+        *(f"failure_{stage}" for stage in range(1, 6)),
+    ]
+    if not isinstance(assets, dict) or not all(
+        isinstance(assets.get(key), str)
+        and os.path.realpath(assets[key])
+        == os.path.realpath(os.path.join(asset_root, f"{key}.wav"))
+        and _validate_asterisk_wav(assets[key])
+        for key in required_assets
+    ):
+        raise RuntimeError("Prepared Christmas audio is missing or invalid.")
+    return prepared
+
+
+def _christmas_asset(state, name):
+    prepared = load_christmas_prepared()
+    if prepared["state"].get("case_id") != state.get("case_id"):
+        raise RuntimeError("Prepared Christmas audio does not match the active case.")
+    return prepared["assets"][name]
 
 
 def _ensure_case_metadata(state):
@@ -1883,7 +2024,12 @@ def _record_case_history_best_effort(state, status, completed_at=None):
 
 def save_state(state):
     _ensure_case_metadata(state)
-    _atomic_write_json(STATE_FILE, state)
+    state_path = (
+        CHRISTMAS_STATE_FILE
+        if state.get("game_mode") == "christmas"
+        else STATE_FILE
+    )
+    _atomic_write_json(state_path, state)
     _record_case_history_best_effort(
         state,
         "in_progress" if state.get("active") else "paused",
@@ -1891,8 +2037,16 @@ def save_state(state):
 
 
 def clear_state():
-    if os.path.exists(STATE_FILE):
-        os.remove(STATE_FILE)
+    state = load_state()
+    state_path = (
+        CHRISTMAS_STATE_FILE
+        if state and state.get("game_mode") == "christmas"
+        else STATE_FILE
+    )
+    if os.path.exists(state_path):
+        os.remove(state_path)
+    if state and state.get("game_mode") == "christmas":
+        set_christmas_status("completed")
 
 
 def choose_stage_count(difficulty):
@@ -1930,7 +2084,8 @@ def choose_villain(theme, theme_code, recent_history=None):
 
 
 def validate_case_data(
-    case_data, max_lives, expected_stage_count=None, require_speaker_dialogue=False
+    case_data, max_lives, expected_stage_count=None, require_speaker_dialogue=False,
+    min_dialogue_words=75, max_dialogue_words=115, minimum_distinct_styles=0
 ):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
@@ -1972,8 +2127,13 @@ def validate_case_data(
             if require_speaker_dialogue:
                 raise ValueError(f"stage {index} must use speaker-tagged dialogue")
             speech = stage.get("caller_speech")
-        if not isinstance(speech, str) or not 75 <= len(speech.split()) <= 115:
-            raise ValueError(f"stage {index} dialogue must contain 75 to 115 words")
+        if not isinstance(speech, str) or not (
+            min_dialogue_words <= len(speech.split()) <= max_dialogue_words
+        ):
+            raise ValueError(
+                f"stage {index} dialogue must contain {min_dialogue_words} "
+                f"to {max_dialogue_words} words"
+            )
         proof = stage.get("solvability_proof")
         if not isinstance(proof, str) or answer not in proof:
             raise ValueError(f"stage {index} proof must show the exact derived answer")
@@ -2008,6 +2168,10 @@ def validate_case_data(
         isinstance(character, str) and character.strip() for character in characters
     ):
         raise ValueError("the case must list one to six supporting characters")
+    if minimum_distinct_styles and len(
+        {stage["puzzle_style"] for stage in stages}
+    ) < minimum_distinct_styles:
+        raise ValueError("the case does not use enough distinct puzzle styles")
     return case_data
 
 
@@ -2099,7 +2263,10 @@ def _history_context(history=None):
     return "\n".join(rows) if rows else "No previous cases are recorded."
 
 
-def generate_full_case(theme_code, difficulty, api_key, stage_count=None):
+def generate_full_case(
+    theme_code, difficulty, api_key, stage_count=None, persist_active=True,
+    christmas=False
+):
     if theme_code == "50":
         theme_code = random.choice(list(THEMES.keys()))
     theme = THEMES[theme_code]
@@ -2134,9 +2301,19 @@ def generate_full_case(theme_code, difficulty, api_key, stage_count=None):
     private_profile = load_private_profile()
     private_context = _profile_prompt_context(private_profile, theme_code)
 
+    word_range = "50 to 80" if christmas else "75 to 115"
+    christmas_guidance = """
+This is the special Christmas Eve Save Santa introduction. Keep every stage direct,
+forgiving, festive and easy to understand over a telephone; use short spoken
+instructions, avoid obscure trivia or complicated arithmetic, and use at least four
+different puzzle styles in an organic, non-repeating order. Give especially generous
+hints. Use residents and cats from the private profile only when available; do not
+invent household names or details. Do not penalise anyone for requesting hints.
+""" if christmas else ""
     prompt = f"""
 You are designing a complete, atmospheric, {stage_count}-stage interactive audio mystery played over a vintage
 rotary telephone by the household described in the private personalization context.
+{christmas_guidance}
 
 THEME: {theme['name']}
 SETTING & CHARACTERS: {theme['setting']}
@@ -2191,7 +2368,7 @@ STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 3. Every answer MUST be uniquely deducible from information the callers hear. Players must not need
 outside trivia, a screen, image, or an unspoken convention other than standard telephone dial letters.
 4. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
-5. Each stage's speaker-tagged dialogue must total 75 to 115 words, with all necessary clues spoken aloud.
+5. Each stage's speaker-tagged dialogue must total {word_range} words, with all necessary clues spoken aloud.
 6. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
 7. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
 8. Vary puzzle approaches naturally where it strengthens the story. Styles may include witness
@@ -2247,6 +2424,9 @@ to the theme.
                 max_lives,
                 expected_stage_count=stage_count,
                 require_speaker_dialogue=True,
+                min_dialogue_words=50 if christmas else 75,
+                max_dialogue_words=80 if christmas else 115,
+                minimum_distinct_styles=4 if christmas else 0,
             )
             case_data["voice_profiles"] = _case_voice_profiles(
                 case_data, villain["name"], recent_history
@@ -2281,8 +2461,182 @@ to the theme.
         "villain_name": villain["name"],
         "case": case_data,
     }
-    save_state(state)
+    if persist_active:
+        save_state(state)
     return state
+
+
+def christmas_opening_text():
+    profile = load_private_profile()
+    residents = profile["residents"]
+    first_name = residents[0]["name"]
+    second_name = residents[1]["name"] if len(residents) > 1 else "your companion"
+    cats = profile["cats"]
+    cat_reference = (
+        f"{' and '.join(cat['name'] for cat in cats[:2])} may know more than "
+        "they are letting on."
+        if cats else "The manor cats may know more than they are letting on."
+    )
+    return (
+        f"{first_name}? Yes, {first_name} first, please. And {second_name}, do come "
+        "to the telephone. This is no ordinary wrong number: Santa has somehow "
+        "established a Christmas connection through sheer magic, and he urgently "
+        "needs your help. The line has been disconnected since you moved in, you "
+        "say? Quite. I shall pretend that is not my concern. "
+        f"{cat_reference} You will have five clues and five chances on each; hints "
+        "are always free. Get comfortable, and listen carefully. Operator here, "
+        "connecting the North Pole now."
+    )
+
+
+def prepare_christmas_case(api_key=None, force=False):
+    previous_status = load_christmas_status()
+    if previous_status.get("status") in {"answered", "completed", "cancelled"}:
+        raise RuntimeError("The one-time Christmas call is no longer available.")
+
+    try:
+        prepared = load_christmas_prepared()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError, ValueError):
+        prepared = None
+    if prepared is not None and not force:
+        set_christmas_status("ready", attempts=previous_status.get("attempts", 0))
+        return prepared
+
+    attempts = int(previous_status.get("attempts", 0)) + 1
+    if attempts > MAX_CHRISTMAS_PREPARATION_ATTEMPTS:
+        set_christmas_status(
+            "failed",
+            diagnostic="preparation_attempt_limit",
+            attempts=previous_status.get("attempts", 0),
+        )
+        raise RuntimeError("The Christmas preparation attempt limit has been reached.")
+
+    set_christmas_status("preparing", attempts=attempts)
+    temporary_directory = None
+    try:
+        api_key = api_key if api_key is not None else get_api_key()
+        state = generate_full_case(
+            "11", 1, api_key, stage_count=5, persist_active=False, christmas=True
+        )
+        theme = THEMES["11"]
+        prepared_id = uuid.uuid4().hex
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        temporary_directory = tempfile.mkdtemp(
+            prefix=".christmas-preparing-", dir=MEDIA_DIR
+        )
+        asset_names = [
+            *(f"stage_{index}" for index in range(1, 6)),
+            *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
+            *(f"recap_{stage}" for stage in range(1, 6)),
+            "success",
+            *(f"failure_{stage}" for stage in range(1, 6)),
+        ]
+        assets = {}
+
+        for stage_index, stage in enumerate(state["case"]["stages"]):
+            state["current_stage"] = stage_index
+            operator_line = (
+                christmas_opening_text()
+                if stage_index == 0
+                else f"Clue {stage_index + 1} of five. Listen carefully, and take your time."
+            )
+            path = os.path.join(temporary_directory, f"stage_{stage_index + 1}.wav")
+            _render_case_stage(
+                state, api_key, operator_line, theme, path,
+                update_latest=False, write_fallback=False,
+            )
+            assets[f"stage_{stage_index + 1}"] = path
+
+            for hint_index, hint in enumerate(stage["hints"], start=1):
+                key = f"hint_{stage_index + 1}_{hint_index}"
+                hint_path = os.path.join(temporary_directory, f"{key}.wav")
+                render_call(
+                    api_key,
+                    op_text=f"Hint {hint_index}. {hint}",
+                    output_wav=hint_path,
+                    update_latest=False,
+                    write_fallback=False,
+                )
+                assets[key] = hint_path
+
+            recap_key = f"recap_{stage_index + 1}"
+            recap_path = os.path.join(temporary_directory, f"{recap_key}.wav")
+            render_call(
+                api_key,
+                op_text=(
+                    f"Clue {stage_index + 1} recap. "
+                    f"{stage.get('recap') or _stage_spoken_text(stage)}"
+                ),
+                output_wav=recap_path,
+                update_latest=False,
+                write_fallback=False,
+            )
+            assets[recap_key] = recap_path
+
+            failure_key = f"failure_{stage_index + 1}"
+            failure_path = os.path.join(temporary_directory, f"{failure_key}.wav")
+            render_call(
+                api_key,
+                op_text=(
+                    f"That was the final chance. The answer was "
+                    f"{', '.join(stage['answer'])}. The line has been seized."
+                ),
+                caller_text=state["case"]["failure_endings"][0],
+                caller_voice=theme["villain_voice"],
+                caller_style=theme["villain_style"],
+                sfx_tag=theme["sfx_tag"],
+                output_wav=failure_path,
+                update_latest=False,
+                write_fallback=False,
+            )
+            assets[failure_key] = failure_path
+
+        success_path = os.path.join(temporary_directory, "success.wav")
+        render_call(
+            api_key,
+            op_text=state["case"]["victory_operator"],
+            caller_text=state["case"]["victory_caller"],
+            caller_voice=theme["voice"],
+            caller_style=theme["voice_style"],
+            sfx_tag=theme["sfx_tag"],
+            output_wav=success_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        assets["success"] = success_path
+
+        if not all(_validate_asterisk_wav(path) for path in assets.values()):
+            raise RuntimeError("Prepared Christmas audio failed WAV validation.")
+
+        state["current_stage"] = 0
+        final_directory = os.path.join(MEDIA_DIR, f"christmas-{prepared_id}")
+        os.replace(temporary_directory, final_directory)
+        temporary_directory = None
+        final_assets = {
+            key: os.path.join(final_directory, f"{key}.wav") for key in asset_names
+        }
+        prepared = {
+            "id": prepared_id,
+            "prepared_at": _utc_now(),
+            "state": state,
+            "assets": final_assets,
+        }
+        _atomic_write_json(CHRISTMAS_PREPARED_FILE, prepared)
+        set_christmas_status("ready", attempts=attempts)
+        return prepared
+    except Exception as error:
+        if temporary_directory and os.path.isdir(temporary_directory):
+            shutil.rmtree(temporary_directory)
+        LOGGER.error("Christmas preparation failed (%s).", type(error).__name__)
+        set_christmas_status(
+            "failed", diagnostic=type(error).__name__, attempts=attempts
+        )
+        raise
+
+
+def copy_christmas_opening(output_wav):
+    prepared = load_christmas_prepared()
+    copy_audio(prepared["assets"]["stage_1"], output_wav)
 
 
 def failure_ending_for_case(state):
@@ -2304,6 +2658,11 @@ def handle_dial(raw_code, output_wav=None):
     def render_response(*args, **kwargs):
         return render_call(*args, output_wav=output_wav, **kwargs)
 
+    def play_prepared_christmas(state, asset_name):
+        copy_audio(_christmas_asset(state, asset_name), output_wav)
+        if output_wav != OUTPUT_WAV:
+            copy_audio(output_wav, OUTPUT_WAV)
+
     code = str(raw_code).strip().upper()
 
     # First physical test: play the bundled recording without internet or an API key.
@@ -2316,6 +2675,19 @@ def handle_dial(raw_code, output_wav=None):
     # Replays are also local and do not need Gemini access.
     if code == "0202" and os.path.exists(OUTPUT_WAV):
         copy_audio(OUTPUT_WAV, output_wav)
+        return
+
+    if code == "SURPRISE_CHRISTMAS":
+        prepared = load_christmas_prepared()
+        state = copy.deepcopy(prepared["state"])
+        state["active"] = True
+        state["game_mode"] = "christmas"
+        state["current_stage"] = 0
+        state["hint_index"] = 0
+        save_state(state)
+        copy_audio(prepared["assets"]["stage_1"], output_wav)
+        if output_wav != OUTPUT_WAV:
+            copy_audio(output_wav, OUTPUT_WAV)
         return
 
     api_key = get_api_key()
@@ -2345,19 +2717,6 @@ def handle_dial(raw_code, output_wav=None):
             caller_style=egg["style"],
             sfx_tag="radio" if code == "1940" else None
         )
-        return
-
-    # 3. ONE-SHOT CHRISTMAS EVE SURPRISE (Save Santa + Cats, Level 1 Very Easy)
-    if code == "SURPRISE_CHRISTMAS":
-        state = generate_full_case("11", 1, api_key)
-        theme = THEMES["11"]
-        op_line = (
-            "Good evening! Switchboard here. Merry Christmas Eve! "
-            "I have a rather frantic priority call coming in from the North Pole, and I believe "
-            "the cats may already be involved. Grab a pen and notepad quickly, "
-            "and I shall put you straight through!"
-        )
-        _render_case_stage(state, api_key, op_line, theme, output_wav)
         return
 
     # 4. SWITCHBOARD DIRECTORY / NEW GAME MENU (0000)
@@ -2456,7 +2815,10 @@ def handle_dial(raw_code, output_wav=None):
         state["hint_index"] = min(state["hint_index"] + 1, max(0, len(hints) - 1))
         save_state(state)
         op_line = f"Switchboard Hint Line, hint number {h_idx + 1}. {hint_msg}"
-        render_response(api_key, op_text=op_line)
+        if state.get("game_mode") == "christmas":
+            play_prepared_christmas(state, f"hint_{idx + 1}_{h_idx + 1}")
+        else:
+            render_response(api_key, op_text=op_line)
         return
 
     # 7. CASE RECAP (0303)
@@ -2467,7 +2829,10 @@ def handle_dial(raw_code, output_wav=None):
             f"{state['case'].get('case_title', state['theme_name'])}, with {state['lives_left']} "
             f"chances remaining on this clue. {recap}"
         )
-        render_response(api_key, op_text=op_line)
+        if state.get("game_mode") == "christmas":
+            play_prepared_christmas(state, f"recap_{idx + 1}")
+        else:
+            render_response(api_key, op_text=op_line)
         return
 
     # 8. GIVE UP (9999) -> Reveal answer + Theme-Specific Villain Bad Ending
@@ -2479,6 +2844,10 @@ def handle_dial(raw_code, output_wav=None):
         )
         bad_speech = failure_ending_for_case(state)
         _record_case_history_best_effort(state, "failure", _utc_now())
+        if state.get("game_mode") == "christmas":
+            play_prepared_christmas(state, f"failure_{idx + 1}")
+            clear_state()
+            return
         clear_state()
         render_response(
             api_key,
@@ -2504,14 +2873,17 @@ def handle_dial(raw_code, output_wav=None):
             )
             _record_case_history_best_effort(state, "success", _utc_now())
             clear_state()
-            render_response(
-                api_key,
-                op_text=op_win,
-                caller_text=caller_win,
-                caller_voice=theme["voice"],
-                caller_style=theme["voice_style"],
-                sfx_tag=theme["sfx_tag"]
-            )
+            if state.get("game_mode") == "christmas":
+                play_prepared_christmas(state, "success")
+            else:
+                render_response(
+                    api_key,
+                    op_text=op_win,
+                    caller_text=caller_win,
+                    caller_voice=theme["voice"],
+                    caller_style=theme["voice_style"],
+                    sfx_tag=theme["sfx_tag"]
+                )
         else:
             state["current_stage"] = next_idx
             state["lives_left"] = state["max_lives"]
@@ -2536,6 +2908,10 @@ def handle_dial(raw_code, output_wav=None):
             )
             bad_speech = failure_ending_for_case(state)
             _record_case_history_best_effort(state, "failure", _utc_now())
+            if state.get("game_mode") == "christmas":
+                play_prepared_christmas(state, f"failure_{idx + 1}")
+                clear_state()
+                return
             clear_state()
             render_response(
                 api_key,

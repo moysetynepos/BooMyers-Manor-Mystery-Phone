@@ -1,0 +1,10 @@
+alias: Prepare Christmas Mystery Now
+mode: single
+fields:
+  force:
+    description: Explicitly generate a replacement, preserving the previous valid case if generation fails
+    example: false
+sequence:
+  - action: rest_command.mystery_phone_prepare
+    data:
+      force: "{{ force | default(false) }}"

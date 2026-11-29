@@ -1,0 +1,21 @@
+alias: Cancel Christmas Surprise or Rehearsal
+mode: single
+fields:
+  rehearsal:
+    description: Set true to cancel the manual rehearsal instead of the scheduled call
+    example: false
+sequence:
+  - action: rest_command.mystery_phone_christmas_cancel
+    data:
+      rehearsal: "{{ rehearsal | default(false) }}"
+  - if:
+      - condition: template
+        value_template: "{{ rehearsal | default(false) }}"
+    then:
+      - action: script.turn_off
+        target:
+          entity_id: script.christmas_rehearsal_window
+    else:
+      - action: script.turn_off
+        target:
+          entity_id: script.christmas_call_window
