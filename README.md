@@ -45,4 +45,7 @@ See [`INSTALLATION.md`](INSTALLATION.md) for a plain-English setup and first-tes
 
 For a separate Windows-only Gemini model and character-voice diagnostic, see
 [`windows_gemini_diagnostic/README.md`](windows_gemini_diagnostic/README.md).
+Its modular-generation foundation and future telephone-readiness design are
+documented in
+[`windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md`](windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md).
 The utility is independent of the installed Home Assistant system.

@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "properties": {
+    "artifact_type": {"type": "string"},
+    "artifact_schema_version": {"type": "integer", "enum": [1]},
+    "run_id": {"type": "string"},
+    "created_at": {"type": "string"},
+    "dependency_hashes": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {"type": "string"}
+    },
+    "payload": {"type": "object"}
+  },
+  "required": [
+    "artifact_type",
+    "artifact_schema_version",
+    "run_id",
+    "created_at",
+    "dependency_hashes",
+    "payload"
+  ]
+}

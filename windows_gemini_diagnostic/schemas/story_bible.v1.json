@@ -1,0 +1,240 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [1]
+    },
+    "theme": {
+      "type": "string"
+    },
+    "difficulty": {
+      "type": "integer",
+      "enum": [1, 2, 3, 4, 5]
+    },
+    "case_title": {
+      "type": "string"
+    },
+    "case_summary": {
+      "type": "string"
+    },
+    "setting": {
+      "type": "string"
+    },
+    "atmosphere": {
+      "type": "string"
+    },
+    "intended_difficulty": {
+      "type": "string"
+    },
+    "central_mystery_or_threat": {
+      "type": "string"
+    },
+    "conflict_or_threat": {
+      "type": "string"
+    },
+    "characters": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "role": {"type": "string"},
+          "motivation": {"type": "string"},
+          "personality": {"type": "string"},
+          "speech_style": {"type": "string"},
+          "what_they_know": {"type": "string"}
+        },
+        "required": [
+          "name",
+          "role",
+          "motivation",
+          "personality",
+          "speech_style",
+          "what_they_know"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "opposing_force": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "kind": {"type": "string"},
+        "actual_objective_or_drive": {"type": "string"},
+        "development": {"type": "string"},
+        "consequences_if_successful": {"type": "string"}
+      },
+      "required": [
+        "name",
+        "kind",
+        "actual_objective_or_drive",
+        "development",
+        "consequences_if_successful"
+      ],
+      "additionalProperties": false
+    },
+    "initial_player_knowledge": {
+      "type": "string"
+    },
+    "escalation_overview": {
+      "type": "string"
+    },
+    "discovery_sequence": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "properties": {
+          "stage": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
+          "discovery_id": {"type": "string"},
+          "discovery": {"type": "string"},
+          "discovery_fact_ids": {
+            "type": "array",
+            "items": {"type": "string"}
+          },
+          "meaningful_consequence": {"type": "string"},
+          "new_understanding_or_option": {"type": "string"},
+          "tension_change": {"type": "string"},
+          "post_solution_scene_opportunity": {"type": "string"}
+        },
+        "required": [
+          "stage",
+          "discovery_id",
+          "discovery",
+          "discovery_fact_ids",
+          "meaningful_consequence",
+          "new_understanding_or_option",
+          "tension_change",
+          "post_solution_scene_opportunity"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "final_confrontation": {
+      "type": "string"
+    },
+    "possible_outcomes": {
+      "type": "object",
+      "properties": {
+        "success": {"type": "string"},
+        "failure_endings": {
+          "type": "array",
+          "minItems": 3,
+          "items": {"type": "string"}
+        }
+      },
+      "required": ["success", "failure_endings"],
+      "additionalProperties": false
+    },
+    "story_facts": {
+      "type": "array",
+      "minItems": 11,
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "properties": {
+          "fact_id": {"type": "string"},
+          "statement": {"type": "string"},
+          "first_revealed_stage": {
+            "type": "integer",
+            "enum": [0, 1, 2, 3, 4, 5]
+          },
+          "first_revealed_moment": {
+            "type": "string",
+            "enum": [
+              "before_case",
+              "investigation",
+              "after_correct_answer"
+            ]
+          }
+        },
+        "required": [
+          "fact_id",
+          "statement",
+          "first_revealed_stage",
+          "first_revealed_moment"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "knowledge_ledger": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "properties": {
+          "stage": {"type": "integer", "enum": [1, 2, 3, 4, 5]},
+          "players_know_at_start": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string"}
+          },
+          "facts_available_during_investigation": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "string"}
+          },
+          "facts_revealed_only_after_correct_answer": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "string"}
+          },
+          "character_knowledge_at_start": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "character": {"type": "string"},
+                "known_fact_ids": {
+                  "type": "array",
+                  "items": {"type": "string"}
+                }
+              },
+              "required": ["character", "known_fact_ids"],
+              "additionalProperties": false
+            }
+          },
+          "continuity_note": {"type": "string"}
+        },
+        "required": [
+          "stage",
+          "players_know_at_start",
+          "facts_available_during_investigation",
+          "facts_revealed_only_after_correct_answer",
+          "character_knowledge_at_start",
+          "continuity_note"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "theme",
+    "difficulty",
+    "case_title",
+    "case_summary",
+    "setting",
+    "atmosphere",
+    "intended_difficulty",
+    "central_mystery_or_threat",
+    "conflict_or_threat",
+    "characters",
+    "opposing_force",
+    "initial_player_knowledge",
+    "escalation_overview",
+    "discovery_sequence",
+    "final_confrontation",
+    "possible_outcomes",
+    "story_facts",
+    "knowledge_ledger"
+  ],
+  "additionalProperties": false
+}
