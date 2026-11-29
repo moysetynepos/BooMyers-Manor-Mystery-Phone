@@ -5,6 +5,7 @@ import base64
 import getpass
 import io
 import json
+import re
 import shutil
 import socket
 import struct
@@ -21,7 +22,10 @@ from pathlib import Path
 
 STORY_MODEL = "gemini-3.8-flash"
 FLASH_LITE_STORY_MODEL = "gemini-3.1-flash-lite"
+FLASH_LITE_35_STORY_MODEL = "gemini-3.5-flash-lite"
 TTS_MODEL = "gemini-3.8-flash-tts"
+MYSTERY_THINKING_LEVEL = "high"
+DEFAULT_MYSTERY_TIMEOUT_SECONDS = 600
 MIN_TTS_INTERVAL_SECONDS = 22
 TELEPHONE_AUDIO_FILTER = (
     "highpass=f=280,lowpass=f=3350,"
@@ -37,6 +41,21 @@ STOP_CATEGORIES = {
     "model_unavailable",
 }
 OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
+PUZZLE_STYLES = (
+    "witness_contradiction",
+    "alibi_timeline",
+    "telephone_message",
+    "coded_telegram",
+    "sound_or_earlier_detail",
+    "cross_stage_deduction",
+    "logical_elimination",
+    "number_conversion",
+    "investigative_discovery",
+)
+RESERVED_CODES = {
+    "0000", "0001", "0101", "0202", "0303", "0404", "0505",
+    "0666", "1895", "1939", "1940", "1999", "6369", "9999",
+}
 
 OPERATOR = {
     "name": "The Operator",
@@ -114,6 +133,14 @@ class DiagnosticError(Exception):
     def __init__(self, category):
         self.category = category
         super().__init__("Gemini diagnostic failed: " + category)
+
+
+class MysteryStructureError(ValueError):
+    """A fixed, sanitized reason a generated case failed structural validation."""
+
+    def __init__(self, category):
+        self.category = category
+        super().__init__(category)
 
 
 def classify_error(status=None, response_body=b""):
@@ -454,6 +481,232 @@ def _story_payload():
     }
 
 
+def _full_mystery_prompt():
+    return f"""
+Create one complete, original BooMyers Manor interactive mystery for a fictional
+vintage-telephone game. Use only invented people and fictional locations. Use
+generic personalisation: do not refer to a real household, address, neighbour,
+private profile, or sensitive personal information.
+
+Write a coherent beginning, development, and conclusion across exactly five
+connected stages. Keep character names, locations, chronology, evidence, and
+the antagonist consistent. Earlier evidence must matter later. The recurring
+switchboard voice is a woman known only as The Operator: professional,
+authoritative, brisk, dryly humorous, and occasionally impatient, with crisp
+1940s British G.P.O.-style diction. She usually stays composed around
+supernatural events, connects calls, introduces scenes, and gives concise
+assistance without dominating, revealing answers, or disclosing an identity,
+biography, or origin. Never imitate a real performer. Supporting characters
+need distinct, consistent voices and motives. Introduce a suitable antagonist
+with a credible motive and concrete consequences; the victory ending must
+resolve the mystery, and failure endings must show distinct consequences.
+
+Every stage must be a playable telephone puzzle. Each answer is a unique,
+derivable four-digit string, with all necessary evidence spoken aloud. Do not
+rely on outside trivia, visual information, or unstated conventions other than
+standard telephone dial letters. Use puzzle approaches from the supported
+styles below where they naturally serve the story; variety is encouraged, not
+required, and styles may recur when coherent. Do not follow a fixed sequence
+or distribution. Each stage's dialogue must contain 75 to 115 spoken words
+total, in one to six
+speaker-tagged turns, with The Operator present in at least three stages.
+Give every stage three useful hints, at least four distinct escalating
+wrong-answer reactions, and an
+internal derivation that shows the exact answer and why the spoken clues rule
+out reasonable alternatives. Every listed supporting character must speak in
+at least one stage and have a distinct voice.
+
+Do not use a four-digit answer in this reserved set:
+{sorted(RESERVED_CODES)}. Also do not use any answer ending in 01, 02, 03,
+04, or 05. Answers must be distinct.
+
+Return ONLY valid JSON with this shape. Do not use markdown or add text outside
+the JSON:
+{{
+  "case_title": "Short evocative non-spoiler title",
+  "case_summary": "One or two non-spoiler sentences describing the setting and threat",
+  "supporting_characters": ["One to six named witnesses, suspects, or allies"],
+  "antagonist": {{
+    "name": "The antagonist's name",
+    "motivation": "The antagonist's motive",
+    "consequences": "What happens if the antagonist succeeds"
+  }},
+  "operator_intro": "Brief warm, brisk opening from The Operator, under 45 words",
+  "stages": [
+    {{
+      "stage": 1,
+      "puzzle_style": "one value from: {', '.join(PUZZLE_STYLES)}",
+      "answer": "4-digit string",
+      "solvability_proof": "Internal derivation with exact answer digits",
+      "dialogue_turns": [
+        {{"speaker": "The Operator", "text": "Natural spoken dialogue"}}
+      ],
+      "recap": "Short operator summary of the stage and clue",
+      "hints": ["Gentle nudge", "Method", "Near-solution guidance"],
+      "wrong_reactions": ["At least four distinct escalating reactions"]
+    }}
+  ],
+  "victory_operator": "Brief warm congratulation",
+  "victory_caller": "Story-specific triumphant finale resolving the mystery",
+  "bad_ending_villain": "Story-specific failure finale for the antagonist",
+  "failure_endings": [
+    "At least three distinct theme- and plot-appropriate failure finales"
+  ]
+}}
+Return exactly five stages numbered 1 to 5. All clues needed for each answer
+must appear in its spoken dialogue; solvability_proof is internal and must not
+contain a clue absent from the dialogue. Use no fixed puzzle sequence.
+"""
+
+
+def _mystery_payload():
+    return {
+        "contents": [{
+            "role": "user",
+            "parts": [{"text": _full_mystery_prompt()}],
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": MYSTERY_THINKING_LEVEL},
+        },
+    }
+
+
+def _required_string(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_full_mystery(case_data):
+    """Mirror production case checks and enforce the diagnostic's five-stage brief."""
+    if not isinstance(case_data, dict):
+        raise MysteryStructureError("response_not_object")
+
+    required_fields = (
+        "case_title", "case_summary", "operator_intro", "victory_operator",
+        "victory_caller", "bad_ending_villain",
+    )
+    if any(not _required_string(case_data.get(field)) for field in required_fields):
+        raise MysteryStructureError("missing_case_field")
+
+    antagonist = case_data.get("antagonist")
+    if not isinstance(antagonist, dict) or any(
+        not _required_string(antagonist.get(field))
+        for field in ("name", "motivation", "consequences")
+    ):
+        raise MysteryStructureError("invalid_antagonist")
+
+    characters = case_data.get("supporting_characters")
+    if not isinstance(characters, list) or not 1 <= len(characters) <= 6 or not all(
+        _required_string(character) for character in characters
+    ):
+        raise MysteryStructureError("invalid_supporting_characters")
+
+    endings = case_data.get("failure_endings")
+    if (
+        not isinstance(endings, list)
+        or len(endings) < 3
+        or not all(_required_string(ending) for ending in endings)
+        or len(set(endings)) < 3
+    ):
+        raise MysteryStructureError("invalid_failure_endings")
+
+    stages = case_data.get("stages")
+    if not isinstance(stages, list) or len(stages) != 5:
+        raise MysteryStructureError("stage_count")
+
+    answers = set()
+    operator_stages = 0
+    supporting_speakers = set()
+    for index, stage in enumerate(stages, start=1):
+        if not isinstance(stage, dict) or type(stage.get("stage")) is not int or stage["stage"] != index:
+            raise MysteryStructureError("stage_order")
+        answer = stage.get("answer")
+        if (
+            not isinstance(answer, str)
+            or re.fullmatch(r"[0-9]{4}", answer) is None
+            or answer in RESERVED_CODES
+            or answer.endswith(("01", "02", "03", "04", "05"))
+            or answer in answers
+        ):
+            raise MysteryStructureError("invalid_answer")
+        answers.add(answer)
+
+        style = stage.get("puzzle_style")
+        if style not in PUZZLE_STYLES:
+            raise MysteryStructureError("invalid_puzzle_style")
+
+        proof = stage.get("solvability_proof")
+        if not _required_string(proof) or answer not in proof:
+            raise MysteryStructureError("invalid_solvability_proof")
+
+        turns = stage.get("dialogue_turns")
+        if not isinstance(turns, list) or not 1 <= len(turns) <= 6:
+            raise MysteryStructureError("invalid_dialogue_turns")
+        spoken_text = []
+        stage_has_operator = False
+        for turn in turns:
+            if (
+                not isinstance(turn, dict)
+                or set(turn) != {"speaker", "text"}
+                or not _required_string(turn.get("speaker"))
+                or len(turn["speaker"]) > 80
+                or not _required_string(turn.get("text"))
+                or len(turn["text"]) > 800
+                or any(
+                    ord(character) < 32 and character not in "\t\n\r"
+                    for character in turn["speaker"] + turn["text"]
+                )
+            ):
+                raise MysteryStructureError("invalid_dialogue_turn")
+            spoken_text.append(turn["text"].strip())
+            speaker = turn["speaker"].casefold()
+            if speaker == "the operator":
+                stage_has_operator = True
+            if any(speaker == character.casefold() for character in characters):
+                supporting_speakers.add(speaker)
+        if not 75 <= len(" ".join(spoken_text).split()) <= 115:
+            raise MysteryStructureError("dialogue_word_count")
+        operator_stages += int(stage_has_operator)
+
+        hints = stage.get("hints")
+        if not isinstance(hints, list) or len(hints) != 3 or not all(
+            _required_string(hint) for hint in hints
+        ):
+            raise MysteryStructureError("invalid_hints")
+        reactions = stage.get("wrong_reactions")
+        if not isinstance(reactions, list) or len(reactions) < 4 or not all(
+            _required_string(reaction) for reaction in reactions
+        ):
+            raise MysteryStructureError("invalid_wrong_reactions")
+        if not _required_string(stage.get("recap")):
+            raise MysteryStructureError("missing_recap")
+
+    if (
+        operator_stages < 3
+        or supporting_speakers != {character.casefold() for character in characters}
+    ):
+        raise MysteryStructureError("missing_recurring_dialogue")
+    return case_data
+
+
+def _extract_token_usage(response):
+    usage = response.get("usageMetadata", response.get("usage_metadata", {}))
+    if not isinstance(usage, dict):
+        return None
+    fields = {
+        "prompt_token_count": ("promptTokenCount", "prompt_token_count"),
+        "candidate_token_count": ("candidatesTokenCount", "candidateTokenCount", "candidate_token_count"),
+        "total_token_count": ("totalTokenCount", "total_token_count"),
+        "thoughts_token_count": ("thoughtsTokenCount", "thoughts_token_count"),
+    }
+    counts = {}
+    for name, possible_keys in fields.items():
+        value = next((usage[key] for key in possible_keys if key in usage), None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            counts[name] = value
+    return counts or None
+
+
 def _record_result(
     test_id, label, model, status, category=None, duration=None, response_status=None
 ):
@@ -602,6 +855,97 @@ def run_diagnostics(
     return report
 
 
+def run_full_mystery_test(
+    client, output_directory, model, timeout, confirm, say=print
+):
+    """Make at most one confirmed full-case request and save local review artifacts."""
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    label = (
+        f"Complete five-stage mystery ({model}, high thinking, "
+        "one request; no TTS, editorial request, or retries)"
+    )
+    report = {
+        "test_date_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "timeout_seconds": timeout,
+        "requests_made": 0,
+        "request_duration_seconds": None,
+        "response_status": None,
+        "token_usage": None,
+        "structural_validation": "not_run",
+        "editorial_review": "not_run_requires_separate_owner_confirmation",
+        "human_review": "required",
+        "status": "skipped",
+        "error_category": None,
+        "generated_case_file": None,
+    }
+
+    say(label)
+    if confirm(label):
+        requests_before = client.request_count
+        try:
+            response = client.generate(
+                model, _mystery_payload(), timeout=timeout
+            )
+            text = _extract_text(response)
+            report["response_status"] = client.last_response_status
+            report["token_usage"] = _extract_token_usage(response)
+            try:
+                case_data = json.loads(text)
+            except json.JSONDecodeError:
+                raw_name = f"generated_case_{run_stamp}.txt"
+                (output_directory / raw_name).write_text(text + "\n", encoding="utf-8")
+                report["generated_case_file"] = raw_name
+                raise DiagnosticError("invalid_response") from None
+
+            case_name = f"generated_case_{run_stamp}.json"
+            (output_directory / case_name).write_text(
+                json.dumps(case_data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            report["generated_case_file"] = case_name
+            try:
+                validate_full_mystery(case_data)
+            except MysteryStructureError as error:
+                report["structural_validation"] = "failed"
+                report["error_category"] = "invalid_case_structure"
+                report["structural_validation_error"] = error.category
+                report["status"] = "failure"
+            else:
+                report["structural_validation"] = "passed"
+                report["status"] = "success"
+        except DiagnosticError as error:
+            report["status"] = "failure"
+            report["error_category"] = error.category
+            if error.category == "invalid_response":
+                report["structural_validation"] = "not_run"
+        finally:
+            report["requests_made"] = client.request_count - requests_before
+            report["request_duration_seconds"] = (
+                round(client.last_request_duration, 2)
+                if client.last_request_duration is not None
+                else None
+            )
+            if report["response_status"] is None:
+                report["response_status"] = client.last_response_status
+    else:
+        say("Request declined; no API call was made.")
+
+    report_name = f"mystery_report_{run_stamp}.json"
+    report_path = output_directory / report_name
+    report["report_file"] = report_name
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    say(f"Structural validation: {report['structural_validation']}")
+    say("Editorial review: not run; requires separate owner confirmation.")
+    say("Human review: required.")
+    say(f"Requests made: {report['requests_made']}")
+    say(f"Local case/report output: {output_directory}")
+    return report
+
+
 def _confirm_from_console(label):
     answer = input(f"Make this request? {label} [y/N]: ").strip().casefold()
     return answer == "y"
@@ -623,7 +967,31 @@ def main(argv=None):
             "with no TTS tests"
         ),
     )
+    story_mode.add_argument(
+        "--mystery-35-flash-lite",
+        action="store_true",
+        help="offer one complete five-stage mystery request using Gemini 3.5 Flash Lite at High thinking",
+    )
+    story_mode.add_argument(
+        "--mystery-31-flash-lite",
+        action="store_true",
+        help="offer one complete five-stage comparison request using Gemini 3.1 Flash Lite at High thinking",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        default=DEFAULT_MYSTERY_TIMEOUT_SECONDS,
+        help=(
+            "timeout for the full-mystery request (default: "
+            f"{DEFAULT_MYSTERY_TIMEOUT_SECONDS}; allowed: 30-3600)"
+        ),
+    )
     args = parser.parse_args(argv)
+    if (
+        (args.mystery_35_flash_lite or args.mystery_31_flash_lite)
+        and not 30 <= args.timeout_seconds <= 3600
+    ):
+        parser.error("--timeout-seconds must be between 30 and 3600 for a full mystery.")
     print("BooMyers Manor - standalone Gemini diagnostic")
     print("No Home Assistant files are read or changed. API requests are never retried.")
     if args.story_only:
@@ -633,6 +1001,18 @@ def main(argv=None):
             "Gemini 3.1 Flash Lite comparison mode: at most one confirmed story "
             "request; no TTS requests."
         )
+    if args.mystery_35_flash_lite:
+        print(
+            "Full-mystery mode: Gemini 3.5 Flash Lite at High thinking; "
+            "at most one confirmed request; no TTS, editorial request, or retries."
+        )
+    if args.mystery_31_flash_lite:
+        print(
+            "Full-mystery comparison mode: Gemini 3.1 Flash Lite at High thinking; "
+            "at most one confirmed request; no TTS, editorial request, or retries."
+        )
+    if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
+        print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
     print("Output folder: diagnostic_output (inside this utility folder)")
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required. Install a current Python 3 release.")
@@ -642,6 +1022,22 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
+        model = (
+            FLASH_LITE_35_STORY_MODEL
+            if args.mystery_35_flash_lite
+            else FLASH_LITE_STORY_MODEL
+        )
+        report = run_full_mystery_test(
+            client,
+            OUTPUT_DIRECTORY,
+            model,
+            args.timeout_seconds,
+            _confirm_from_console,
+        )
+        if report["status"] == "failure":
+            print(f"Full-mystery test failed. Sanitised category: {report['error_category']}")
+        return
     try:
         report = run_diagnostics(
             client,

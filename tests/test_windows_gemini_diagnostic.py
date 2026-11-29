@@ -39,6 +39,65 @@ def story_response():
     }
 
 
+def valid_full_mystery():
+    stages = []
+    styles = (diagnostic.PUZZLE_STYLES[0],) * 5
+    operator_text = "The line is clear. Listen closely, and I shall connect the next witness."
+    witness_text = " ".join(f"clue{index}" for index in range(70))
+    for index, (answer, style) in enumerate(
+        zip(("2000", "3000", "4000", "5000", "6000"), styles), start=1
+    ):
+        stages.append({
+            "stage": index,
+            "puzzle_style": style,
+            "answer": answer,
+            "solvability_proof": f"The spoken clues derive the exact four digits {answer}.",
+            "dialogue_turns": [
+                {"speaker": "The Operator", "text": operator_text},
+                {"speaker": "Mara Vale", "text": witness_text},
+            ],
+            "recap": "The witness places the lantern beside the east door.",
+            "hints": ["Recall the clue.", "Order the details.", "Read the four digits."],
+            "wrong_reactions": ["The call grows tense."] * 4,
+        })
+    return {
+        "case_title": "The Lantern at Low Tide",
+        "case_summary": "A storm traps several visitors at a fictional coastal manor.",
+        "supporting_characters": ["Mara Vale"],
+        "antagonist": {
+            "name": "Elias Wren",
+            "motivation": "He wants to conceal a forged inheritance record.",
+            "consequences": "The evidence will be destroyed and an innocent guest blamed.",
+        },
+        "operator_intro": "Good evening. BooMyers Manor Exchange.",
+        "stages": stages,
+        "victory_operator": "Well done. The case is closed.",
+        "victory_caller": "The evidence is safe and the guests are free.",
+        "bad_ending_villain": "Elias escapes as the record burns.",
+        "failure_endings": [
+            "The record burns in the old stove.",
+            "The culprit escapes across the flooded causeway.",
+            "The witnesses are locked inside the manor.",
+        ],
+    }
+
+
+def full_mystery_response(case, usage=None):
+    return {
+        "candidates": [{
+            "content": {
+                "parts": [{"text": json.dumps(case)}]
+            }
+        }],
+        "usageMetadata": usage or {
+            "promptTokenCount": 1500,
+            "candidatesTokenCount": 8000,
+            "totalTokenCount": 9500,
+            "thoughtsTokenCount": 2400,
+        },
+    }
+
+
 def tts_response(pcm=None):
     pcm = pcm or struct.pack("<h", 500) * 2400
     return {
@@ -217,6 +276,167 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["tests"][0]["response_status"], 200)
         self.assertIsNone(report["tests"][0]["error_category"])
         self.assertNotIn(secret, json.dumps(report))
+
+    def test_full_mystery_request_uses_high_thinking_once_and_matches_production_structure(self):
+        secret = "private-test-key"
+        case = valid_full_mystery()
+        requests = []
+
+        def opener(request, timeout):
+            requests.append((request, timeout))
+            return FakeResponse(full_mystery_response(case))
+
+        client = diagnostic.GeminiClient(secret, opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_full_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                600,
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+            )
+
+            generated_case = json.loads(
+                (Path(directory) / report["generated_case_file"]).read_text(encoding="utf-8")
+            )
+            self.assertNotIn("caller_speech", generated_case["stages"][0])
+            self.assertNotIn("voice_profiles", generated_case)
+            self.assertIn("antagonist", generated_case)
+            self.assertEqual(
+                len({stage["puzzle_style"] for stage in generated_case["stages"]}),
+                1,
+            )
+            production_engine.validate_case_data(
+                generated_case,
+                max_lives=5,
+                expected_stage_count=5,
+                require_speaker_dialogue=True,
+                min_dialogue_words=75,
+                max_dialogue_words=115,
+            )
+            self.assertIn("caller_speech", generated_case["stages"][0])
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(len(requests), 1)
+        request, timeout = requests[0]
+        self.assertEqual(timeout, 600)
+        self.assertEqual(
+            request.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/"
+            "models/gemini-3.5-flash-lite:generateContent",
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), secret)
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(
+            payload["generationConfig"],
+            {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "high"},
+            },
+        )
+        self.assertIn("fictional", payload["contents"][0]["parts"][0]["text"])
+        self.assertEqual(client.request_count, 1)
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["model"], diagnostic.FLASH_LITE_35_STORY_MODEL)
+        self.assertEqual(report["thinking_level"], "high")
+        self.assertEqual(report["response_status"], 200)
+        self.assertEqual(report["token_usage"]["total_token_count"], 9500)
+        self.assertEqual(report["structural_validation"], "passed")
+        self.assertEqual(
+            report["editorial_review"],
+            "not_run_requires_separate_owner_confirmation",
+        )
+        self.assertEqual(report["human_review"], "required")
+        self.assertEqual(report["status"], "success")
+        self.assertNotIn(secret, json.dumps(saved_report))
+        self.assertNotIn("case_title", json.dumps(saved_report))
+
+    def test_full_mystery_decline_makes_no_request_and_saves_review_status(self):
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=lambda *_args, **_kwargs: self.fail("declined test must not call API"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_full_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                600,
+                confirm=lambda _label: False,
+                say=lambda _message: None,
+            )
+            report_path = Path(directory) / report["report_file"]
+            report_path_exists = report_path.is_file()
+
+        self.assertEqual(report["status"], "skipped")
+        self.assertEqual(report["requests_made"], 0)
+        self.assertEqual(report["structural_validation"], "not_run")
+        self.assertEqual(report["human_review"], "required")
+        self.assertTrue(report_path_exists)
+
+    def test_full_mystery_accepts_repeated_styles_but_rejects_unknown_style(self):
+        self.assertEqual(diagnostic.PUZZLE_STYLES, production_engine.PUZZLE_STYLES)
+        self.assertTrue(diagnostic.RESERVED_CODES <= production_engine.RESERVED_CODES)
+        self.assertTrue(all(
+            code in diagnostic.RESERVED_CODES
+            or code.endswith(("01", "02", "03", "04", "05"))
+            for code in production_engine.RESERVED_CODES
+        ))
+
+        case = valid_full_mystery()
+        self.assertEqual(
+            {stage["puzzle_style"] for stage in case["stages"]},
+            {diagnostic.PUZZLE_STYLES[0]},
+        )
+        self.assertIs(diagnostic.validate_full_mystery(case), case)
+
+        case = valid_full_mystery()
+        case["stages"][0]["puzzle_style"] = "made_up_style"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_puzzle_style")
+
+    def test_full_mystery_rejects_reserved_answers(self):
+        case = valid_full_mystery()
+        case["stages"][0]["answer"] = "1940"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_answer")
+
+    def test_full_mystery_quota_failure_is_reported_without_retry_or_raw_error(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            self.assertEqual(timeout, 600)
+            raise urllib.error.HTTPError(
+                request.full_url,
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(b'{"message":"private quota details"}'),
+            )
+
+        client = diagnostic.GeminiClient("secret-key", opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_full_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                600,
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["response_status"], 429)
+        self.assertEqual(report["error_category"], "quota_exhausted")
+        self.assertNotIn("private quota details", json.dumps(report))
+        self.assertNotIn("secret-key", json.dumps(report))
 
     def test_invalid_story_json_and_shape_are_reported_as_invalid_response(self):
         class InvalidResponse:
@@ -511,6 +731,27 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             diagnostic.FLASH_LITE_STORY_MODEL,
         )
         self.assertEqual(run_diagnostics.call_args.kwargs["story_timeout"], 60)
+
+    def test_full_mystery_commands_select_exact_high_thinking_models(self):
+        for option, expected_model in (
+            ("--mystery-35-flash-lite", diagnostic.FLASH_LITE_35_STORY_MODEL),
+            ("--mystery-31-flash-lite", diagnostic.FLASH_LITE_STORY_MODEL),
+        ):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
+                with (
+                    patch.object(diagnostic, "OUTPUT_DIRECTORY", Path(directory)),
+                    patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+                    patch.object(
+                        diagnostic,
+                        "run_full_mystery_test",
+                        return_value={"status": "success"},
+                    ) as run_mystery,
+                    patch("sys.stdout", io.StringIO()),
+                ):
+                    diagnostic.main([option])
+
+                self.assertEqual(run_mystery.call_args.args[2], expected_model)
+                self.assertEqual(run_mystery.call_args.args[3], 600)
 
 
 if __name__ == "__main__":
