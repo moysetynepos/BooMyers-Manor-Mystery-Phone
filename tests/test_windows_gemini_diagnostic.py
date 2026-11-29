@@ -126,6 +126,203 @@ def full_mystery_response(case, usage=None):
     }
 
 
+def valid_story_blueprint():
+    return {
+        "theme": "BooMyers Manor Mystery",
+        "difficulty": 3,
+        "case_title": "The Lantern at Low Tide",
+        "case_summary": "A storm traps visitors at a fictional coastal manor.",
+        "setting": "A coastal manor during a winter storm.",
+        "atmosphere": "Tense, intimate, and faintly uncanny.",
+        "intended_difficulty": "Layered but fair.",
+        "central_mystery_or_threat": "Who moved the lantern from the east door?",
+        "conflict_or_threat": "A trapped visitor may not find the safe passage.",
+        "characters": [{
+            "name": "Mara Vale",
+            "role": "Keeper of the manor",
+            "motivation": "She wants to guide the visitors safely out.",
+            "personality": "Practical, observant, and protective.",
+            "speech_style": "Measured, plain-spoken, and precise.",
+            "what_they_know": "She knows the manor's old lantern routes.",
+        }],
+        "opposing_force": {
+            "name": "Elias Wren",
+            "kind": "Person",
+            "actual_objective_or_drive": "He wants to conceal a forged inheritance record.",
+            "development": "His efforts to hide the record put the visitors at risk.",
+            "consequences_if_successful": "The record is destroyed and an innocent guest is blamed.",
+        },
+        "initial_player_knowledge": "The lantern was found burning after the storm.",
+        "escalation_overview": "Each discovery reveals more about the sealed passage.",
+        "discovery_sequence": [
+            {
+                "stage": index,
+                "discovery_id": f"discovery_{index}",
+                "discovery": f"Discovery {index} establishes a new fact about the lantern.",
+                "meaningful_consequence": (
+                    f"Discovery {index} changes what the visitors can safely do."
+                ),
+                "new_understanding_or_option": f"The visitors learn route {index}.",
+                "tension_change": f"The storm makes route {index} more urgent.",
+                "post_solution_scene_opportunity": (
+                    f"A caller reacts to the route {index} discovery."
+                ),
+            }
+            for index in range(1, 6)
+        ],
+        "final_confrontation": "The visitors confront Elias beside the east door.",
+        "possible_outcomes": {
+            "success": "The record is preserved and the visitors leave safely.",
+            "failure_endings": [
+                "The record burns in the old stove.",
+                "The culprit escapes across the flooded causeway.",
+                "The witnesses are locked inside the manor.",
+            ],
+        },
+    }
+
+
+def valid_puzzle_blueprint(story=None):
+    story = story or valid_story_blueprint()
+    puzzles = []
+    for index, discovery in enumerate(story["discovery_sequence"], start=1):
+        answer = f"{index + 1}000"
+        evidence = [
+            {
+                "evidence_id": f"s{index}_e1",
+                "fact": f"Mara heard the east clock strike at {index + 5}.",
+            },
+            {
+                "evidence_id": f"s{index}_e2",
+                "fact": f"The register places the signal after the hour {index + 5}.",
+            },
+        ]
+        evidence_ids = [item["evidence_id"] for item in evidence]
+        puzzles.append({
+            "stage": index,
+            "discovery_id": discovery["discovery_id"],
+            "discovery": discovery["discovery"],
+            "narrative_consequence": discovery["meaningful_consequence"],
+            "puzzle_style": diagnostic.PUZZLE_STYLES[(index - 1) % len(diagnostic.PUZZLE_STYLES)],
+            "answer": answer,
+            "evidence": evidence,
+            "solution_proof": {
+                "answer": answer,
+                "required_evidence_ids": evidence_ids,
+                "derivation_steps": [{
+                    "evidence_ids": evidence_ids,
+                    "deduction": f"Both records constrain the signal for discovery {index}.",
+                }],
+                "uniqueness_explanation": "The two records exclude each alternative signal.",
+            },
+            "hint_plan": [
+                {"level": "subtle_observation", "guidance": "Notice the clock record."},
+                {"level": "useful_connection", "guidance": "Connect the clock with the register."},
+                {"level": "clearer_method", "guidance": "Compare both records to eliminate alternatives."},
+            ],
+        })
+    return {
+        "theme": story["theme"],
+        "difficulty": story["difficulty"],
+        "puzzles": puzzles,
+    }
+
+
+def valid_radio_script(story=None, puzzles=None):
+    story = story or valid_story_blueprint()
+    puzzles = puzzles or valid_puzzle_blueprint(story)
+    case = valid_full_mystery()
+    case["theme"] = story["theme"]
+    case["difficulty"] = story["difficulty"]
+    case["case_title"] = story["case_title"]
+    case["case_summary"] = story["case_summary"]
+    case["supporting_characters"] = [character["name"] for character in story["characters"]]
+    case["story_arc"] = {
+        "central_mystery": story["central_mystery_or_threat"],
+        "initial_knowledge": story["initial_player_knowledge"],
+        "stakes": story["conflict_or_threat"],
+        "escalation": story["escalation_overview"],
+        "resolution": story["final_confrontation"],
+        "character_motivations": [
+            {
+                "character": character["name"],
+                "motivation": character["motivation"],
+            }
+            for character in story["characters"]
+        ],
+    }
+    opposition = story["opposing_force"]
+    case["antagonist"] = {
+        "name": opposition["name"],
+        "motivation": opposition["actual_objective_or_drive"],
+        "consequences": opposition["consequences_if_successful"],
+    }
+    case["victory_caller"] = story["possible_outcomes"]["success"]
+    case["failure_endings"] = story["possible_outcomes"]["failure_endings"]
+    case["bad_ending_villain"] = case["failure_endings"][0]
+    evidence_dialogue_map = []
+    for stage, puzzle in zip(case["stages"], puzzles["puzzles"]):
+        index = stage["stage"]
+        facts = [item["fact"] for item in puzzle["evidence"]]
+        stage["puzzle_style"] = puzzle["puzzle_style"]
+        stage["answer"] = puzzle["answer"]
+        step_text = puzzle["solution_proof"]["derivation_steps"][0]["deduction"]
+        required_ids = puzzle["solution_proof"]["required_evidence_ids"]
+        stage["solvability_proof"] = (
+            f"Derived four-digit answer: {puzzle['answer']} using "
+            f"{', '.join(required_ids)}. {step_text}"
+        )
+        stage["narrative_consequence"] = (
+            story["discovery_sequence"][index - 1]["meaningful_consequence"]
+        )
+        stage["dialogue_turns"] = [
+            {
+                "speaker": "The Operator",
+                "text": "Good evening. Keep the line clear while I put you through to the keeper.",
+            },
+            {
+                "speaker": "Mara Vale",
+                "text": (
+                    f"{facts[0]} {facts[1]} I have kept watch at this house for many years, "
+                    f"{story['discovery_sequence'][index - 1]['discovery']} "
+                    "and the storm has altered every familiar sound. The eastern passage "
+                    "is still closed, although someone has moved the old lantern. I cannot "
+                    "say why the register and the bell disagree, but I know both were "
+                    "checked before the weather turned. We should consider what this "
+                    "changes before anyone risks crossing the flooded lower hall."
+                ),
+            },
+        ]
+        stage["hints"] = [
+            "Notice the old clock record.",
+            "Connect the clock record with the witness's careful register.",
+            "Compare those two records to eliminate alternatives and infer the signal.",
+        ]
+        stage["wrong_reactions"] = [
+            "The line gives a faint crackle.",
+            "Mara pauses, listening to the storm.",
+            "The exchange bell rings once, sharply.",
+            "The keeper asks for another attempt before the tide rises.",
+        ]
+        for item in puzzle["evidence"]:
+            evidence_dialogue_map.append({
+                "stage": index,
+                "claim_type": "evidence",
+                "claim_id": item["evidence_id"],
+                "coverage_type": "verbatim",
+                "spoken_quote": item["fact"],
+            })
+        discovery = story["discovery_sequence"][index - 1]
+        evidence_dialogue_map.append({
+            "stage": index,
+            "claim_type": "discovery",
+            "claim_id": discovery["discovery_id"],
+            "coverage_type": "verbatim",
+            "spoken_quote": discovery["discovery"],
+        })
+    return {"case": case, "evidence_dialogue_map": evidence_dialogue_map}
+
+
 def tts_response(pcm=None):
     pcm = pcm or struct.pack("<h", 500) * 2400
     return {
@@ -583,6 +780,609 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertNotIn("private quota details", json.dumps(report))
         self.assertNotIn("secret-key", json.dumps(report))
 
+    def test_multistage_pipeline_runs_three_confirmed_high_thinking_requests_in_order(self):
+        secret = "pipeline-runtime-key"
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        paraphrased_fact = "Mara heard the eastern clock chime at 6."
+        original_fact = puzzles["puzzles"][0]["evidence"][0]["fact"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                original_fact, paraphrased_fact
+            )
+        )
+        next(
+            item for item in script["evidence_dialogue_map"]
+            if item["claim_id"] == puzzles["puzzles"][0]["evidence"][0]["evidence_id"]
+        ).update({
+            "coverage_type": "paraphrase",
+            "spoken_quote": paraphrased_fact,
+        })
+        generated = [story, puzzles, script]
+        requests = []
+        confirmations = []
+
+        def opener(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            requests.append((request, timeout, payload))
+            return FakeResponse(full_mystery_response(generated[len(requests) - 1]))
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            secret,
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        timeouts = {
+            "story_architect": 321,
+            "puzzle_designer": 432,
+            "radio_drama_writer": 543,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_multistage_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                timeouts,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+            saved_case = json.loads(
+                (Path(directory) / report["generated_case_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(encoding="utf-8")
+            )
+            saved_evidence_review = json.loads(
+                (Path(directory) / report["evidence_review_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            artifact_names = {path.name for path in Path(directory).iterdir()}
+            self.assertEqual(len(artifact_names), 5)
+            self.assertTrue((Path(directory) / report["story_blueprint_file"]).is_file())
+            self.assertTrue((Path(directory) / report["puzzle_blueprint_file"]).is_file())
+            production_engine.validate_case_data(
+                saved_case,
+                max_lives=5,
+                expected_stage_count=5,
+                require_speaker_dialogue=True,
+                min_dialogue_words=75,
+                max_dialogue_words=115,
+            )
+
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(len(confirmations), 3)
+        self.assertIn("Stage A - Story Architect", confirmations[0])
+        self.assertIn("Stage B - Puzzle Designer", confirmations[1])
+        self.assertIn("Stage C - Radio Drama Writer", confirmations[2])
+        self.assertEqual(client.request_count, 3)
+        self.assertEqual(
+            fake_clock.sleeps,
+            [diagnostic.MIN_GENERATION_INTERVAL_SECONDS] * 2,
+        )
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["requests_made"], 3)
+        self.assertEqual(report["structural_validation"], "passed")
+        self.assertEqual(
+            report["evidence_review"],
+            "paraphrase_semantics_require_human_review",
+        )
+        self.assertEqual(
+            report["paraphrases_requiring_human_review"],
+            [{
+                "stage": 1,
+                "claim_type": "evidence",
+                "claim_id": puzzles["puzzles"][0]["evidence"][0]["evidence_id"],
+            }],
+        )
+        self.assertEqual(
+            report["stages"][2]["evidence_coverage"],
+            "manual_review_required",
+        )
+        self.assertFalse(saved_evidence_review["semantic_equivalence_verified"])
+        self.assertEqual(
+            saved_evidence_review["automatic_check"],
+            "literal_quote_presence_only",
+        )
+        self.assertEqual(
+            [stage["stage"] for stage in report["stages"]],
+            ["story_architect", "puzzle_designer", "radio_drama_writer"],
+        )
+        self.assertTrue(all(stage["status"] == "success" for stage in report["stages"]))
+        self.assertTrue(all(
+            stage["token_usage"]["total_token_count"] == 9500
+            for stage in report["stages"]
+        ))
+        for index, (request, timeout, payload) in enumerate(requests):
+            stage_id = (
+                "story_architect",
+                "puzzle_designer",
+                "radio_drama_writer",
+            )[index]
+            self.assertEqual(timeout, timeouts[stage_id])
+            self.assertEqual(
+                request.full_url,
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "gemini-3.5-flash-lite:generateContent",
+            )
+            self.assertEqual(request.get_header("X-goog-api-key"), secret)
+            self.assertEqual(
+                payload["generationConfig"],
+                {
+                    "responseMimeType": "application/json",
+                    "thinkingConfig": {"thinkingLevel": "high"},
+                },
+            )
+            self.assertNotIn("speechConfig", payload["generationConfig"])
+            self.assertNotIn("speechConfig", payload)
+        self.assertIn(
+            json.dumps(story, ensure_ascii=False, sort_keys=True),
+            requests[1][2]["contents"][0]["parts"][0]["text"],
+        )
+        script_prompt = requests[2][2]["contents"][0]["parts"][0]["text"]
+        self.assertIn(
+            json.dumps(story, ensure_ascii=False, sort_keys=True), script_prompt
+        )
+        self.assertIn(
+            json.dumps(puzzles, ensure_ascii=False, sort_keys=True), script_prompt
+        )
+        self.assertNotIn("evidence_dialogue_map", saved_case)
+        self.assertNotIn(secret, json.dumps(saved_report))
+        self.assertNotIn("case_title", json.dumps(saved_report))
+        self.assertEqual(saved_report["requests_made"], 3)
+
+    def test_multistage_cancellation_before_stage_a_makes_no_request(self):
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=lambda *_args, **_kwargs: self.fail("cancelled pipeline must not request"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_multistage_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                confirm=lambda _label: False,
+                say=lambda _message: None,
+            )
+            files = [path.name for path in Path(directory).iterdir()]
+
+        self.assertEqual(report["status"], "cancelled")
+        self.assertEqual(report["cancelled_stage"], "story_architect")
+        self.assertEqual(report["requests_made"], 0)
+        self.assertEqual(files, [report["report_file"]])
+        self.assertTrue(all(stage["status"] == "not_started" for stage in report["stages"][1:]))
+
+    def test_multistage_cancellation_at_stage_b_or_c_preserves_validated_outputs(self):
+        for cancel_at in (1, 2):
+            with self.subTest(stage=cancel_at), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_blueprint()
+                puzzles = valid_puzzle_blueprint(story)
+                script = valid_radio_script(story, puzzles)
+                response_data = [story, puzzles, script]
+
+                def make_client():
+                    calls = []
+
+                    def opener(request, timeout):
+                        calls.append(request)
+                        return FakeResponse(
+                            full_mystery_response(response_data[len(calls) - 1])
+                        )
+
+                    clock = FakeClock()
+                    client = diagnostic.GeminiClient(
+                        "mock-key",
+                        opener=opener,
+                        clock=clock.clock,
+                        sleeper=clock.sleep,
+                    )
+                    return client, calls
+
+                first_client, first_calls = make_client()
+                first_report = diagnostic.run_multistage_mystery_test(
+                    first_client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: True,
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+                self.assertEqual(first_report["status"], "success")
+                self.assertEqual(len(first_calls), 3)
+                preserved_names = [
+                    first_report["story_blueprint_file"],
+                    first_report["puzzle_blueprint_file"],
+                    first_report["generated_case_file"],
+                    first_report["evidence_review_file"],
+                ]
+                preserved_content = {
+                    name: Path(directory, name).read_bytes() for name in preserved_names
+                }
+
+                second_client, second_calls = make_client()
+                confirmations = []
+                second_report = diagnostic.run_multistage_mystery_test(
+                    second_client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: (
+                        confirmations.append(_label)
+                        or len(confirmations) <= cancel_at
+                    ),
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+
+                self.assertEqual(second_report["status"], "cancelled")
+                self.assertEqual(second_report["cancelled_stage"], (
+                    "puzzle_designer" if cancel_at == 1 else "radio_drama_writer"
+                ))
+                self.assertEqual(len(second_calls), cancel_at)
+                self.assertEqual(second_report["requests_made"], cancel_at)
+                self.assertEqual(
+                    second_report["story_blueprint_file"] is not None, True
+                )
+                self.assertEqual(
+                    second_report["puzzle_blueprint_file"] is not None,
+                    cancel_at == 2,
+                )
+                self.assertIsNone(second_report["generated_case_file"])
+                self.assertEqual(
+                    len(set(preserved_names + [
+                        second_report["story_blueprint_file"],
+                        second_report["puzzle_blueprint_file"],
+                        second_report["report_file"],
+                    ])),
+                    len(preserved_names) + 3,
+                )
+                for name, content in preserved_content.items():
+                    self.assertEqual(Path(directory, name).read_bytes(), content)
+
+    def test_multistage_pipeline_allows_shorter_later_hints_but_keeps_them_distinct(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        fact = puzzles["puzzles"][0]["evidence"][0]["fact"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                fact, fact.rstrip(".") + "!"
+            )
+        )
+        script["case"]["stages"][0]["hints"] = [
+            "Notice the clock's careful notation.",
+            "Check the clock.",
+            "Compare both records.",
+        ]
+
+        case, evidence_review = diagnostic._validate_radio_script(script, story, puzzles)
+
+        self.assertIs(case, script["case"])
+        self.assertEqual(
+            evidence_review["paraphrases_requiring_human_review"],
+            [],
+        )
+        script["case"]["stages"][0]["hints"][1] = script["case"]["stages"][0]["hints"][0]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "duplicate_hints")
+
+    def test_multistage_pipeline_flags_paraphrase_for_human_review_without_semantic_guessing(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        puzzle = puzzles["puzzles"][0]
+        evidence = puzzle["evidence"][0]
+        paraphrase = "Mara heard the eastern clock chime at 6."
+        stage_text = script["case"]["stages"][0]["dialogue_turns"][1]["text"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = stage_text.replace(
+            evidence["fact"], paraphrase
+        )
+        entry = next(
+            item for item in script["evidence_dialogue_map"]
+            if item["claim_id"] == evidence["evidence_id"]
+        )
+        entry["coverage_type"] = "paraphrase"
+        entry["spoken_quote"] = paraphrase
+
+        case, review = diagnostic._validate_radio_script(script, story, puzzles)
+
+        self.assertIs(case, script["case"])
+        self.assertFalse(review["semantic_equivalence_verified"])
+        self.assertEqual(
+            review["paraphrases_requiring_human_review"],
+            [{
+                "stage": 1,
+                "claim_type": "evidence",
+                "claim_id": evidence["evidence_id"],
+            }],
+        )
+        self.assertEqual(
+            next(
+                claim for claim in review["claims"]
+                if claim["claim_id"] == evidence["evidence_id"]
+            )["status"],
+            "paraphrase_requires_human_review",
+        )
+
+        entry["coverage_type"] = "verbatim"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "required_evidence_not_spoken")
+
+    def test_multistage_pipeline_requires_discoveries_and_puzzle_proof_references(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        first_discovery = story["discovery_sequence"][0]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                first_discovery["discovery"], "A different observation occurs."
+            )
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "required_discovery_not_spoken")
+
+        script = valid_radio_script(story, puzzles)
+        script["case"]["stages"][0]["solvability_proof"] = (
+            "Derived four-digit answer: 2000, from unrelated evidence."
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "radio_script_puzzle_mismatch")
+
+        script = valid_radio_script(story, puzzles)
+        script["case"]["story_arc"]["character_motivations"][0]["motivation"] = (
+            "A different motivation."
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "radio_script_story_mismatch")
+
+    def test_pipeline_answer_leakage_detects_spoken_digit_names(self):
+        self.assertTrue(diagnostic._answer_leaks(
+            "The code is two, zero, zero, zero.",
+            "2000",
+        ))
+        self.assertTrue(diagnostic._answer_leaks(
+            "Dial two and zero and zero and zero.",
+            "2000",
+        ))
+        self.assertFalse(diagnostic._answer_leaks(
+            "The code is two, zero, zero, one.",
+            "2000",
+        ))
+
+    def test_pipeline_does_not_force_every_approved_character_to_speak(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        extra_character = {
+            "name": "Ned Bell",
+            "role": "Night porter",
+            "motivation": "He wants the guests to stay safe.",
+            "personality": "Quiet and careful.",
+            "speech_style": "Brief, thoughtful replies.",
+            "what_they_know": "He knows which doors are locked.",
+        }
+        story["characters"].append(extra_character)
+        script["case"]["supporting_characters"].append(extra_character["name"])
+        script["case"]["story_arc"]["character_motivations"].append({
+            "character": extra_character["name"],
+            "motivation": extra_character["motivation"],
+        })
+
+        diagnostic._validate_radio_script(script, story, puzzles)
+
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(script["case"])
+        self.assertEqual(raised.exception.category, "missing_recurring_dialogue")
+
+    def test_multistage_puzzle_designer_can_flag_a_story_design_problem(self):
+        story = valid_story_blueprint()
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            generated = (
+                story
+                if len(calls) == 1
+                else {"design_problem": "A test-only design issue.", "puzzles": []}
+            )
+            return FakeResponse(full_mystery_response(generated))
+
+        fake_clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=fake_clock.clock,
+            sleeper=fake_clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_multistage_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(report["failed_stage"], "puzzle_designer")
+        self.assertEqual(
+            report["stages"][1]["validation_error"],
+            "story_puzzle_design_problem",
+        )
+        self.assertEqual(report["stages"][1]["status"], "failure")
+        self.assertEqual(report["stages"][2]["status"], "not_started")
+        self.assertNotIn("test-only design issue", json.dumps(report))
+
+    def test_multistage_structural_failure_at_each_boundary_stops_before_next_request(self):
+        for failed_stage in range(3):
+            with self.subTest(stage=failed_stage), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_blueprint()
+                puzzles = valid_puzzle_blueprint(story)
+                script = valid_radio_script(story, puzzles)
+                if failed_stage == 0:
+                    story["discovery_sequence"].pop()
+                elif failed_stage == 1:
+                    puzzles["puzzles"][0]["solution_proof"]["required_evidence_ids"][0] = "unknown"
+                else:
+                    script["case"]["stages"][0]["dialogue_turns"][1]["text"] += (
+                        " The answer is 2-0-0-0."
+                    )
+                generated = [story, puzzles, script]
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    return FakeResponse(full_mystery_response(generated[len(calls) - 1]))
+
+                fake_clock = FakeClock()
+                client = diagnostic.GeminiClient(
+                    "test-key",
+                    opener=opener,
+                    clock=fake_clock.clock,
+                    sleeper=fake_clock.sleep,
+                )
+                report = diagnostic.run_multistage_mystery_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: True,
+                    say=lambda _message: None,
+                )
+                self.assertEqual(len(calls), failed_stage + 1)
+                self.assertEqual(client.request_count, failed_stage + 1)
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["failed_stage"], report["stages"][failed_stage]["stage"])
+                self.assertEqual(report["error_category"], "invalid_stage_structure")
+                self.assertEqual(report["stages"][failed_stage]["structural_validation"], "failed")
+                self.assertTrue(all(
+                    stage["status"] == "not_started"
+                    for stage in report["stages"][failed_stage + 1:]
+                ))
+                self.assertEqual(report["stages"][failed_stage]["validation_error"], (
+                    "story_discovery_count" if failed_stage == 0
+                    else "invalid_solution_proof" if failed_stage == 1
+                    else "answer_leakage"
+                ))
+                self.assertEqual(
+                    Path(directory, report["report_file"]).is_file(),
+                    True,
+                )
+                self.assertEqual(
+                    Path(directory, report["story_blueprint_file"]).is_file()
+                    if failed_stage >= 1
+                    else report["story_blueprint_file"] is None,
+                    True,
+                )
+                self.assertEqual(
+                    Path(directory, report["puzzle_blueprint_file"]).is_file()
+                    if failed_stage >= 2
+                    else report["puzzle_blueprint_file"] is None,
+                    True,
+                )
+                self.assertIsNone(report["generated_case_file"])
+                self.assertNotIn("test-key", json.dumps(report))
+
+    def test_multistage_api_failure_is_not_retried_and_preserves_prior_artifacts(self):
+        for failed_stage in range(3):
+            with self.subTest(stage=failed_stage), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_blueprint()
+                puzzles = valid_puzzle_blueprint(story)
+                script = valid_radio_script(story, puzzles)
+                generated = [story, puzzles, script]
+                calls = []
+                secret = "private-api-key"
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    if len(calls) == failed_stage + 1:
+                        raise urllib.error.URLError("private network and key details")
+                    return FakeResponse(full_mystery_response(generated[len(calls) - 1]))
+
+                fake_clock = FakeClock()
+                client = diagnostic.GeminiClient(
+                    secret,
+                    opener=opener,
+                    clock=fake_clock.clock,
+                    sleeper=fake_clock.sleep,
+                )
+                report = diagnostic.run_multistage_mystery_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: True,
+                    say=lambda _message: None,
+                )
+                files = {path.name for path in Path(directory).iterdir()}
+
+                self.assertEqual(len(calls), failed_stage + 1)
+                self.assertEqual(client.request_count, failed_stage + 1)
+                self.assertEqual(report["requests_made"], failed_stage + 1)
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["error_category"], "connection_failure")
+                self.assertEqual(report["stages"][failed_stage]["status"], "failure")
+                self.assertTrue(all(
+                    stage["status"] == "not_started"
+                    for stage in report["stages"][failed_stage + 1:]
+                ))
+                self.assertEqual(
+                    report["story_blueprint_file"] in files,
+                    failed_stage >= 1,
+                )
+                self.assertEqual(
+                    report["puzzle_blueprint_file"] in files,
+                    failed_stage >= 2,
+                )
+                self.assertIsNone(report["generated_case_file"])
+                self.assertNotIn(secret, json.dumps(report))
+                self.assertNotIn("private network", json.dumps(report))
+                self.assertNotIn("details", json.dumps(report))
+                self.assertIn(report["report_file"], files)
+
+    def test_multistage_existing_single_request_diagnostic_is_unchanged(self):
+        case = valid_full_mystery()
+        requests = []
+
+        def opener(request, timeout):
+            requests.append(request)
+            return FakeResponse(full_mystery_response(case))
+
+        client = diagnostic.GeminiClient("existing-mode-key", opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_full_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                600,
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+            )
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(client.request_count, 1)
+
     def test_invalid_story_json_and_shape_are_reported_as_invalid_response(self):
         class InvalidResponse:
             def __enter__(self):
@@ -908,6 +1708,48 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                     "Save Santa and the Mischief Cats",
                 )
                 self.assertEqual(run_mystery.call_args.kwargs["difficulty"], 1)
+
+    def test_multistage_command_selects_three_confirmed_35_flash_lite_stages(self):
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+            patch.object(
+                diagnostic,
+                "run_multistage_mystery_test",
+                return_value={"status": "success"},
+            ) as run_pipeline,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            diagnostic.main([
+                "--multi-stage-mystery-35-flash-lite",
+                "--theme",
+                "Save Santa and the Mischief Cats",
+                "--difficulty",
+                "1",
+                "--story-timeout-seconds",
+                "301",
+                "--puzzle-timeout-seconds",
+                "302",
+                "--script-timeout-seconds",
+                "303",
+            ])
+
+        self.assertEqual(
+            run_pipeline.call_args.args[2],
+            diagnostic.FLASH_LITE_35_STORY_MODEL,
+        )
+        self.assertEqual(
+            run_pipeline.call_args.args[3],
+            {
+                "story_architect": 301,
+                "puzzle_designer": 302,
+                "radio_drama_writer": 303,
+            },
+        )
+        self.assertEqual(
+            run_pipeline.call_args.kwargs["theme"],
+            "Save Santa and the Mischief Cats",
+        )
+        self.assertEqual(run_pipeline.call_args.kwargs["difficulty"], 1)
 
 
 if __name__ == "__main__":
