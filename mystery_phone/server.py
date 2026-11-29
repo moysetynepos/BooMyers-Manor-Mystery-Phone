@@ -128,15 +128,10 @@ def process_queue():
             cleanup_old_job_audio()
             engine.handle_dial(code, audio_path)
         except Exception as err:
-            message = str(err)[:240]
-            api_key = os.environ.get("GEMINI_API_KEY", "")
-            if api_key:
-                message = message.replace(api_key, "[redacted]")
             LOG.error(
-                "Could not prepare dialled code %s (%s: %s); using the offline message.",
+                "Could not prepare dialled code %s (%s); using the offline message.",
                 code,
                 type(err).__name__,
-                message,
             )
             try:
                 engine.copy_audio(engine.UNAVAILABLE_AUDIO, audio_path)

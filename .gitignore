@@ -2,5 +2,6 @@ __pycache__/
 *.py[cod]
 secrets.yaml
 .env
+private_profile.json
 case_state.json
 case_state.json.tmp

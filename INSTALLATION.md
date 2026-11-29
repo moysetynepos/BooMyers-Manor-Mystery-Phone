@@ -16,6 +16,12 @@ These steps install the files in this repository; they do not change your Home A
 
 The add-on stores game progress in its private persistent data directory and shares audio through Home Assistant's `/media/asterisk` folder. Its local request port is protected by the token you just created.
 
+### Optional private story profile
+
+To personalize new stories, create `/data/private_profile.json` in the add-on's persistent data directory. On the Home Assistant host, add-on data is commonly available under `/addon_configs/boomyers_mystery_phone/`; use your existing file-management method to write the file there so the add-on sees it at `/data/private_profile.json`. Copy the structure of [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json), replacing only the fictional placeholders with details you choose to share. Do not edit the public source code or commit the real file.
+
+The profile is optional and is read when a new story or Easter egg is generated, so edits apply to later calls without converting a saved case. Missing or invalid JSON safely uses generic fictional defaults. The profile is not exposed by the add-on API or written to logs. Gemini receives only the fields selected as relevant to the requested story. Do not include an address, neighbours' identities, credentials, or sensitive personal histories; details are never filled in automatically from outside sources.
+
 ### Update an existing installation
 
 After this startup fix is merged, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.2` from **Settings → Apps**. This release disables Docker's extra init wrapper: Home Assistant's base image already runs s6-overlay as PID 1, and nesting the wrapper prevents s6 from starting. The update does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`.
