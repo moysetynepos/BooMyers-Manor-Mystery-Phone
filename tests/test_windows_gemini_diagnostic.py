@@ -8,6 +8,7 @@ import unittest
 import urllib.error
 import wave
 from pathlib import Path
+from random import Random
 from unittest.mock import patch
 
 from mystery_phone import engine as production_engine
@@ -196,23 +197,53 @@ def valid_puzzle_blueprint(story=None):
                 "evidence_id": f"s{index}_e2",
                 "fact": f"The register places the signal after the hour {index + 5}.",
             },
+            {
+                "evidence_id": f"s{index}_e3",
+                "fact": f"Mara was at the east passage when the signal arrived.",
+            },
         ]
         evidence_ids = [item["evidence_id"] for item in evidence]
+        step_count = {1: 1, 2: 2, 3: 2, 4: 3, 5: 4}[
+            story["difficulty"]
+        ]
+        derivation_steps = []
+        for step_index in range(step_count):
+            step_evidence_ids = (
+                evidence_ids
+                if step_count == 1
+                else evidence_ids[:2] if step_index == 0
+                else [evidence_ids[2]]
+            )
+            derivation_steps.append({
+                "step_id": f"s{index}_step_{step_index + 1}",
+                "evidence_ids": step_evidence_ids,
+                "prior_stage_evidence": [],
+                "depends_on_steps": (
+                    [f"s{index}_step_{step_index}"]
+                    if step_index > 0 else []
+                ),
+                "deduction": (
+                    f"Derivation step {step_index + 1} constrains discovery {index}."
+                ),
+            })
         puzzles.append({
             "stage": index,
             "discovery_id": discovery["discovery_id"],
             "discovery": discovery["discovery"],
             "narrative_consequence": discovery["meaningful_consequence"],
             "puzzle_style": diagnostic.PUZZLE_STYLES[(index - 1) % len(diagnostic.PUZZLE_STYLES)],
+            "style_rationale": "The evidence is compared to eliminate alternatives.",
+            "reasoning_mechanism": "Compare timing and location constraints.",
+            "narrative_discovery_link": (
+                f"The answer establishes the approved discovery {index}."
+            ),
             "answer": answer,
             "evidence": evidence,
             "solution_proof": {
                 "answer": answer,
                 "required_evidence_ids": evidence_ids,
-                "derivation_steps": [{
-                    "evidence_ids": evidence_ids,
-                    "deduction": f"Both records constrain the signal for discovery {index}.",
-                }],
+                "required_prior_stage_evidence": [],
+                "derivation_steps": derivation_steps,
                 "uniqueness_explanation": "The two records exclude each alternative signal.",
             },
             "hint_plan": [
@@ -267,7 +298,12 @@ def valid_radio_script(story=None, puzzles=None):
         stage["puzzle_style"] = puzzle["puzzle_style"]
         stage["answer"] = puzzle["answer"]
         step_text = puzzle["solution_proof"]["derivation_steps"][0]["deduction"]
-        required_ids = puzzle["solution_proof"]["required_evidence_ids"]
+        required_ids = puzzle["solution_proof"]["required_evidence_ids"] + [
+            reference["evidence_id"]
+            for reference in puzzle["solution_proof"][
+                "required_prior_stage_evidence"
+            ]
+        ]
         stage["solvability_proof"] = (
             f"Derived four-digit answer: {puzzle['answer']} using "
             f"{', '.join(required_ids)}. {step_text}"
@@ -284,6 +320,7 @@ def valid_radio_script(story=None, puzzles=None):
                 "speaker": "Mara Vale",
                 "text": (
                     f"{facts[0]} {facts[1]} I have kept watch at this house for many years, "
+                    f"{facts[2]} "
                     f"{story['discovery_sequence'][index - 1]['discovery']} "
                     "and the storm has altered every familiar sound. The eastern passage "
                     "is still closed, although someone has moved the old lantern. I cannot "
@@ -350,6 +387,318 @@ class FakeClock:
 
 
 class WindowsGeminiDiagnosticTests(unittest.TestCase):
+    def test_puzzle_difficulty_reference_covers_all_levels_and_varies_examples(self):
+        reference = diagnostic.load_puzzle_difficulty_reference()
+        self.assertEqual(
+            [level["level"] for level in reference["difficulties"]],
+            [1, 2, 3, 4, 5],
+        )
+        self.assertEqual(reference["examples_per_request"], 2)
+
+        for difficulty in range(1, 6):
+            with self.subTest(difficulty=difficulty):
+                level = reference["difficulties"][difficulty - 1]
+                self.assertGreaterEqual(len(level["examples"]), 2)
+                self.assertGreaterEqual(
+                    len({example["mechanism"] for example in level["examples"]}),
+                    2,
+                )
+                self.assertTrue(all(
+                    example["worked_reasoning"] and example["why_this_fits"]
+                    for example in level["examples"]
+                ))
+                self.assertTrue(level["weak_example"]["why_weak"])
+                self.assertEqual(len(level["hint_guidance"]), 3)
+                self.assertEqual(
+                    set(level["evidence_guidance"]),
+                    {"sufficiency", "ambiguity", "misleading_clues", "uniqueness"},
+                )
+                selected = diagnostic.select_puzzle_difficulty_examples(
+                    difficulty,
+                    rng=Random(100 + difficulty),
+                )
+                self.assertEqual(selected["difficulty"], difficulty)
+                self.assertEqual(len(selected["examples"]), 2)
+                self.assertEqual(
+                    len({example["mechanism"] for example in selected["examples"]}),
+                    2,
+                )
+                self.assertTrue(all(
+                    example in reference["difficulties"][difficulty - 1]["examples"]
+                    for example in selected["examples"]
+                ))
+
+        selections = {
+            tuple(sorted(
+                example["id"]
+                for example in diagnostic.select_puzzle_difficulty_examples(
+                    3, rng=Random(seed)
+                )["examples"]
+            ))
+            for seed in range(12)
+        }
+        self.assertGreater(len(selections), 1)
+
+    def test_puzzle_designer_prompt_uses_selected_difficulty_and_fresh_examples(self):
+        story = valid_story_blueprint()
+        story["difficulty"] = 1
+        selected = diagnostic.select_puzzle_difficulty_examples(
+            1, rng=Random(17)
+        )
+        prompt = " ".join(
+            diagnostic._puzzle_designer_prompt(story, selected).split()
+        )
+
+        self.assertIn('"difficulty": 1', prompt)
+        self.assertIn("one clear inference", prompt)
+        self.assertIn(
+            "They are structural heuristics, not proof of genuine difficulty.",
+            prompt,
+        )
+        self.assertIn(
+            "Never add evidence or a derivation step solely to meet a count.",
+            prompt,
+        )
+        self.assertIn("Do not copy their answers", prompt)
+        self.assertIn(
+            "Other primary styles may use earlier-stage facts as supporting evidence",
+            prompt,
+        )
+        self.assertIn("styles are not tied to difficulty levels", prompt)
+        for example in selected["examples"]:
+            self.assertIn(example["id"], prompt)
+        self.assertNotIn(
+            "d3_timeline_crosscheck",
+            prompt,
+        )
+
+    def test_stage_c_prompt_and_validator_preserve_exact_theme_and_difficulty(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        prompt = diagnostic._radio_drama_writer_prompt(story, puzzles)
+        self.assertIn(f'"theme": "{story["theme"]}"', prompt)
+        self.assertIn(f'"difficulty": {story["difficulty"]}', prompt)
+        self.assertIn("Use the approved theme and", prompt)
+
+        script = valid_radio_script(story, puzzles)
+        script["case"]["theme"] += " "
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "invalid_theme")
+
+    def test_puzzle_quality_gate_calibrates_difficulty_and_flags_cross_stage_mislabels(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+        self.assertEqual(review["status"], "passed_with_human_review")
+        self.assertEqual(review["blockers"], [])
+        self.assertTrue(review["human_review_required"])
+
+        puzzles["puzzles"][3]["puzzle_style"] = "cross_stage_deduction"
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+        self.assertEqual(review["status"], "blocked")
+        self.assertIn(
+            {
+                "stage": 4,
+                "code": "puzzle_style_dependency_mismatch",
+            },
+            review["blockers"],
+        )
+
+    def test_puzzle_quality_gate_blocks_underdesigned_difficulty_three(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzle = puzzles["puzzles"][1]
+        evidence_ids = [item["evidence_id"] for item in puzzle["evidence"]]
+        puzzle["solution_proof"]["derivation_steps"] = [{
+            "step_id": "s2_step_1",
+            "evidence_ids": evidence_ids,
+            "prior_stage_evidence": [],
+            "depends_on_steps": [],
+            "deduction": "Read the listed values in order.",
+        }]
+
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+
+        self.assertEqual(review["status"], "blocked")
+        self.assertIn(
+            {"stage": 2, "code": "below_minimum_derivation_steps"},
+            review["blockers"],
+        )
+        self.assertIn(
+            {"stage": 2, "code": "below_minimum_step_dependencies"},
+            review["blockers"],
+        )
+
+    def test_pre_stage_c_quality_gate_stops_before_third_request(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzle = puzzles["puzzles"][1]
+        evidence_ids = [item["evidence_id"] for item in puzzle["evidence"]]
+        puzzle["solution_proof"]["derivation_steps"] = [{
+            "step_id": "s2_step_1",
+            "evidence_ids": evidence_ids,
+            "prior_stage_evidence": [],
+            "depends_on_steps": [],
+            "deduction": "Read the listed values in order.",
+        }]
+        generated = [story, puzzles]
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(full_mystery_response(generated[len(calls) - 1]))
+
+        clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=clock.clock,
+            sleeper=clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_multistage_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+            quality_review = json.loads(
+                (Path(directory) / report["puzzle_quality_review_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(client.request_count, 2)
+        self.assertEqual(report["failed_stage"], "puzzle_designer")
+        self.assertEqual(report["puzzle_quality_gate"], "blocked")
+        self.assertEqual(
+            report["stages"][1]["validation_error"],
+            "puzzle_quality_gate_failed",
+        )
+        self.assertEqual(report["stages"][1]["output_file"], report["puzzle_blueprint_file"])
+        self.assertEqual(quality_review["status"], "blocked")
+        self.assertIsNone(report["generated_case_file"])
+        self.assertEqual(report["stages"][2]["status"], "not_started")
+
+    def test_puzzle_quality_gate_flags_possible_digit_assembly_for_human_review(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzles["puzzles"][0]["evidence"][0]["fact"] = (
+            "The marks are 2 and 0."
+        )
+        puzzles["puzzles"][0]["evidence"][1]["fact"] = "The next mark is 0."
+        puzzles["puzzles"][0]["evidence"][2]["fact"] = "The last mark is 0."
+
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+
+        self.assertIn("possible_direct_digit_assembly", next(
+            stage["checks"]
+            for stage in review["human_review_flags"]
+            if stage["stage"] == 1
+        ))
+
+    def test_puzzle_quality_gate_blocks_declared_digit_concatenation_at_difficulty_three(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzle = puzzles["puzzles"][0]
+        puzzle["evidence"][0]["fact"] = "The marks are 2 and 0."
+        puzzle["evidence"][1]["fact"] = "The next mark is 0."
+        puzzle["evidence"][2]["fact"] = "The last mark is 0."
+        puzzle["reasoning_mechanism"] = (
+            "Concatenate the four digits in clue order."
+        )
+
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+
+        self.assertIn(
+            {"stage": 1, "code": "declared_direct_digit_assembly"},
+            review["blockers"],
+        )
+
+    def test_cross_stage_dependencies_must_reference_earlier_evidence(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzle = puzzles["puzzles"][1]
+        prior_reference = {"stage": 1, "evidence_id": "s1_e1"}
+        puzzle["puzzle_style"] = "cross_stage_deduction"
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            prior_reference
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [prior_reference]
+
+        self.assertIs(
+            diagnostic._validate_puzzle_blueprint(puzzles, story),
+            puzzles,
+        )
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+        self.assertFalse(any(
+            blocker["stage"] == 2 for blocker in review["blockers"]
+        ))
+
+        puzzle["puzzle_style"] = "witness_contradiction"
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+        self.assertEqual(review["status"], "passed_with_human_review")
+        script = valid_radio_script(story, puzzles)
+        diagnostic._validate_radio_script(script, story, puzzles)
+
+        prior_claim = next(
+            item for item in script["evidence_dialogue_map"]
+            if item["stage"] == 1 and item["claim_id"] == "s1_e1"
+        )
+        prior_claim["spoken_quote"] = "This quoted evidence is not spoken."
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(
+            raised.exception.category,
+            "required_evidence_not_spoken",
+        )
+
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            {"stage": 1, "evidence_id": "missing_evidence"}
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [{"stage": 1, "evidence_id": "missing_evidence"}]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_puzzle_blueprint(puzzles, story)
+        self.assertEqual(
+            raised.exception.category,
+            "invalid_cross_stage_dependency",
+        )
+
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            prior_reference
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [prior_reference]
+        puzzle = puzzles["puzzles"][0]
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            {"stage": 1, "evidence_id": "s1_e1"}
+        ]
+        puzzle["solution_proof"]["derivation_steps"][0][
+            "prior_stage_evidence"
+        ] = [{"stage": 1, "evidence_id": "s1_e1"}]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_puzzle_blueprint(puzzles, story)
+        self.assertEqual(
+            raised.exception.category,
+            "invalid_cross_stage_dependency",
+        )
+
     def test_api_key_is_only_a_header_and_never_part_of_url_or_payload(self):
         secret = "test-key-not-for-output"
         requests = []
@@ -844,8 +1193,13 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                     encoding="utf-8"
                 )
             )
+            saved_puzzle_quality_review = json.loads(
+                (Path(directory) / report["puzzle_quality_review_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
             artifact_names = {path.name for path in Path(directory).iterdir()}
-            self.assertEqual(len(artifact_names), 5)
+            self.assertEqual(len(artifact_names), 6)
             self.assertTrue((Path(directory) / report["story_blueprint_file"]).is_file())
             self.assertTrue((Path(directory) / report["puzzle_blueprint_file"]).is_file())
             production_engine.validate_case_data(
@@ -868,6 +1222,25 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             [diagnostic.MIN_GENERATION_INTERVAL_SECONDS] * 2,
         )
         self.assertEqual(report["status"], "success")
+        self.assertEqual(
+            report["puzzle_quality_gate"],
+            "passed_with_human_review",
+        )
+        self.assertEqual(
+            saved_puzzle_quality_review["status"],
+            "passed_with_human_review",
+        )
+        self.assertEqual(
+            set(report["difficulty_reference_examples"]),
+            {
+                example["id"]
+                for example in json.loads(
+                    requests[1][2]["contents"][0]["parts"][0]["text"].split(
+                        "DIFFICULTY REFERENCE SELECTED FOR THIS REQUEST:\n", 1
+                    )[1].split("\n\nSTORY BLUEPRINT:", 1)[0]
+                )["examples"]
+            },
+        )
         self.assertEqual(report["requests_made"], 3)
         self.assertEqual(report["structural_validation"], "passed")
         self.assertEqual(
@@ -1243,8 +1616,8 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 elif failed_stage == 1:
                     puzzles["puzzles"][0]["solution_proof"]["required_evidence_ids"][0] = "unknown"
                 else:
-                    script["case"]["stages"][0]["dialogue_turns"][1]["text"] += (
-                        " The answer is 2-0-0-0."
+                    script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+                        "A short clue."
                     )
                 generated = [story, puzzles, script]
                 calls = []
@@ -1281,7 +1654,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 self.assertEqual(report["stages"][failed_stage]["validation_error"], (
                     "story_discovery_count" if failed_stage == 0
                     else "invalid_solution_proof" if failed_stage == 1
-                    else "answer_leakage"
+                    else "dialogue_word_count"
                 ))
                 self.assertEqual(
                     Path(directory, report["report_file"]).is_file(),
@@ -1300,6 +1673,31 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                     True,
                 )
                 self.assertIsNone(report["generated_case_file"])
+                if failed_stage == 2:
+                    files = {path.name for path in Path(directory).iterdir()}
+                    rejected_output = Path(
+                        directory,
+                        report["rejected_stage_c_output_file"],
+                    )
+                    raw_generated_text = json.loads(
+                        json.dumps(generated[failed_stage])
+                    )
+                    expected_raw_text = json.dumps(raw_generated_text)
+                    self.assertTrue(rejected_output.is_file())
+                    self.assertEqual(
+                        rejected_output.read_text(encoding="utf-8"),
+                        expected_raw_text,
+                    )
+                    self.assertEqual(
+                        report["rejected_stage_c_output_persistence"],
+                        "saved_locally_for_inspection_not_accepted",
+                    )
+                    self.assertFalse(any(
+                        name.startswith("generated_case_") for name in files
+                    ))
+                    self.assertNotIn(expected_raw_text, json.dumps(report))
+                else:
+                    self.assertIsNone(report["rejected_stage_c_output_file"])
                 self.assertNotIn("test-key", json.dumps(report))
 
     def test_multistage_api_failure_is_not_retried_and_preserves_prior_artifacts(self):

@@ -5,6 +5,7 @@ import base64
 import getpass
 import io
 import json
+import random
 import re
 import shutil
 import socket
@@ -48,6 +49,9 @@ STOP_CATEGORIES = {
     "model_unavailable",
 }
 OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
+PUZZLE_DIFFICULTY_REFERENCE = Path(__file__).with_name(
+    "puzzle_difficulty_reference.json"
+)
 PUZZLE_STYLES = (
     "witness_contradiction",
     "alibi_timeline",
@@ -1257,7 +1261,17 @@ discovery_5. Do not prescribe a transition format or duration.
 """
 
 
-def _puzzle_designer_prompt(story_blueprint):
+def _puzzle_designer_prompt(story_blueprint, difficulty_reference=None):
+    difficulty_reference = difficulty_reference or select_puzzle_difficulty_examples(
+        story_blueprint["difficulty"]
+    )
+    prompt_reference = {
+        key: difficulty_reference[key]
+        for key in (
+            "difficulty", "name", "definition", "reasoning_requirements",
+            "minimums", "example_safeguards", "examples",
+        )
+    }
     return f"""
 You are Stage B, the Puzzle Designer. The following JSON is the validated,
 approved story blueprint. It is authoritative: do not rewrite its plot,
@@ -1265,19 +1279,59 @@ characters, motivations, opposition, discovery sequence, or consequences.
 If a discovery cannot fairly support a puzzle, return
 {{"design_problem":"...","puzzles":[]}} rather than changing the story.
 
+DIFFICULTY REFERENCE SELECTED FOR THIS REQUEST:
+{json.dumps(prompt_reference, ensure_ascii=False, sort_keys=True)}
+
 STORY BLUEPRINT:
 {json.dumps(story_blueprint, ensure_ascii=False, sort_keys=True)}
 
-Create exactly five puzzles, one for each approved discovery, in order. Each
-must advance that discovery, require actual deduction even at difficulty 1,
-and have one uniquely derivable four-digit answer. Every required fact must
-be expressible as a short spoken evidence statement. Use only facts in your
-evidence plan; no visual clues, obscure outside knowledge, unstated
-conventions, or clues that merely read four digits in answer order. Avoid
-repeating the same number sorting/counting method across all five. Do not
-force any style distribution. Never change the central plot to accommodate a
-puzzle. The evidence statements are private design data for Stage C to speak
-naturally, not player-facing dialogue. Keep the answer and proof private.
+Create exactly five puzzles, one for each approved discovery, in order. Use the
+requested difficulty definition and reasoning requirements above. The minimum
+counts are floors for reasoning opportunities, not targets to pad with clues
+or steps. They are structural heuristics, not proof of genuine difficulty.
+Never add evidence or a derivation step solely to meet a count. In particular,
+difficulty 1 must remain approachable: use one clear inference from a small
+set of essential facts and do not manufacture a chain.
+Difficulty 3 requires at least three relevant evidence items, at least two
+meaningful derivation steps, and a later step that genuinely depends on an
+earlier inference. Difficulty 4 requires at least three steps and two genuine
+dependencies; difficulty 5 requires at least four steps and two dependencies.
+At every level, a step must express a real inference, not split a trivial
+action into labels. Difficulty 2 uses at least two linked reasoning steps.
+
+Every puzzle must have one uniquely derivable four-digit answer. The four-digit
+format is an answer constraint, not a puzzle method: never make an answer by
+copying it from a clue or concatenating four unrelated numbers. Every required
+fact must be expressible as a short spoken evidence statement. Cite each fact
+by ID in the step that uses it. No visual clues, obscure outside knowledge,
+unstated conventions, or missing information.
+
+An earlier-stage fact is cross-stage evidence only when the current solution
+actually needs it. Cite its exact earlier stage and evidence ID in
+required_prior_stage_evidence and in the derivation step that uses it. A
+cross_stage_deduction label must have a necessary earlier-stage dependency.
+Other primary styles may use earlier-stage facts as supporting evidence when
+their named mechanism remains the main reasoning operation. Do not label a
+puzzle cross-stage merely because it appears later in the story. Cross-stage
+evidence is allowed at any difficulty but is not required by any difficulty.
+Puzzle styles are not tied to difficulty levels; choose the accurate primary
+label, explain it, and do not force a style distribution.
+
+The selected examples illustrate reasoning only. Do not copy their answers,
+characters, names, locations, objects, wording, clue order, or exact puzzle
+structures. Invent fresh details and a fresh solution path fitted to the
+approved story. Avoid repeating a fixed example set: this request receives a
+small, varied selection from the reusable reference library.
+
+For each puzzle, explain how the answer reveals or enables its approved
+discovery in narrative_discovery_link. The answer must be more than an
+arbitrary lock code; solving it should materially clarify, locate, confirm,
+or enable the approved discovery and consequence. This connection is
+subjective and will be flagged for human review.
+
+Never change the central plot to accommodate a puzzle. The evidence statements
+are private design data for Stage C to speak naturally, not player-facing
+dialogue. Keep the answer and proof private.
 
 The private proof must cite precisely the evidence IDs required, show the
 deduction, and explain uniqueness rather than merely claiming the puzzle is
@@ -1288,8 +1342,8 @@ from {', '.join(PUZZLE_STYLES)}. Never use reserved telephone control codes:
 
 Return ONLY JSON matching this shape:
 {{
-  "theme": "Copy the approved theme exactly",
-  "difficulty": 1,
+  "theme": {json.dumps(story_blueprint["theme"])},
+  "difficulty": {story_blueprint["difficulty"]},
   "puzzles": [
     {{
       "stage": 1,
@@ -1297,6 +1351,9 @@ Return ONLY JSON matching this shape:
       "discovery": "Copy the approved discovery text exactly",
       "narrative_consequence": "Copy the approved consequence exactly",
       "puzzle_style": "A supported puzzle label",
+      "style_rationale": "Why this label accurately describes the puzzle's reasoning",
+      "reasoning_mechanism": "Describe the actual reasoning operation in plain language",
+      "narrative_discovery_link": "How solving this puzzle reveals or enables the approved discovery",
       "answer": "Four digits",
       "evidence": [
         {{"evidence_id": "s1_e1", "fact": "A precise, speakable fact"}},
@@ -1305,8 +1362,15 @@ Return ONLY JSON matching this shape:
       "solution_proof": {{
         "answer": "Same four digits",
         "required_evidence_ids": ["s1_e1", "s1_e2"],
+        "required_prior_stage_evidence": [],
         "derivation_steps": [
-          {{"evidence_ids": ["s1_e1", "s1_e2"], "deduction": "What follows from these facts"}}
+          {{
+            "step_id": "step_1",
+            "evidence_ids": ["s1_e1", "s1_e2"],
+            "prior_stage_evidence": [],
+            "depends_on_steps": [],
+            "deduction": "What follows from these facts"
+          }}
         ],
         "uniqueness_explanation": "Why alternatives are ruled out"
       }},
@@ -1319,8 +1383,17 @@ Return ONLY JSON matching this shape:
   ]
 }}
 Return exactly five puzzles in discovery order. Evidence items must be exactly
-the evidence required by the proof. A model's assertion of uniqueness is not
-external verification; never invent missing story facts.
+the current-stage evidence required by the proof; do not add decorative clues.
+Give every evidence item a stage-specific ID (`s1_...` through `s5_...`) and
+keep IDs unique across the full blueprint.
+Earlier-stage evidence references must identify evidence in a strictly earlier
+approved puzzle. Every evidence reference must appear in an actual deduction
+step, and every current-stage evidence item must be used. Step dependencies
+must point only to prior steps and must reflect real inference dependencies.
+A model's assertion of uniqueness is not external verification; never invent
+missing story facts. The quality gate checks structure and declared
+dependencies, but logic, fairness, style accuracy, narrative fit, hints, and
+uniqueness still require human review.
 """
 
 
@@ -1331,15 +1404,18 @@ radio drama using only the validated story and puzzle blueprints below. Both
 are authoritative. Do not change the plot, cast, motivations, discoveries,
 consequences, puzzle styles, answers, or required evidence. Do not introduce
 new evidence needed for a solution. Include each approved discovery and every
-required evidence fact naturally in its stage's spoken investigation dialogue.
+current-stage evidence fact naturally in its originating stage's spoken
+investigation dialogue. Earlier-stage evidence referenced by a later puzzle
+remains sourced in that earlier stage; do not relabel it as a new current-stage
+fact.
 For each claim, map an actual dialogue quote and label it "verbatim" if the
 approved wording is spoken or "paraphrase" if it is restated in different
 words. Never label a paraphrase as verbatim. The diagnostic checks only that
 the quoted words occur in dialogue; paraphrase meaning is not machine-verified
 and will be explicitly flagged for human review.
 Include exactly one map entry for every approved discovery ID and every
-required evidence ID. A quote must be a contiguous excerpt from that stage's
-investigation dialogue.
+required evidence ID. A quote must be a contiguous excerpt from the
+originating stage's investigation dialogue.
 
 APPROVED STORY BLUEPRINT:
 {json.dumps(story_blueprint, ensure_ascii=False, sort_keys=True)}
@@ -1361,14 +1437,20 @@ must lead naturally into the approved success ending. Do not force a
 transition format, length, or duration.
 
 For each stage use 75-115 spoken words in 1-6 speaker-tagged dialogue turns,
-matching the existing production-compatible case bounds. Include The Operator
+matching the existing production-compatible case bounds. Count only the
+whitespace-separated words in the text values of that stage's
+dialogue_turns; do not count speaker tags, transition dialogue, hints, recaps,
+or other fields. Aim for 85-100 spoken words to leave room for counting
+differences; this format bound is not a measure of puzzle difficulty. Include The Operator
 in at least three stages. Use supporting characters in scenes where they
 naturally belong; do not force every listed character into a scene. Include
 three distinct, progressively clearer, answer-free hints; the last may explain
 the method but not state the answer. Preserve each approved
 narrative_consequence exactly. Keep answers and proof private in the case
 fields. Include the approved answer and required evidence IDs in each private
-proof, but the proof may state its derivation naturally. Never say or write an
+proof, including any prior-stage evidence IDs used by the approved plan, but
+the proof may state its derivation naturally. Use the approved theme and
+difficulty exactly. Never say or write an
 answer in any player-facing field.
 
 Return ONLY JSON with this shape. The outer wrapper is diagnostic-only; the
@@ -1376,8 +1458,8 @@ saved final case will contain only "case". A local evidence-review file
 records literal coverage and any paraphrase needing human review.
 {{
   "case": {{
-    "theme": "Approved theme",
-    "difficulty": 1,
+    "theme": {json.dumps(story_blueprint["theme"])},
+    "difficulty": {story_blueprint["difficulty"]},
     "case_title": "Approved title",
     "case_summary": "Approved summary",
     "supporting_characters": ["Approved character names"],
@@ -1438,11 +1520,14 @@ fields in the case. Return valid JSON only, with no markdown or explanation.
 """
 
 
-def _pipeline_payload_for_stage(stage, theme, difficulty, story=None, puzzles=None):
+def _pipeline_payload_for_stage(
+    stage, theme, difficulty, story=None, puzzles=None,
+    difficulty_reference=None,
+):
     if stage == "story_architect":
         prompt = _story_architect_prompt(theme, difficulty)
     elif stage == "puzzle_designer":
-        prompt = _puzzle_designer_prompt(story)
+        prompt = _puzzle_designer_prompt(story, difficulty_reference)
     elif stage == "radio_drama_writer":
         prompt = _radio_drama_writer_prompt(story, puzzles)
     else:
@@ -1452,6 +1537,145 @@ def _pipeline_payload_for_stage(stage, theme, difficulty, story=None, puzzles=No
 
 def _pipeline_string(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def load_puzzle_difficulty_reference():
+    """Load and validate the standalone, editable difficulty reference library."""
+    try:
+        reference = json.loads(
+            PUZZLE_DIFFICULTY_REFERENCE.read_text(encoding="utf-8")
+        )
+    except OSError:
+        raise ValueError("Puzzle difficulty reference file could not be read.") from None
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError("Puzzle difficulty reference file is not valid JSON.") from None
+
+    levels = reference.get("difficulties") if isinstance(reference, dict) else None
+    if (
+        not isinstance(reference, dict)
+        or reference.get("schema_version") != 1
+        or type(reference.get("examples_per_request")) is not int
+        or reference["examples_per_request"] < 2
+        or not isinstance(reference.get("example_safeguards"), list)
+        or not reference["example_safeguards"]
+        or not isinstance(reference.get("human_review_limits"), list)
+        or not reference["human_review_limits"]
+        or not isinstance(levels, list)
+        or len(levels) != 5
+    ):
+        raise ValueError("Puzzle difficulty reference must define five levels.")
+    seen_ids = set()
+    for level_number, level in enumerate(levels, start=1):
+        examples = level.get("examples") if isinstance(level, dict) else None
+        weak_example = level.get("weak_example") if isinstance(level, dict) else None
+        evidence_guidance = (
+            level.get("evidence_guidance") if isinstance(level, dict) else None
+        )
+        hint_guidance = level.get("hint_guidance") if isinstance(level, dict) else None
+        objective_gate = level.get("objective_gate") if isinstance(level, dict) else None
+        mechanisms = {
+            example.get("mechanism")
+            for example in examples
+            if isinstance(example, dict)
+        } if isinstance(examples, list) else set()
+        if (
+            not isinstance(level, dict)
+            or level.get("level") != level_number
+            or not _pipeline_string(level.get("name"))
+            or not _pipeline_string(level.get("definition"))
+            or not isinstance(level.get("reasoning_requirements"), list)
+            or not level["reasoning_requirements"]
+            or not isinstance(objective_gate, dict)
+            or any(
+                type(objective_gate.get(field)) is not int
+                or objective_gate[field] < 0
+                for field in (
+                    "minimum_evidence_items", "minimum_derivation_steps",
+                    "minimum_step_dependencies",
+                )
+            )
+            or any(
+                objective_gate.get(field) is not None
+                and (
+                    type(objective_gate[field]) is not int
+                    or objective_gate[field] < 0
+                )
+                for field in (
+                    "review_above_evidence_items",
+                    "review_above_derivation_steps",
+                )
+            )
+            or not isinstance(weak_example, dict)
+            or not _pipeline_string(weak_example.get("example"))
+            or not _pipeline_string(weak_example.get("why_weak"))
+            or not isinstance(evidence_guidance, dict)
+            or any(
+                not _pipeline_string(evidence_guidance.get(field))
+                for field in (
+                    "sufficiency", "ambiguity", "misleading_clues", "uniqueness",
+                )
+            )
+            or not isinstance(hint_guidance, list)
+            or len(hint_guidance) != 3
+            or not all(_pipeline_string(hint) for hint in hint_guidance)
+            or not isinstance(examples, list)
+            or len(examples) < 2
+            or len(mechanisms) < 2
+            or any(
+                not isinstance(example, dict)
+                or not _pipeline_string(example.get("id"))
+                or not _pipeline_string(example.get("mechanism"))
+                or not _pipeline_string(example.get("sketch"))
+                or not _pipeline_string(example.get("worked_reasoning"))
+                or not _pipeline_string(example.get("why_this_fits"))
+                for example in examples
+            )
+        ):
+            raise ValueError("Puzzle difficulty reference is incomplete.")
+        for example in examples:
+            if example["id"] in seen_ids:
+                raise ValueError("Puzzle difficulty example IDs must be unique.")
+            seen_ids.add(example["id"])
+    return reference
+
+
+def select_puzzle_difficulty_examples(difficulty, count=None, rng=None):
+    """Select a small varied example set from exactly one difficulty level."""
+    reference = load_puzzle_difficulty_reference()
+    if type(difficulty) is not int or not 1 <= difficulty <= 5:
+        raise ValueError("Difficulty must be an integer from 1 through 5.")
+    count = reference["examples_per_request"] if count is None else count
+    if type(count) is not int or count < 1:
+        raise ValueError("Example count must be a positive integer.")
+    level = reference["difficulties"][difficulty - 1]
+    by_mechanism = {}
+    for example in level["examples"]:
+        by_mechanism.setdefault(example["mechanism"], []).append(example)
+    if len(by_mechanism) < count:
+        raise ValueError("Not enough distinct example mechanisms for selection.")
+
+    chooser = rng or random.SystemRandom()
+    mechanisms = chooser.sample(list(by_mechanism), count)
+    examples = [
+        chooser.choice(by_mechanism[mechanism])
+        for mechanism in mechanisms
+    ]
+    gate = level["objective_gate"]
+    return {
+        "difficulty": difficulty,
+        "name": level["name"],
+        "definition": level["definition"],
+        "reasoning_requirements": level["reasoning_requirements"],
+        "minimums": {
+            key: gate[key]
+            for key in (
+                "minimum_evidence_items", "minimum_derivation_steps",
+                "minimum_step_dependencies",
+            )
+        },
+        "example_safeguards": reference["example_safeguards"],
+        "examples": examples,
+    }
 
 
 def _validate_story_blueprint(story, expected_theme, expected_difficulty):
@@ -1563,8 +1787,10 @@ def _validate_puzzle_blueprint(puzzles, story):
 
     answers = set()
     evidence_ids = set()
+    evidence_by_stage = {}
     required_fields = (
         "discovery_id", "discovery", "narrative_consequence", "answer",
+        "style_rationale", "reasoning_mechanism", "narrative_discovery_link",
     )
     for index, puzzle in enumerate(planned, start=1):
         approved_discovery = discoveries[index - 1]
@@ -1603,6 +1829,11 @@ def _validate_puzzle_blueprint(puzzles, story):
 
         proof = puzzle.get("solution_proof")
         required_ids = proof.get("required_evidence_ids") if isinstance(proof, dict) else None
+        required_prior = (
+            proof.get("required_prior_stage_evidence")
+            if isinstance(proof, dict)
+            else None
+        )
         steps = proof.get("derivation_steps") if isinstance(proof, dict) else None
         if (
             not isinstance(proof, dict)
@@ -1612,26 +1843,85 @@ def _validate_puzzle_blueprint(puzzles, story):
             or not all(_pipeline_string(evidence_id) for evidence_id in required_ids)
             or len(set(required_ids)) != len(required_ids)
             or set(required_ids) != set(current_ids)
+            or not isinstance(required_prior, list)
             or not isinstance(steps, list)
             or not steps
             or not _pipeline_string(proof.get("uniqueness_explanation"))
         ):
             raise MysteryStructureError("invalid_solution_proof")
+
+        def valid_prior_reference(reference):
+            return (
+                isinstance(reference, dict)
+                and set(reference) == {"stage", "evidence_id"}
+                and type(reference.get("stage")) is int
+                and 1 <= reference["stage"] < index
+                and _pipeline_string(reference.get("evidence_id"))
+                and reference["evidence_id"]
+                in evidence_by_stage.get(reference["stage"], set())
+            )
+
+        required_prior_keys = []
+        for reference in required_prior:
+            if not valid_prior_reference(reference):
+                raise MysteryStructureError("invalid_cross_stage_dependency")
+            reference_key = (reference["stage"], reference["evidence_id"])
+            if reference_key in required_prior_keys:
+                raise MysteryStructureError("invalid_cross_stage_dependency")
+            required_prior_keys.append(reference_key)
+
         cited_ids = set()
+        cited_prior_keys = set()
+        known_step_ids = set()
         for step in steps:
             step_ids = step.get("evidence_ids") if isinstance(step, dict) else None
+            step_prior = (
+                step.get("prior_stage_evidence")
+                if isinstance(step, dict)
+                else None
+            )
+            step_dependencies = (
+                step.get("depends_on_steps")
+                if isinstance(step, dict)
+                else None
+            )
+            step_id = step.get("step_id") if isinstance(step, dict) else None
             if (
                 not isinstance(step, dict)
                 or not isinstance(step_ids, list)
-                or not step_ids
                 or not all(_pipeline_string(evidence_id) for evidence_id in step_ids)
+                or len(set(step_ids)) != len(step_ids)
+                or not isinstance(step_prior, list)
+                or not all(valid_prior_reference(reference) for reference in step_prior)
+                or len({
+                    (reference["stage"], reference["evidence_id"])
+                    for reference in step_prior
+                }) != len(step_prior)
+                or not isinstance(step_dependencies, list)
+                or not all(
+                    _pipeline_string(dependency)
+                    and dependency in known_step_ids
+                    for dependency in step_dependencies
+                )
+                or len(set(step_dependencies)) != len(step_dependencies)
+                or not _pipeline_string(step_id)
+                or step_id in known_step_ids
                 or not _pipeline_string(step.get("deduction"))
                 or any(evidence_id not in current_ids for evidence_id in step_ids)
+                or (not step_ids and not step_prior)
             ):
                 raise MysteryStructureError("invalid_solution_proof")
+            known_step_ids.add(step_id)
             cited_ids.update(step_ids)
+            cited_prior_keys.update(
+                (reference["stage"], reference["evidence_id"])
+                for reference in step_prior
+            )
         if cited_ids != set(required_ids):
             raise MysteryStructureError("invalid_solution_proof")
+        if cited_prior_keys != set(required_prior_keys):
+            raise MysteryStructureError("invalid_solution_proof")
+        evidence_by_stage[index] = set(current_ids)
 
         hint_plan = puzzle.get("hint_plan")
         expected_levels = (
@@ -1649,6 +1939,151 @@ def _validate_puzzle_blueprint(puzzles, story):
         ):
             raise MysteryStructureError("invalid_hint_plan")
     return puzzles
+
+
+def _contains_direct_digit_assembly(puzzle):
+    digit_words = {
+        "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
+        "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
+    }
+    word_to_digit = {word: digit for digit, word in digit_words.items()}
+    tokens = re.findall(
+        r"(?<![a-z0-9])(?:[0-9]|zero|one|two|three|four|five|six|seven|eight|nine)(?![a-z0-9])",
+        " ".join(item["fact"].casefold() for item in puzzle["evidence"]),
+    )
+    digits = [
+        token if token.isdigit() else word_to_digit[token]
+        for token in tokens
+    ]
+    answer = puzzle["answer"]
+    return any(
+        "".join(digits[start:start + 4]) == answer
+        for start in range(max(0, len(digits) - 3))
+    )
+
+
+def _declares_digit_assembly(puzzle):
+    reasoning = " ".join(
+        [
+            puzzle["reasoning_mechanism"],
+            *(step["deduction"] for step in puzzle["solution_proof"]["derivation_steps"]),
+        ]
+    ).casefold()
+    return re.search(
+        r"\b(?:concatenate the four|concatenate four|concatenation yields|"
+        r"copy the four digits|copy each digit|read the four digits in order|"
+        r"take the four digits in order)\b",
+        reasoning,
+    ) is not None
+
+
+def _assess_puzzle_blueprint(puzzles, story):
+    """Apply objective calibration checks and record concerns needing people."""
+    reference = load_puzzle_difficulty_reference()
+    level = reference["difficulties"][story["difficulty"] - 1]
+    gate = level["objective_gate"]
+    blockers = []
+    human_review_flags = []
+    checks = []
+    for puzzle in puzzles["puzzles"]:
+        stage = puzzle["stage"]
+        proof = puzzle["solution_proof"]
+        steps = proof["derivation_steps"]
+        evidence_count = len(puzzle["evidence"])
+        dependency_count = sum(
+            len(step["depends_on_steps"]) for step in steps
+        )
+        values = (
+            ("minimum_evidence_items", evidence_count),
+            ("minimum_derivation_steps", len(steps)),
+            ("minimum_step_dependencies", dependency_count),
+        )
+        for check_name, actual in values:
+            minimum = gate[check_name]
+            passed = actual >= minimum
+            checks.append({
+                "stage": stage,
+                "check": check_name,
+                "minimum": minimum,
+                "actual": actual,
+                "passed": passed,
+            })
+            if not passed:
+                blockers.append({
+                    "stage": stage,
+                    "code": f"below_{check_name}",
+                })
+
+        style_has_required_prior_evidence = (
+            puzzle["puzzle_style"] != "cross_stage_deduction"
+            or bool(proof["required_prior_stage_evidence"])
+        )
+        checks.append({
+            "stage": stage,
+            "check": "cross_stage_style_has_prior_dependency",
+            "passed": style_has_required_prior_evidence,
+        })
+        if not style_has_required_prior_evidence:
+            blockers.append({
+                "stage": stage,
+                "code": "puzzle_style_dependency_mismatch",
+            })
+
+        digit_assembly = (
+            story["difficulty"] >= 3
+            and _contains_direct_digit_assembly(puzzle)
+        )
+        declared_digit_assembly = (
+            digit_assembly and _declares_digit_assembly(puzzle)
+        )
+        checks.append({
+            "stage": stage,
+            "check": "no_declared_direct_digit_assembly",
+            "passed": not declared_digit_assembly,
+        })
+        if declared_digit_assembly:
+            blockers.append({
+                "stage": stage,
+                "code": "declared_direct_digit_assembly",
+            })
+
+        human_flags = [
+            "logical_validity_and_unique_solution",
+            "evidence_sufficiency_and_ambiguity",
+            "misleading_clue_fairness",
+            "puzzle_style_accuracy",
+            "narrative_discovery_fit",
+            "three_hint_progression",
+        ]
+        if proof["required_prior_stage_evidence"]:
+            human_flags.append("prior_stage_dependency_is_genuinely_necessary")
+        if (
+            gate.get("review_above_evidence_items") is not None
+            and evidence_count > gate["review_above_evidence_items"]
+        ):
+            human_flags.append("possible_overcomplication")
+        if (
+            gate.get("review_above_derivation_steps") is not None
+            and len(steps) > gate["review_above_derivation_steps"]
+        ):
+            human_flags.append("possible_overcomplication")
+        if digit_assembly:
+            human_flags.append("possible_direct_digit_assembly")
+        if human_flags:
+            human_review_flags.append({
+                "stage": stage,
+                "checks": human_flags,
+            })
+
+    return {
+        "difficulty": story["difficulty"],
+        "status": "blocked" if blockers else "passed_with_human_review",
+        "objective_checks": checks,
+        "blockers": blockers,
+        "human_review_required": True,
+        "human_review_limits": reference["human_review_limits"],
+        "human_review_flags": human_review_flags,
+    }
 
 
 def _answer_leaks(text, answer):
@@ -1798,10 +2233,13 @@ def _validate_radio_script(script, story, puzzles):
         ):
             raise MysteryStructureError("radio_script_puzzle_mismatch")
         proof = stage["solvability_proof"]
-        if any(
-            evidence_id not in proof
-            for evidence_id in puzzle["solution_proof"]["required_evidence_ids"]
-        ):
+        required_proof_ids = puzzle["solution_proof"]["required_evidence_ids"] + [
+            reference["evidence_id"]
+            for reference in puzzle["solution_proof"][
+                "required_prior_stage_evidence"
+            ]
+        ]
+        if any(evidence_id not in proof for evidence_id in required_proof_ids):
             raise MysteryStructureError("radio_script_puzzle_mismatch")
 
         spoken_turns = [
@@ -1874,6 +2312,31 @@ def _save_pipeline_json(output_directory, filename, data):
     return path
 
 
+def _save_pipeline_text(output_directory, filename, text):
+    path = output_directory / filename
+    with path.open("x", encoding="utf-8") as output:
+        output.write(text)
+    return path
+
+
+def _preserve_rejected_stage_c_output(
+    output_directory, filename, text, report, stage_record, say,
+):
+    try:
+        _save_pipeline_text(output_directory, filename, text)
+    except OSError:
+        report["rejected_stage_c_output_persistence"] = "failed"
+        stage_record["rejected_output_persistence"] = "failed"
+        say("Rejected Stage C output could not be preserved locally.")
+        return
+    report["rejected_stage_c_output_file"] = filename
+    report["rejected_stage_c_output_persistence"] = (
+        "saved_locally_for_inspection_not_accepted"
+    )
+    stage_record["rejected_output_file"] = filename
+    stage_record["rejected_output_persistence"] = "saved"
+
+
 def run_multistage_mystery_test(
     client, output_directory, model, timeouts, confirm, say=print,
     theme="BooMyers Manor Mystery", difficulty=3,
@@ -1895,13 +2358,15 @@ def run_multistage_mystery_test(
     run_stamp = run_stamp_base
     collision = 0
     while any(
-        (output_directory / f"{prefix}_{run_stamp}.json").exists()
-        for prefix in (
-            "generation_report",
-            "story_blueprint",
-            "puzzle_blueprint",
-            "generated_case",
-            "evidence_review",
+        (output_directory / f"{prefix}_{run_stamp}.{extension}").exists()
+        for prefix, extension in (
+            ("generation_report", "json"),
+            ("story_blueprint", "json"),
+            ("puzzle_blueprint", "json"),
+            ("generated_case", "json"),
+            ("evidence_review", "json"),
+            ("puzzle_quality_review", "json"),
+            ("rejected_stage_c", "txt"),
         )
     ):
         collision += 1
@@ -1930,6 +2395,8 @@ def run_multistage_mystery_test(
             "validation_error": None,
             "evidence_coverage": "not_run",
             "output_file": None,
+            "rejected_output_file": None,
+            "rejected_output_persistence": "not_needed",
         }
         for stage_id, label in stage_specs
     ]
@@ -1948,7 +2415,14 @@ def run_multistage_mystery_test(
         "human_review": "required",
         "story_blueprint_file": None,
         "puzzle_blueprint_file": None,
+        "puzzle_quality_review_file": None,
+        "puzzle_quality_gate": "not_run",
+        "puzzle_quality_human_review_required": True,
+        "puzzle_quality_human_review_flags": [],
+        "difficulty_reference_examples": [],
         "generated_case_file": None,
+        "rejected_stage_c_output_file": None,
+        "rejected_stage_c_output_persistence": "not_needed",
         "evidence_review_file": None,
         "evidence_review": "not_run",
         "paraphrases_requiring_human_review": [],
@@ -1960,18 +2434,32 @@ def run_multistage_mystery_test(
     output_filenames = {
         "story_architect": f"story_blueprint_{run_stamp}.json",
         "puzzle_designer": f"puzzle_blueprint_{run_stamp}.json",
+        "puzzle_quality_review": f"puzzle_quality_review_{run_stamp}.json",
         "radio_drama_writer": f"generated_case_{run_stamp}.json",
         "evidence_review": f"evidence_review_{run_stamp}.json",
+        "rejected_stage_c": f"rejected_stage_c_{run_stamp}.txt",
     }
 
     try:
         for index, (stage_id, label) in enumerate(stage_specs):
             stage_record = stage_records[index]
+            stage_response_text = None
             say(f"Current pipeline stage: {label} ({index + 1} of 3)")
             confirmation = (
                 f"{label} - {model}, High thinking, "
                 f"{timeouts[stage_id]} second timeout, one request, no retry or TTS"
             )
+            if stage_id == "radio_drama_writer":
+                say(
+                    "Pre-Stage-C quality gate: "
+                    f"{report['puzzle_quality_gate']}. Review "
+                    f"{report['puzzle_quality_review_file']} and resolve its "
+                    "human-review flags before accepting any generated case."
+                )
+                confirmation += (
+                    "; review the local puzzle-quality report first; "
+                    "human review remains required"
+                )
             if not confirm(confirmation):
                 stage_record["status"] = "cancelled"
                 report["status"] = "cancelled"
@@ -1980,12 +2468,22 @@ def run_multistage_mystery_test(
                 break
 
             try:
+                difficulty_reference = None
+                if stage_id == "puzzle_designer":
+                    difficulty_reference = select_puzzle_difficulty_examples(
+                        difficulty
+                    )
+                    report["difficulty_reference_examples"] = [
+                        example["id"]
+                        for example in difficulty_reference["examples"]
+                    ]
                 payload = _pipeline_payload_for_stage(
                     stage_id,
                     theme,
                     difficulty,
                     story=artifacts.get("story_architect"),
                     puzzles=artifacts.get("puzzle_designer"),
+                    difficulty_reference=difficulty_reference,
                 )
                 response = client.generate(
                     model,
@@ -1993,9 +2491,9 @@ def run_multistage_mystery_test(
                     timeout=timeouts[stage_id],
                     min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
                 )
-                text = _extract_text(response)
+                stage_response_text = _extract_text(response)
                 try:
-                    generated = json.loads(text)
+                    generated = json.loads(stage_response_text)
                 except (TypeError, ValueError):
                     raise DiagnosticError("invalid_response") from None
 
@@ -2016,6 +2514,21 @@ def run_multistage_mystery_test(
                     filename = output_filenames[stage_id]
                     _save_pipeline_json(output_directory, filename, generated)
                     report["puzzle_blueprint_file"] = filename
+                    stage_record["output_file"] = filename
+                    quality_review = _assess_puzzle_blueprint(
+                        generated, artifacts["story_architect"]
+                    )
+                    quality_filename = output_filenames["puzzle_quality_review"]
+                    _save_pipeline_json(
+                        output_directory, quality_filename, quality_review
+                    )
+                    report["puzzle_quality_review_file"] = quality_filename
+                    report["puzzle_quality_gate"] = quality_review["status"]
+                    report["puzzle_quality_human_review_flags"] = (
+                        quality_review["human_review_flags"]
+                    )
+                    if quality_review["blockers"]:
+                        raise MysteryStructureError("puzzle_quality_gate_failed")
                 else:
                     final_case, evidence_review = _validate_radio_script(
                         generated,
@@ -2053,6 +2566,18 @@ def run_multistage_mystery_test(
                 report["status"] = "failure"
                 report["failed_stage"] = stage_id
                 report["error_category"] = error.category
+                if (
+                    stage_id == "radio_drama_writer"
+                    and isinstance(stage_response_text, str)
+                ):
+                    _preserve_rejected_stage_c_output(
+                        output_directory,
+                        output_filenames["rejected_stage_c"],
+                        stage_response_text,
+                        report,
+                        stage_record,
+                        say,
+                    )
                 break
             except MysteryStructureError as error:
                 stage_record["status"] = "failure"
@@ -2063,6 +2588,18 @@ def run_multistage_mystery_test(
                 report["failed_stage"] = stage_id
                 report["error_category"] = "invalid_stage_structure"
                 report["structural_validation"] = "failed"
+                if (
+                    stage_id == "radio_drama_writer"
+                    and isinstance(stage_response_text, str)
+                ):
+                    _preserve_rejected_stage_c_output(
+                        output_directory,
+                        output_filenames["rejected_stage_c"],
+                        stage_response_text,
+                        report,
+                        stage_record,
+                        say,
+                    )
                 break
             except OSError:
                 stage_record["status"] = "failure"
