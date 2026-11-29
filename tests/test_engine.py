@@ -211,6 +211,80 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertNotIn("Fictional Resident One", prompt)
                 self.assertNotIn("Placeholder House", prompt)
 
+    def test_complete_case_and_puzzle_review_use_flash_lite_with_high_thinking(self):
+        case = valid_case()
+        review = valid_review(case)
+        responses = [
+            {"candidates": [{"content": {"parts": [{"text": json.dumps(case)}]}}]},
+            {"candidates": [{"content": {"parts": [{"text": json.dumps(review)}]}}]},
+        ]
+        requests = []
+
+        def fake_api_post(model, payload, api_key, timeout=55):
+            requests.append((model, payload, api_key))
+            return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(
+                    engine.random,
+                    "choices",
+                    return_value=[engine.THEMES["11"]["villains"][0]],
+                ),
+                patch.object(engine, "api_post", side_effect=fake_api_post),
+            ):
+                state = engine.generate_full_case(
+                    "11", 1, "test-key", stage_count=5
+                )
+                saved_state = engine.load_state()
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([request[0] for request in requests], [
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+        ])
+        for _model, payload, _api_key in requests:
+            self.assertEqual(
+                payload["generationConfig"]["thinkingConfig"],
+                {"thinkingLevel": "high"},
+            )
+        self.assertEqual(
+            requests[0][1]["generationConfig"]["responseMimeType"],
+            "application/json",
+        )
+        self.assertIn(
+            "Act as an independent puzzle editor",
+            requests[1][1]["contents"][0]["parts"][0]["text"],
+        )
+        self.assertTrue(state["active"])
+        self.assertEqual(state["stage_count"], 5)
+        self.assertEqual(saved_state, state)
+
+    def test_plain_story_requests_use_flash_lite_with_high_thinking(self):
+        response = {
+            "candidates": [{
+                "content": {"parts": [{"text": "The caller has a message."}]}
+            }]
+        }
+        with patch.object(engine, "api_post", return_value=response) as post:
+            self.assertEqual(
+                engine.gemini_text_plain("A short story prompt.", "test-key"),
+                "The caller has a message.",
+            )
+
+        model, payload, api_key = post.call_args.args
+        self.assertEqual(model, "gemini-3.5-flash-lite")
+        self.assertEqual(api_key, "test-key")
+        self.assertEqual(
+            payload["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "high"},
+        )
+
     def test_valid_five_stage_case_passes_validation(self):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
