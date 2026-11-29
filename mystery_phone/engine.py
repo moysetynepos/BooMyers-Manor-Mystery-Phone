@@ -227,7 +227,7 @@ THEMES = {
             {
                 "name": "The Voice in the Storm Drain",
                 "escalation": "Faint circus calliope chimes, the rubbery squeak of a red balloon, and echoing laughter rising from beneath the floorboards with every missed code.",
-                "bad_ending": "Giggling static floods the earpiece as the entity whispers that time is up down at "
+                "bad_ending": "Giggling static floods the earpiece as the entity whispers that time is up at "
                 "BooMyers Manor—and down here, everything floats."
             },
             {
@@ -282,7 +282,7 @@ THEMES = {
         "villain_style": "Imperious, ghostly Victorian phantom echoing through stone halls.",
         "sfx_tag": "thunder",
         "setting": (
-            "A stormy midnight inside a grand gothic cliffside estate modeled at BooMyers "
+            "A stormy midnight inside a grand gothic cliffside estate modeled on BooMyers "
             "Manor—secret passages behind portraits, flickering candelabras, dark purple velvet "
             "curtains, and a Victorian curse."
         ),
@@ -393,8 +393,8 @@ THEMES = {
         "villain_style": "Cheeky, dramatic, mock-villainous announcer narrating a triumphant feline coup.",
         "sfx_tag": "cat",
         "setting": (
-            "A lighthearted, year-round daft comedy set right inside BooMyers Manor at BooMyers "
-            "Manor! Mister Myers (destroyer of boxes, paper, and careful arrangements) and Spooky "
+            "A lighthearted, year-round daft comedy set right inside BooMyers Manor! "
+            "Mister Myers (destroyer of boxes, paper, and careful arrangements) and Spooky "
             "Boo (notorious raider of human snacks and cat-food pouches who bites packets open "
             "and legs it down the hallway) are either playful undercover sidekicks or cheeky "
             "furry masterminds in a ridiculous domestic caper."
@@ -1543,16 +1543,18 @@ ACTIVE ANTAGONIST FOR THIS ENTIRE STORY (stay strictly faithful to this villain�
 
 DIFFICULTY: {diff['name']}
 PUZZLE DESIGN RULES: {diff['rules']}
-LIVES PER CLUE: {max_lives}"  PERSONAL EASTER EGGS: Naturally weave in playful touches of Vicky and Andy, "
-"BooMyers Manor, BooMyers Manor, their coastal cliffside location, and (where natural "
-"to the theme) their cats Mister Myers and Spooky Boo. Use canon characters and "
-"relationships accurately when known; otherwise use original supporting characters "
-"rather than inventing false canon. Give this case a fresh setting, motive, "
-"supporting cast, clue structure, story progression, and dramatic consequences. "
-"Earlier discoveries must influence later events, and the final discovery must "
-"resolve the central mystery. Avoid repeating these recent non-spoiler case "
-"configurations where possible; previously used themes and characters are still "
-"allowed:"{_history_context(recent_history)}
+LIVES PER CLUE: {max_lives}
+
+PERSONAL EASTER EGGS: Naturally weave in playful touches of Vicky and Andy,
+BooMyers Manor, the general coastal cliffside setting, and (where natural to the
+theme) their cats Mister Myers and Spooky Boo. Use canon characters and
+relationships accurately when known; otherwise use original supporting characters
+rather than inventing false canon. Give this case a fresh setting, motive,
+supporting cast, clue structure, story progression, and dramatic consequences.
+Earlier discoveries must influence later events, and the final discovery must
+resolve the central mystery. Avoid repeating these recent non-spoiler case
+configurations where possible; previously used themes and characters are still
+allowed:{_history_context(recent_history)}
 
 STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 1. Every stage MUST have a 4-digit numeric string answer ("0000" to "9999").
