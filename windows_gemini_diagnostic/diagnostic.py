@@ -20,6 +20,7 @@ from pathlib import Path
 
 
 STORY_MODEL = "gemini-3.8-flash"
+FLASH_LITE_STORY_MODEL = "gemini-3.1-flash-lite"
 TTS_MODEL = "gemini-3.8-flash-tts"
 MIN_TTS_INTERVAL_SECONDS = 22
 TELEPHONE_AUDIO_FILTER = (
@@ -183,6 +184,7 @@ class GeminiClient:
         self.request_count = 0
         self._last_tts_request = None
         self.last_request_duration = None
+        self.last_response_status = None
 
     def _pace_tts(self):
         if self._last_tts_request is not None:
@@ -196,6 +198,7 @@ class GeminiClient:
             self._pace_tts()
             self._last_tts_request = self._clock()
 
+        self.last_response_status = None
         request = urllib.request.Request(
             API_URL.format(model=model),
             data=json.dumps(payload).encode("utf-8"),
@@ -209,9 +212,15 @@ class GeminiClient:
         started = self._clock()
         try:
             with self._opener(request, timeout=timeout) as response:
+                self.last_response_status = getattr(response, "status", None)
+                if self.last_response_status is None:
+                    getcode = getattr(response, "getcode", None)
+                    if callable(getcode):
+                        self.last_response_status = getcode()
                 raw_response = response.read()
             return json.loads(raw_response.decode("utf-8"))
         except urllib.error.HTTPError as error:
+            self.last_response_status = error.code
             try:
                 body = error.read(65536)
             except Exception:
@@ -445,12 +454,15 @@ def _story_payload():
     }
 
 
-def _record_result(test_id, label, model, status, category=None, duration=None):
+def _record_result(
+    test_id, label, model, status, category=None, duration=None, response_status=None
+):
     return {
         "test": test_id,
         "label": label,
         "model": model,
         "status": status,
+        "response_status": response_status,
         "error_category": category,
         "request_duration_seconds": round(duration, 2) if duration is not None else None,
         "audio_duration_seconds": None,
@@ -459,7 +471,15 @@ def _record_result(test_id, label, model, status, category=None, duration=None):
     }
 
 
-def run_diagnostics(client, output_directory, confirm, say=print, story_only=False):
+def run_diagnostics(
+    client,
+    output_directory,
+    confirm,
+    say=print,
+    story_only=False,
+    story_model=STORY_MODEL,
+    story_timeout=None,
+):
     """Run only individually confirmed tests; never retries or silently falls back."""
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -470,13 +490,17 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
     story_label = "Small fictional story-model JSON test"
     if story_only:
         story_label += " (story only; one request; no TTS or retries)"
-    say(f"{story_label} ({STORY_MODEL})")
+    say(f"{story_label} ({story_model})")
     if confirm(story_label):
         try:
             response = client.generate(
-                STORY_MODEL,
+                story_model,
                 _story_payload(),
-                timeout=120 if story_only else 60,
+                timeout=(
+                    story_timeout
+                    if story_timeout is not None
+                    else (120 if story_only else 60)
+                ),
             )
             text = _extract_text(response)
             story = json.loads(text)
@@ -487,22 +511,23 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
             ):
                 raise DiagnosticError("invalid_response")
             results.append(_record_result(
-                "story", story_label, STORY_MODEL, "success",
+                "story", story_label, story_model, "success",
                 duration=client.last_request_duration,
+                response_status=client.last_response_status,
             ))
         except DiagnosticError as error:
             results.append(_record_result(
-                "story", story_label, STORY_MODEL, "failure", error.category,
-                client.last_request_duration,
+                "story", story_label, story_model, "failure", error.category,
+                client.last_request_duration, client.last_response_status,
             ))
             stop = not safe_to_continue(error.category)
         except (ValueError, TypeError):
             results.append(_record_result(
-                "story", story_label, STORY_MODEL, "failure", "invalid_response",
-                client.last_request_duration,
+                "story", story_label, story_model, "failure", "invalid_response",
+                client.last_request_duration, client.last_response_status,
             ))
     else:
-        results.append(_record_result("story", story_label, STORY_MODEL, "skipped"))
+        results.append(_record_result("story", story_label, story_model, "skipped"))
 
     if not stop and not story_only:
         for test in TESTS:
@@ -537,6 +562,7 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
                 record = _record_result(
                     test["id"], test["label"], test["model"], "success",
                     duration=client.last_request_duration,
+                    response_status=client.last_response_status,
                 )
                 record.update({
                     "audio_duration_seconds": _audio_duration(original_path),
@@ -552,7 +578,7 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
             except DiagnosticError as error:
                 results.append(_record_result(
                     test["id"], test["label"], test["model"], "failure",
-                    error.category, client.last_request_duration,
+                    error.category, client.last_request_duration, client.last_response_status,
                 ))
                 if not safe_to_continue(error.category):
                     stop = True
@@ -561,6 +587,7 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
                 results.append(_record_result(
                     test["id"], test["label"], test["model"], "failure",
                     "audio_processing", client.last_request_duration,
+                    client.last_response_status,
                 ))
 
     report = {
@@ -582,16 +609,30 @@ def _confirm_from_console(label):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run the standalone BooMyers Gemini diagnostic.")
-    parser.add_argument(
+    story_mode = parser.add_mutually_exclusive_group()
+    story_mode.add_argument(
         "--story-only",
         action="store_true",
         help="offer exactly one confirmed story JSON request and skip all TTS tests",
+    )
+    story_mode.add_argument(
+        "--flash-lite-story-only",
+        action="store_true",
+        help=(
+            "offer exactly one confirmed Gemini 3.1 Flash Lite JSON request "
+            "with no TTS tests"
+        ),
     )
     args = parser.parse_args(argv)
     print("BooMyers Manor - standalone Gemini diagnostic")
     print("No Home Assistant files are read or changed. API requests are never retried.")
     if args.story_only:
         print("Story-only mode: at most one confirmed story request; no TTS requests.")
+    if args.flash_lite_story_only:
+        print(
+            "Gemini 3.1 Flash Lite comparison mode: at most one confirmed story "
+            "request; no TTS requests."
+        )
     print("Output folder: diagnostic_output (inside this utility folder)")
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required. Install a current Python 3 release.")
@@ -606,7 +647,13 @@ def main(argv=None):
             client,
             OUTPUT_DIRECTORY,
             _confirm_from_console,
-            story_only=args.story_only,
+            story_only=args.story_only or args.flash_lite_story_only,
+            story_model=(
+                FLASH_LITE_STORY_MODEL
+                if args.flash_lite_story_only
+                else STORY_MODEL
+            ),
+            story_timeout=60 if args.flash_lite_story_only else None,
         )
         failures = [
             item for item in report["tests"]
