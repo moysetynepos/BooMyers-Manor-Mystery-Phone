@@ -20,14 +20,14 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.token = "A" * 48
         self.webhook_id = "B" * 48
-        options_path = Path(self.temporary_directory.name) / "options.json"
-        options_path.write_text(json.dumps({
+        self.options_path = Path(self.temporary_directory.name) / "options.json"
+        self.options_path.write_text(json.dumps({
             "request_token": self.token,
             "gemini_api_key": "",
             "home_assistant_url": "http://homeassistant:8123",
             "webhook_id": self.webhook_id,
         }), encoding="utf-8")
-        server.configure(str(options_path))
+        server.configure(str(self.options_path))
         server.work_queue = queue.Queue(maxsize=server.QUEUE_SIZE)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.MysteryPhoneHandler)
         self.thread = threading.Thread(target=self.httpd.serve_forever)
@@ -40,6 +40,35 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertEqual(
             os.path.join(server.engine.BASE_DIR, "private_profile.json"),
             "/data/private_profile.json",
+        )
+
+    def test_story_request_timeout_is_loaded_and_validated_from_addon_options(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options["gemini_request_timeout_seconds"] = 90
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        server.configure(str(self.options_path))
+        self.assertEqual(
+            server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 90
+        )
+
+        configured_options["gemini_request_timeout_seconds"] = 10
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "between 30 and 300 seconds"):
+            server.configure(str(self.options_path))
+
+        configured_options.pop("gemini_request_timeout_seconds")
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        server.configure(str(self.options_path))
+        self.assertEqual(
+            server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
         )
 
     def tearDown(self):

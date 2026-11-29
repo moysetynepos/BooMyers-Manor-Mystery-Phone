@@ -131,6 +131,16 @@ def _validation_category(error):
 
 
 def _sanitized_error(error):
+    if isinstance(
+        error, (engine.GeminiRequestError, engine.GeminiGenerationError)
+    ):
+        sanitized = {"category": error.category}
+        if (
+            isinstance(error, engine.GeminiRequestError)
+            and error.status_code is not None
+        ):
+            sanitized["status_code"] = error.status_code
+        return sanitized
     if isinstance(error, urllib.error.HTTPError):
         return {"category": "http_error", "status_code": error.code}
     if isinstance(error, urllib.error.URLError):
@@ -151,6 +161,7 @@ def _sanitized_error(error):
 def _empty_metrics():
     return {
         "request_count": 0,
+        "request_durations_seconds": [],
         "token_usage": {name: None for name in TOKEN_FIELDS},
         "candidate_finish_reasons": [],
         "validation_failures": [],
@@ -220,7 +231,11 @@ def _preserve_candidate(directory, request_number, response):
             continue
         texts = []
         for part in parts:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
+            if (
+                isinstance(part, dict)
+                and isinstance(part.get("text"), str)
+                and part.get("thought") is not True
+            ):
                 texts.append(part["text"])
         if texts:
             suffix = "" if candidate_number == 1 else f"-candidate-{candidate_number}"
@@ -261,10 +276,23 @@ def _validate_saved_response(response_path):
     return report
 
 
-def run_confirmed_live_test(api_key, *, confirmation=None):
+def run_confirmed_live_test(
+    api_key, *, confirmation=None, request_timeout_seconds=None
+):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required")
 
+    base_config = engine.GEMINI_TEXT_CONFIG
+    config = engine.GeminiTextConfig(
+        model=base_config.model,
+        thinking_level=base_config.thinking_level,
+        request_timeout_seconds=(
+            base_config.request_timeout_seconds
+            if request_timeout_seconds is None
+            else request_timeout_seconds
+        ),
+        max_output_tokens=base_config.max_output_tokens,
+    )
     artifact_directory = _create_artifact_directory()
     metrics = _empty_metrics()
     started_at = time.monotonic()
@@ -280,30 +308,60 @@ def run_confirmed_live_test(api_key, *, confirmation=None):
     real_validate_case_data = engine.validate_case_data
     real_validate_puzzle_review = engine.validate_puzzle_review
 
-    def measured_api_post(model, payload, request_key, timeout=55):
-        if model != engine.STORY_MODEL:
+    def measured_api_post(model, payload, request_key, timeout=None):
+        if model != config.model:
             metrics["errors"].append({"category": "unexpected_model"})
             raise RuntimeError("Unexpected model selection")
         if metrics["request_count"] >= MAX_API_REQUESTS:
             metrics["errors"].append({"category": "request_limit_exceeded"})
             raise RuntimeError("The live request limit was reached")
 
+        generation_config = (
+            payload.get("generationConfig")
+            if isinstance(payload, dict)
+            else None
+        )
+        if (
+            not isinstance(generation_config, dict)
+            or generation_config.get("thinkingConfig")
+            != {"thinkingLevel": config.thinking_level}
+            or generation_config.get("maxOutputTokens")
+            != config.max_output_tokens
+            or generation_config.get("responseMimeType") != "application/json"
+        ):
+            metrics["errors"].append({"category": "unexpected_request_config"})
+            raise RuntimeError("Unexpected Gemini request configuration")
+        if timeout != config.request_timeout_seconds:
+            metrics["errors"].append({"category": "unexpected_timeout"})
+            raise RuntimeError("Unexpected Gemini request timeout")
+
         metrics["request_count"] += 1
+        request_started_at = time.monotonic()
         try:
             response = real_api_post(model, payload, request_key, timeout=timeout)
         except Exception as error:
+            metrics["request_durations_seconds"].append(
+                round(time.monotonic() - request_started_at, 3)
+            )
             metrics["errors"].append(_sanitized_error(error))
             raise
 
+        metrics["request_durations_seconds"].append(
+            round(time.monotonic() - request_started_at, 3)
+        )
         _record_response_metadata(metrics, response)
         _preserve_candidate(
             artifact_directory, metrics["request_count"], response
         )
         return response
 
-    def measured_gemini_text_json(prompt, request_key):
+    def measured_gemini_text_json(
+        prompt, request_key, request_purpose="story_generation"
+    ):
         try:
-            return real_gemini_text_json(prompt, request_key)
+            return real_gemini_text_json(
+                prompt, request_key, request_purpose=request_purpose
+            )
         except (KeyError, IndexError, TypeError, ValueError) as error:
             _record_validation_failure(metrics, error)
             raise
@@ -338,6 +396,7 @@ def run_confirmed_live_test(api_key, *, confirmation=None):
                 side_effect=measured_validate_puzzle_review,
             ),
             patch.object(engine, "BASE_DIR", str(artifact_directory)),
+            patch.object(engine, "GEMINI_TEXT_CONFIG", config),
             patch.object(
                 engine, "STATE_FILE",
                 str(artifact_directory / "case_state.json"),
@@ -369,7 +428,6 @@ def run_confirmed_live_test(api_key, *, confirmation=None):
                 "FALLBACK_TXT",
                 str(isolated_media_directory / "last_fallback.txt"),
             ),
-            patch.object(engine, "MAX_CASE_GENERATION_ATTEMPTS", 1),
         ):
             state = engine.generate_full_case(
                 "11", 1, api_key, stage_count=5, persist_active=True
@@ -391,10 +449,12 @@ def run_confirmed_live_test(api_key, *, confirmation=None):
     )
     report = {
         "status": "passed" if failure is None else "failed",
-        "model": engine.STORY_MODEL,
-        "thinking_level": engine.STORY_THINKING_LEVEL,
+        "model": config.model,
+        "thinking_level": config.thinking_level,
+        "request_timeout_seconds": config.request_timeout_seconds,
         "maximum_request_count": MAX_API_REQUESTS,
         "actual_request_count": metrics["request_count"],
+        "request_durations_seconds": metrics["request_durations_seconds"],
         "token_usage": metrics["token_usage"],
         "candidate_finish_reasons": metrics["candidate_finish_reasons"],
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
@@ -424,6 +484,15 @@ def main(argv=None):
         metavar="PATH",
         help="validate a saved model-response-01.txt without making API requests",
     )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=int,
+        help=(
+            "override the bounded Gemini request timeout "
+            f"({engine.MIN_GEMINI_REQUEST_TIMEOUT_SECONDS}-"
+            f"{engine.MAX_GEMINI_REQUEST_TIMEOUT_SECONDS} seconds)"
+        ),
+    )
     args = parser.parse_args([] if argv is None else argv)
     if args.validate_response:
         report = _validate_saved_response(args.validate_response)
@@ -433,7 +502,22 @@ def main(argv=None):
         return 0 if report["status"] == "passed" else 1
 
     print("Optional live validation of the production story generator")
-    print(f"Model: {engine.STORY_MODEL} (thinking: {engine.STORY_THINKING_LEVEL})")
+    try:
+        request_config = engine.GeminiTextConfig(
+            model=engine.GEMINI_TEXT_CONFIG.model,
+            thinking_level=engine.GEMINI_TEXT_CONFIG.thinking_level,
+            request_timeout_seconds=(
+                engine.GEMINI_TEXT_CONFIG.request_timeout_seconds
+                if args.timeout_seconds is None
+                else args.timeout_seconds
+            ),
+            max_output_tokens=engine.GEMINI_TEXT_CONFIG.max_output_tokens,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    print(f"Model: {request_config.model}")
+    print(f"Thinking level: {request_config.thinking_level}")
+    print(f"Request timeout: {request_config.request_timeout_seconds} seconds")
     print(
         f"Maximum requests: {MAX_API_REQUESTS} Gemini text requests "
         "(one case generation and one puzzle review; one attempt, no retries)."
@@ -457,7 +541,11 @@ def main(argv=None):
         print("No API key supplied; no requests were made.")
         return 1
 
-    report, report_path = run_confirmed_live_test(api_key, confirmation="RUN")
+    report, report_path = run_confirmed_live_test(
+        api_key,
+        confirmation="RUN",
+        request_timeout_seconds=request_config.request_timeout_seconds,
+    )
     print("Spoiler-free live validation report:")
     print(json.dumps(report, indent=2))
     print(f"Report saved to: {report_path}")

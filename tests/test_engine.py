@@ -1,8 +1,12 @@
 import copy
 import base64
+import http.client
 import io
 import json
+import socket
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -258,17 +262,39 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertEqual(validator.call_args.kwargs["min_dialogue_words"], 50)
         self.assertEqual(validator.call_args.kwargs["max_dialogue_words"], 80)
 
-    def test_complete_case_and_puzzle_review_use_flash_lite_with_high_thinking(self):
+    def test_complete_case_and_puzzle_review_share_gemini_38_medium_config(self):
         case = valid_case()
         review = valid_review(case)
         responses = [
-            {"candidates": [{"content": {"parts": [{"text": json.dumps(case)}]}}]},
-            {"candidates": [{"content": {"parts": [{"text": json.dumps(review)}]}}]},
+            {
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(case)}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 200,
+                    "thoughtsTokenCount": 50,
+                    "totalTokenCount": 350,
+                },
+            },
+            {
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(review)}]},
+                    "finishReason": "STOP",
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 80,
+                    "candidatesTokenCount": 40,
+                    "thoughtsTokenCount": 20,
+                    "totalTokenCount": 140,
+                },
+            },
         ]
         requests = []
 
         def fake_api_post(model, payload, api_key, timeout=55):
-            requests.append((model, payload, api_key))
+            requests.append((model, payload, api_key, timeout))
             return responses.pop(0)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -284,6 +310,7 @@ class MysteryEngineTests(unittest.TestCase):
                     return_value=[engine.THEMES["11"]["villains"][0]],
                 ),
                 patch.object(engine, "api_post", side_effect=fake_api_post),
+                self.assertLogs(engine.LOGGER, level="INFO") as request_logs,
             ):
                 state = engine.generate_full_case(
                     "11", 1, "test-key", stage_count=5
@@ -292,14 +319,19 @@ class MysteryEngineTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 2)
         self.assertEqual([request[0] for request in requests], [
-            "gemini-3.5-flash-lite",
-            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.8-flash",
         ])
-        for _model, payload, _api_key in requests:
+        for _model, payload, _api_key, timeout in requests:
             self.assertEqual(
                 payload["generationConfig"]["thinkingConfig"],
-                {"thinkingLevel": "high"},
+                {"thinkingLevel": "medium"},
             )
+            self.assertEqual(
+                payload["generationConfig"]["maxOutputTokens"],
+                engine.STORY_MAX_OUTPUT_TOKENS,
+            )
+            self.assertEqual(timeout, 120)
         self.assertEqual(
             requests[0][1]["generationConfig"]["responseMimeType"],
             "application/json",
@@ -308,11 +340,16 @@ class MysteryEngineTests(unittest.TestCase):
             "Act as an independent puzzle editor",
             requests[1][1]["contents"][0]["parts"][0]["text"],
         )
+        self.assertIn("purpose=story_generation", "\n".join(request_logs.output))
+        self.assertIn("purpose=puzzle_review", "\n".join(request_logs.output))
+        self.assertIn("token_usage=", "\n".join(request_logs.output))
+        self.assertNotIn("The Test Case", "\n".join(request_logs.output))
+        self.assertNotIn("test-key", "\n".join(request_logs.output))
         self.assertTrue(state["active"])
         self.assertEqual(state["stage_count"], 5)
         self.assertEqual(saved_state, state)
 
-    def test_plain_story_requests_use_flash_lite_with_high_thinking(self):
+    def test_easter_egg_text_requests_keep_their_existing_configuration(self):
         response = {
             "candidates": [{
                 "content": {"parts": [{"text": "The caller has a message."}]}
@@ -325,12 +362,223 @@ class MysteryEngineTests(unittest.TestCase):
             )
 
         model, payload, api_key = post.call_args.args
-        self.assertEqual(model, "gemini-3.5-flash-lite")
+        self.assertEqual(model, engine.EASTER_EGG_TEXT_MODEL)
         self.assertEqual(api_key, "test-key")
         self.assertEqual(
             payload["generationConfig"]["thinkingConfig"],
-            {"thinkingLevel": "high"},
+            {"thinkingLevel": engine.EASTER_EGG_THINKING_LEVEL},
         )
+        self.assertEqual(
+            post.call_args.kwargs["timeout"],
+            engine.EASTER_EGG_REQUEST_TIMEOUT_SECONDS,
+        )
+
+    def test_gemini_text_config_rejects_unsupported_model_level_and_timeouts(self):
+        config = engine.GeminiTextConfig(
+            "gemini-3.8-flash", "medium", 120
+        )
+        self.assertEqual(config, engine.DEFAULT_GEMINI_TEXT_CONFIG)
+        for values in (
+            ("gemini-3.5-flash-lite", "medium", 120),
+            ("gemini-3.8-flash", "minimal", 120),
+            ("gemini-3.8-flash", "medium", 29),
+            ("gemini-3.8-flash", "medium", 301),
+            ("gemini-3.8-flash", "medium", True),
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                engine.GeminiTextConfig(*values)
+
+    def test_api_post_uses_key_header_and_classifies_timeouts_without_url_secrets(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"candidates":[]}'
+
+        with patch.object(
+            engine.urllib.request, "urlopen", return_value=FakeResponse()
+        ) as urlopen:
+            self.assertEqual(
+                engine.api_post(
+                    "gemini-3.8-flash",
+                    {"contents": []},
+                    "private-api-key",
+                    timeout=120,
+                ),
+                {"candidates": []},
+            )
+        request = urlopen.call_args.args[0]
+        self.assertNotIn("private-api-key", request.full_url)
+        self.assertEqual(
+            request.get_header("X-goog-api-key"), "private-api-key"
+        )
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 120)
+
+        with patch.object(
+            engine.urllib.request,
+            "urlopen",
+            side_effect=engine.urllib.error.URLError(socket.timeout()),
+        ):
+            with self.assertRaises(engine.GeminiRequestError) as raised:
+                engine.api_post(
+                    "gemini-3.8-flash", {}, "private-api-key", timeout=120
+                )
+        self.assertEqual(raised.exception.category, "timeout")
+
+    def test_api_post_has_a_wall_clock_deadline_and_bounds_lingering_requests(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_request(*_args, **_kwargs):
+            started.set()
+            release.wait()
+            return {"candidates": []}
+
+        with patch.object(engine, "_api_post_once", side_effect=slow_request):
+            request_started = time.monotonic()
+            try:
+                with self.assertRaises(engine.GeminiRequestError) as raised:
+                    engine.api_post(
+                        "gemini-3.8-flash", {}, "test-key", timeout=0.02
+                    )
+                self.assertEqual(raised.exception.category, "timeout")
+                self.assertTrue(started.wait(0.5))
+                self.assertLess(time.monotonic() - request_started, 0.5)
+
+                with self.assertRaises(engine.GeminiRequestError) as busy:
+                    engine.api_post(
+                        "gemini-3.8-flash", {}, "test-key", timeout=0.02
+                    )
+                self.assertEqual(busy.exception.category, "request_in_progress")
+            finally:
+                release.set()
+
+        self.assertTrue(engine.GEMINI_REQUEST_SLOT.acquire(timeout=1))
+        engine.GEMINI_REQUEST_SLOT.release()
+
+    def test_gemini_text_json_reports_sanitized_response_failures(self):
+        cases = (
+            (
+                engine.GeminiRequestError("network_error"),
+                "network_error",
+            ),
+            (
+                {
+                    "candidates": [{
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": '{"private":"answer"'}]},
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 12,
+                        "candidatesTokenCount": 4,
+                        "thoughtsTokenCount": 9,
+                        "totalTokenCount": 25,
+                    },
+                },
+                "response_output_truncated",
+            ),
+            (
+                {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "{broken json"}]},
+                    }]
+                },
+                "response_json_invalid",
+            ),
+            ({"candidates": []}, "response_shape_invalid"),
+        )
+        for response, category in cases:
+            with self.subTest(category=category):
+                with (
+                    patch.object(
+                        engine,
+                        "api_post",
+                        side_effect=response
+                        if isinstance(response, engine.GeminiRequestError)
+                        else None,
+                        return_value=(
+                            None
+                            if isinstance(response, engine.GeminiRequestError)
+                            else response
+                        ),
+                    ),
+                    self.assertLogs(engine.LOGGER, level="WARNING") as logs,
+                ):
+                    with self.assertRaises(engine.GeminiRequestError) as raised:
+                        engine.gemini_text_json(
+                            "private prompt",
+                            "private-api-key",
+                            request_purpose="puzzle_review",
+                        )
+                self.assertEqual(raised.exception.category, category)
+                log_text = "\n".join(logs.output)
+                self.assertIn(category, log_text)
+                self.assertIn("purpose=puzzle_review", log_text)
+                self.assertNotIn("private prompt", log_text)
+                self.assertNotIn("private-api-key", log_text)
+                self.assertNotIn("private", log_text)
+                if category == "response_output_truncated":
+                    self.assertIn("'prompt': 12", log_text)
+
+    def test_api_post_rejects_provider_errors_and_invalid_provider_json_safely(self):
+        for status_code, category in ((503, "provider_error"), (504, "provider_timeout")):
+            with self.subTest(status_code=status_code):
+                with patch.object(
+                    engine.urllib.request,
+                    "urlopen",
+                    side_effect=engine.urllib.error.HTTPError(
+                        "https://generativelanguage.googleapis.com/test",
+                        status_code,
+                        "private provider message",
+                        {},
+                        None,
+                    ),
+                ):
+                    with self.assertRaises(engine.GeminiRequestError) as raised:
+                        engine.api_post(
+                            "gemini-3.8-flash", {}, "private-api-key"
+                        )
+                self.assertEqual(raised.exception.category, category)
+                self.assertEqual(raised.exception.status_code, status_code)
+                self.assertNotIn("private", str(raised.exception))
+
+        class InvalidJsonResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b"{invalid provider response"
+
+        with patch.object(
+            engine.urllib.request, "urlopen", return_value=InvalidJsonResponse()
+        ):
+            with self.assertRaises(engine.GeminiRequestError) as raised:
+                engine.api_post("gemini-3.8-flash", {}, "private-api-key")
+        self.assertEqual(
+            raised.exception.category, "provider_response_json_invalid"
+        )
+
+        class TruncatedResponse(InvalidJsonResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b'{"private":')
+
+        with patch.object(
+            engine.urllib.request, "urlopen", return_value=TruncatedResponse()
+        ):
+            with self.assertRaises(engine.GeminiRequestError) as raised:
+                engine.api_post("gemini-3.8-flash", {}, "private-api-key")
+        self.assertEqual(
+            raised.exception.category, "provider_response_truncated"
+        )
+        self.assertNotIn("private", str(raised.exception))
 
     def test_valid_five_stage_case_passes_validation(self):
         case = valid_case()
@@ -650,6 +898,38 @@ class MysteryEngineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, failed_check):
                     engine.validate_puzzle_review(review, case)
 
+    def test_proof_digit_format_normalization_keeps_exact_order_and_boundaries(self):
+        accepted_proofs = (
+            "The four answer digits are 1234.",
+            "The four answer digits are 1 2 3 4.",
+            "The four answer digits are 1, 2, 3, 4.",
+            "The four answer digits are 1, 2, 3, and 4.",
+            "The four answer digits are 1 and 2 and 3 and 4.",
+        )
+        for proof in accepted_proofs:
+            with self.subTest(proof=proof):
+                case = valid_case()
+                case["stages"][0]["answer"] = "1234"
+                case["stages"][0]["solvability_proof"] = proof
+                engine.validate_case_data(case, max_lives=5)
+                self.assertIn("1234", case["stages"][0]["solvability_proof"])
+
+        rejected_proofs = (
+            "The digits are 1 3 2 4.",
+            "The digits are 1 2 3.",
+            "The number 11234 contains these digits.",
+            "The digits are 12 34.",
+        )
+        for proof in rejected_proofs:
+            with self.subTest(proof=proof):
+                case = valid_case()
+                case["stages"][0]["answer"] = "1234"
+                case["stages"][0]["solvability_proof"] = proof
+                with self.assertRaisesRegex(
+                    ValueError, "proof must show the exact derived answer"
+                ):
+                    engine.validate_case_data(case, max_lives=5)
+
     def test_failed_generation_preserves_active_and_paused_cases_unchanged(self):
         for was_active in (True, False):
             with self.subTest(was_active=was_active), tempfile.TemporaryDirectory() as directory:
@@ -666,21 +946,61 @@ class MysteryEngineTests(unittest.TestCase):
                     patch.object(engine, "BASE_DIR", directory),
                     patch.object(engine, "STATE_FILE", str(state_path)),
                     patch.object(engine, "HISTORY_FILE", str(history_path)),
-                    patch.object(engine, "MAX_CASE_GENERATION_ATTEMPTS", 2),
                     patch.object(engine, "gemini_text_json", return_value={}) as generator,
                 ):
                     engine.save_state(previous_state)
                     original_save = engine.load_state()
-                    with self.assertRaisesRegex(RuntimeError, "after 2 attempts"):
+                    with self.assertRaises(
+                        engine.GeminiGenerationError
+                    ) as raised:
                         engine.generate_full_case("11", 1, "test-key", stage_count=5)
                     saved_case = engine.load_state()
-                self.assertEqual(generator.call_count, 2)
+                self.assertEqual(generator.call_count, 1)
+                self.assertEqual(raised.exception.category, "case_stage_count_invalid")
                 self.assertEqual(saved_case, original_save)
                 self.assertEqual(saved_case["active"], was_active)
                 self.assertEqual(
                     (saved_case["current_stage"], saved_case["lives_left"], saved_case["hint_index"]),
                     (3, 2, 1),
                 )
+
+    def test_failed_puzzle_review_does_not_regenerate_or_log_review_text(self):
+        case = valid_case()
+        review = valid_review(case)
+        review["stages"][0]["unique_solution"] = False
+        review["stages"][0]["issues"] = ["private spoiler from the review"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "STATE_FILE", str(Path(directory) / "case_state.json")
+                ),
+                patch.object(
+                    engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
+                ),
+                patch.object(
+                    engine.random,
+                    "choices",
+                    return_value=[engine.THEMES["11"]["villains"][0]],
+                ),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[case, review],
+                ) as generator,
+                self.assertLogs(engine.LOGGER, level="WARNING") as logs,
+            ):
+                with self.assertRaises(engine.GeminiGenerationError) as raised:
+                    engine.generate_full_case(
+                        "11", 1, "test-key", stage_count=5
+                    )
+
+        self.assertEqual(
+            raised.exception.category, "puzzle_review_unique_solution_failed"
+        )
+        self.assertEqual(generator.call_count, 2)
+        self.assertNotIn("private spoiler from the review", "\n".join(logs.output))
 
     def test_corrupt_history_does_not_prevent_active_state_save_or_completion(self):
         with tempfile.TemporaryDirectory() as directory:

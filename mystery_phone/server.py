@@ -63,6 +63,19 @@ def configure(options_path=OPTIONS_PATH):
     WEBHOOK_ID = str(OPTIONS["webhook_id"])
     sys.path.insert(0, os.path.dirname(__file__))
     engine = importlib.import_module("engine")
+    engine.configure_gemini_request_timeout(
+        OPTIONS.get(
+            "gemini_request_timeout_seconds",
+            engine.DEFAULT_GEMINI_TEXT_CONFIG.request_timeout_seconds,
+        )
+    )
+    LOG.info(
+        "Story Gemini configuration model=%s thinking_level=%s "
+        "request_timeout_seconds=%s",
+        engine.GEMINI_TEXT_CONFIG.model,
+        engine.GEMINI_TEXT_CONFIG.thinking_level,
+        engine.GEMINI_TEXT_CONFIG.request_timeout_seconds,
+    )
 
 
 def recover_interrupted_christmas_work():
@@ -237,22 +250,31 @@ def process_queue():
             cleanup_old_job_audio()
             engine.handle_dial(code, audio_path)
         except Exception as err:
+            failure_category = (
+                err.category
+                if isinstance(
+                    err,
+                    (engine.GeminiRequestError, engine.GeminiGenerationError),
+                )
+                else type(err).__name__
+            )
             if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
                 LOG.error(
-                    "Christmas preparation failed (%s).", type(err).__name__
+                    "Christmas preparation failed (category=%s).",
+                    failure_category,
                 )
                 work_queue.task_done()
                 continue
             if christmas:
                 LOG.error(
                     "Could not load the prepared Christmas call (%s).",
-                    type(err).__name__,
+                    failure_category,
                 )
                 with christmas_call_lock:
                     status = engine.load_christmas_status()
                     if status.get("status") != "cancelled":
                         engine.set_christmas_status(
-                            "failed", diagnostic=type(err).__name__
+                            "failed", diagnostic=failure_category
                         )
                 release_job_id(job_id)
                 work_queue.task_done()
@@ -268,7 +290,7 @@ def process_queue():
             LOG.error(
                 "Could not prepare dialled code %s (%s); using the offline message.",
                 code,
-                type(err).__name__,
+                failure_category,
             )
             try:
                 engine.copy_audio(engine.UNAVAILABLE_AUDIO, audio_path)
