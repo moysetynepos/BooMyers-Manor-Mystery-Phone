@@ -44,51 +44,40 @@ These checks enforce chronology declarations and reference integrity; they
 cannot determine whether a story is emotionally compelling or whether a
 character would plausibly know a fact.
 
-### Structured-output HTTP 400 investigation
+### Story Architect HTTP 400 follow-up
 
-The first live Story Architect request returned HTTP 400 before producing a
-response. Its saved report records only the status and the safe category
-`http_error`; the API error body is deliberately not retained, so the exact
-server diagnostic is unavailable.
+The owner reported two live Story Architect HTTP 400 failures: the original
+request and a second attempt after the three `maxItems: 50` bounds were removed
+from the API response schema. The unchanged result means schema complexity from
+those bounds is not an established cause. The reports do not retain Google's
+error body, so the actual rejection reason remains unknown. No further schema
+constraints or local story-validation rules should be changed speculatively.
 
-The request uses the documented `generateContent` REST shape:
-`contents` plus `generationConfig.responseMimeType` set to
-`application/json`, `generationConfig.thinkingConfig.thinkingLevel` set to
-`high`, and `generationConfig.responseJsonSchema`. The API key is sent in the
-`x-goog-api-key` header, not the URL. The existing diagnostic's successful
-High-thinking requests use the same endpoint, JSON mode, and thinking
-configuration; the new response schema is the relevant request difference.
-Google's current model and structured-output documentation lists Gemini 3.5
-Flash-Lite as supporting both structured outputs and thinking.
+The Story Architect request uses the documented `generateContent` shape:
+`contents` and `generationConfig` with JSON response mode, High thinking, and
+`responseJsonSchema`. The three-request baseline uses the same model endpoint,
+JSON mode, and High thinking without the response schema. Google's current
+documentation lists Gemini 3.5 Flash-Lite as supporting structured output and
+thinking, and lists the schema keywords currently used by the Story Bible
+contract as supported. This does not rule out schema interaction/complexity,
+the request's long prompt, or an account/model-specific issue.
 
-The strongest evidence points to schema-compilation complexity, not an
-unsupported keyword or request-body shape. The original response schema used
-three `maxItems: 50` constraints, including bounds inside the five-stage
-knowledge ledger. Google documents `maxItems` as supported, but warns that
-very large or deeply nested schemas can fail with HTTP 400 and specifically
-calls out large array bounds, especially in nested arrays, as a complexity
-risk. The diagnostic now omits those three large bounds from the API response
-schema. Deterministic local story validation still enforces the original
-6-to-50 story-fact range and exact consistency of the knowledge-ledger lists;
-no local acceptance rule was relaxed.
-
-This is an evidence-backed diagnosis, not a confirmed reading of Google's
-error message. No live retry was made. A subsequent owner-approved Windows
-run is needed to verify that this reduced schema is accepted by the actual
-project and endpoint. Failures continue to save only fixed error categories
-and status metadata; credentials, prompts, and raw response bodies remain
-absent from reports.
-
-Retest in Windows Command Prompt from this directory:
-
-```text
-py -3 diagnostic.py --story-foundation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
-```
+Use the opt-in `--story-request-isolation-35-flash-lite` mode documented in
+[`README.md`](README.md) to compare a known-shape JSON + High-thinking request,
+a minimal formal schema, the full Story Bible schema with a short prompt, and
+the exact Story Architect request. Each call needs its own owner confirmation;
+the run stops on the first failure and never retries. The local schema
+inspection runs before any call. Reports contain only request statuses,
+timing/token counts, allowlisted Google error status/reason codes, and
+allowlisted schema field paths. They do not retain prompts, bodies, response
+text, headers, credentials, or theme/profile text.
 
 Official references:
+[GenerateContent API reference](https://ai.google.dev/api/generate-content),
 [Gemini 3.5 Flash-Lite capabilities](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite),
 [structured outputs and supported schema subset](https://ai.google.dev/gemini-api/docs/generate-content/structured-output),
-and [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
+[thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking),
+and [Google's GenerateContentConfig schema fields](https://docs.cloud.google.com/nodejs/docs/reference/generativelanguage/latest/generativelanguage/protos.google.ai.generativelanguage.v1beta.generationconfig-class).
 
 The independent editor receives the validated story bible and may return only
 versioned issues. Each issue has a category, severity, concrete observation,
