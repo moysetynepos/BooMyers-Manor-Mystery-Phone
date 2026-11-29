@@ -414,6 +414,15 @@ class ChristmasConfigurationTests(unittest.TestCase):
         self.assertIn("now().year == 2026", call)
         self.assertIn("state: ready", call)
 
+    def test_initial_off_defaults_and_native_restore_arming_steps_are_documented(self):
+        installation = (ROOT / "INSTALLATION.md").read_text(encoding="utf-8")
+        self.assertIn("remove their `initial_state: false` lines", installation)
+        self.assertIn("Reload automations, confirm both still show **Off**", installation)
+        self.assertIn("explicitly turn both on", installation)
+        self.assertIn("Home Assistant Core 2026.11.3", installation)
+        self.assertIn("restores each automation's last state", installation)
+        self.assertIn("turn both automations **Off**", installation)
+
     def test_ring_window_is_serial_bounded_and_uses_answer_state(self):
         retry = (ROOT / "christmas_call_window.yaml").read_text(encoding="utf-8")
         ring = (ROOT / "ring_christmas_phone.yaml").read_text(encoding="utf-8")
