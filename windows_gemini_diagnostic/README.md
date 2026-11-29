@@ -23,8 +23,16 @@ are not required.
    fallbacks. Authentication, billing, quota, and model-availability errors
    stop further tests.
 6. Listen to the WAV files using Windows Media Player or another audio player.
-   When finished, delete the copied folder to remove the utility and its local
-   output. This does not affect the repository or Home Assistant.
+   The console prints the exact output folder. When finished, delete the copied
+   folder and, if a Windows long-path fallback was used, its
+   `%TEMP%\BooMyersDiagnostic` folder. This does not affect the repository or
+   Home Assistant.
+
+On Windows, output is normally saved under `diagnostic_output` inside this
+folder. If that path would approach the legacy Windows path-length limit, the
+utility instead writes to `%TEMP%\BooMyersDiagnostic`; the selected absolute
+path is printed before any API key is requested. This avoids creating the
+manifest and temporary files under a long downloaded branch-directory name.
 
 To make one additional, owner-confirmed story-only check after the first
 diagnostic, open Command Prompt in this folder and run
@@ -135,9 +143,10 @@ schemas, artifact envelopes, the local dependency manifest, the proposed
 telephone acknowledgement/readiness/callback state machine, and the separate
 story-model/TTS quota analysis are described in
 [`MODULAR_GENERATION_FOUNDATION.md`](MODULAR_GENERATION_FOUNDATION.md).
-Intermediate artifacts remain local under the Git-ignored
-`diagnostic_output` folder. No live Gemini request was made during development
-of the Assignment 11A foundation or this isolation diagnostic.
+Intermediate artifacts remain local under the output folder printed at
+startup (normally the Git-ignored `diagnostic_output`; on Windows long paths,
+`%TEMP%\BooMyersDiagnostic`). No live Gemini request was made during
+development of the Assignment 11A foundation or this isolation diagnostic.
 
 ### Investigate the Story Architect HTTP 400
 
@@ -267,8 +276,8 @@ probe where the run was cancelled and the count of requests actually made.
 
 The local inspection reports schema size, nesting depth, array constraints,
 and keywords in the documented subset; passing it is not proof that Google's
-service accepts the schema. Reports are written under the Git-ignored
-`diagnostic_output` folder and retain only probe identifiers, statuses,
+service accepts the schema. Reports are written under the selected output
+folder printed at startup and retain only probe identifiers, statuses,
 durations, token counts, schema metrics, and allowlisted provider metadata.
 They do not retain API keys, headers, prompts, themes, request/response bodies,
 generated story content, or Google's free-form error descriptions. As with all
@@ -276,7 +285,7 @@ live Gemini requests, usage and any applicable cost depend on the owner's
 current project and quota; the full-schema probes may generate nontrivial
 output. No live isolation request was made during development.
 
-The output is saved locally under `diagnostic_output` with a unique run
+The output is saved locally under the selected output folder with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `puzzle_quality_review_*.json`, `generated_case_*.json`,
 `evidence_review_*.json`, `rejected_stage_b_*.json`,
@@ -284,8 +293,11 @@ identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `generation_report_*.json`. The story and puzzle blueprints contain private
 design material, including answers and proofs; keep them local. The report
 contains per-stage request duration, response status, token usage when
-provided, validation status, and a sanitized failure category. It contains no
-API key, authentication header, prompt, or generated story text. Runs use
+provided, validation status, and a sanitized failure category. Story Bible
+validation failures also identify the failing JSON Pointer, story stage, and
+fixed validation reason; canonical-ID failures include the expected ID. These
+details never echo generated values. The report contains no API key,
+authentication header, prompt, or generated story text. Runs use
 unique filenames and do not overwrite a previous successful case or modify
 active game saves.
 
@@ -295,19 +307,23 @@ Rejected Stage B response text is saved byte-for-byte as extracted from the
 model into `rejected_stage_b_*.json` for owner review, but is never saved as an
 accepted `puzzle_blueprint_*.json`. Rejected Stage C text is likewise saved
 separately and is never saved as a generated case. Both files are inside the
-Git-ignored output directory; keep them private and do not add them to a PR.
+selected output directory; keep them private and do not add them to a PR. The
+directory is Git-ignored when it is inside the utility; the Windows long-path
+fallback is under `%TEMP%`.
 The report names the failed stage and sanitized category. For cross-stage
 validation failures, it also records fixed rule identifiers and, when the
 identifier matches the safe stage-specific ID format, the affected puzzle
 stage, referenced stage, and evidence identifier. It never copies model text,
-dependency explanations, prompts, credentials, or error details into the
-report. Review the report alongside quarantined output to identify what needs
-owner attention. On success, the local
-`evidence_review_*.json` pairs each approved discovery/clue with the quoted
-spoken text and marks any paraphrase needing owner review. Reports contain
-only fixed categories and identifiers, not generated story text or error
-details. If a local file write fails, the report records that preservation
-failed. Do not send API keys or authentication details when asking for help.
+dependency explanations, prompts, credentials, or generated values into the
+report. Story Bible validation failures record the failed field, story stage,
+fixed reason, and expected canonical discovery ID when applicable. Review the
+report alongside quarantined output to identify what needs owner attention.
+On success, the local `evidence_review_*.json` pairs each approved
+discovery/clue with the quoted spoken text and marks any paraphrase needing
+owner review. Reports contain only fixed categories and validation metadata,
+not generated story text or error details. If a local file write fails, the
+report records that preservation failed. Do not send API keys or
+authentication details when asking for help.
 
 The difficulty-3 findings supplied for Assignment 10B describe later puzzles
 that mostly copy or concatenate numbers and a `cross_stage_deduction` label
@@ -530,8 +546,10 @@ cases for story and puzzle quality, and the reports for duration and token
 usage. Do not run this option automatically or unless the first test succeeds.
 
 Each run saves `generated_case_*.json` (or a text response if JSON parsing
-fails) and `mystery_report_*.json` under `diagnostic_output`. The output folder
-is Git-ignored. Reports contain model, thinking level, configured timeout,
+fails) and `mystery_report_*.json` under the selected output folder printed at
+startup. The in-folder output folder is Git-ignored; on Windows, a long source
+path redirects output to `%TEMP%\BooMyersDiagnostic`. Reports contain model,
+thinking level, configured timeout,
 duration, HTTP status, token counts when returned, structural/editorial/human
 review status, and a fixed error category. They never contain the API key,
 prompt, generated story text, or raw HTTP error body. If the owner accepts both
@@ -574,8 +592,9 @@ Story-only mode is limited to one story request and makes no TTS requests.
 
 ## Recordings and report
 
-Files are written only under `diagnostic_output` inside this folder. Each
-successful speech test saves:
+Files are written only under the selected output folder printed at startup
+(normally `diagnostic_output` inside this folder, or `%TEMP%\BooMyersDiagnostic`
+if the Windows source path is too long). Each successful speech test saves:
 
 - An original recording as 24 kHz, mono, 16-bit PCM WAV.
 - A telephone-format comparison as 8 kHz, mono, 16-bit PCM WAV. Conversion
@@ -584,9 +603,10 @@ successful speech test saves:
   engine's standard-library 3:1 average-downsample fallback. FFmpeg and other
   Python packages are not required to run the Windows utility.
 
-`diagnostic_output/test_report.json` records local test date/time, model,
-success/failure, HTTP response status, sanitised error category, request/audio
-durations, actual audio format, request count, and telephone conversion result.
+`test_report.json` in the selected output folder records local test date/time,
+model, success/failure, HTTP response status, sanitised error category,
+request/audio durations, actual audio format, request count, and telephone
+conversion result.
 It contains no key, prompts, generated story text, full request/response bodies,
 or HTTP error details. Network timeouts, connection failures, general HTTP
 errors, quota exhaustion, rate limits, authentication errors, unavailable

@@ -123,8 +123,11 @@ story-bible artifact is not mutated.
 
 ## Artifacts and dependency tracking
 
-Generated artifacts are written only under the standalone diagnostic's
-Git-ignored `diagnostic_output` folder. Each story or review file uses the
+Generated artifacts are written only under the selected output folder printed
+at startup. It is normally the standalone diagnostic's Git-ignored
+`diagnostic_output` folder; on Windows, if the source path approaches the
+legacy path-length limit, output is redirected to `%TEMP%\BooMyersDiagnostic`.
+Each story or review file uses the
 versioned envelope in `schemas/artifact_envelope.v1.json`; the separate local
 manifest follows `schemas/artifact_manifest.v1.json`. The manifest records
 schema version, run ID, model/thinking metadata, relative artifact filenames,

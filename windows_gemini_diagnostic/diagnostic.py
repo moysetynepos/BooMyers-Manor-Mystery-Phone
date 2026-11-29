@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import io
 import json
+import os
 import random
 import re
 import shutil
@@ -54,7 +55,44 @@ STOP_CATEGORIES = {
     "rate_limit",
     "model_unavailable",
 }
-OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
+WINDOWS_SAFE_OUTPUT_PATH_LIMIT = 240
+WINDOWS_OUTPUT_PATH_SAMPLE = (
+    "rejected_story_architect_00000000_000000_000000_00000000.txt.tmp.abcdefgh"
+)
+
+
+def _default_output_directory(
+    script_directory=None, temp_directory=None, windows=None
+):
+    script_directory = Path(script_directory or Path(__file__).parent)
+    output_directory = script_directory / "diagnostic_output"
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows or len(
+        str(output_directory / WINDOWS_OUTPUT_PATH_SAMPLE)
+    ) < WINDOWS_SAFE_OUTPUT_PATH_LIMIT:
+        return output_directory
+
+    temp_directory = Path(temp_directory or tempfile.gettempdir())
+    candidates = [
+        temp_directory / "BooMyersDiagnostic",
+        temp_directory / "BMD",
+    ]
+    if temp_directory.anchor:
+        drive_root = Path(temp_directory.anchor)
+        candidates.extend((
+            drive_root / "BooMyersDiagnostic",
+            drive_root / "BMD",
+        ))
+    for candidate in candidates:
+        if len(str(candidate / WINDOWS_OUTPUT_PATH_SAMPLE)) < (
+            WINDOWS_SAFE_OUTPUT_PATH_LIMIT
+        ):
+            return candidate
+    raise OSError("No Windows-safe diagnostic output directory is available.")
+
+
+OUTPUT_DIRECTORY = _default_output_directory()
 PUZZLE_DIFFICULTY_REFERENCE = Path(__file__).with_name(
     "puzzle_difficulty_reference.json"
 )
@@ -2242,21 +2280,74 @@ def _validate_story_blueprint(story, expected_theme, expected_difficulty):
         "post_solution_scene_opportunity",
     )
     if not isinstance(discoveries, list) or len(discoveries) != 5:
-        raise MysteryStructureError("story_discovery_count")
+        raise MysteryStructureError(
+            "story_discovery_count",
+            {
+                "field": "/discovery_sequence",
+                "stage": min(
+                    len(discoveries) + 1 if isinstance(discoveries, list) else 1,
+                    5,
+                ),
+                "reason": "must_contain_exactly_five_discoveries",
+                "expected_count": 5,
+            },
+        )
     for index, discovery in enumerate(discoveries, start=1):
-        if (
-            not isinstance(discovery, dict)
-            or type(discovery.get("stage")) is not int
-            or discovery["stage"] != index
-            or discovery.get("discovery_id") != f"discovery_{index}"
-            or any(not _pipeline_string(discovery.get(field)) for field in discovery_fields)
-        ):
-            raise MysteryStructureError("invalid_story_discovery")
-    consequences = [
-        discovery["meaningful_consequence"].casefold() for discovery in discoveries
-    ]
-    if len(set(consequences)) != len(consequences):
-        raise MysteryStructureError("invalid_story_progression")
+        base_pointer = f"/discovery_sequence/{index - 1}"
+        if not isinstance(discovery, dict):
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": base_pointer,
+                    "stage": index,
+                    "reason": "must_be_an_object",
+                },
+            )
+        if type(discovery.get("stage")) is not int or discovery["stage"] != index:
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/stage",
+                    "stage": index,
+                    "reason": "must_match_discovery_order",
+                    "expected": index,
+                },
+            )
+        expected_discovery_id = f"discovery_{index}"
+        if discovery.get("discovery_id") != expected_discovery_id:
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/discovery_id",
+                    "stage": index,
+                    "reason": "must_match_canonical_stage_identifier",
+                    "expected": expected_discovery_id,
+                },
+            )
+        for field in discovery_fields:
+            if not _pipeline_string(discovery.get(field)):
+                raise MysteryStructureError(
+                    "invalid_story_discovery",
+                    {
+                        "field": f"{base_pointer}/{field}",
+                        "stage": index,
+                        "reason": "must_be_a_nonempty_string",
+                    },
+                )
+    seen_consequences = {}
+    for index, discovery in enumerate(discoveries, start=1):
+        consequence = discovery["meaningful_consequence"].casefold()
+        if consequence in seen_consequences:
+            raise MysteryStructureError(
+                "invalid_story_progression",
+                {
+                    "field": f"/discovery_sequence/{index - 1}/meaningful_consequence",
+                    "stage": index,
+                    "reason": "must_be_distinct_from_prior_discoveries",
+                    "related_stage": seen_consequences[consequence],
+                },
+            )
+        seen_consequences[consequence] = index
 
     outcomes = story.get("possible_outcomes")
     endings = outcomes.get("failure_endings") if isinstance(outcomes, dict) else None
@@ -2328,11 +2419,37 @@ def _validate_story_bible(story, expected_theme, expected_difficulty):
         "meaningful_consequence", "new_understanding_or_option",
         "tension_change", "post_solution_scene_opportunity",
     }
-    if any(
-        not _has_exact_fields(discovery, discovery_fields)
-        for discovery in story["discovery_sequence"]
-    ):
-        raise MysteryStructureError("invalid_story_discovery")
+    for index, discovery in enumerate(story["discovery_sequence"], start=1):
+        base_pointer = f"/discovery_sequence/{index - 1}"
+        if not isinstance(discovery, dict):
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": base_pointer,
+                    "stage": index,
+                    "reason": "must_be_an_object",
+                },
+            )
+        missing_fields = discovery_fields - set(discovery)
+        if missing_fields:
+            missing_field = sorted(missing_fields)[0]
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": f"{base_pointer}/{missing_field}",
+                    "stage": index,
+                    "reason": "required_field_is_missing",
+                },
+            )
+        if set(discovery) != discovery_fields:
+            raise MysteryStructureError(
+                "invalid_story_discovery",
+                {
+                    "field": base_pointer,
+                    "stage": index,
+                    "reason": "contains_unexpected_fields",
+                },
+            )
     if not _has_exact_fields(
         story["possible_outcomes"], {"success", "failure_endings"}
     ):
@@ -3954,6 +4071,7 @@ def run_story_foundation_test(
             "structural_validation": "not_run",
             "error_category": None,
             "validation_error": None,
+            "validation_details": None,
             "output_file": None,
             "rejected_output_file": None,
         }
@@ -4099,6 +4217,9 @@ def run_story_foundation_test(
                 stage_record["status"] = "failure"
                 stage_record["structural_validation"] = "failed"
                 stage_record["validation_error"] = error.category
+                stage_record["validation_details"] = (
+                    error.validation_details or None
+                )
                 stage_record["error_category"] = "invalid_stage_structure"
                 report["status"] = "failure"
                 report["failed_stage"] = stage_id
@@ -4624,7 +4745,7 @@ def main(argv=None):
             f"Story Architect {args.story_timeout_seconds}s, "
             f"Story Editor {args.story_editor_timeout_seconds}s."
         )
-    print("Output folder: diagnostic_output (inside this utility folder)")
+    print(f"Output folder: {OUTPUT_DIRECTORY}")
     if sys.version_info < (3, 8):
         print("Python 3.8 or newer is required. Install a current Python 3 release.")
         return
@@ -4702,6 +4823,29 @@ def main(argv=None):
                 f"Story foundation failed at {report['failed_stage']}. "
                 f"Sanitised category: {report['error_category']}"
             )
+            failed_stage = next(
+                (
+                    stage
+                    for stage in report["stages"]
+                    if stage["stage"] == report["failed_stage"]
+                ),
+                None,
+            )
+            details = (
+                failed_stage.get("validation_details")
+                if failed_stage is not None
+                else None
+            )
+            if isinstance(details, dict):
+                detail = (
+                    f"Validation detail: story stage {details.get('stage')}, "
+                    f"field {details.get('field')}, reason {details.get('reason')}"
+                )
+                if "expected" in details:
+                    detail += f", expected {details['expected']}"
+                elif "expected_count" in details:
+                    detail += f", expected count {details['expected_count']}"
+                print(detail + ".")
         elif report["status"] == "cancelled":
             print(f"Story foundation cancelled at {report['cancelled_stage']}.")
         else:

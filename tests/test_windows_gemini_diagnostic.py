@@ -1623,6 +1623,35 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                     )
                 self.assertEqual(raised.exception.category, expected_category)
 
+    def test_long_windows_install_uses_short_temp_output_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            long_script_directory = root / ("DownloadedBranchDirectory" * 8)
+            temp_directory = root / "Temp"
+            output_directory = diagnostic._default_output_directory(
+                long_script_directory,
+                temp_directory,
+                windows=True,
+            )
+            short_script_directory = root / "BooMyers"
+            short_output_directory = diagnostic._default_output_directory(
+                short_script_directory,
+                temp_directory,
+                windows=True,
+            )
+
+        self.assertEqual(
+            output_directory, temp_directory / "BooMyersDiagnostic"
+        )
+        self.assertLess(
+            len(str(output_directory / diagnostic.WINDOWS_OUTPUT_PATH_SAMPLE)),
+            diagnostic.WINDOWS_SAFE_OUTPUT_PATH_LIMIT,
+        )
+        self.assertEqual(
+            short_output_directory,
+            short_script_directory / "diagnostic_output",
+        )
+
     def test_story_schema_inspection_reports_known_keywords_and_detects_bad_shapes(self):
         story_schema = json.loads(
             diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
@@ -2826,6 +2855,63 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertNotIn("story_bible", manifest["artifacts"])
         self.assertNotIn("story_editor_review", manifest["artifacts"])
         self.assertIn("responseJsonSchema", requests[0][1]["generationConfig"])
+
+    def test_story_foundation_reports_exact_invalid_discovery_and_stops_before_editor(self):
+        invalid_story = valid_story_bible()
+        invalid_story["discovery_sequence"][0]["discovery_id"] = (
+            "disc_secret_access"
+        )
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(full_mystery_response(invalid_story))
+
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=lambda: 0.0,
+            sleeper=lambda _seconds: None,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=invalid_story["theme"],
+                difficulty=invalid_story["difficulty"],
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        expected_details = {
+            "field": "/discovery_sequence/0/discovery_id",
+            "stage": 1,
+            "reason": "must_match_canonical_stage_identifier",
+            "expected": "discovery_1",
+        }
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["failed_stage"], "story_architect")
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            report["stages"][0]["validation_error"],
+            "invalid_story_discovery",
+        )
+        self.assertEqual(
+            report["stages"][0]["validation_details"], expected_details
+        )
+        self.assertEqual(
+            saved_report["stages"][0]["validation_details"],
+            expected_details,
+        )
+        self.assertNotIn("disc_secret_access", json.dumps(saved_report))
 
     def test_empty_story_editor_report_is_not_promoted_to_approval(self):
         story = valid_story_bible()
@@ -4049,6 +4135,41 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             "Save Santa and the Mischief Cats",
         )
         self.assertEqual(run_foundation.call_args.kwargs["difficulty"], 1)
+
+    def test_story_foundation_cli_displays_sanitized_validation_details(self):
+        report = {
+            "status": "failure",
+            "failed_stage": "story_architect",
+            "error_category": "invalid_stage_structure",
+            "stages": [{
+                "stage": "story_architect",
+                "validation_details": {
+                    "field": "/discovery_sequence/0/discovery_id",
+                    "stage": 1,
+                    "reason": "must_match_canonical_stage_identifier",
+                    "expected": "discovery_1",
+                },
+            }],
+        }
+        captured = io.StringIO()
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+            patch.object(
+                diagnostic,
+                "run_story_foundation_test",
+                return_value=report,
+            ),
+            patch("sys.stdout", captured),
+        ):
+            diagnostic.main(["--story-foundation-35-flash-lite"])
+
+        self.assertIn(
+            "Validation detail: story stage 1, field "
+            "/discovery_sequence/0/discovery_id, reason "
+            "must_match_canonical_stage_identifier, expected discovery_1.",
+            captured.getvalue(),
+        )
+        self.assertNotIn("hidden-key", captured.getvalue())
 
 
 if __name__ == "__main__":
