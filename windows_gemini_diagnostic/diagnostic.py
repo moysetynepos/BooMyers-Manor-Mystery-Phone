@@ -1288,8 +1288,10 @@ STORY BLUEPRINT:
 Create exactly five puzzles, one for each approved discovery, in order. Use the
 requested difficulty definition and reasoning requirements above. The minimum
 counts are floors for reasoning opportunities, not targets to pad with clues
-or steps. In particular, difficulty 1 must remain approachable: use one clear
-inference from a small set of essential facts and do not manufacture a chain.
+or steps. They are structural heuristics, not proof of genuine difficulty.
+Never add evidence or a derivation step solely to meet a count. In particular,
+difficulty 1 must remain approachable: use one clear inference from a small
+set of essential facts and do not manufacture a chain.
 Difficulty 3 requires at least three relevant evidence items, at least two
 meaningful derivation steps, and a later step that genuinely depends on an
 earlier inference. Difficulty 4 requires at least three steps and two genuine
@@ -1306,13 +1308,14 @@ unstated conventions, or missing information.
 
 An earlier-stage fact is cross-stage evidence only when the current solution
 actually needs it. Cite its exact earlier stage and evidence ID in
-required_prior_stage_evidence and in the derivation step that uses it. Use the
-cross_stage_deduction style only when such an earlier fact is necessary; if a
-necessary earlier-stage fact is used, label the style cross_stage_deduction.
-Never use that label merely because a puzzle appears later in the story.
-Cross-stage reasoning is allowed at any difficulty but is not required by any
-difficulty. Puzzle styles are not tied to difficulty levels; choose the
-accurate label, explain it, and do not force a style distribution.
+required_prior_stage_evidence and in the derivation step that uses it. A
+cross_stage_deduction label must have a necessary earlier-stage dependency.
+Other primary styles may use earlier-stage facts as supporting evidence when
+their named mechanism remains the main reasoning operation. Do not label a
+puzzle cross-stage merely because it appears later in the story. Cross-stage
+evidence is allowed at any difficulty but is not required by any difficulty.
+Puzzle styles are not tied to difficulty levels; choose the accurate primary
+label, explain it, and do not force a style distribution.
 
 The selected examples illustrate reasoning only. Do not copy their answers,
 characters, names, locations, objects, wording, clue order, or exact puzzle
@@ -2011,16 +2014,16 @@ def _assess_puzzle_blueprint(puzzles, story):
                     "code": f"below_{check_name}",
                 })
 
-        if puzzle["puzzle_style"] == "cross_stage_deduction":
-            has_prior_evidence = bool(proof["required_prior_stage_evidence"])
-        else:
-            has_prior_evidence = not bool(proof["required_prior_stage_evidence"])
+        style_has_required_prior_evidence = (
+            puzzle["puzzle_style"] != "cross_stage_deduction"
+            or bool(proof["required_prior_stage_evidence"])
+        )
         checks.append({
             "stage": stage,
-            "check": "puzzle_style_matches_stage_dependencies",
-            "passed": has_prior_evidence,
+            "check": "cross_stage_style_has_prior_dependency",
+            "passed": style_has_required_prior_evidence,
         })
-        if not has_prior_evidence:
+        if not style_has_required_prior_evidence:
             blockers.append({
                 "stage": stage,
                 "code": "puzzle_style_dependency_mismatch",
@@ -2052,6 +2055,8 @@ def _assess_puzzle_blueprint(puzzles, story):
             "narrative_discovery_fit",
             "three_hint_progression",
         ]
+        if proof["required_prior_stage_evidence"]:
+            human_flags.append("prior_stage_dependency_is_genuinely_necessary")
         if (
             gate.get("review_above_evidence_items") is not None
             and evidence_count > gate["review_above_evidence_items"]

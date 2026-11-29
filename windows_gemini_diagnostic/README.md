@@ -173,9 +173,14 @@ weaknesses and writes subjective quality concerns to
 `puzzle_quality_review_*.json`; its digit-assembly pattern is only a human
 review warning unless the exact digit sequence is present and the proof
 explicitly declares concatenation/copying as the method, which blocks the
-blueprint. Paraphrase wording is never semantically auto-validated; it is
-explicitly marked for human comparison in `evidence_review_*.json` and the
-report. Hint order is prompted to progress from observation to method, but
+blueprint. Evidence and step counts are structural heuristics, not proof of
+genuine difficulty; do not pad reasoning to satisfy them. Other primary puzzle
+styles may cite earlier-stage evidence, while a `cross_stage_deduction` label
+must have an actual, valid earlier-stage dependency; whether that dependency
+is genuinely necessary remains a human judgment. Paraphrase wording is never
+semantically auto-validated; it is explicitly marked for human
+comparison in `evidence_review_*.json` and the report. Hint order is prompted
+to progress from observation to method, but
 hint usefulness is not inferred from word count and remains a human judgment.
 Final-case validation reuses the diagnostic's production-compatible
 structural checks. These checks cannot prove that a deduction is logically

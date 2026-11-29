@@ -292,8 +292,10 @@
     }
   ],
   "human_review_limits": [
+    "Evidence counts and derivation-step minimums are structural heuristics, not proof of genuine difficulty; do not pad reasoning to meet them.",
     "A structurally complete proof is not proof that its deductions are valid.",
     "Automated checks cannot establish that the evidence is genuinely sufficient, unambiguous, fairly misleading, or uniquely solvable.",
+    "A valid prior-stage reference is not proof that the clue is genuinely necessary; humans must verify the dependency and its spoken source.",
     "Human review must compare each clue, inference, answer, style label, narrative discovery, and progressive hint against the full spoken script."
   ]
 }

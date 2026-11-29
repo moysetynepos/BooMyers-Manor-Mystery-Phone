@@ -26,15 +26,20 @@ the full library is not repeatedly sent to Gemini.
 
 These are minimum reasoning opportunities, not a recipe for adding filler.
 Difficulty 1 is intentionally kept small and direct. Counts cannot establish
-that a step is meaningful, and a model can describe a weak puzzle using
-apparently compliant fields.
+that a step is meaningful or that a puzzle is genuinely harder. The counts
+and dependency graph are structural heuristics only; do not pad evidence or
+steps to meet a threshold. A model can describe a weak puzzle using apparently
+compliant fields.
 
 Puzzle styles describe what a puzzle does; they do not belong exclusively to
 any difficulty. In particular, `cross_stage_deduction` is accurate only when a
 necessary fact from an earlier puzzle is cited and used in the later proof.
-The same cross-stage mechanism may be simple or demanding depending on the
-inference it supports. A later stage number, a repeated style, or a reference
-to the story is not by itself cross-stage deduction.
+Other primary styles may use necessary earlier-stage evidence as a supporting
+constraint without being relabelled; the named primary mechanism must still
+describe the main reasoning operation. The same cross-stage mechanism may be
+simple or demanding depending on the inference it supports. A later stage
+number, a repeated style, or a reference to the story is not by itself
+cross-stage deduction.
 
 ## Pre-Stage-C gate
 
@@ -44,10 +49,12 @@ stop the pipeline before the third request. The gate checks:
 
 - Evidence items and derivation steps meet the selected level's minimums.
 - Each current-stage evidence item is cited, and each required earlier-stage
-  reference exists and is strictly earlier.
+  reference exists, is strictly earlier, and is verified in its originating
+  stage's spoken dialogue.
 - Derivation steps cite their evidence and can depend only on earlier steps.
-- A `cross_stage_deduction` label has a required earlier-stage dependency, and
-  a puzzle that requires earlier evidence uses that label.
+- A `cross_stage_deduction` label has a required earlier-stage dependency.
+  Other styles may cite earlier evidence when that evidence supports a
+  different primary mechanism.
 - A higher-difficulty answer that appears to be assembled from four spoken or
   written digit tokens is flagged for human review. If the evidence tokens
   exactly assemble the answer and the proof explicitly describes direct
@@ -58,7 +65,9 @@ stop the pipeline before the third request. The gate checks:
 The gate separately flags every puzzle for human review of logical validity,
 evidence sufficiency and ambiguity, fair treatment of misleading clues, style
 accuracy, the narrative discovery link, and progressive hints. It also flags
-possible overcomplication against the reference's review thresholds. These
+possible overcomplication against the reference's review thresholds. For
+cross-stage references, human review must also confirm that the earlier clue is
+genuinely necessary and is clear in the originating spoken scene. These
 concerns do not become false automated claims of correctness; inspect the
 review file before confirming Stage C.
 

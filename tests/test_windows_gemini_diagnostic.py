@@ -451,7 +451,19 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
         self.assertIn('"difficulty": 1', prompt)
         self.assertIn("one clear inference", prompt)
+        self.assertIn(
+            "They are structural heuristics, not proof of genuine difficulty.",
+            prompt,
+        )
+        self.assertIn(
+            "Never add evidence or a derivation step solely to meet a count.",
+            prompt,
+        )
         self.assertIn("Do not copy their answers", prompt)
+        self.assertIn(
+            "Other primary styles may use earlier-stage facts as supporting evidence",
+            prompt,
+        )
         self.assertIn("styles are not tied to difficulty levels", prompt)
         for example in selected["examples"]:
             self.assertIn(example["id"], prompt)
@@ -635,6 +647,44 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             blocker["stage"] == 2 for blocker in review["blockers"]
         ))
 
+        puzzle["puzzle_style"] = "witness_contradiction"
+        diagnostic._validate_puzzle_blueprint(puzzles, story)
+        review = diagnostic._assess_puzzle_blueprint(puzzles, story)
+        self.assertEqual(review["status"], "passed_with_human_review")
+        script = valid_radio_script(story, puzzles)
+        diagnostic._validate_radio_script(script, story, puzzles)
+
+        prior_claim = next(
+            item for item in script["evidence_dialogue_map"]
+            if item["stage"] == 1 and item["claim_id"] == "s1_e1"
+        )
+        prior_claim["spoken_quote"] = "This quoted evidence is not spoken."
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(
+            raised.exception.category,
+            "required_evidence_not_spoken",
+        )
+
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            {"stage": 1, "evidence_id": "missing_evidence"}
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [{"stage": 1, "evidence_id": "missing_evidence"}]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_puzzle_blueprint(puzzles, story)
+        self.assertEqual(
+            raised.exception.category,
+            "invalid_cross_stage_dependency",
+        )
+
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            prior_reference
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [prior_reference]
         puzzle = puzzles["puzzles"][0]
         puzzle["solution_proof"]["required_prior_stage_evidence"] = [
             {"stage": 1, "evidence_id": "s1_e1"}
