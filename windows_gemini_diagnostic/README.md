@@ -23,8 +23,16 @@ are not required.
    fallbacks. Authentication, billing, quota, and model-availability errors
    stop further tests.
 6. Listen to the WAV files using Windows Media Player or another audio player.
-   When finished, delete the copied folder to remove the utility and its local
-   output. This does not affect the repository or Home Assistant.
+   The console prints the exact output folder. When finished, delete the copied
+   folder and, if a Windows long-path fallback was used, its
+   `%TEMP%\BooMyersDiagnostic` folder. This does not affect the repository or
+   Home Assistant.
+
+On Windows, output is normally saved under `diagnostic_output` inside this
+folder. If that path would approach the legacy Windows path-length limit, the
+utility instead writes to `%TEMP%\BooMyersDiagnostic`; the selected absolute
+path is printed before any API key is requested. This avoids creating the
+manifest and temporary files under a long downloaded branch-directory name.
 
 To make one additional, owner-confirmed story-only check after the first
 diagnostic, open Command Prompt in this folder and run
@@ -135,9 +143,22 @@ schemas, artifact envelopes, the local dependency manifest, the proposed
 telephone acknowledgement/readiness/callback state machine, and the separate
 story-model/TTS quota analysis are described in
 [`MODULAR_GENERATION_FOUNDATION.md`](MODULAR_GENERATION_FOUNDATION.md).
-Intermediate artifacts remain local under the Git-ignored
-`diagnostic_output` folder. No live Gemini request was made during development
-of the Assignment 11A foundation or this isolation diagnostic.
+Intermediate artifacts remain local under the output folder printed at
+startup (normally the Git-ignored `diagnostic_output`; on Windows long paths,
+`%TEMP%\BooMyersDiagnostic`). No live Gemini request was made during
+development of the Assignment 11A foundation or this isolation diagnostic.
+
+The Architect still writes all narrative content. The diagnostic validates the
+five ordered stage numbers, rejects missing, duplicate, or conflicting
+discovery identifiers, then derives `discovery_1` through `discovery_5` from
+those stages before running the unchanged strict Story Bible validator. Fact
+references, chronology, the knowledge ledger, and narrative fields are never
+repaired. A successful Stage A run keeps the original response and any ID
+normalization map as separate local development artifacts; Stage B receives
+only the normalized Story Bible. The Story Bible, original response,
+normalization map, and detailed Editor review may contain spoilers. The
+technical run report stays spoiler-free, and the owner and Vicky do not need to
+open generated story or review artifacts before playing.
 
 ### Investigate the Story Architect HTTP 400
 
@@ -152,36 +173,54 @@ request (probe 4) was not attempted. This points to the full response schema
 or its interaction with structured output, not the long Story Architect
 prompt.
 
-The local schema contains 64 schema nodes, has a maximum depth of 7, uses 11
-`minItems`/`maxItems` array bounds, has 19 top-level properties, and is 3,872
-canonical JSON bytes. Its three `maxItems` values are 5, 5, and 6; 52 object
-properties are all required, and its six enums (25 values) match their declared
-types. It uses only the documented structured-output keywords: `type`,
-`properties`, `required`, `items`, `enum`, `additionalProperties`, `minItems`,
-and `maxItems`. Google documents numeric enum values as part of the supported
-JSON Schema subset. Google warns that large or deeply nested schemas can be
-rejected, but publishes no numerical limit that makes these measurements
-alone proof of excessive complexity. The HTTP status does not identify a field
-or constraint, so the response schema and all strict local story validation
-remain unchanged.
+The owner then tested the same full Story Bible schema after removing all 11
+`minItems`/`maxItems` array constraints from an in-memory copy. That request
+returned HTTP 200 in 3.71 seconds (28 prompt tokens, 153 candidate tokens,
+1,347 thinking tokens; 1,528 total). This strongly implicates the combined
+array-bound constraints or their interaction with the complete schema, but
+does not identify any individual constraint as the cause.
 
-To compare the same full schema after removing only array bounds from a
-temporary in-memory copy, run this single-probe diagnostic from this folder:
+The API-facing Story Bible schema now uses that successful configuration: it
+retains all 64 nodes, depth 7, 19 top-level properties, 52 required object
+properties, and six type-compatible enums (25 values), while omitting every
+array-size keyword. The deterministic local validator still requires 1-6
+characters, exactly five ordered discoveries and knowledge-ledger entries,
+at least three distinct failure endings, and 11-50 story facts. It also checks
+the fact catalog, non-empty stage investigation and after-answer discoveries,
+character knowledge coverage, discovery fact references, chronology and all
+existing exact-field requirements. Invalid or incomplete generated stories
+stop the workflow before the editor request; they are quarantined, not
+accepted. The Story Editor receives the same validated Story Bible JSON and
+its independent response schema is unchanged.
+
+Google documents these schema keywords but warns complex schemas can be
+rejected without publishing a numeric threshold. The live comparison is
+evidence for the combined array bounds, not proof about a specific one. The
+checked-in API schema does not weaken local story validation.
+
+The earlier one-request schema-constraint isolation option remains available
+as an acceptance probe against the current array-bound-free API schema:
 
 ```text
 py -3 diagnostic.py --story-schema-constraint-isolation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
 ```
 
-The probe requires one explicit confirmation and makes at most one request.
-It preserves every property, type, enum, required field, and object rule; it
-removes the 11 `minItems`/`maxItems` keywords only from the request copy. The
-versioned file, production schema, and strict local validators are not changed.
-If the probe succeeds, array-bound interactions are implicated as a group but
-no particular bound is identified. If it still fails, array bounds alone do
-not explain the rejection; the remaining uncertainty includes schema
-structure/complexity or a provider-specific interaction. In either case,
-inspect the sanitized local report and stop; it saves no request, response,
-prompt, theme, or credential.
+It still requires one explicit confirmation and makes at most one request.
+The successful earlier test used exactly this schema configuration. Reports
+remain sanitized and contain no request, response, prompt, theme, or
+credential.
+
+To retest the complete two-request Story Foundation workflow, run this command
+from `windows_gemini_diagnostic` in Windows Command Prompt:
+
+```text
+py -3 diagnostic.py --story-foundation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
+```
+
+Confirm the Story Architect request and, only after its complete response
+passes local validation, separately confirm the independent Story Editor.
+The mode makes at most these two requests, with no retries, puzzle generation,
+or additional stages.
 
 Run this opt-in isolation mode from the diagnostic folder in Windows Command
 Prompt:
@@ -249,8 +288,8 @@ probe where the run was cancelled and the count of requests actually made.
 
 The local inspection reports schema size, nesting depth, array constraints,
 and keywords in the documented subset; passing it is not proof that Google's
-service accepts the schema. Reports are written under the Git-ignored
-`diagnostic_output` folder and retain only probe identifiers, statuses,
+service accepts the schema. Reports are written under the selected output
+folder printed at startup and retain only probe identifiers, statuses,
 durations, token counts, schema metrics, and allowlisted provider metadata.
 They do not retain API keys, headers, prompts, themes, request/response bodies,
 generated story content, or Google's free-form error descriptions. As with all
@@ -258,16 +297,22 @@ live Gemini requests, usage and any applicable cost depend on the owner's
 current project and quota; the full-schema probes may generate nontrivial
 output. No live isolation request was made during development.
 
-The output is saved locally under `diagnostic_output` with a unique run
+The output is saved locally under the selected output folder with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `puzzle_quality_review_*.json`, `generated_case_*.json`,
 `evidence_review_*.json`, `rejected_stage_b_*.json`,
-`rejected_stage_c_*.txt`, and
+`rejected_stage_c_*.txt`, `story_architect_original_response_*.txt`,
+`story_architect_id_normalization_*.json`, and
 `generation_report_*.json`. The story and puzzle blueprints contain private
 design material, including answers and proofs; keep them local. The report
 contains per-stage request duration, response status, token usage when
-provided, validation status, and a sanitized failure category. It contains no
-API key, authentication header, prompt, or generated story text. Runs use
+provided, validation status, and a sanitized failure category. Story Bible
+validation failures also identify the failing JSON Pointer, story stage, and
+fixed validation reason; conflicting IDs include the expected stage ID or
+related stage when applicable. It records only the normalization count and
+separate artifact filenames, not descriptive source IDs. These details never
+echo generated narrative values. The report contains no API key,
+authentication header, prompt, or generated story text. Runs use
 unique filenames and do not overwrite a previous successful case or modify
 active game saves.
 
@@ -277,19 +322,25 @@ Rejected Stage B response text is saved byte-for-byte as extracted from the
 model into `rejected_stage_b_*.json` for owner review, but is never saved as an
 accepted `puzzle_blueprint_*.json`. Rejected Stage C text is likewise saved
 separately and is never saved as a generated case. Both files are inside the
-Git-ignored output directory; keep them private and do not add them to a PR.
+selected output directory; keep them private and do not add them to a PR. The
+directory is Git-ignored when it is inside the utility; the Windows long-path
+fallback is under `%TEMP%`.
 The report names the failed stage and sanitized category. For cross-stage
 validation failures, it also records fixed rule identifiers and, when the
 identifier matches the safe stage-specific ID format, the affected puzzle
 stage, referenced stage, and evidence identifier. It never copies model text,
-dependency explanations, prompts, credentials, or error details into the
-report. Review the report alongside quarantined output to identify what needs
-owner attention. On success, the local
-`evidence_review_*.json` pairs each approved discovery/clue with the quoted
-spoken text and marks any paraphrase needing owner review. Reports contain
-only fixed categories and identifiers, not generated story text or error
-details. If a local file write fails, the report records that preservation
-failed. Do not send API keys or authentication details when asking for help.
+dependency explanations, prompts, credentials, or generated values into the
+report. Story Bible validation failures record the failed field, story stage,
+fixed reason, and expected stage ID or related stage when applicable. The
+normalization map and original response are separate spoiler-bearing files;
+the report never copies their contents. Review the report alongside
+quarantined output to identify what needs owner attention.
+On success, the local `evidence_review_*.json` pairs each approved
+discovery/clue with the quoted spoken text and marks any paraphrase needing
+owner review. Reports contain only fixed categories and validation metadata,
+not generated story text or error details. If a local file write fails, the
+report records that preservation failed. Do not send API keys or
+authentication details when asking for help.
 
 The difficulty-3 findings supplied for Assignment 10B describe later puzzles
 that mostly copy or concatenate numbers and a `cross_stage_deduction` label
@@ -512,8 +563,10 @@ cases for story and puzzle quality, and the reports for duration and token
 usage. Do not run this option automatically or unless the first test succeeds.
 
 Each run saves `generated_case_*.json` (or a text response if JSON parsing
-fails) and `mystery_report_*.json` under `diagnostic_output`. The output folder
-is Git-ignored. Reports contain model, thinking level, configured timeout,
+fails) and `mystery_report_*.json` under the selected output folder printed at
+startup. The in-folder output folder is Git-ignored; on Windows, a long source
+path redirects output to `%TEMP%\BooMyersDiagnostic`. Reports contain model,
+thinking level, configured timeout,
 duration, HTTP status, token counts when returned, structural/editorial/human
 review status, and a fixed error category. They never contain the API key,
 prompt, generated story text, or raw HTTP error body. If the owner accepts both
@@ -556,8 +609,9 @@ Story-only mode is limited to one story request and makes no TTS requests.
 
 ## Recordings and report
 
-Files are written only under `diagnostic_output` inside this folder. Each
-successful speech test saves:
+Files are written only under the selected output folder printed at startup
+(normally `diagnostic_output` inside this folder, or `%TEMP%\BooMyersDiagnostic`
+if the Windows source path is too long). Each successful speech test saves:
 
 - An original recording as 24 kHz, mono, 16-bit PCM WAV.
 - A telephone-format comparison as 8 kHz, mono, 16-bit PCM WAV. Conversion
@@ -566,9 +620,10 @@ successful speech test saves:
   engine's standard-library 3:1 average-downsample fallback. FFmpeg and other
   Python packages are not required to run the Windows utility.
 
-`diagnostic_output/test_report.json` records local test date/time, model,
-success/failure, HTTP response status, sanitised error category, request/audio
-durations, actual audio format, request count, and telephone conversion result.
+`test_report.json` in the selected output folder records local test date/time,
+model, success/failure, HTTP response status, sanitised error category,
+request/audio durations, actual audio format, request count, and telephone
+conversion result.
 It contains no key, prompts, generated story text, full request/response bodies,
 or HTTP error details. Network timeouts, connection failures, general HTTP
 errors, quota exhaustion, rate limits, authentication errors, unavailable
