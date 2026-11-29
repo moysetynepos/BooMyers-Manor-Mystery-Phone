@@ -884,17 +884,29 @@ class MysteryEngineTests(unittest.TestCase):
             patch.object(engine.shutil, "which", return_value=None),
         ):
             engine._render_case_stage(
-                state, "test-key", "The first connection.", engine.THEMES["11"]
+                state,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
             )
             other_case = copy.deepcopy(state)
             other_case["case_id"] = "second-case"
             engine._render_case_stage(
-                other_case, "test-key", "The first connection.", engine.THEMES["11"]
+                other_case,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
             )
             other_stage = copy.deepcopy(state)
             other_stage["current_stage"] = 1
             engine._render_case_stage(
-                other_stage, "test-key", "The first connection.", engine.THEMES["11"]
+                other_stage,
+                "test-key",
+                "The first connection.",
+                engine.THEMES["11"],
+                output_wav=engine.OUTPUT_WAV,
             )
 
         self.assertEqual(multi.call_count, 3)
