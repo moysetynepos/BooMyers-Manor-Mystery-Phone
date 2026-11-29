@@ -28,6 +28,15 @@ rest_command:
     payload: "{}"
     content_type: application/json
     timeout: 5
+  mystery_phone_christmas_claim:
+    url: "http://<HOME_ASSISTANT_LAN_IP>:8765/christmas/claim-call"
+    method: POST
+    headers:
+      Authorization: !secret mystery_phone_authorization
+      Content-Type: application/json
+    payload: '{"job_id":"{{ job_id }}","rehearsal":"{{ rehearsal | default(false) }}"}'
+    content_type: application/json
+    timeout: 5
   mystery_phone_christmas_status:
     url: "http://<HOME_ASSISTANT_LAN_IP>:8765/christmas/status"
     method: POST

@@ -34,7 +34,6 @@ STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
 CHRISTMAS_PREPARED_FILE = os.path.join(BASE_DIR, "christmas_prepared.json")
 CHRISTMAS_STATUS_FILE = os.path.join(BASE_DIR, "christmas_status.json")
-CHRISTMAS_STATE_FILE = os.path.join(BASE_DIR, "christmas_state.json")
 ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
@@ -1768,12 +1767,8 @@ def _render_case_stage(
 # CASE GENERATION & GAME STATE MANAGEMENT
 # =============================================================================
 def load_state():
-    if os.path.exists(CHRISTMAS_STATE_FILE):
-        state_path = CHRISTMAS_STATE_FILE
-    else:
-        state_path = STATE_FILE
-    if os.path.exists(state_path):
-        with open(state_path, "r", encoding="utf-8") as f:
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
             try:
                 return json.load(f)
             except json.JSONDecodeError as err:
@@ -1830,12 +1825,16 @@ def load_christmas_status():
         "rehearsal_status": "idle",
         "rehearsal_job_id": None,
         "scheduled_started": False,
+        "call_attempt_active": False,
+        "call_attempt_job_id": None,
+        "call_attempt_rehearsal": False,
     }
 
 
 def set_christmas_status(
     status, diagnostic=None, job_id=None, rehearsal_status=None, attempts=None,
-    rehearsal_job_id=None, scheduled_started=None
+    rehearsal_job_id=None, scheduled_started=None, call_attempt_active=None,
+    call_attempt_job_id=None, call_attempt_rehearsal=None,
 ):
     with CHRISTMAS_STATUS_LOCK:
         previous = load_christmas_status()
@@ -1856,6 +1855,18 @@ def set_christmas_status(
             "scheduled_started": (
                 previous.get("scheduled_started", False)
                 if scheduled_started is None else scheduled_started
+            ),
+            "call_attempt_active": (
+                previous.get("call_attempt_active", False)
+                if call_attempt_active is None else call_attempt_active
+            ),
+            "call_attempt_job_id": (
+                previous.get("call_attempt_job_id")
+                if call_attempt_job_id is None else call_attempt_job_id
+            ),
+            "call_attempt_rehearsal": (
+                previous.get("call_attempt_rehearsal", False)
+                if call_attempt_rehearsal is None else call_attempt_rehearsal
             ),
         }
         _atomic_write_json(CHRISTMAS_STATUS_FILE, updated)
@@ -1905,8 +1916,12 @@ def load_christmas_prepared():
         *(f"stage_{index}" for index in range(1, 6)),
         *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
         *(f"recap_{stage}" for stage in range(1, 6)),
+        *(f"wrong_{lives}" for lives in range(1, DIFFICULTY_PROFILES[1]["lives"])),
         "success",
         *(f"failure_{stage}" for stage in range(1, 6)),
+        "pause",
+        "directory",
+        "holiday_egg",
     ]
     if not isinstance(assets, dict) or not all(
         isinstance(assets.get(key), str)
@@ -2024,12 +2039,7 @@ def _record_case_history_best_effort(state, status, completed_at=None):
 
 def save_state(state):
     _ensure_case_metadata(state)
-    state_path = (
-        CHRISTMAS_STATE_FILE
-        if state.get("game_mode") == "christmas"
-        else STATE_FILE
-    )
-    _atomic_write_json(state_path, state)
+    _atomic_write_json(STATE_FILE, state)
     _record_case_history_best_effort(
         state,
         "in_progress" if state.get("active") else "paused",
@@ -2038,13 +2048,8 @@ def save_state(state):
 
 def clear_state():
     state = load_state()
-    state_path = (
-        CHRISTMAS_STATE_FILE
-        if state and state.get("game_mode") == "christmas"
-        else STATE_FILE
-    )
-    if os.path.exists(state_path):
-        os.remove(state_path)
+    if os.path.exists(STATE_FILE):
+        os.remove(STATE_FILE)
     if state and state.get("game_mode") == "christmas":
         set_christmas_status("completed")
 
@@ -2491,7 +2496,9 @@ def christmas_opening_text():
 
 def prepare_christmas_case(api_key=None, force=False):
     previous_status = load_christmas_status()
-    if previous_status.get("status") in {"answered", "completed", "cancelled"}:
+    if previous_status.get("status") in {"answered", "completed", "cancelled"} or (
+        previous_status.get("scheduled_started")
+    ):
         raise RuntimeError("The one-time Christmas call is no longer available.")
 
     try:
@@ -2528,8 +2535,12 @@ def prepare_christmas_case(api_key=None, force=False):
             *(f"stage_{index}" for index in range(1, 6)),
             *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
             *(f"recap_{stage}" for stage in range(1, 6)),
+            *(f"wrong_{lives}" for lives in range(1, state["max_lives"])),
             "success",
             *(f"failure_{stage}" for stage in range(1, 6)),
+            "pause",
+            "directory",
+            "holiday_egg",
         ]
         assets = {}
 
@@ -2578,7 +2589,7 @@ def prepare_christmas_case(api_key=None, force=False):
             render_call(
                 api_key,
                 op_text=(
-                    f"That was the final chance. The answer was "
+                    f"The case is closed. The answer was "
                     f"{', '.join(stage['answer'])}. The line has been seized."
                 ),
                 caller_text=state["case"]["failure_endings"][0],
@@ -2590,6 +2601,41 @@ def prepare_christmas_case(api_key=None, force=False):
                 write_fallback=False,
             )
             assets[failure_key] = failure_path
+
+        reusable_responses = {
+            **{
+                f"wrong_{lives}": (
+                    f"Not quite; that line did not connect. You have {lives} "
+                    f"{'chance' if lives == 1 else 'chances'} left on this clue. "
+                    "Hints are free; dial zero-one-zero-one whenever you need one."
+                )
+                for lives in range(1, state["max_lives"])
+            },
+            "pause": (
+                "Certainly. Your Christmas case is safely paused. "
+                "Dial zero-five-zero-five whenever you are ready to resume."
+            ),
+            "directory": (
+                "The Christmas case is paused. Dial zero-five-zero-five to continue, "
+                "zero-one-zero-one for a hint, zero-three-zero-three for a recap, "
+                "or zero-two-zero-two to repeat the latest recording."
+            ),
+            "holiday_egg": (
+                "A little Christmas mystery, perhaps. The North Pole requests that "
+                "this special number wait until your current clue is finished. "
+                "Your case and chances are unchanged."
+            ),
+        }
+        for key, text in reusable_responses.items():
+            path = os.path.join(temporary_directory, f"{key}.wav")
+            render_call(
+                api_key,
+                op_text=text,
+                output_wav=path,
+                update_latest=False,
+                write_fallback=False,
+            )
+            assets[key] = path
 
         success_path = os.path.join(temporary_directory, "success.wav")
         render_call(
@@ -2690,18 +2736,36 @@ def handle_dial(raw_code, output_wav=None):
             copy_audio(output_wav, OUTPUT_WAV)
         return
 
-    api_key = get_api_key()
+    state = load_state()
+    christmas_game = bool(
+        state and state.get("game_mode") == "christmas"
+    )
 
     # 1. INSTANT REPLAY (0202) — Zero API calls!
     if code == "0202":
-        render_response(
-            api_key,
-            op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
-        )
+        if christmas_game:
+            if os.path.exists(OUTPUT_WAV):
+                copy_audio(OUTPUT_WAV, output_wav)
+            else:
+                play_prepared_christmas(
+                    state, f"stage_{state['current_stage'] + 1}"
+                )
+        elif os.path.exists(OUTPUT_WAV):
+            copy_audio(OUTPUT_WAV, output_wav)
+        else:
+            api_key = get_api_key()
+            render_response(
+                api_key,
+                op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
+            )
         return
 
     # 2. SECRET EASTER EGG CALLS (Never disturb an active case!)
     if code in EASTER_EGGS:
+        if christmas_game:
+            play_prepared_christmas(state, "holiday_egg")
+            return
+        api_key = get_api_key()
         egg = EASTER_EGGS[code]
         speech = gemini_text_plain(
             egg["prompt"]
@@ -2719,9 +2783,15 @@ def handle_dial(raw_code, output_wav=None):
         )
         return
 
+    api_key = None if christmas_game else get_api_key()
+
     # 4. SWITCHBOARD DIRECTORY / NEW GAME MENU (0000)
     if code == "0000":
-        state = load_state()
+        if christmas_game:
+            state["active"] = False
+            save_state(state)
+            play_prepared_christmas(state, "directory")
+            return
         if state and state.get("active"):
             state["active"] = False
             save_state(state)
@@ -2742,7 +2812,12 @@ def handle_dial(raw_code, output_wav=None):
         return
 
     if code == "0404":
-        state = load_state()
+        if christmas_game:
+            if state.get("active"):
+                state["active"] = False
+                save_state(state)
+            play_prepared_christmas(state, "pause")
+            return
         if state and state.get("active"):
             state["active"] = False
             save_state(state)
@@ -2753,7 +2828,14 @@ def handle_dial(raw_code, output_wav=None):
         return
 
     if code == "0505":
-        state = load_state()
+        if christmas_game:
+            if not state.get("active"):
+                state["active"] = True
+                save_state(state)
+            play_prepared_christmas(
+                state, f"stage_{state['current_stage'] + 1}"
+            )
+            return
         if state:
             was_paused = not state.get("active")
             if was_paused:
@@ -2777,7 +2859,11 @@ def handle_dial(raw_code, output_wav=None):
 
     # 5. START A NEW GAME BY THEME + DIFFICULTY CODE (TT0D)
     m_start = re.match(r"^(\d{2})0([1-5])$", code)
-    if m_start and (m_start.group(1) in THEMES or m_start.group(1) == "50"):
+    if (
+        not christmas_game
+        and m_start
+        and (m_start.group(1) in THEMES or m_start.group(1) == "50")
+    ):
         t_code = m_start.group(1)
         diff_lvl = int(m_start.group(2))
         state = generate_full_case(t_code, diff_lvl, api_key)
@@ -2791,8 +2877,10 @@ def handle_dial(raw_code, output_wav=None):
         return
 
     # Load active case for all in-game commands
-    state = load_state()
     if not state or not state.get("active"):
+        if christmas_game:
+            play_prepared_christmas(state, "pause")
+            return
         render_response(
             api_key,
             op_text=(
@@ -2933,14 +3021,19 @@ def handle_dial(raw_code, output_wav=None):
                 f"Not quite—that line didn't connect. You have {state['lives_left']} "
                 f"{chance_word} left on this clue, or dial zero-one-zero-one for a hint. Wait—listen to the line!"
             )
-            render_response(
-                api_key,
-                op_text=op_warn,
-                caller_text=tension,
-                caller_voice=theme["villain_voice"],
-                caller_style=theme["villain_style"],
-                sfx_tag=theme["sfx_tag"]
-            )
+            if christmas_game:
+                play_prepared_christmas(
+                    state, f"wrong_{state['lives_left']}"
+                )
+            else:
+                render_response(
+                    api_key,
+                    op_text=op_warn,
+                    caller_text=tension,
+                    caller_voice=theme["villain_voice"],
+                    caller_style=theme["villain_style"],
+                    sfx_tag=theme["sfx_tag"]
+                )
 
 
 if __name__ == "__main__":

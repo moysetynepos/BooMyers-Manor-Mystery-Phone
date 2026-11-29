@@ -118,11 +118,24 @@ class MysteryPhoneServerTests(unittest.TestCase):
             )
             self.assertEqual(self.post({}, path="/christmas/prepare").status, 401)
 
+    def test_preparation_request_cannot_queue_duplicate_generation(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            self.assertEqual(
+                self.post({}, self.token, "/christmas/prepare").status, 202
+            )
+            self.assertEqual(
+                self.post({}, self.token, "/christmas/prepare").status, 409
+            )
+            self.assertEqual(server.work_queue.qsize(), 1)
+
     def test_answer_callback_requires_matching_active_call_and_cancels_retries(self):
         job_id = "123456789012"
         status_path = Path(self.temporary_directory.name) / "christmas_status.json"
         with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("ready", job_id=job_id)
+            server.engine.set_christmas_status(
+                "ready", job_id=job_id, scheduled_started=True
+            )
             self.assertEqual(
                 self.post(
                     {"event": "ringing", "job_id": job_id},
@@ -131,6 +144,34 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 ).status,
                 200,
             )
+            self.assertEqual(
+                self.post(
+                    {"event": "ringing", "job_id": job_id},
+                    self.token,
+                    "/christmas/status",
+                ).status,
+                409,
+            )
+            with patch.object(server, "datetime") as mocked_datetime:
+                mocked_datetime.now.return_value = datetime(
+                    2026, 12, 24, 20, 0, tzinfo=timezone.utc
+                )
+                self.assertEqual(
+                    self.post(
+                        {"job_id": job_id, "rehearsal": "false"},
+                        self.token,
+                        "/christmas/claim-call",
+                    ).status,
+                    200,
+                )
+                self.assertEqual(
+                    self.post(
+                        {"job_id": job_id, "rehearsal": "false"},
+                        self.token,
+                        "/christmas/claim-call",
+                    ).status,
+                    409,
+                )
             self.assertEqual(
                 self.post(
                     {"job_id": "999999999999", "rehearsal": "0"},
@@ -150,6 +191,9 @@ class MysteryPhoneServerTests(unittest.TestCase):
             self.assertEqual(
                 server.engine.load_christmas_status()["status"], "answered"
             )
+            self.assertFalse(
+                server.engine.load_christmas_status()["call_attempt_active"]
+            )
             self.assertEqual(
                 self.post(
                     {"event": "ringing", "job_id": job_id},
@@ -157,6 +201,110 @@ class MysteryPhoneServerTests(unittest.TestCase):
                     "/christmas/status",
                 ).status,
                 409,
+            )
+
+    def test_scheduled_call_claim_is_rejected_outside_approved_window(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        job_id = "123456789012"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "ringing", job_id=job_id, scheduled_started=True
+            )
+            with patch.object(server, "datetime") as mocked_datetime:
+                mocked_datetime.now.return_value = datetime(
+                    2026, 12, 25, 20, 0, tzinfo=timezone.utc
+                )
+                response = self.post(
+                    {"job_id": job_id, "rehearsal": "false"},
+                    self.token,
+                    "/christmas/claim-call",
+                )
+            self.assertEqual(response.status, 409)
+            self.assertFalse(
+                server.engine.load_christmas_status()["call_attempt_active"]
+            )
+
+    def test_rehearsal_claim_is_one_at_a_time_and_has_separate_answer_state(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        job_id = "987654321098"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "ready", rehearsal_status="queued", rehearsal_job_id=job_id
+            )
+            self.assertEqual(
+                self.post(
+                    {"event": "rehearsal_ringing", "job_id": job_id},
+                    self.token,
+                    "/christmas/status",
+                ).status,
+                200,
+            )
+            self.assertEqual(
+                self.post(
+                    {"job_id": job_id, "rehearsal": "true"},
+                    self.token,
+                    "/christmas/claim-call",
+                ).status,
+                200,
+            )
+            self.assertEqual(
+                self.post(
+                    {"job_id": job_id, "rehearsal": "true"},
+                    self.token,
+                    "/christmas/claim-call",
+                ).status,
+                409,
+            )
+            self.assertEqual(
+                self.post(
+                    {"job_id": job_id, "rehearsal": "true"},
+                    self.token,
+                    "/christmas/answered",
+                ).status,
+                200,
+            )
+            status = server.engine.load_christmas_status()
+            self.assertEqual(status["status"], "ready")
+            self.assertEqual(status["rehearsal_status"], "answered")
+
+    def test_worker_does_not_requeue_a_rehearsal_cancelled_while_queued(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        job_id = "987654321098"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "ready", rehearsal_status="cancelled", rehearsal_job_id=job_id
+            )
+            with patch.object(server.engine, "copy_christmas_opening") as copy_opening:
+                self.assertFalse(
+                    server.prepare_rehearsal_audio(job_id, "/tmp/rehearsal.wav")
+                )
+            copy_opening.assert_not_called()
+            self.assertEqual(
+                server.engine.load_christmas_status()["rehearsal_status"],
+                "cancelled",
+            )
+
+    def test_worker_does_not_start_a_scheduled_call_cancelled_while_queued(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        job_id = "123456789012"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "cancelled", job_id=job_id, scheduled_started=True
+            )
+            self.assertFalse(server.scheduled_call_is_queued(job_id))
+
+    def test_cancellation_after_answer_does_not_overwrite_answered_status(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "answered",
+                job_id="123456789012",
+                scheduled_started=True,
+            )
+            response = self.post({}, self.token, "/christmas/cancel")
+            self.assertEqual(response.status, 409)
+            self.assertEqual(
+                server.engine.load_christmas_status()["status"], "answered"
             )
 
     def test_manual_cancellation_stops_call_window_status(self):
@@ -170,6 +318,59 @@ class MysteryPhoneServerTests(unittest.TestCase):
             self.assertEqual(
                 server.engine.load_christmas_status()["status"], "cancelled"
             )
+
+    def test_restart_recovery_stops_interrupted_calls_and_rehearsals(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status(
+                "ringing",
+                job_id="123456789012",
+                scheduled_started=True,
+                rehearsal_status="ringing",
+                rehearsal_job_id="987654321098",
+            )
+            server.recover_interrupted_christmas_work()
+            status = server.engine.load_christmas_status()
+
+            self.assertEqual(status["status"], "failed")
+            self.assertEqual(status["diagnostic"], "call_interrupted_by_restart")
+            self.assertTrue(status["scheduled_started"])
+            self.assertEqual(status["rehearsal_status"], "failed")
+            self.assertEqual(
+                self.post(
+                    {"job_id": "123456789012", "rehearsal": "0"},
+                    self.token,
+                    "/christmas/answered",
+                ).status,
+                409,
+            )
+
+    def test_interrupted_advance_preparation_is_retryable_without_calling(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status("preparing", attempts=1)
+            server.recover_interrupted_christmas_work()
+            status = server.engine.load_christmas_status()
+            self.assertEqual(status["status"], "failed")
+            self.assertEqual(
+                status["diagnostic"], "preparation_interrupted_by_restart"
+            )
+            self.assertFalse(status["scheduled_started"])
+            self.assertEqual(
+                self.post({}, self.token, "/christmas/prepare").status, 202
+            )
+            self.assertEqual(
+                server.work_queue.get_nowait(), (None, "CHRISTMAS_PREPARE")
+            )
+
+    def test_scheduled_call_blocks_manual_rehearsal_from_overlapping(self):
+        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
+        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
+            server.engine.set_christmas_status("ready", scheduled_started=True)
+            with patch.object(server.engine, "load_christmas_prepared", return_value={}):
+                response = self.post({}, self.token, "/christmas/rehearse")
+            self.assertEqual(response.status, 409)
+            self.assertTrue(server.work_queue.empty())
 
     def test_christmas_call_is_accepted_only_inside_approved_uk_window(self):
         status_path = Path(self.temporary_directory.name) / "christmas_status.json"

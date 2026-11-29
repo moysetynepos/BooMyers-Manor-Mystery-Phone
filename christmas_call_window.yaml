@@ -42,6 +42,11 @@ sequence:
               data:
                 event: timeout
                 job_id: "{{ job_id }}"
+            - wait_template: >-
+                {{ states('sensor.mystery_phone_christmas_status')
+                   in ['ready', 'answered', 'cancelled', 'failed'] }}
+              timeout: "00:00:30"
+              continue_on_timeout: false
             - delay: "00:05:00"
   - if:
       - condition: template

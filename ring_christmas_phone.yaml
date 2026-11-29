@@ -8,6 +8,13 @@ fields:
     description: Set true only for the owner-started rehearsal
     example: false
 sequence:
+  - action: rest_command.mystery_phone_christmas_claim
+    data:
+      job_id: "{{ job_id }}"
+      rehearsal: "{{ rehearsal | default(false) }}"
+    response_variable: christmas_call_claim
+  - condition: template
+    value_template: "{{ christmas_call_claim['status'] == 200 }}"
   - action: asterisk.send_action
     data:
       action: Originate
