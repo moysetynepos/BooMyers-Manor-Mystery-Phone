@@ -189,6 +189,45 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertNotIn(private_marker, json.dumps(report))
             post.assert_not_called()
 
+    def test_saved_response_validator_uses_hard_dialogue_word_count_boundaries(self):
+        for word_count, accepted in (
+            (49, False),
+            (50, True),
+            (70, True),
+            (130, True),
+            (200, True),
+            (201, False),
+        ):
+            with self.subTest(word_count=word_count):
+                case = valid_case()
+                case["stages"][0]["dialogue_turns"] = [{
+                    "speaker": "William Murdoch",
+                    "text": " ".join(["x"] * word_count),
+                }]
+                with tempfile.TemporaryDirectory() as directory:
+                    response_path = Path(directory) / "model-response-01.txt"
+                    response_path.write_text(json.dumps(case), encoding="utf-8")
+                    with patch.object(
+                        production_live_test.engine,
+                        "api_post",
+                        side_effect=AssertionError(
+                            "saved-response validation must not call Gemini"
+                        ),
+                    ) as post:
+                        report = production_live_test._validate_saved_response(
+                            response_path
+                        )
+
+                expected_status = "passed" if accepted else "failed"
+                self.assertEqual(report["status"], expected_status)
+                if accepted:
+                    self.assertIsNone(report["error_category"])
+                else:
+                    self.assertEqual(
+                        report["error_category"], "stage_dialogue_word_count"
+                    )
+                post.assert_not_called()
+
     def test_failure_categories_cover_independent_production_rules(self):
         cases = (
             (

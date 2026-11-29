@@ -54,6 +54,10 @@ MAX_CASE_GENERATION_ATTEMPTS = 2
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
 MAX_DIALOGUE_TURNS = 6
+PRODUCTION_DIALOGUE_MIN_WORDS = 50
+PRODUCTION_DIALOGUE_MAX_WORDS = 200
+PRODUCTION_DIALOGUE_RECOMMENDED_MIN_WORDS = 70
+PRODUCTION_DIALOGUE_RECOMMENDED_MAX_WORDS = 130
 
 STAGE_COUNT_WEIGHTS = {
     1: {5: 8, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
@@ -2099,7 +2103,9 @@ def choose_villain(theme, theme_code, recent_history=None):
 
 def validate_case_data(
     case_data, max_lives, expected_stage_count=None, require_speaker_dialogue=False,
-    min_dialogue_words=75, max_dialogue_words=115, minimum_distinct_styles=0
+    min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
+    max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
+    minimum_distinct_styles=0
 ):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
@@ -2315,7 +2321,21 @@ def generate_full_case(
     private_profile = load_private_profile()
     private_context = _profile_prompt_context(private_profile, theme_code)
 
-    word_range = "50 to 80" if christmas else "75 to 115"
+    dialogue_guidance = (
+        f"Each investigation should aim for "
+        f"{PRODUCTION_DIALOGUE_RECOMMENDED_MIN_WORDS} to "
+        f"{PRODUCTION_DIALOGUE_RECOMMENDED_MAX_WORDS} spoken words. The hard limit "
+        f"is {PRODUCTION_DIALOGUE_MIN_WORDS} to {PRODUCTION_DIALOGUE_MAX_WORDS}; "
+        "scenes outside the recommended range are valid when the story naturally "
+        "calls for a shorter or longer scene. Do not pad scenes or add unnecessary "
+        "exposition; preserve meaningful character interactions and every spoken "
+        "clue needed for unique solvability. Count only words in dialogue_turns "
+        "text values, not speaker labels, recaps, hints, or transitions."
+        if not christmas
+        else "Each Christmas investigation must contain 50 to 80 spoken words. "
+        "Count only words in dialogue_turns text values, not speaker labels, "
+        "recaps, hints, or transitions."
+    )
     christmas_guidance = """
 This is the special Christmas Eve Save Santa introduction. Keep every stage direct,
 forgiving, festive and easy to understand over a telephone; use short spoken
@@ -2383,7 +2403,7 @@ STRICT SOLVABILITY & ANSWER RULES (CRITICAL):
 4. Every answer MUST be uniquely deducible from information the callers hear. Players must not need
 outside trivia, a screen, image, or an unspoken convention other than standard telephone dial letters.
 5. Keep every spoken line natural for audio (NO markdown, NO asterisks, NO brackets, NO emojis).
-6. Each stage's speaker-tagged dialogue must total {word_range} words, with all necessary clues spoken aloud.
+6. {dialogue_guidance}
 7. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
 8. Provide 3 escalating hints per stage: a gentle nudge, the method, then near-solution guidance.
 9. Vary puzzle approaches naturally where it strengthens the story. Styles may include witness
@@ -2439,8 +2459,12 @@ to the theme.
                 max_lives,
                 expected_stage_count=stage_count,
                 require_speaker_dialogue=True,
-                min_dialogue_words=50 if christmas else 75,
-                max_dialogue_words=80 if christmas else 115,
+                min_dialogue_words=(
+                    50 if christmas else PRODUCTION_DIALOGUE_MIN_WORDS
+                ),
+                max_dialogue_words=(
+                    80 if christmas else PRODUCTION_DIALOGUE_MAX_WORDS
+                ),
                 minimum_distinct_styles=4 if christmas else 0,
             )
             case_data["voice_profiles"] = _case_voice_profiles(

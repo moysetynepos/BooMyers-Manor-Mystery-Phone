@@ -246,8 +246,8 @@ def _validate_saved_response(response_path):
             max_lives=engine.DIFFICULTY_PROFILES[1]["lives"],
             expected_stage_count=5,
             require_speaker_dialogue=True,
-            min_dialogue_words=75,
-            max_dialogue_words=115,
+            min_dialogue_words=engine.PRODUCTION_DIALOGUE_MIN_WORDS,
+            max_dialogue_words=engine.PRODUCTION_DIALOGUE_MAX_WORDS,
         )
     except (OSError, UnicodeError):
         report["error_category"] = "saved_response_unreadable"

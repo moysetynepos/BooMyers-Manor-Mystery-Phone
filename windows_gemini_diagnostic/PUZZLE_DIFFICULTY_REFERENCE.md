@@ -100,6 +100,10 @@ format false negative had been corrected. The current live report and rejected
 output were not present in this checkout, so its exact failing stage and word
 total cannot be confirmed or assumed to be the same case.
 
+These are historical production bounds for that report. Ordinary production
+now accepts 50-200 spoken words and recommends 70-130; the standalone Windows
+diagnostic continues to apply its separately documented 75-115-word rule.
+
 The reported difficulty-3 category, `invalid_theme`, comes from the final case
 not carrying the selected theme as a non-empty string of at most 100
 characters with exact equality to the requested theme. Since the blueprint

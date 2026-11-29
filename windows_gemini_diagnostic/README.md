@@ -103,13 +103,14 @@ for the Radio Drama Writer. Each can be set independently with
    is used as proof.
 
 The final writer produces all five investigation scenes, hints, reactions,
-and transitions in one response. Its 75-115-word and one-to-six-turn
-investigation bounds match the existing production-compatible validator;
-only whitespace-separated words in each stage's `dialogue_turns[*].text`
-count toward that bound, not speaker labels, transitions, hints, or recaps.
-The prompt aims for 85-100 spoken words to leave a margin without changing the
-validator's bounds. The word count is a format check, not a puzzle-difficulty
-measure.
+and transitions in one response. This standalone diagnostic keeps its own
+75-115-word and one-to-six-turn investigation bounds; it does not use the
+ordinary production validator, whose hard limit is now 50-200 words with a
+70-130-word recommendation. Only whitespace-separated words in each stage's
+`dialogue_turns[*].text` count toward the diagnostic bound, not speaker labels,
+transitions, hints, or recaps. The diagnostic prompt aims for 85-100 spoken
+words to leave a margin without changing its validator's bounds. The word
+count is a format check, not a puzzle-difficulty measure.
 transitions have no word-count or fixed-format limit, and characters are not
 forced into scenes where they do not belong. The response is still a
 substantial structured-generation task. No live Gemini call was used to test
@@ -427,7 +428,7 @@ Automated checks enforce required fields and discovery order, exactly five
 distinct non-reserved four-digit answers, puzzle-to-story IDs, proof answer
 and evidence references, difficulty-specific evidence/step/dependency
 minimums, ordered derivation dependencies, cross-stage evidence references
-and labels, valid speaker tags and production-compatible dialogue lengths
+and labels, valid speaker tags and this diagnostic's own dialogue lengths
 (75-115 words in one to six turns), The Operator in at least three stages,
 three distinct hints, numeric and spoken-digit answer-leakage checks, literal
 presence of verbatim claims, and script consistency with the approved
@@ -541,7 +542,7 @@ as `invalid_solvability_proof`. The provided dialogue and proof agreed on the
 digits and order, so the reported category was a validator formatting false
 negative, not a reasoning or spoken-evidence mismatch. Separately, that
 uploaded case's fifth-stage investigation dialogue had 71 words against the
-unchanged 75-word minimum, so it would still fail with
+then-current 75-word minimum, so it would still fail with
 `dialogue_word_count` after the proof-format issue was corrected. That genuine
 structural limit is preserved. The diagnostic still requires every listed
 supporting character to speak in the legacy one-request mode; the three-stage
