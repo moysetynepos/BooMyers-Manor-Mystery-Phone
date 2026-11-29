@@ -136,8 +136,91 @@ telephone acknowledgement/readiness/callback state machine, and the separate
 story-model/TTS quota analysis are described in
 [`MODULAR_GENERATION_FOUNDATION.md`](MODULAR_GENERATION_FOUNDATION.md).
 Intermediate artifacts remain local under the Git-ignored
-`diagnostic_output` folder. No live Gemini request was made for Assignment
-11A.
+`diagnostic_output` folder. No live Gemini request was made during development
+of the Assignment 11A foundation or this isolation diagnostic.
+
+### Investigate the Story Architect HTTP 400
+
+The owner reported that the Story Architect still returned HTTP 400 after the
+three `maxItems: 50` bounds were removed from the API schema. That disproves
+the earlier bounds-only hypothesis; the rejected request's provider error body
+was not retained, so its root cause remains unknown. Do not edit the schema
+again based on status 400 alone.
+
+Run this opt-in isolation mode from the diagnostic folder in Windows Command
+Prompt:
+
+```text
+py -3 diagnostic.py --story-request-isolation-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 3
+```
+
+The API key remains hidden. The utility inspects the local Story Bible schema
+before offering a request. If inspection finds malformed structure or a
+keyword outside its documented subset, it saves a local-only report and makes
+zero API calls. Otherwise, each probe is shown separately and requires its own
+`y` confirmation; any other input cancels at that probe. The sequence stops
+immediately on a failed request or invalid minimal response. It never retries,
+never falls back to another model, and cannot issue more than four requests.
+Requests use the same `gemini-3.5-flash-lite` generateContent endpoint and High
+thinking setting as the failing Story Architect, with at least 22 seconds
+between calls. Each request has a 600-second timeout by default.
+
+The probes increase the changed components one at a time:
+
+1. Minimal prompt, JSON mode and High thinking, without a formal response
+   schema. This checks basic model/endpoint access and the shared generation
+   configuration.
+2. The same minimal prompt plus a tiny formal JSON schema. A failure here after
+   probe 1 succeeds points to the formal-schema request path, not specifically
+   to any Story Bible field.
+3. The full Story Bible schema plus a short acceptance prompt. A failure after
+   probes 1 and 2 succeed implicates the full schema or its interaction with
+   structured-output handling; it does not prove which keyword is responsible.
+   The model may still generate a substantial schema-shaped response, so this
+   probe can use more output tokens than the first two.
+4. The exact Story Architect prompt, full schema, JSON mode and High thinking.
+   A failure only here points toward the prompt/request-size/content interaction
+   or another difference specific to the full request. Passing all probes
+   makes the original rejection un-reproduced; it does not prove the story
+   request will always succeed.
+
+The smallest useful owner-controlled run is to confirm probes 1 and 2, then
+continue only if they pass. Probe 3 is needed to test the full schema without
+the full prompt; probe 4 is needed only if probe 3 passes and the owner wants
+to isolate the exact Story Architect request. Review the report after every
+probe and stop if Google reports authentication, quota, billing, rate-limit,
+model-access, or any unexpected failure. The report distinguishes provider
+metadata (an allowlisted Google status/reason or schema field location) from
+the diagnostic's own fixed error category and the component-level inference
+above. Missing provider metadata is reported as missing, not guessed.
+
+For example, the console reports a failed component without printing Google's
+free-form error:
+
+```text
+Request-isolation status: failure
+Requests made: 3 of 4 maximum.
+Only HTTP, timing, token-count, and allowlisted error metadata are saved.
+Request isolation failed at story_schema_high. Sanitised category: http_error
+```
+
+The saved report may additionally contain an allowlisted
+`provider_status`, `provider_reason`, or `schema_field_locations`; these values
+appear only if the corresponding structured fields were present in Google's
+error response and passed the local allowlist. If all probes pass, the console
+reports success and four requests. If confirmation is declined, it reports the
+probe where the run was cancelled and the count of requests actually made.
+
+The local inspection reports schema size, nesting depth, array constraints,
+and keywords in the documented subset; passing it is not proof that Google's
+service accepts the schema. Reports are written under the Git-ignored
+`diagnostic_output` folder and retain only probe identifiers, statuses,
+durations, token counts, schema metrics, and allowlisted provider metadata.
+They do not retain API keys, headers, prompts, themes, request/response bodies,
+generated story content, or Google's free-form error descriptions. As with all
+live Gemini requests, usage and any applicable cost depend on the owner's
+current project and quota; the full-schema probes may generate nontrivial
+output. No live isolation request was made during development.
 
 The output is saved locally under `diagnostic_output` with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,

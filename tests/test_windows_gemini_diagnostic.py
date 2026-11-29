@@ -1492,6 +1492,97 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertIn(5, maximum_items)
         self.assertIn(6, maximum_items)
 
+    def test_story_schema_inspection_reports_known_keywords_and_detects_bad_shapes(self):
+        story_schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        inspection = diagnostic._inspect_gemini_json_schema(story_schema)
+        self.assertTrue(inspection["valid"])
+        self.assertEqual(inspection["unsupported_keywords"], [])
+        self.assertTrue({
+            "additionalProperties", "enum", "items", "maxItems", "minItems",
+            "properties", "required", "type",
+        } <= set(inspection["used_keywords"]))
+        self.assertGreater(inspection["schema_nodes"], 1)
+        self.assertGreater(inspection["maximum_depth"], 1)
+
+        malformed = diagnostic._inspect_gemini_json_schema({
+            "type": "object",
+            "properties": {"value": "not-a-schema-object"},
+            "required": ["value"],
+        })
+        self.assertFalse(malformed["valid"])
+
+        unsupported = diagnostic._inspect_gemini_json_schema({
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "pattern": "private unsupported value",
+        })
+        self.assertTrue(unsupported["valid"])
+        self.assertEqual(unsupported["unsupported_keywords"], ["pattern"])
+
+    def test_google_error_metadata_is_allowlisted_and_field_path_is_sanitised(self):
+        schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        field_path = (
+            "generation_config.response_json_schema.properties."
+            "story_facts.items.properties.fact_id.type"
+        )
+        body = json.dumps({
+            "error": {
+                "status": "INVALID_ARGUMENT",
+                "message": f"Rejected at '{field_path}'. Private prompt content.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "SCHEMA_TOO_COMPLEX",
+                        "domain": "private.example",
+                        "metadata": {"secret": "must not be copied"},
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.BadRequest",
+                        "fieldViolations": [{
+                            "field": field_path,
+                            "description": "private response details",
+                        }],
+                    },
+                ],
+            }
+        }).encode("utf-8")
+
+        metadata = diagnostic._safe_google_error_metadata(
+            body, diagnostic._schema_property_names(schema)
+        )
+        self.assertEqual(metadata["provider_status"], "INVALID_ARGUMENT")
+        self.assertEqual(metadata["provider_reason"], "SCHEMA_TOO_COMPLEX")
+        self.assertEqual(metadata["schema_field_locations"], [
+            "generation_config.response_json_schema.properties.story_facts.items.properties.fact_id.type"
+        ])
+        self.assertNotIn("message", metadata)
+        self.assertNotIn("description", metadata)
+
+        unknown_field = diagnostic._safe_google_error_metadata(
+            json.dumps({
+                "error": {
+                    "status": "INVALID_ARGUMENT",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.BadRequest",
+                        "fieldViolations": [{
+                            "field": (
+                                "generation_config.response_json_schema.properties."
+                                "private_prompt_text"
+                            ),
+                            "description": "must not escape",
+                        }],
+                    }],
+                }
+            }).encode("utf-8"),
+            diagnostic._schema_property_names(schema),
+        )
+        self.assertNotIn("schema_field_locations", unknown_field)
+
     def test_story_foundation_payloads_use_versioned_structured_json_schemas(self):
         story = valid_story_bible()
         architect_payload = diagnostic._foundation_payload_for_stage(
@@ -1813,6 +1904,437 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             error_body.decode("utf-8"),
         ):
             self.assertNotIn(sensitive_value, report_text)
+
+    def test_request_isolation_runs_four_individually_confirmed_component_probes(self):
+        secret_key = "isolation-test-key"
+        private_theme = "Private Isolation Theme"
+        requests = []
+        confirmations = []
+
+        def opener(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            requests.append((request, timeout, payload))
+            has_story_schema = (
+                "responseJsonSchema" in payload["generationConfig"]
+                and "story_facts" in payload["generationConfig"][
+                    "responseJsonSchema"
+                ].get("properties", {})
+            )
+            text = (
+                '{"case":"PRIVATE_MODEL_OUTPUT"}'
+                if has_story_schema
+                else '{"ok":"ready","extra":"allowed"}'
+            )
+            return FakeResponse({
+                "candidates": [{
+                    "content": {"parts": [{"text": text}]}
+                }],
+                "usageMetadata": {"totalTokenCount": 17},
+            })
+
+        clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            secret_key,
+            opener=opener,
+            clock=clock.clock,
+            sleeper=clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_request_isolation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                321,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=private_theme,
+                difficulty=4,
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(report["max_requests"], 4)
+        self.assertEqual(report["requests_made"], 4)
+        self.assertEqual(len(confirmations), 4)
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(
+            [record["probe"] for record in report["probes"]],
+            [probe[0] for probe in diagnostic.STORY_REQUEST_ISOLATION_PROBES],
+        )
+        self.assertTrue(all(record["status"] == "success" for record in report["probes"]))
+        self.assertEqual(
+            clock.sleeps,
+            [diagnostic.MIN_GENERATION_INTERVAL_SECONDS] * 3,
+        )
+
+        first_request_body = requests[0][2]
+        self.assertEqual(
+            set(first_request_body["generationConfig"]),
+            {"responseMimeType", "thinkingConfig"},
+        )
+        self.assertEqual(
+            first_request_body["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "high"},
+        )
+        self.assertEqual(
+            first_request_body["generationConfig"]["responseMimeType"],
+            "application/json",
+        )
+        minimal_schema_body = requests[1][2]
+        self.assertEqual(
+            minimal_schema_body["generationConfig"]["responseJsonSchema"],
+            diagnostic.MINIMAL_ISOLATION_SCHEMA,
+        )
+        story_schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            requests[2][2]["generationConfig"]["responseJsonSchema"],
+            story_schema,
+        )
+        self.assertEqual(
+            requests[3][2],
+            diagnostic._foundation_payload_for_stage(
+                "story_architect", private_theme, 4
+            ),
+        )
+        for request, timeout, _payload in requests:
+            self.assertEqual(
+                request.full_url,
+                diagnostic.API_URL.format(
+                    model=diagnostic.FLASH_LITE_35_STORY_MODEL
+                ),
+            )
+            self.assertEqual(request.get_header("X-goog-api-key"), secret_key)
+            self.assertEqual(timeout, 321)
+
+        report_text = json.dumps(saved_report)
+        for sensitive_value in (
+            secret_key,
+            private_theme,
+            "PRIVATE_MODEL_OUTPUT",
+            "You are Stage A, the Story Architect",
+        ):
+            self.assertNotIn(sensitive_value, report_text)
+        self.assertFalse(saved_report["privacy"]["request_bodies_saved"])
+        self.assertFalse(saved_report["privacy"]["response_bodies_saved"])
+
+    def test_request_isolation_cancellation_enforces_confirmations_and_four_call_cap(self):
+        for confirmed_requests in range(diagnostic.ISOLATION_MAX_REQUESTS + 1):
+            with (
+                self.subTest(confirmed_requests=confirmed_requests),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    return FakeResponse({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{"text": '{"ok":"ready"}'}]
+                            }
+                        }]
+                    })
+
+                client = diagnostic.GeminiClient(
+                    "mock-key",
+                    opener=opener,
+                    clock=lambda: 0.0,
+                    sleeper=lambda _seconds: None,
+                )
+                confirmations = []
+                report = diagnostic.run_story_request_isolation_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    600,
+                    confirm=lambda label: (
+                        confirmations.append(label)
+                        or len(confirmations) <= confirmed_requests
+                    ),
+                    say=lambda _message: None,
+                )
+
+                self.assertEqual(len(calls), confirmed_requests)
+                self.assertEqual(report["requests_made"], confirmed_requests)
+                self.assertLessEqual(
+                    report["requests_made"], diagnostic.ISOLATION_MAX_REQUESTS
+                )
+                self.assertEqual(
+                    len(confirmations),
+                    confirmed_requests
+                    if confirmed_requests == diagnostic.ISOLATION_MAX_REQUESTS
+                    else confirmed_requests + 1,
+                )
+                self.assertEqual(
+                    report["status"],
+                    "success"
+                    if confirmed_requests == diagnostic.ISOLATION_MAX_REQUESTS
+                    else "cancelled",
+                )
+
+    def test_request_isolation_stops_after_http_400_and_saves_only_safe_provider_metadata(self):
+        secret_key = "isolation-private-key"
+        private_theme = "Private Christmas Profile"
+        private_prompt = "PRIVATE_PROMPT_TEXT"
+        private_description = "PRIVATE_GOOGLE_ERROR_DESCRIPTION"
+        field_path = (
+            "generation_config.response_json_schema.properties."
+            "story_facts.items.properties.fact_id.type"
+        )
+        error_body = json.dumps({
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": (
+                    f"Rejected at '{field_path}'. {private_prompt} "
+                    f"{private_description} {secret_key}"
+                ),
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "SCHEMA_TOO_COMPLEX",
+                        "metadata": {"secret": "not for report"},
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.BadRequest",
+                        "fieldViolations": [{
+                            "field": field_path,
+                            "description": private_description,
+                        }],
+                    },
+                ],
+            }
+        }).encode("utf-8")
+        calls = []
+        confirmations = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            if len(calls) < 3:
+                return FakeResponse({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{"text": '{"ok":"ready"}'}]
+                        }
+                    }]
+                })
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(error_body),
+            )
+
+        client = diagnostic.GeminiClient(
+            secret_key,
+            opener=opener,
+            clock=lambda: 0.0,
+            sleeper=lambda _seconds: None,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_request_isolation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                600,
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+                theme=private_theme,
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["failed_probe"], "story_schema_high")
+        self.assertEqual(report["error_category"], "http_error")
+        self.assertEqual(report["requests_made"], 3)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(confirmations), 3)
+        failed_probe = report["probes"][-1]
+        self.assertEqual(failed_probe["response_status"], 400)
+        self.assertEqual(
+            failed_probe["provider_error"],
+            {
+                "provider_status": "INVALID_ARGUMENT",
+                "provider_reason": "SCHEMA_TOO_COMPLEX",
+                "schema_field_locations": [field_path],
+            },
+        )
+        report_text = json.dumps(saved_report)
+        for sensitive_value in (
+            secret_key,
+            private_theme,
+            private_prompt,
+            private_description,
+            error_body.decode("utf-8"),
+            "metadata",
+        ):
+            self.assertNotIn(sensitive_value, report_text)
+
+    def test_request_isolation_stops_without_retry_on_auth_quota_billing_or_unexpected_error(self):
+        cases = (
+            (401, b'{"error":{"message":"API key not valid"}}', "authentication"),
+            (402, b'{"error":{"message":"billing account required"}}', "billing"),
+            (429, b'{"error":{"message":"quota exceeded"}}', "quota_exhausted"),
+            (503, b'{"error":{"message":"temporary failure"}}', "http_error"),
+            (None, b"", "other"),
+        )
+        for status, body, expected_category in cases:
+            with (
+                self.subTest(status=status),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                calls = []
+                confirmations = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    if status is None:
+                        raise RuntimeError("PRIVATE_UNEXPECTED_FAILURE")
+                    raise urllib.error.HTTPError(
+                        request.full_url,
+                        status,
+                        "safe mock error",
+                        {},
+                        io.BytesIO(body),
+                    )
+
+                client = diagnostic.GeminiClient("mock-key", opener=opener)
+                report = diagnostic.run_story_request_isolation_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    600,
+                    confirm=lambda label: confirmations.append(label) or True,
+                    say=lambda _message: None,
+                )
+
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["error_category"], expected_category)
+                self.assertEqual(report["requests_made"], 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(confirmations), 1)
+                self.assertNotIn(
+                    "PRIVATE_UNEXPECTED_FAILURE",
+                    json.dumps(report),
+                )
+
+    def test_request_isolation_refuses_malformed_or_unsupported_local_schema(self):
+        cases = (
+            (
+                '{"type":"object","properties":{"bad":"not a schema"},"required":["bad"]}',
+                "malformed_local_schema",
+            ),
+            (
+                '{"type":"object","properties":{"bad":{"type":[]}},'
+                '"required":["bad"]}',
+                "malformed_local_schema",
+            ),
+            (
+                '{"type":"object","properties":{},"required":[],"pattern":"x"}',
+                "unsupported_local_schema_keyword",
+            ),
+            (
+                '{"type":"object","properties":{"ok":{"type":"string"}},'
+                '"required":["missing"]}',
+                "malformed_local_schema",
+            ),
+            (
+                '{"type":"object","properties":{"items":{"type":"array",'
+                '"items":{"type":"string"},"minItems":3,"maxItems":2}},'
+                '"required":["items"]}',
+                "malformed_local_schema",
+            ),
+        )
+        for schema_text, expected_category in cases:
+            with (
+                self.subTest(expected_category=expected_category),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                schema_path = Path(directory) / "schema.json"
+                schema_path.write_text(schema_text, encoding="utf-8")
+                client = diagnostic.GeminiClient(
+                    "mock-key",
+                    opener=lambda *_args, **_kwargs: self.fail(
+                        "invalid local schema must not make an API request"
+                    ),
+                )
+                with patch.object(
+                    diagnostic, "STORY_BIBLE_SCHEMA", schema_path
+                ):
+                    report = diagnostic.run_story_request_isolation_test(
+                        client,
+                        directory,
+                        diagnostic.FLASH_LITE_35_STORY_MODEL,
+                        600,
+                        confirm=lambda _label: self.fail(
+                            "invalid local schema must stop before confirmation"
+                        ),
+                        say=lambda _message: None,
+                    )
+
+                self.assertEqual(report["status"], "failure")
+                self.assertEqual(report["error_category"], expected_category)
+                self.assertEqual(report["requests_made"], 0)
+                self.assertEqual(client.request_count, 0)
+
+    def test_request_isolation_cli_dispatch_and_timeout_validation(self):
+        success_report = {
+            "status": "success",
+            "requests_made": 4,
+            "report_file": "safe-report.json",
+        }
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="mock-key"),
+            patch.object(diagnostic, "GeminiClient") as client_class,
+            patch.object(
+                diagnostic,
+                "run_story_request_isolation_test",
+                return_value=success_report,
+            ) as isolation_runner,
+            patch("builtins.print"),
+        ):
+            diagnostic.main([
+                "--story-request-isolation-35-flash-lite",
+                "--theme",
+                "A fictional telephone mystery",
+                "--difficulty",
+                "4",
+            ])
+
+        client_class.assert_called_once_with("mock-key")
+        self.assertEqual(isolation_runner.call_count, 1)
+        self.assertEqual(
+            isolation_runner.call_args.args[2:4],
+            (diagnostic.FLASH_LITE_35_STORY_MODEL, 600),
+        )
+        self.assertEqual(
+            isolation_runner.call_args.kwargs,
+            {"theme": "A fictional telephone mystery", "difficulty": 4},
+        )
+
+        with (
+            patch.object(diagnostic.getpass, "getpass") as getpass_mock,
+            patch("builtins.print"),
+        ):
+            with self.assertRaises(SystemExit):
+                diagnostic.main([
+                    "--story-request-isolation-35-flash-lite",
+                    "--story-timeout-seconds",
+                    "29",
+                ])
+        getpass_mock.assert_not_called()
 
     def test_story_foundation_cancellation_never_requests_unconfirmed_stage(self):
         for confirmed_requests in (0, 1):

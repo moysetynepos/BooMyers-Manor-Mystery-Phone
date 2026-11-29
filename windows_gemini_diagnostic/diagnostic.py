@@ -69,6 +69,49 @@ ARTIFACT_MANIFEST_SCHEMA = (
     ARTIFACT_SCHEMAS_DIRECTORY / "artifact_manifest.v1.json"
 )
 ARTIFACT_SCHEMA_VERSION = 1
+ISOLATION_MAX_REQUESTS = 4
+GEMINI_JSON_SCHEMA_KEYWORDS = frozenset({
+    "additionalProperties",
+    "enum",
+    "items",
+    "maxItems",
+    "minItems",
+    "properties",
+    "required",
+    "type",
+})
+GOOGLE_RPC_ERROR_STATUSES = frozenset({
+    "ABORTED",
+    "CANCELLED",
+    "DATA_LOSS",
+    "DEADLINE_EXCEEDED",
+    "FAILED_PRECONDITION",
+    "INTERNAL",
+    "INVALID_ARGUMENT",
+    "NOT_FOUND",
+    "OUT_OF_RANGE",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "UNAUTHENTICATED",
+    "UNAVAILABLE",
+    "UNKNOWN",
+    "UNIMPLEMENTED",
+})
+SAFE_GOOGLE_ERROR_REASONS = frozenset({
+    "API_KEY_INVALID",
+    "API_KEY_SERVICE_BLOCKED",
+    "BILLING_DISABLED",
+    "FAILED_PRECONDITION",
+    "IAM_PERMISSION_DENIED",
+    "INVALID_ARGUMENT",
+    "MODEL_NOT_FOUND",
+    "QUOTA_EXCEEDED",
+    "RATE_LIMIT_EXCEEDED",
+    "RESOURCE_EXHAUSTED",
+    "SCHEMA_TOO_COMPLEX",
+    "SERVICE_DISABLED",
+    "UNSUPPORTED_SCHEMA",
+})
 PUZZLE_STYLES = (
     "witness_contradiction",
     "alibi_timeline",
@@ -158,8 +201,9 @@ TESTS = (
 class DiagnosticError(Exception):
     """An API or response failure with a safe, reportable category."""
 
-    def __init__(self, category):
+    def __init__(self, category, provider_error=None):
         self.category = category
+        self.provider_error = provider_error or {}
         super().__init__("Gemini diagnostic failed: " + category)
 
 
@@ -170,6 +214,128 @@ class MysteryStructureError(ValueError):
         self.category = category
         self.validation_details = validation_details or {}
         super().__init__(category)
+
+
+def _schema_property_names(schema):
+    names = set()
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name, child_schema in properties.items():
+                if isinstance(name, str):
+                    names.add(name)
+                visit(child_schema)
+        items = node.get("items")
+        if isinstance(items, dict):
+            visit(items)
+        additional = node.get("additionalProperties")
+        if isinstance(additional, dict):
+            visit(additional)
+
+    visit(schema)
+    return names
+
+
+def _sanitize_schema_field_location(value, allowed_property_names):
+    if (
+        not isinstance(value, str)
+        or len(value) > 256
+        or re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]*(?:(?:\.[A-Za-z][A-Za-z0-9_]*)|(?:\[[0-9]{1,3}\]))*",
+            value,
+        ) is None
+    ):
+        return None
+
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9_]*|[0-9]+", value)
+    if not tokens:
+        return None
+    schema_roots = {
+        ("generationConfig", "responseJsonSchema"),
+        ("generation_config", "response_json_schema"),
+        ("generationConfig", "responseSchema"),
+        ("generation_config", "response_schema"),
+    }
+    if tuple(tokens[:2]) not in schema_roots and tokens[0] not in {
+        "responseJsonSchema",
+        "response_json_schema",
+        "responseSchema",
+        "response_schema",
+    }:
+        return None
+
+    allowed_tokens = (
+        set(GEMINI_JSON_SCHEMA_KEYWORDS)
+        | set(allowed_property_names)
+        | {
+            "generationConfig",
+            "generation_config",
+            "responseJsonSchema",
+            "response_json_schema",
+            "responseSchema",
+            "response_schema",
+        }
+    )
+    if all(token.isdigit() or token in allowed_tokens for token in tokens):
+        return ".".join(tokens)
+    return None
+
+
+def _safe_google_error_metadata(response_body, allowed_property_names=()):
+    try:
+        payload = json.loads(response_body[:65536].decode("utf-8"))
+    except (AttributeError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return {}
+
+    metadata = {}
+    status = error.get("status")
+    if isinstance(status, str) and status in GOOGLE_RPC_ERROR_STATUSES:
+        metadata["provider_status"] = status
+
+    provider_reason = None
+    field_locations = set()
+    details = error.get("details")
+    if isinstance(details, list):
+        for detail in details[:8]:
+            if not isinstance(detail, dict):
+                continue
+            detail_type = detail.get("@type")
+            if detail_type == "type.googleapis.com/google.rpc.ErrorInfo":
+                reason = detail.get("reason")
+                if isinstance(reason, str) and reason in SAFE_GOOGLE_ERROR_REASONS:
+                    provider_reason = reason
+            elif detail_type == "type.googleapis.com/google.rpc.BadRequest":
+                violations = detail.get("fieldViolations")
+                if isinstance(violations, list):
+                    for violation in violations[:8]:
+                        if not isinstance(violation, dict):
+                            continue
+                        location = _sanitize_schema_field_location(
+                            violation.get("field"), allowed_property_names
+                        )
+                        if location:
+                            field_locations.add(location)
+
+    message = error.get("message")
+    if isinstance(message, str):
+        for match in re.finditer(r"\bat\s+['\"]([^'\"]+)['\"]", message[:8192]):
+            location = _sanitize_schema_field_location(
+                match.group(1), allowed_property_names
+            )
+            if location:
+                field_locations.add(location)
+
+    if provider_reason:
+        metadata["provider_reason"] = provider_reason
+    if field_locations:
+        metadata["schema_field_locations"] = sorted(field_locations)[:5]
+    return metadata
 
 
 def classify_error(status=None, response_body=b""):
@@ -258,7 +424,14 @@ class GeminiClient:
                 self._sleep(remaining)
 
     def generate(
-        self, model, payload, is_tts=False, timeout=60, min_interval_seconds=0
+        self,
+        model,
+        payload,
+        is_tts=False,
+        timeout=60,
+        min_interval_seconds=0,
+        capture_provider_error=False,
+        schema_field_names=(),
     ):
         if is_tts:
             self._pace_tts()
@@ -294,7 +467,14 @@ class GeminiClient:
                 body = error.read(65536)
             except Exception:
                 body = b""
-            raise DiagnosticError(classify_error(error.code, body)) from None
+            provider_error = (
+                _safe_google_error_metadata(body, schema_field_names)
+                if capture_provider_error
+                else {}
+            )
+            raise DiagnosticError(
+                classify_error(error.code, body), provider_error
+            ) from None
         except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError) as error:
             raise DiagnosticError(_network_error_category(error)) from None
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1204,6 +1384,98 @@ def _load_response_schema(path):
     return schema
 
 
+def _inspect_gemini_json_schema(schema):
+    used_keywords = set()
+    unsupported_keywords = set()
+    malformed = False
+    schema_nodes = 0
+    maximum_depth = 0
+    max_items_values = []
+    array_constraint_count = 0
+
+    def visit(node, depth):
+        nonlocal malformed, schema_nodes, maximum_depth, array_constraint_count
+        if not isinstance(node, dict):
+            malformed = True
+            return
+        schema_nodes += 1
+        maximum_depth = max(maximum_depth, depth)
+        node_type = node.get("type")
+        supported_types = {
+            "array", "boolean", "integer", "number", "object", "string",
+        }
+        if not isinstance(node_type, str) or node_type not in supported_types:
+            malformed = True
+        for key, value in node.items():
+            if key not in GEMINI_JSON_SCHEMA_KEYWORDS:
+                unsupported_keywords.add(key)
+                continue
+            used_keywords.add(key)
+            if key == "type":
+                continue
+            elif key == "properties":
+                if node_type != "object" or not isinstance(value, dict):
+                    malformed = True
+                    continue
+                for name, child in value.items():
+                    if not isinstance(name, str):
+                        malformed = True
+                    visit(child, depth + 1)
+            elif key == "required":
+                if (
+                    node_type != "object"
+                    or not isinstance(node.get("properties"), dict)
+                    or not isinstance(value, list)
+                    or not all(isinstance(item, str) for item in value)
+                    or len(value) != len(set(value))
+                ):
+                    malformed = True
+                elif not set(value).issubset(node["properties"]):
+                    malformed = True
+            elif key == "items":
+                if node_type != "array" or not isinstance(value, dict):
+                    malformed = True
+                else:
+                    visit(value, depth + 1)
+            elif key == "additionalProperties":
+                if node_type != "object":
+                    malformed = True
+                elif isinstance(value, dict):
+                    visit(value, depth + 1)
+                elif not isinstance(value, bool):
+                    malformed = True
+            elif key == "enum":
+                if not isinstance(value, list) or not value:
+                    malformed = True
+            elif key in {"minItems", "maxItems"}:
+                array_constraint_count += 1
+                if node_type != "array" or type(value) is not int or value < 0:
+                    malformed = True
+                if key == "maxItems" and type(value) is int and value >= 0:
+                    max_items_values.append(value)
+        if node_type == "array" and not isinstance(node.get("items"), dict):
+            malformed = True
+        if (
+            type(node.get("minItems")) is int
+            and type(node.get("maxItems")) is int
+            and node["minItems"] > node["maxItems"]
+        ):
+            malformed = True
+
+    visit(schema, 1)
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        malformed = True
+    return {
+        "valid": not malformed,
+        "used_keywords": sorted(used_keywords),
+        "unsupported_keywords": sorted(unsupported_keywords),
+        "schema_nodes": schema_nodes,
+        "maximum_depth": maximum_depth,
+        "array_constraint_count": array_constraint_count,
+        "max_items_values": sorted(max_items_values),
+    }
+
+
 def _story_bible_prompt(theme, difficulty):
     base_prompt = _story_architect_prompt(theme, difficulty)
     prompt_body = base_prompt.split("Return ONLY JSON matching this shape:", 1)[0]
@@ -1269,6 +1541,59 @@ def _foundation_payload_for_stage(stage, theme, difficulty, story_bible=None):
     else:
         raise ValueError("Unknown story-foundation stage.")
     return _pipeline_json_payload(prompt, schema)
+
+
+MINIMAL_ISOLATION_SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "string"}},
+    "required": ["ok"],
+}
+
+STORY_REQUEST_ISOLATION_PROBES = (
+    (
+        "minimal_json_high",
+        "Minimal JSON + High thinking; no response schema",
+    ),
+    (
+        "minimal_schema_high",
+        "Minimal JSON schema + High thinking",
+    ),
+    (
+        "story_schema_high",
+        "Full Story Bible schema + High thinking; minimal prompt",
+    ),
+    (
+        "exact_story_architect",
+        "Exact Story Architect prompt, schema, and High thinking request",
+    ),
+)
+
+
+def _story_request_isolation_payload(
+    probe_id, theme, difficulty, story_schema=None
+):
+    if probe_id == "minimal_json_high":
+        prompt = 'Return exactly this JSON object: {"ok":"ready"}.'
+        return _pipeline_json_payload(prompt)
+    if probe_id == "minimal_schema_high":
+        prompt = 'Return exactly this JSON object: {"ok":"ready"}.'
+        return _pipeline_json_payload(prompt, MINIMAL_ISOLATION_SCHEMA)
+    if probe_id == "story_schema_high":
+        if not isinstance(story_schema, dict):
+            raise ValueError("The schema isolation probe requires a local schema.")
+        prompt = (
+            "Return the smallest valid JSON object matching the supplied schema. "
+            "Use brief strings and minimum permitted array lengths. This is only "
+            "a request-acceptance probe."
+        )
+        return _pipeline_json_payload(prompt, story_schema)
+    if probe_id == "exact_story_architect":
+        if not isinstance(story_schema, dict):
+            raise ValueError("The exact request probe requires a local schema.")
+        return _pipeline_json_payload(
+            _story_bible_prompt(theme, difficulty), story_schema
+        )
+    raise ValueError("Unknown request-isolation probe.")
 
 
 def _story_architect_prompt(theme, difficulty):
@@ -3745,6 +4070,228 @@ def run_story_foundation_test(
     return report
 
 
+def run_story_request_isolation_test(
+    client,
+    output_directory,
+    model,
+    timeout,
+    confirm,
+    say=print,
+    theme="BooMyers Manor Mystery",
+    difficulty=3,
+):
+    """Run up to four individually confirmed request-isolation probes."""
+    if model != FLASH_LITE_35_STORY_MODEL:
+        raise ValueError("Request isolation is restricted to Gemini 3.5 Flash Lite.")
+    if type(timeout) is not int or not 30 <= timeout <= 3600:
+        raise ValueError("Isolation timeout must be an integer from 30 to 3600 seconds.")
+    if not isinstance(theme, str) or not theme.strip() or len(theme.strip()) > 100:
+        raise ValueError("Theme must contain 1 to 100 non-space characters.")
+    if type(difficulty) is not int or not 1 <= difficulty <= 5:
+        raise ValueError("Difficulty must be an integer from one through five.")
+
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    run_id = (
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        + "_"
+        + uuid.uuid4().hex[:8]
+    )
+    report_filename = f"story_request_isolation_report_{run_id}.json"
+    report_path = output_directory / report_filename
+    report = {
+        "pipeline": "story_architect_request_isolation",
+        "run_id": run_id,
+        "model": model,
+        "endpoint": API_URL.format(model=model),
+        "max_requests": ISOLATION_MAX_REQUESTS,
+        "requests_made": 0,
+        "status": "running",
+        "failed_probe": None,
+        "cancelled_probe": None,
+        "error_category": None,
+        "schema_inspection": {},
+        "probes": [],
+        "report_file": report_filename,
+        "privacy": {
+            "request_bodies_saved": False,
+            "response_bodies_saved": False,
+            "prompts_saved": False,
+            "credentials_saved": False,
+        },
+    }
+
+    try:
+        story_schema = _load_response_schema(STORY_BIBLE_SCHEMA)
+        story_inspection = _inspect_gemini_json_schema(story_schema)
+        minimal_inspection = _inspect_gemini_json_schema(
+            MINIMAL_ISOLATION_SCHEMA
+        )
+    except (OSError, ValueError):
+        report["status"] = "failure"
+        report["error_category"] = "local_schema_invalid"
+        _write_json_atomically(report_path, report)
+        say("Local schema inspection failed; no API request was made.")
+        return report
+
+    canonical_schema = json.dumps(
+        story_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    report["schema_inspection"] = {
+        "schema_file": STORY_BIBLE_SCHEMA.name,
+        "schema_sha256": hashlib.sha256(canonical_schema).hexdigest(),
+        "schema_size_bytes": len(canonical_schema),
+        "story_bible": story_inspection,
+        "minimal_probe_schema": minimal_inspection,
+        "inspection_scope": "documented_keyword_subset_and_local_shape_only",
+    }
+    if (
+        not story_inspection["valid"]
+        or not minimal_inspection["valid"]
+        or story_inspection["unsupported_keywords"]
+        or minimal_inspection["unsupported_keywords"]
+    ):
+        report["status"] = "failure"
+        report["error_category"] = (
+            "unsupported_local_schema_keyword"
+            if (
+                story_inspection["unsupported_keywords"]
+                or minimal_inspection["unsupported_keywords"]
+            )
+            else "malformed_local_schema"
+        )
+        _write_json_atomically(report_path, report)
+        say("Local schema inspection found an issue; no API request was made.")
+        return report
+
+    allowed_schema_fields = (
+        _schema_property_names(story_schema)
+        | _schema_property_names(MINIMAL_ISOLATION_SCHEMA)
+    )
+    _write_json_atomically(report_path, report)
+    requests_before = client.request_count
+    for index, (probe_id, probe_label) in enumerate(
+        STORY_REQUEST_ISOLATION_PROBES, start=1
+    ):
+        record = {
+            "probe": probe_id,
+            "status": "not_started",
+            "response_status": None,
+            "request_duration_seconds": None,
+            "response_json_valid": None,
+            "response_shape_validation": "not_run",
+            "token_usage": None,
+            "error_category": None,
+            "provider_error": {},
+        }
+        report["probes"].append(record)
+        confirmation = (
+            f"Probe {index} of {ISOLATION_MAX_REQUESTS}: {probe_label}; "
+            f"one {model} request, {timeout}s timeout, no retry"
+        )
+        if not confirm(confirmation):
+            record["status"] = "cancelled"
+            report["status"] = "cancelled"
+            report["cancelled_probe"] = probe_id
+            break
+        if client.request_count - requests_before >= ISOLATION_MAX_REQUESTS:
+            record["status"] = "failure"
+            record["error_category"] = "probe_request_limit"
+            report["status"] = "failure"
+            report["failed_probe"] = probe_id
+            report["error_category"] = "probe_request_limit"
+            break
+
+        try:
+            payload = _story_request_isolation_payload(
+                probe_id,
+                theme,
+                difficulty,
+                story_schema=story_schema,
+            )
+            response = client.generate(
+                model,
+                payload,
+                timeout=timeout,
+                min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
+                capture_provider_error=True,
+                schema_field_names=allowed_schema_fields,
+            )
+            response_text = _extract_text(response)
+            response_data = json.loads(response_text)
+            record["response_json_valid"] = True
+            record["response_status"] = client.last_response_status
+            record["request_duration_seconds"] = (
+                round(client.last_request_duration, 2)
+                if client.last_request_duration is not None
+                else None
+            )
+            record["token_usage"] = _extract_token_usage(response)
+            if probe_id in {"minimal_json_high", "minimal_schema_high"}:
+                if (
+                    not isinstance(response_data, dict)
+                    or not isinstance(response_data.get("ok"), str)
+                ):
+                    record["status"] = "failure"
+                    record["error_category"] = "probe_response_shape_mismatch"
+                    report["status"] = "failure"
+                    report["failed_probe"] = probe_id
+                    report["error_category"] = "probe_response_shape_mismatch"
+                else:
+                    record["response_shape_validation"] = "passed"
+                    record["status"] = "success"
+            else:
+                record["response_shape_validation"] = (
+                    "not_checked_full_story_output_not_saved"
+                )
+                record["status"] = "success"
+            response = None
+            response_text = None
+            response_data = None
+            payload = None
+        except DiagnosticError as error:
+            record["status"] = "failure"
+            record["error_category"] = error.category
+            record["provider_error"] = error.provider_error
+            record["response_status"] = client.last_response_status
+            record["request_duration_seconds"] = (
+                round(client.last_request_duration, 2)
+                if client.last_request_duration is not None
+                else None
+            )
+            report["status"] = "failure"
+            report["failed_probe"] = probe_id
+            report["error_category"] = error.category
+            response = None
+        except (TypeError, ValueError):
+            record["status"] = "failure"
+            record["error_category"] = "invalid_response"
+            record["response_json_valid"] = False
+            record["response_status"] = client.last_response_status
+            record["request_duration_seconds"] = (
+                round(client.last_request_duration, 2)
+                if client.last_request_duration is not None
+                else None
+            )
+            report["status"] = "failure"
+            report["failed_probe"] = probe_id
+            report["error_category"] = "invalid_response"
+
+        report["requests_made"] = client.request_count - requests_before
+        _write_json_atomically(report_path, report)
+        if record["status"] != "success":
+            break
+
+    report["requests_made"] = client.request_count - requests_before
+    if report["status"] == "running":
+        report["status"] = "success"
+    _write_json_atomically(report_path, report)
+    say(f"Request-isolation status: {report['status']}")
+    say(f"Requests made: {report['requests_made']} of {ISOLATION_MAX_REQUESTS} maximum.")
+    say("Only HTTP, timing, token-count, and allowlisted error metadata are saved.")
+    return report
+
+
 def _confirm_from_console(label):
     answer = input(f"Make this request? {label} [y/N]: ").strip().casefold()
     return answer == "y"
@@ -3790,6 +4337,14 @@ def main(argv=None):
         help=(
             "offer a confirmed canonical story-bible request followed by a "
             "separately confirmed independent story-editor review"
+        ),
+    )
+    story_mode.add_argument(
+        "--story-request-isolation-35-flash-lite",
+        action="store_true",
+        help=(
+            "inspect the Story Bible schema locally, then offer up to four "
+            "individually confirmed Gemini request-isolation probes"
         ),
     )
     parser.add_argument(
@@ -3860,6 +4415,11 @@ def main(argv=None):
         )
     ):
         parser.error("Foundation stage timeouts must each be between 30 and 3600 seconds.")
+    if (
+        args.story_request_isolation_35_flash_lite
+        and not 30 <= args.story_timeout_seconds <= 3600
+    ):
+        parser.error("Isolation timeout must be between 30 and 3600 seconds.")
     if not args.theme.strip() or len(args.theme.strip()) > 100:
         parser.error("--theme must contain 1 to 100 non-space characters.")
     print("BooMyers Manor - standalone Gemini diagnostic")
@@ -3897,6 +4457,12 @@ def main(argv=None):
             "sequential requests, each separately confirmed; no TTS or retries. "
             "The editor reports issues but does not rewrite or approve the story."
         )
+    if args.story_request_isolation_35_flash_lite:
+        print(
+            "Request-isolation mode: Gemini 3.5 Flash Lite at High thinking; "
+            f"up to {ISOLATION_MAX_REQUESTS} probes, each individually confirmed; "
+            "local schema inspection runs first; no retries, TTS, or story artifacts."
+        )
     if args.mystery_35_flash_lite or args.mystery_31_flash_lite:
         print(f"Full-mystery request timeout: {args.timeout_seconds} seconds.")
     if args.multi_stage_mystery_35_flash_lite:
@@ -3921,6 +4487,29 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.story_request_isolation_35_flash_lite:
+        report = run_story_request_isolation_test(
+            client,
+            OUTPUT_DIRECTORY,
+            FLASH_LITE_35_STORY_MODEL,
+            args.story_timeout_seconds,
+            _confirm_from_console,
+            theme=args.theme.strip(),
+            difficulty=args.difficulty,
+        )
+        if report["status"] == "failure":
+            print(
+                f"Request isolation failed at {report['failed_probe'] or 'local inspection'}. "
+                f"Sanitised category: {report['error_category']}"
+            )
+        elif report["status"] == "cancelled":
+            print(f"Request isolation cancelled at {report['cancelled_probe']}.")
+        else:
+            print(
+                "Request-isolation probes completed. Use the saved metadata report "
+                "to compare component results; no story output was saved."
+            )
+        return
     if args.story_foundation_35_flash_lite:
         report = run_story_foundation_test(
             client,
