@@ -10,6 +10,7 @@ import wave
 from pathlib import Path
 from unittest.mock import patch
 
+from mystery_phone import engine as production_engine
 from windows_gemini_diagnostic import diagnostic
 
 
@@ -96,8 +97,9 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         first_request_time = client._last_tts_request
         client.generate(diagnostic.TTS_MODEL, payload, is_tts=True)
 
-        self.assertEqual(clock.sleeps, [diagnostic.MIN_TTS_INTERVAL_SECONDS])
-        self.assertGreaterEqual(client._last_tts_request - first_request_time, 20)
+        self.assertEqual(diagnostic.MIN_TTS_INTERVAL_SECONDS, 22)
+        self.assertEqual(clock.sleeps, [22])
+        self.assertGreaterEqual(client._last_tts_request - first_request_time, 22)
         self.assertEqual(client.request_count, 2)
 
     def test_error_classification_is_sanitised(self):
@@ -136,6 +138,72 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 )
                 self.assertEqual(struct.unpack("<2h", audio_file.readframes(2)), (200, -200))
             self.assertFalse(diagnostic.validate_wav(original, 8000))
+
+    def test_ffmpeg_conversion_uses_the_production_engine_filter_and_format(self):
+        pcm = struct.pack("<6h", 100, 200, 300, -300, -200, -100)
+        commands = []
+
+        def fake_ffmpeg(command, **_kwargs):
+            commands.append(command)
+            diagnostic.write_wav(command[-1], b"\x00\x00" * 2, 8000)
+
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostic_output = Path(directory) / "diagnostic.wav"
+            engine_output = Path(directory) / "engine.wav"
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            with (
+                patch("windows_gemini_diagnostic.diagnostic.shutil.which", return_value="ffmpeg"),
+                patch("windows_gemini_diagnostic.diagnostic.subprocess.run", side_effect=fake_ffmpeg),
+            ):
+                diagnostic.convert_to_telephone_wav(pcm, diagnostic_output)
+            with (
+                patch.object(production_engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(production_engine.shutil, "which", return_value="ffmpeg"),
+                patch.object(production_engine.subprocess, "run", side_effect=fake_ffmpeg),
+            ):
+                production_engine.build_final_call_wav([(pcm, False)], output_wav=str(engine_output))
+
+        diagnostic_command, engine_command = commands
+        self.assertEqual(
+            diagnostic_command[diagnostic_command.index("-af") + 1],
+            engine_command[engine_command.index("-af") + 1],
+        )
+        self.assertEqual(
+            diagnostic_command[diagnostic_command.index("-af") + 1],
+            diagnostic.TELEPHONE_AUDIO_FILTER,
+        )
+        for command in (diagnostic_command, engine_command):
+            self.assertEqual(command[command.index("-ar") + 1], "8000")
+            self.assertEqual(command[command.index("-ac") + 1], "1")
+            self.assertEqual(command[command.index("-c:a") + 1], "pcm_s16le")
+
+    def test_standard_library_fallback_matches_the_engine_downsampled_samples(self):
+        pcm = struct.pack("<6h", 100, 200, 300, -300, -200, -100)
+
+        with tempfile.TemporaryDirectory() as directory:
+            diagnostic_output = Path(directory) / "diagnostic.wav"
+            engine_output = Path(directory) / "engine.wav"
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            with patch("windows_gemini_diagnostic.diagnostic.shutil.which", return_value=None):
+                diagnostic.convert_to_telephone_wav(pcm, diagnostic_output)
+            with (
+                patch.object(production_engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(production_engine.shutil, "which", return_value=None),
+            ):
+                production_engine.build_final_call_wav([(pcm, False)], output_wav=str(engine_output))
+
+            with wave.open(str(diagnostic_output), "rb") as audio_file:
+                diagnostic_samples = struct.unpack(
+                    f"<{audio_file.getnframes()}h", audio_file.readframes(audio_file.getnframes())
+                )
+            with wave.open(str(engine_output), "rb") as audio_file:
+                engine_samples = struct.unpack(
+                    f"<{audio_file.getnframes()}h", audio_file.readframes(audio_file.getnframes())
+                )
+
+        self.assertEqual(engine_samples[3600:3602], diagnostic_samples)
 
     def test_quota_error_stops_before_any_tts_request(self):
         calls = []

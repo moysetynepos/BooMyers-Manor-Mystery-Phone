@@ -4,8 +4,11 @@ import base64
 import getpass
 import io
 import json
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -16,7 +19,12 @@ from pathlib import Path
 
 STORY_MODEL = "gemini-3.8-flash"
 TTS_MODEL = "gemini-3.8-flash-tts"
-MIN_TTS_INTERVAL_SECONDS = 20
+MIN_TTS_INTERVAL_SECONDS = 22
+TELEPHONE_AUDIO_FILTER = (
+    "highpass=f=280,lowpass=f=3350,"
+    "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
+    "volume=1.15"
+)
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 STOP_CATEGORIES = {"authentication", "billing", "rate_limit", "model_availability"}
 OUTPUT_DIRECTORY = Path(__file__).parent / "diagnostic_output"
@@ -328,9 +336,33 @@ def validate_wav(path, sample_rate):
 
 
 def convert_to_telephone_wav(pcm_24k, output_path):
-    """Use the engine's dependency-free 3:1 average downsample and WAV format."""
+    """Use the engine's FFmpeg chain when present, otherwise its standard-library fallback."""
     if not pcm_24k or len(pcm_24k) % 2:
         raise ValueError("Source PCM must contain complete 16-bit samples.")
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                input_path = Path(directory) / "input.wav"
+                converted_path = Path(directory) / "telephone.wav"
+                write_wav(input_path, pcm_24k, 24000)
+                subprocess.run(
+                    [
+                        ffmpeg_bin, "-y", "-i", str(input_path),
+                        "-af", TELEPHONE_AUDIO_FILTER, "-ar", "8000", "-ac", "1",
+                        "-c:a", "pcm_s16le", str(converted_path),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if validate_wav(converted_path, 8000):
+                    shutil.copyfile(converted_path, output_path)
+                    return
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     samples = [sample[0] for sample in struct.iter_unpack("<h", pcm_24k)]
     downsampled = [
         max(-32768, min(32767, sum(samples[index:index + 3]) // 3))

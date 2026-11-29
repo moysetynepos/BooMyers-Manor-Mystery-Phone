@@ -18,7 +18,7 @@ are not required.
    or command-line argument. Do not send the key to anyone.
 5. Confirm each requested test by typing `y`; press Enter to skip it. The story
    check is one small fictional JSON request. Each voice test is separately
-   confirmed. TTS requests are spaced at least 20 seconds apart to respect the
+   confirmed. TTS requests are spaced at least 22 seconds apart to respect the
    displayed 3 RPM limit. There are no automatic retries or older-model
    fallbacks. Authentication, billing, quota, and model-availability errors
    stop further tests.
@@ -53,8 +53,10 @@ successful speech test saves:
 
 - An original recording as 24 kHz, mono, 16-bit PCM WAV.
 - A telephone-format comparison as 8 kHz, mono, 16-bit PCM WAV. Conversion
-  uses the engine's dependency-free 3:1 average-downsample approach; it does not
-  change production audio processing.
+  uses the production engine's same FFmpeg filtering, compression, volume and
+  8 kHz conversion when FFmpeg is available. Without FFmpeg, it uses the
+  engine's standard-library 3:1 average-downsample fallback. FFmpeg and other
+  Python packages are not required to run the Windows utility.
 
 `diagnostic_output/test_report.json` records local test date/time, model,
 success/failure and sanitised error category, request/audio durations, actual
