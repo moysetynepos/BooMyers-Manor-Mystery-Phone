@@ -583,7 +583,12 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             report["stages"][1]["validation_error"],
             "puzzle_quality_gate_failed",
         )
-        self.assertEqual(report["stages"][1]["output_file"], report["puzzle_blueprint_file"])
+        self.assertIsNone(report["puzzle_blueprint_file"])
+        self.assertIsNone(report["stages"][1]["output_file"])
+        self.assertEqual(
+            report["rejected_stage_b_output_persistence"],
+            "saved_locally_for_inspection_not_accepted",
+        )
         self.assertEqual(quality_review["status"], "blocked")
         self.assertIsNone(report["generated_case_file"])
         self.assertEqual(report["stages"][2]["status"], "not_started")
@@ -629,7 +634,11 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         story = valid_story_blueprint()
         puzzles = valid_puzzle_blueprint(story)
         puzzle = puzzles["puzzles"][1]
-        prior_reference = {"stage": 1, "evidence_id": "s1_e1"}
+        prior_reference = {
+            "stage": 1,
+            "evidence_id": "s1_e1",
+            "reason": "The earlier record narrows the available route.",
+        }
         puzzle["puzzle_style"] = "cross_stage_deduction"
         puzzle["solution_proof"]["required_prior_stage_evidence"] = [
             prior_reference
@@ -678,6 +687,10 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             raised.exception.category,
             "invalid_cross_stage_dependency",
         )
+        self.assertEqual(
+            raised.exception.validation_details["validation_rule"],
+            "prior_evidence_id_must_exist_in_named_earlier_stage",
+        )
 
         puzzle["solution_proof"]["required_prior_stage_evidence"] = [
             prior_reference
@@ -697,6 +710,201 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(
             raised.exception.category,
             "invalid_cross_stage_dependency",
+        )
+        self.assertEqual(
+            raised.exception.validation_details["validation_rule"],
+            "prior_reference_must_name_a_strictly_earlier_stage",
+        )
+
+        puzzle = puzzles["puzzles"][1]
+        future_reference = {"stage": 3, "evidence_id": "s3_e1"}
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+            future_reference
+        ]
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [future_reference]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_puzzle_blueprint(puzzles, story)
+        self.assertEqual(
+            raised.exception.category,
+            "invalid_cross_stage_dependency",
+        )
+        self.assertEqual(
+            raised.exception.validation_details["validation_rule"],
+            "prior_reference_must_name_a_strictly_earlier_stage",
+        )
+
+        puzzle = puzzles["puzzles"][1]
+        puzzle["solution_proof"]["required_prior_stage_evidence"] = []
+        puzzle["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [future_reference]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_puzzle_blueprint(puzzles, story)
+        self.assertEqual(
+            raised.exception.category,
+            "invalid_cross_stage_dependency",
+        )
+
+    def test_multistage_invalid_prior_references_are_quarantined_with_safe_details(self):
+        cases = (
+            (
+                {"stage": 1, "evidence_id": "s1_unknown"},
+                "prior_evidence_id_must_exist_in_named_earlier_stage",
+                1,
+                "s1_unknown",
+            ),
+            (
+                {"stage": 2, "evidence_id": "s2_e1"},
+                "prior_reference_must_name_a_strictly_earlier_stage",
+                2,
+                "s2_e1",
+            ),
+            (
+                {"stage": 3, "evidence_id": "s3_e1"},
+                "prior_reference_must_name_a_strictly_earlier_stage",
+                3,
+                "s3_e1",
+            ),
+        )
+        for reference, rule, dependency_stage, dependency_identifier in cases:
+            with self.subTest(reference=reference), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_blueprint()
+                puzzles = valid_puzzle_blueprint(story)
+                puzzle = puzzles["puzzles"][1]
+                puzzle["solution_proof"]["required_prior_stage_evidence"] = [
+                    reference
+                ]
+                puzzle["solution_proof"]["derivation_steps"][1][
+                    "prior_stage_evidence"
+                ] = [reference]
+                raw_response = "\n " + json.dumps(puzzles) + " \n"
+                generated = [story, puzzles]
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    if len(calls) == 2:
+                        return FakeResponse({
+                            "candidates": [{
+                                "content": {
+                                    "parts": [{"text": raw_response}]
+                                }
+                            }]
+                        })
+                    return FakeResponse(
+                        full_mystery_response(generated[len(calls) - 1])
+                    )
+
+                clock = FakeClock()
+                client = diagnostic.GeminiClient(
+                    "mock-key",
+                    opener=opener,
+                    clock=clock.clock,
+                    sleeper=clock.sleep,
+                )
+                report = diagnostic.run_multistage_mystery_test(
+                    client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: True,
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+                rejected_path = Path(directory) / report[
+                    "rejected_stage_b_output_file"
+                ]
+                stage_report = report["stages"][1]
+                quarantined_text = rejected_path.read_text(encoding="utf-8")
+                report_text = Path(directory, report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+                saved_stage_report = json.loads(report_text)["stages"][1]
+
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(client.request_count, 2)
+                self.assertEqual(report["failed_stage"], "puzzle_designer")
+                self.assertEqual(stage_report["validation_error"], "invalid_cross_stage_dependency")
+                self.assertEqual(stage_report["validation_rule"], rule)
+                self.assertEqual(stage_report["puzzle_stage"], 2)
+                self.assertEqual(stage_report["dependency_stage"], dependency_stage)
+                self.assertEqual(
+                    stage_report["dependency_identifier"],
+                    dependency_identifier,
+                )
+                self.assertEqual(saved_stage_report["validation_rule"], rule)
+                self.assertEqual(
+                    saved_stage_report["dependency_identifier"],
+                    dependency_identifier,
+                )
+                self.assertEqual(
+                    report["rejected_stage_b_output_persistence"],
+                    "saved_locally_for_inspection_not_accepted",
+                )
+                self.assertEqual(
+                    rejected_path.read_text(encoding="utf-8"),
+                    raw_response,
+                )
+                self.assertIsNone(report["puzzle_blueprint_file"])
+                self.assertIsNone(report["generated_case_file"])
+                self.assertEqual(report["stages"][2]["status"], "not_started")
+                self.assertNotIn("mock-key", report_text)
+                self.assertNotIn(raw_response, report_text)
+
+    def test_multistage_cross_stage_label_requires_prior_evidence_and_quarantines_response(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        puzzles["puzzles"][1]["puzzle_style"] = "cross_stage_deduction"
+        raw_response = json.dumps(puzzles)
+        generated = [story, puzzles]
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request)
+            return FakeResponse(full_mystery_response(generated[len(calls) - 1]))
+
+        clock = FakeClock()
+        client = diagnostic.GeminiClient(
+            "mock-key",
+            opener=opener,
+            clock=clock.clock,
+            sleeper=clock.sleep,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_multistage_mystery_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme=story["theme"],
+                difficulty=story["difficulty"],
+            )
+            rejected_path = Path(directory) / report[
+                "rejected_stage_b_output_file"
+            ]
+            stage_report = report["stages"][1]
+            quarantined_text = rejected_path.read_text(encoding="utf-8")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(client.request_count, 2)
+        self.assertEqual(stage_report["validation_error"], "puzzle_quality_gate_failed")
+        self.assertEqual(
+            stage_report["validation_rule"],
+            "cross_stage_deduction_requires_cited_earlier_stage_evidence",
+        )
+        self.assertEqual(stage_report["puzzle_stage"], 2)
+        self.assertEqual(stage_report["dependency_identifier"], None)
+        self.assertEqual(quarantined_text, raw_response)
+        self.assertIsNone(report["puzzle_blueprint_file"])
+        self.assertEqual(report["stages"][2]["status"], "not_started")
+        self.assertEqual(
+            report["rejected_stage_b_output_persistence"],
+            "saved_locally_for_inspection_not_accepted",
         )
 
     def test_api_key_is_only_a_header_and_never_part_of_url_or_payload(self):
@@ -1133,6 +1341,18 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         secret = "pipeline-runtime-key"
         story = valid_story_blueprint()
         puzzles = valid_puzzle_blueprint(story)
+        prior_reference = {
+            "stage": 1,
+            "evidence_id": "s1_e1",
+            "note": "The earlier record narrows the available route.",
+        }
+        puzzles["puzzles"][1]["puzzle_style"] = "cross_stage_deduction"
+        puzzles["puzzles"][1]["solution_proof"][
+            "required_prior_stage_evidence"
+        ] = [prior_reference]
+        puzzles["puzzles"][1]["solution_proof"]["derivation_steps"][1][
+            "prior_stage_evidence"
+        ] = [prior_reference]
         script = valid_radio_script(story, puzzles)
         paraphrased_fact = "Mara heard the eastern clock chime at 6."
         original_fact = puzzles["puzzles"][0]["evidence"][0]["fact"]

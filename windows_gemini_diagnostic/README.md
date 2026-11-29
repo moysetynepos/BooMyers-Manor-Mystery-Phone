@@ -111,7 +111,8 @@ guarantee that the model will meet every structural requirement.
 The output is saved locally under `diagnostic_output` with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
 `puzzle_quality_review_*.json`, `generated_case_*.json`,
-`evidence_review_*.json`, and
+`evidence_review_*.json`, `rejected_stage_b_*.json`,
+`rejected_stage_c_*.txt`, and
 `generation_report_*.json`. The story and puzzle blueprints contain private
 design material, including answers and proofs; keep them local. The report
 contains per-stage request duration, response status, token usage when
@@ -122,19 +123,23 @@ active game saves.
 
 If a request or validation fails, the pipeline stops without retrying or
 requesting a later stage. Previously validated blueprint files are preserved.
-The report names the failed stage and sanitized category (and, for structural
-failures, a fixed validation category); review it alongside the local
-blueprints to identify what needs owner attention. On success, the local
+Rejected Stage B response text is saved byte-for-byte as extracted from the
+model into `rejected_stage_b_*.json` for owner review, but is never saved as an
+accepted `puzzle_blueprint_*.json`. Rejected Stage C text is likewise saved
+separately and is never saved as a generated case. Both files are inside the
+Git-ignored output directory; keep them private and do not add them to a PR.
+The report names the failed stage and sanitized category. For cross-stage
+validation failures, it also records fixed rule identifiers and, when the
+identifier matches the safe stage-specific ID format, the affected puzzle
+stage, referenced stage, and evidence identifier. It never copies model text,
+dependency explanations, prompts, credentials, or error details into the
+report. Review the report alongside quarantined output to identify what needs
+owner attention. On success, the local
 `evidence_review_*.json` pairs each approved discovery/clue with the quoted
 spoken text and marks any paraphrase needing owner review. Reports contain
-only fixed categories and evidence IDs, not generated story text or error
-details. If Stage C output is malformed or fails structural validation, its
-response text is kept separately as `rejected_stage_c_*.txt` for local
-inspection. It is not saved as a generated case or accepted by the pipeline;
-the output directory is Git-ignored. Keep rejected output private and do not
-add it to a PR. If a local file write fails, the report records that
-preservation failed. Do not send API keys or authentication details when
-asking for help.
+only fixed categories and identifiers, not generated story text or error
+details. If a local file write fails, the report records that preservation
+failed. Do not send API keys or authentication details when asking for help.
 
 The difficulty-3 findings supplied for Assignment 10B describe later puzzles
 that mostly copy or concatenate numbers and a `cross_stage_deduction` label
