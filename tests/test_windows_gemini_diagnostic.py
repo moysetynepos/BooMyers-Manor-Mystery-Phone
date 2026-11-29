@@ -448,6 +448,48 @@ class FakeClock:
         self.now += seconds
 
 
+def save_story_foundation_fixture(directory, story, review):
+    directory = Path(directory)
+    run_id = "source-run-001"
+    manifest = diagnostic._new_artifact_manifest(
+        run_id,
+        diagnostic.FLASH_LITE_35_STORY_MODEL,
+        story["theme"],
+        story["difficulty"],
+    )
+    story_file, story_hash, _envelope = diagnostic._save_foundation_artifact(
+        directory, "story_bible", run_id, story
+    )
+    diagnostic._register_manifest_artifact(
+        manifest,
+        "story_bible",
+        story_file,
+        story_hash,
+        "validated_pending_owner_approval",
+    )
+    review_file, review_hash, _envelope = diagnostic._save_foundation_artifact(
+        directory,
+        "story_editor_review",
+        run_id,
+        review,
+        {"story_bible": story_hash},
+    )
+    diagnostic._register_manifest_artifact(
+        manifest,
+        "story_editor_review",
+        review_file,
+        review_hash,
+        "review_complete_pending_owner_decision",
+        {"story_bible": story_hash},
+    )
+    manifest["status"] = "awaiting_owner_story_review"
+    manifest_path = Path(directory) / f"artifact_manifest_{run_id}.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest_path
+
+
 class WindowsGeminiDiagnosticTests(unittest.TestCase):
     def test_puzzle_difficulty_reference_covers_all_levels_and_varies_examples(self):
         reference = diagnostic.load_puzzle_difficulty_reference()
@@ -3213,6 +3255,482 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         )
         self.assertEqual(len(calls), 2)
 
+    def test_story_correction_repairs_ledger_patches_only_cited_text_and_reviews(self):
+        story = valid_story_bible()
+        story["knowledge_ledger"][2]["character_knowledge_at_start"][0][
+            "known_fact_ids"
+        ].remove("fact_initial")
+        review = {
+            "schema_version": 1,
+            "issues": [
+                {
+                    "issue_id": "issue_ledger_continuity",
+                    "category": "character_knowledge",
+                    "severity": "major",
+                    "source_paths": [
+                        "/knowledge_ledger/2/character_knowledge_at_start/0/known_fact_ids"
+                    ],
+                    "related_fact_ids": ["fact_initial"],
+                    "observation": "An established fact drops from a later ledger entry.",
+                    "impact": "Later continuity may contradict an earlier stage.",
+                },
+                {
+                    "issue_id": "issue_early_character_availability",
+                    "category": "continuity",
+                    "severity": "major",
+                    "source_paths": [
+                        "/characters/0/role",
+                        "/discovery_sequence/0/discovery",
+                    ],
+                    "related_fact_ids": ["fact_discovery_1"],
+                    "observation": "The earlier discovery assumes Mara is present before she can be there.",
+                    "impact": "The discovery depends on unavailable character participation.",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            source_manifest = save_story_foundation_fixture(
+                directory, story, review
+            )
+            source_manifest_bytes = source_manifest.read_bytes()
+            source_artifact_bytes = {
+                path.name: path.read_bytes()
+                for path in Path(directory).glob("*.json")
+            }
+            correction = {
+                "schema_version": 1,
+                "corrections": [{
+                    "issue_id": "issue_early_character_availability",
+                    "source_path": "/discovery_sequence/0/discovery",
+                    "replacement_text": (
+                        "A note left before the first call establishes the "
+                        "lantern's location."
+                    ),
+                    "supporting_fact_ids": ["fact_discovery_1"],
+                }],
+            }
+            responses = [correction, {"schema_version": 1, "issues": []}]
+            requests = []
+
+            def opener(request, timeout):
+                requests.append(request)
+                return FakeResponse(
+                    full_mystery_response(responses[len(requests) - 1])
+                )
+
+            clock = FakeClock()
+            client = diagnostic.GeminiClient(
+                "mock-key",
+                opener=opener,
+                clock=clock.clock,
+                sleeper=clock.sleep,
+            )
+            confirmations = []
+            report = diagnostic.run_story_correction_test(
+                client,
+                source_manifest,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_CORRECTION_TIMEOUTS.copy(),
+                confirm=lambda label: confirmations.append(label) or True,
+                say=lambda _message: None,
+            )
+            manifest = json.loads(
+                (
+                    Path(directory) / report["artifact_manifest_file"]
+                ).read_text(encoding="utf-8")
+            )
+            story_envelope = json.loads(
+                (
+                    Path(directory) / report["story_bible_file"]
+                ).read_text(encoding="utf-8")
+            )
+            review_envelope = json.loads(
+                (
+                    Path(directory) / report["story_editor_review_file"]
+                ).read_text(encoding="utf-8")
+            )
+            history_envelope = json.loads(
+                (
+                    Path(directory) / report["correction_history_file"]
+                ).read_text(encoding="utf-8")
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            reloaded_correction_source = (
+                diagnostic.load_story_foundation_for_correction(
+                    Path(directory) / report["artifact_manifest_file"],
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                )
+            )
+
+            self.assertEqual(
+                {
+                    path.name: path.read_bytes()
+                    for path in Path(directory).glob("*.json")
+                    if path.name in source_artifact_bytes
+                },
+                source_artifact_bytes,
+            )
+            self.assertEqual(source_manifest.read_bytes(), source_manifest_bytes)
+            ledger_revision_path = (
+                Path(directory)
+                / manifest["artifacts"]["ledger_repaired_story_bible"]["file"]
+            )
+            ledger_revision_path.write_bytes(b"tampered ledger revision")
+            with self.assertRaises(diagnostic.ArtifactReuseError) as raised:
+                diagnostic.load_story_foundation_for_correction(
+                    Path(directory) / report["artifact_manifest_file"],
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                )
+            self.assertEqual(
+                raised.exception.category, "source_dependency_hash_mismatch"
+            )
+
+        corrected_story = story_envelope["payload"]
+        self.assertEqual(report["status"], "requires_owner_review")
+        self.assertEqual(report["requests_made"], 2)
+        self.assertEqual(report["owner_approval"], "pending")
+        self.assertEqual(report["ledger_fields_changed"], 1)
+        self.assertEqual(report["narrative_fields_changed"], 1)
+        self.assertEqual(len(confirmations), 2)
+        self.assertIn("one request restricted to cited discovery text", confirmations[0])
+        self.assertIn("one separate read-only request", confirmations[1])
+        self.assertEqual(len(requests), 2)
+        correction_payload = json.loads(requests[0].data.decode("utf-8"))
+        correction_schema = json.loads(
+            diagnostic.STORY_CORRECTION_SCHEMA.read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            correction_payload["generationConfig"]["responseJsonSchema"],
+            correction_schema,
+        )
+        correction_prompt = correction_payload["contents"][0]["parts"][0]["text"]
+        self.assertIn("/discovery_sequence/0/discovery", correction_prompt)
+        self.assertNotIn("/characters/0/role", correction_prompt)
+        self.assertNotIn("issue_ledger_continuity", correction_prompt)
+        self.assertIn("Christmas whimsy", correction_prompt)
+        self.assertIn("Do not add facts", correction_prompt)
+        editor_prompt = json.loads(requests[1].data.decode("utf-8"))[
+            "contents"
+        ][0]["parts"][0]["text"]
+        self.assertIn("independent story editor", editor_prompt)
+        self.assertNotIn(review["issues"][1]["observation"], editor_prompt)
+        self.assertEqual(
+            corrected_story["knowledge_ledger"][2][
+                "character_knowledge_at_start"
+            ][0]["known_fact_ids"],
+            [
+                "fact_initial",
+                "fact_investigation_1",
+                "fact_discovery_1",
+                "fact_investigation_2",
+                "fact_discovery_2",
+            ],
+        )
+        self.assertEqual(
+            corrected_story["discovery_sequence"][0]["discovery"],
+            correction["corrections"][0]["replacement_text"],
+        )
+        self.assertEqual(
+            corrected_story["discovery_sequence"][1:],
+            story["discovery_sequence"][1:],
+        )
+        self.assertEqual(corrected_story["theme"], story["theme"])
+        self.assertEqual(corrected_story["characters"], story["characters"])
+        self.assertEqual(corrected_story["opposing_force"], story["opposing_force"])
+        self.assertEqual(
+            review_envelope["payload"], {"schema_version": 1, "issues": []}
+        )
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(
+            manifest["status"], "awaiting_owner_story_review"
+        )
+        self.assertEqual(
+            set(manifest["artifacts"]["story_bible"]["dependency_hashes"]),
+            {"ledger_repaired_story_bible"},
+        )
+        self.assertIn(
+            "ledger_repaired_story_bible", manifest["artifacts"]
+        )
+        self.assertEqual(
+            manifest["artifacts"]["story_editor_review"]["dependency_hashes"],
+            {
+                "story_bible": manifest["artifacts"]["story_bible"]["sha256"]
+            },
+        )
+        self.assertEqual(
+            reloaded_correction_source["story_bible_sha256"],
+            manifest["artifacts"]["story_bible"]["sha256"],
+        )
+        self.assertEqual(
+            history_envelope["payload"]["source_artifacts"][
+                "manifest_sha256"
+            ],
+            hashlib.sha256(source_manifest_bytes).hexdigest(),
+        )
+        self.assertNotIn(story["case_title"], json.dumps(saved_report))
+
+        old_story_hash = manifest["artifacts"]["story_bible"]["sha256"]
+        changed_dependencies = {
+            dependency: manifest["artifacts"][dependency]["sha256"]
+            for dependency in manifest["dependency_graph"]["story_bible"]
+        }
+        diagnostic._register_manifest_artifact(
+            manifest,
+            "story_bible",
+            "story_bible_replacement_revision.json",
+            hashlib.sha256(b"replacement revision").hexdigest(),
+            "validated_pending_owner_approval",
+            changed_dependencies,
+        )
+        self.assertNotEqual(
+            manifest["artifacts"]["story_bible"]["sha256"], old_story_hash
+        )
+        self.assertEqual(
+            manifest["artifacts"]["story_editor_review"]["status"], "stale"
+        )
+        self.assertEqual(
+            manifest["artifacts"]["story_correction_history"]["status"],
+            "stale",
+        )
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(
+            diagnostic._validate_artifact_manifest(manifest), manifest
+        )
+
+    def test_story_correction_rejects_unsupported_patch_without_accepting_it(self):
+        story = valid_story_bible()
+        review = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_early_character_availability",
+                "category": "continuity",
+                "severity": "major",
+                "source_paths": ["/discovery_sequence/0/discovery"],
+                "related_fact_ids": ["fact_discovery_1"],
+                "observation": "The discovery assumes an unavailable character.",
+                "impact": "The discovery is not playable as written.",
+            }],
+        }
+        invalid_correction = {
+            "schema_version": 1,
+            "corrections": [{
+                "issue_id": "issue_early_character_availability",
+                "source_path": "/characters/0/motivation",
+                "replacement_text": "A replacement motivation.",
+                "supporting_fact_ids": ["fact_discovery_1"],
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            source_manifest = save_story_foundation_fixture(
+                directory, story, review
+            )
+            original_manifest = source_manifest.read_bytes()
+            original_story = next(
+                Path(directory).glob("story_bible_source-run-001.json")
+            ).read_bytes()
+            requests = []
+
+            def opener(request, timeout):
+                requests.append(request)
+                return FakeResponse(full_mystery_response(invalid_correction))
+
+            client = diagnostic.GeminiClient(
+                "mock-key", opener=opener, clock=lambda: 0.0, sleeper=lambda _s: None
+            )
+            report = diagnostic.run_story_correction_test(
+                client,
+                source_manifest,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_CORRECTION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+            )
+            manifest = json.loads(
+                (
+                    Path(directory) / report["artifact_manifest_file"]
+                ).read_text(encoding="utf-8")
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            self.assertEqual(source_manifest.read_bytes(), original_manifest)
+            self.assertEqual(
+                next(Path(directory).glob("story_bible_source-run-001.json")).read_bytes(),
+                original_story,
+            )
+
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(
+            report["stages"]["story_corrector"]["validation_error"],
+            "invalid_story_correction_patch",
+        )
+        self.assertNotIn("story_editor_review", manifest["artifacts"])
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertNotIn(story["case_title"], json.dumps(saved_report))
+        self.assertNotIn("A replacement motivation.", json.dumps(saved_report))
+
+    def test_story_correction_keeps_approval_pending_when_editor_still_flags_major_issue(self):
+        story = valid_story_bible()
+        source_review = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_early_character_availability",
+                "category": "continuity",
+                "severity": "major",
+                "source_paths": ["/discovery_sequence/0/discovery"],
+                "related_fact_ids": ["fact_discovery_1"],
+                "observation": "The initial discovery assumes unavailable participation.",
+                "impact": "The discovery lacks a playable basis.",
+            }],
+        }
+        correction = {
+            "schema_version": 1,
+            "corrections": [{
+                "issue_id": "issue_early_character_availability",
+                "source_path": "/discovery_sequence/0/discovery",
+                "replacement_text": "The first discovery is clarified.",
+                "supporting_fact_ids": ["fact_discovery_1"],
+            }],
+        }
+        remaining_issue = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_remaining_continuity",
+                "category": "continuity",
+                "severity": "major",
+                "source_paths": ["/discovery_sequence/0/discovery"],
+                "related_fact_ids": ["fact_discovery_1"],
+                "observation": "A major contradiction remains.",
+                "impact": "The scene remains inconsistent.",
+            }],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            source_manifest = save_story_foundation_fixture(
+                directory, story, source_review
+            )
+            responses = [correction, remaining_issue]
+            calls = []
+
+            def opener(request, timeout):
+                calls.append(request)
+                return FakeResponse(
+                    full_mystery_response(responses[len(calls) - 1])
+                )
+
+            client = diagnostic.GeminiClient(
+                "mock-key", opener=opener, clock=lambda: 0.0, sleeper=lambda _s: None
+            )
+            report = diagnostic.run_story_correction_test(
+                client,
+                source_manifest,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_CORRECTION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+            )
+            manifest = json.loads(
+                (
+                    Path(directory) / report["artifact_manifest_file"]
+                ).read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(report["status"], "requires_further_correction")
+        self.assertEqual(report["editor_review"], "blocking_issues_remain")
+        self.assertEqual(report["editor_severity_counts"], {"major": 1})
+        self.assertEqual(report["owner_approval"], "pending")
+        self.assertEqual(manifest["status"], "failure")
+        self.assertEqual(
+            manifest["approvals"]["story_bible"]["status"],
+            "pending_owner_review",
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_story_correction_owner_cancellation_stops_each_unconfirmed_request(self):
+        story = valid_story_bible()
+        review = {
+            "schema_version": 1,
+            "issues": [{
+                "issue_id": "issue_early_character_availability",
+                "category": "character_knowledge",
+                "severity": "major",
+                "source_paths": ["/discovery_sequence/0/discovery"],
+                "related_fact_ids": ["fact_discovery_1"],
+                "observation": "An early discovery assumes unavailable participation.",
+                "impact": "The discovery lacks a playable basis.",
+            }],
+        }
+        correction = {
+            "schema_version": 1,
+            "corrections": [{
+                "issue_id": "issue_early_character_availability",
+                "source_path": "/discovery_sequence/0/discovery",
+                "replacement_text": "The approved first discovery is clarified.",
+                "supporting_fact_ids": ["fact_discovery_1"],
+            }],
+        }
+        for confirmed_requests in (0, 1):
+            with self.subTest(confirmed_requests=confirmed_requests), tempfile.TemporaryDirectory() as directory:
+                source_manifest = save_story_foundation_fixture(
+                    directory, story, review
+                )
+                original_manifest = source_manifest.read_bytes()
+                calls = []
+
+                def opener(request, timeout):
+                    calls.append(request)
+                    return FakeResponse(full_mystery_response(correction))
+
+                client = diagnostic.GeminiClient(
+                    "mock-key", opener=opener, clock=lambda: 0.0, sleeper=lambda _s: None
+                )
+                confirmations = []
+                report = diagnostic.run_story_correction_test(
+                    client,
+                    source_manifest,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_CORRECTION_TIMEOUTS.copy(),
+                    confirm=lambda label: (
+                        confirmations.append(label)
+                        or len(confirmations) <= confirmed_requests
+                    ),
+                    say=lambda _message: None,
+                )
+                manifest = json.loads(
+                    (
+                        Path(directory) / report["artifact_manifest_file"]
+                    ).read_text(encoding="utf-8")
+                )
+
+                self.assertEqual(source_manifest.read_bytes(), original_manifest)
+                self.assertEqual(report["status"], "cancelled")
+                self.assertEqual(report["owner_approval"], "pending")
+                self.assertEqual(report["requests_made"], confirmed_requests)
+                self.assertEqual(len(calls), confirmed_requests)
+                self.assertEqual(len(confirmations), confirmed_requests + 1)
+                self.assertNotIn("story_editor_review", manifest["artifacts"])
+                self.assertEqual(
+                    manifest["approvals"]["story_bible"]["status"],
+                    "pending_owner_review",
+                )
+
     def test_artifact_manifest_invalidation_is_dependency_selective(self):
         manifest = diagnostic._new_artifact_manifest(
             "run-one", "mock-model", "Fictional Mystery", 3, stage_count=5
@@ -4392,6 +4910,41 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             "Save Santa and the Mischief Cats",
         )
         self.assertEqual(run_foundation.call_args.kwargs["difficulty"], 1)
+
+    def test_story_correction_command_uses_source_manifest_and_separate_timeouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(diagnostic, "OUTPUT_DIRECTORY", Path(directory)),
+                patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+                patch.object(
+                    diagnostic,
+                    "run_story_correction_test",
+                    return_value={"status": "requires_owner_review"},
+                ) as run_correction,
+                patch("sys.stdout", io.StringIO()),
+            ):
+                diagnostic.main([
+                    "--story-correction-35-flash-lite",
+                    "--story-bible-manifest",
+                    "artifact_manifest_source.json",
+                    "--story-timeout-seconds",
+                    "321",
+                    "--story-editor-timeout-seconds",
+                    "432",
+                ])
+
+        self.assertEqual(
+            run_correction.call_args.args[1],
+            Path(directory) / "artifact_manifest_source.json",
+        )
+        self.assertEqual(
+            run_correction.call_args.args[2],
+            diagnostic.FLASH_LITE_35_STORY_MODEL,
+        )
+        self.assertEqual(
+            run_correction.call_args.args[3],
+            {"story_corrector": 321, "story_editor": 432},
+        )
 
     def test_story_foundation_cli_displays_sanitized_validation_details(self):
         report = {
