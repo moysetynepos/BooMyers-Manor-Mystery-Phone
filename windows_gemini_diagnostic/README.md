@@ -52,7 +52,7 @@ This opt-in test is the assignment's full story-generation comparison. In
 Command Prompt, from this folder, run exactly:
 
 ```text
-py -3 diagnostic.py --mystery-35-flash-lite
+py -3 diagnostic.py --mystery-35-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 1
 ```
 
 The test uses Google's exact `gemini-3.5-flash-lite` API model ID with
@@ -65,37 +65,82 @@ There is no model or thinking-level fallback. The hidden API-key prompt is
 unchanged. The utility asks for confirmation immediately before its one API
 request. Declining makes no request. No TTS, automatic retries, or editorial
 review request is made.
+The `--theme` value is fictional and may be any existing or future theme name
+(1–100 characters); the default is `BooMyers Manor Mystery`. The five existing
+difficulty levels are available with `--difficulty 1` through `--difficulty 5`;
+the default is 3. Difficulty 1 remains approachable but still requires
+deduction. Difficulty affects reasoning complexity, not story richness. The
+selected theme and difficulty are recorded in the case JSON and report.
 
 The default request timeout is 600 seconds. To choose another timeout, run,
 for example, `py -3 diagnostic.py --mystery-35-flash-lite --timeout-seconds
 900`. Allowed values are 30 through 3600 seconds. A timeout does not retry the
 request.
 
-The prompt uses the production case fields, dialogue format, puzzle style
-labels, spoken-clue requirements, answer rules, hints, reactions, and endings.
-It generates exactly five stages using generic fictional details (never
-household personalization), and asks for the production-style recurring
-Operator, distinct supporting voices, an antagonist motive, and consequences.
-It encourages natural puzzle variety but imposes no style count or distribution;
-all stage tags must still be supported values. It also requires every listed
-supporting character to speak. Antagonist details are supplemental JSON fields.
-These additions are diagnostic-only; the production engine is not imported or
-changed.
+The prompt first plans a connected adventure before deriving its five puzzles:
+the central mystery or threat, initial knowledge, cast motivations, stakes,
+escalation, and resolution. A solved stage must change what players know or can
+do. Theme instructions explicitly support Christmas, detective, pirate,
+supernatural, Gothic, wartime, dark-comedy, and future themes without forcing
+every story into a murder investigation. It varies story events and puzzle
+reasoning without requiring a betrayal, false suspect, reversal, or puzzle-style
+distribution.
 
-The standalone validator mirrors the production engine's main structural
-checks: stage ordering, speaker-tagged dialogue bounds, four-digit unique
-non-reserved answers, proof fields, recognized puzzle tags, hints,
-wrong-guess reactions, case metadata, and distinct failure endings. The
-repository tests also pass the diagnostic's case fixture through
-the actual production `validate_case_data` function on current `main`.
-Production validation is not imported at runtime because this Windows utility
-is intended to run independently from this folder.
+The recurring Operator is an undisclosed-identity, 1940s British G.P.O.-style
+switchboard operator: professional, brisk, authoritative, dryly funny,
+occasionally impatient, and increasingly suspicious of strange exchange
+activity. She reacts to the scene rather than teaching the puzzle method, and
+other characters are not crowded out. Each stage keeps the production dialogue
+format, puzzle labels, spoken-clue and four-digit-answer rules, three
+progressive hints, wrong-answer reactions, recaps, and endings.
+
+Each stage adds a distinct `narrative_consequence` and a speaker-tagged
+`success_transition` array. The transition is the radio-drama scene played
+after a correct answer and before the next investigation; the fifth transition
+plays before the victory ending. The scene can be a continuation, new caller,
+interruption, discovery, warning, failed connection, or quiet revelation, as
+the story warrants. No transition type, duration, or sequence is prescribed.
+The array is stored with the case so a future player could use prerecorded
+multi-character audio; this diagnostic does not generate or play transition
+audio.
+
+`story_arc` is a structured outline with `central_mystery`, `initial_knowledge`,
+`stakes`, `escalation`, `resolution`, and `character_motivations`. The
+diagnostic also records the selected `theme` and `difficulty`. Proofs may state
+their four digits contiguously or as an unambiguous ordered digit sequence; the
+validator checks that order and appends the equivalent contiguous answer to
+the internal proof so the unchanged production proof check accepts it. This
+fixes the previous false negative without accepting a different or reordered
+answer. The previous failure was caused by the old validator's literal
+substring check: a proof that derived `1234` as `1, 2, 3, and 4` was rejected
+as `invalid_solvability_proof`. The provided dialogue and proof agreed on the
+digits and order, so the reported category was a validator formatting false
+negative, not a reasoning or spoken-evidence mismatch. Separately, that
+uploaded case's fifth-stage investigation dialogue had 71 words against the
+unchanged 75-word minimum, so it would still fail with
+`dialogue_word_count` after the proof-format issue was corrected. That genuine
+structural limit is preserved. The diagnostic still requires every listed
+supporting character to speak and all dialogue speakers to match the declared
+cast.
+
+The standalone validator retains production-compatible checks for stage order,
+speaker-tagged investigation-dialogue bounds, four-digit unique non-reserved
+answers, proof fields, recognized puzzle tags, hints, wrong-guess reactions,
+case metadata, and distinct failure endings. It additionally checks story-arc
+shape, distinct stage consequences, cast/speaker consistency, known
+speaker-tagged transitions, and that hints do not state the exact answer. The
+repository tests also pass the normalized case fixture through the actual
+production `validate_case_data` function. Production validation is not imported
+at runtime because this Windows utility is intended to run independently from
+this folder.
 
 **Compatibility limits:** the diagnostic always requests exactly five stages,
-while production accepts five to ten. The extra `antagonist` object
-(`name`, `motivation`, `consequences`) is not a production case field; the
-current production validator tolerates unknown fields but the engine does not
-use this object. Conversely, production validation adds a derived
+while production accepts five to ten. The new `theme`, `difficulty`,
+`story_arc`, `narrative_consequence`, and `success_transition` fields are
+diagnostic-only; the current production engine tolerates unknown fields but
+does not play transitions or use the story outline/consequence metadata. The
+extra `antagonist` object (`name`, `motivation`, `consequences`) is also not a
+production case field. Conversely, production validation adds a derived
 `caller_speech` field to each stage, and production generation adds
 `voice_profiles`; this diagnostic's saved case JSON contains neither. The
 diagnostic also requires The Operator in at least three stages and every
@@ -113,17 +158,33 @@ be loaded directly as an active game save without wrapping/populating that
 state. Direct gameplay loading is not tested, so full production compatibility
 is not claimed.
 
+**Future production work (not part of this assignment):** the engine currently
+advances directly from a correct answer to the next stage and consumes only
+stage `dialogue_turns`; it has no transition sequence/state. Supporting these
+scenes later would require preparing and caching each transition's
+speaker-tagged audio, preserving turn order and voice assignments, playing it
+after success and before the next clue (including the fifth-stage finale),
+and saving a pending/finished transition state so pause/resume does not skip or
+replay it incorrectly. Replay would need to reuse cached audio rather than
+requesting Gemini again. Christmas preparation would need to pre-render and
+validate every transition asset along with existing audio, update its asset
+manifest/readiness checks, and keep the case and recordings ready before the
+call window. No such production, audio, Christmas, Home Assistant, or Asterisk
+changes are made here.
+
 A passing result means **structural validation passed**; it does not establish
 that clues are actually sound. **Editorial review is not run** because that
 would be another API request and needs separate owner confirmation. **Human
 review is still required**; Gemini must not be treated as proof of its own
-puzzles.
+puzzles. Automated checks cannot establish that the story is compelling,
+consequences are meaningful, chronology is coherent, or spoken clues uniquely
+support each answer.
 
 To run the optional comparison only after the Gemini 3.5 test succeeds, issue
-this separate command:
+the same theme and difficulty in this separate command:
 
 ```text
-py -3 diagnostic.py --mystery-31-flash-lite
+py -3 diagnostic.py --mystery-31-flash-lite --theme "Save Santa and the Mischief Cats" --difficulty 1
 ```
 
 It uses the same prompt and High thinking with `gemini-3.1-flash-lite`, makes
