@@ -191,7 +191,7 @@ character knowledge coverage, discovery fact references, chronology and all
 existing exact-field requirements. Invalid or incomplete generated stories
 stop the workflow before the editor request; they are quarantined, not
 accepted. The Story Editor receives the same validated Story Bible JSON and
-its independent response schema is unchanged.
+its independent response schema now follows the same array-bound-free rule.
 
 Google documents these schema keywords but warns complex schemas can be
 rejected without publishing a numeric threshold. The live comparison is
@@ -221,6 +221,36 @@ Confirm the Story Architect request and, only after its complete response
 passes local validation, separately confirm the independent Story Editor.
 The mode makes at most these two requests, with no retries, puzzle generation,
 or additional stages.
+
+### Story Editor HTTP 400 and Editor-only retest
+
+The first successful Stage A run was followed by an Editor HTTP 400 after
+0.49 seconds. The Editor schema was the only API schema still containing array
+bounds (`maxItems: 100` on `issues`, `minItems: 1` on `source_paths`), the same
+class of keyword that the live isolation test linked to the Story Bible
+rejection. No provider error body was retained, so this is a strong but
+unconfirmed hypothesis. The two bounds were removed from the API schema; the
+local validator still requires at least one source path per issue and at most
+100 issues, plus unique IDs, valid categories/severities, known fact IDs and
+resolvable JSON Pointers. The Editor request now also keeps sanitised provider
+metadata (status, allow-listed reason, schema field names only) if it fails.
+
+To review an already validated Story Bible without repeating Stage A, run from
+`windows_gemini_diagnostic` in Windows Command Prompt, replacing the manifest
+name with the one from the successful Stage A run:
+
+```text
+py -3 diagnostic.py --story-editor-only-35-flash-lite --story-bible-manifest artifact_manifest_<run_id>.json
+```
+
+A bare file name is resolved in the output folder printed at startup. Before
+asking for confirmation the mode validates the manifest, the Story Bible file's
+SHA-256 and envelope, and the full strict Story Bible rules; it rejects missing,
+invalid, stale, mismatched, approved/rejected, or already-reviewed artifacts and
+makes no request. It then makes exactly one confirmed Editor request (no retry,
+model fallback, TTS, or Stage A). The original manifest and Story Bible are
+never modified or approved; the review is saved with a new manifest and a
+spoiler-free `story_editor_only_report_<run>.json`. Owner approval stays pending.
 
 Run this opt-in isolation mode from the diagnostic folder in Windows Command
 Prompt:
