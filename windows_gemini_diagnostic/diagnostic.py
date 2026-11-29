@@ -2749,6 +2749,8 @@ STORY_EDITOR_CATEGORIES = {
     "other_specific",
 }
 STORY_EDITOR_SEVERITIES = {"blocker", "major", "minor", "note"}
+# Enforced locally only; the API schema carries no array-size keywords.
+STORY_EDITOR_MAX_ISSUES = 100
 
 
 def _validate_story_editor_review(review, story_bible):
@@ -2757,6 +2759,7 @@ def _validate_story_editor_review(review, story_bible):
         or type(review.get("schema_version")) is not int
         or review["schema_version"] != ARTIFACT_SCHEMA_VERSION
         or not isinstance(review.get("issues"), list)
+        or len(review["issues"]) > STORY_EDITOR_MAX_ISSUES
     ):
         raise MysteryStructureError("invalid_story_editor_review")
     fact_ids = {fact["fact_id"] for fact in story_bible["story_facts"]}
@@ -4264,11 +4267,20 @@ def run_story_foundation_test(
                     difficulty,
                     story_bible=story_bible,
                 )
+                editor_request = stage_id == "story_editor"
                 response = client.generate(
                     model,
                     payload,
                     timeout=timeouts[stage_id],
                     min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
+                    capture_provider_error=editor_request,
+                    schema_field_names=(
+                        _schema_property_names(
+                            payload["generationConfig"]["responseJsonSchema"]
+                        )
+                        if editor_request
+                        else ()
+                    ),
                 )
                 stage_response_text = _extract_text(response, strip=False)
                 try:
@@ -4357,6 +4369,8 @@ def run_story_foundation_test(
             except DiagnosticError as error:
                 stage_record["status"] = "failure"
                 stage_record["error_category"] = error.category
+                if error.provider_error:
+                    stage_record["provider_error"] = error.provider_error
                 report["status"] = "failure"
                 report["failed_stage"] = stage_id
                 report["error_category"] = error.category
@@ -4442,6 +4456,292 @@ def run_story_foundation_test(
         _write_json_atomically(output_directory / report_filename, report)
 
     say(f"Foundation status: {report['status']}")
+    say(f"Requests made: {report['requests_made']}")
+    say(f"Owner approval: {report['owner_approval']}")
+    say(f"Local artifacts and sanitised report: {output_directory}")
+    say("An empty editor issue list is not proof of quality or owner approval.")
+    return report
+
+
+class ArtifactReuseError(ValueError):
+    """A fixed, sanitised reason an existing artifact cannot be reused."""
+
+    def __init__(self, category):
+        self.category = category
+        super().__init__(category)
+
+
+MAX_REUSED_ARTIFACT_BYTES = 5 * 1024 * 1024
+
+
+def _read_reused_json(path, category):
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ArtifactReuseError(category)
+        if path.stat().st_size > MAX_REUSED_ARTIFACT_BYTES:
+            raise ArtifactReuseError(category)
+        raw = path.read_bytes()
+        return raw, json.loads(raw.decode("utf-8"))
+    except ArtifactReuseError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise ArtifactReuseError(category) from None
+
+
+def load_story_bible_for_editor_only(manifest_path, model):
+    """Validate an existing Story Bible artifact without modifying anything."""
+    manifest_path = Path(manifest_path)
+    manifest_bytes, manifest = _read_reused_json(
+        manifest_path, "source_manifest_unreadable"
+    )
+    try:
+        _validate_artifact_manifest(manifest)
+    except MysteryStructureError:
+        raise ArtifactReuseError("source_manifest_invalid") from None
+    if manifest["model"] != model or manifest["status"] == "cancelled":
+        raise ArtifactReuseError("source_manifest_mismatch")
+    if "story_editor_review" in manifest["artifacts"]:
+        raise ArtifactReuseError("editor_review_already_exists")
+    entry = manifest["artifacts"].get("story_bible")
+    if entry is None:
+        raise ArtifactReuseError("story_bible_missing")
+    approval = manifest["approvals"]["story_bible"]
+    if (
+        entry["status"] != "validated_pending_owner_approval"
+        or approval["status"] != "pending_owner_review"
+        or approval["story_bible_sha256"] != entry["sha256"]
+        or approval["story_editor_review_sha256"] is not None
+    ):
+        raise ArtifactReuseError("story_bible_not_current")
+
+    story_bytes, envelope = _read_reused_json(
+        manifest_path.parent / entry["file"], "story_bible_unreadable"
+    )
+    if hashlib.sha256(story_bytes).hexdigest() != entry["sha256"]:
+        raise ArtifactReuseError("story_bible_hash_mismatch")
+    if (
+        not _has_exact_fields(
+            envelope,
+            {
+                "artifact_type", "artifact_schema_version", "run_id",
+                "created_at", "dependency_hashes", "payload",
+            },
+        )
+        or envelope["artifact_type"] != "story_bible"
+        or type(envelope["artifact_schema_version"]) is not int
+        or envelope["artifact_schema_version"] != ARTIFACT_SCHEMA_VERSION
+        or envelope["run_id"] != manifest["run_id"]
+        or envelope["dependency_hashes"] != {}
+        or not isinstance(envelope["payload"], dict)
+    ):
+        raise ArtifactReuseError("story_bible_envelope_invalid")
+    story_bible = envelope["payload"]
+    try:
+        _validate_story_bible(story_bible, manifest["theme"], manifest["difficulty"])
+    except MysteryStructureError:
+        raise ArtifactReuseError("story_bible_invalid") from None
+    return {
+        "manifest": manifest,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "story_bible": story_bible,
+        "story_bible_sha256": entry["sha256"],
+    }
+
+
+def run_story_editor_only_test(
+    client,
+    manifest_path,
+    model,
+    timeout,
+    confirm,
+    say=print,
+):
+    """Make one confirmed independent Editor request for a stored Story Bible."""
+    if type(timeout) is not int or not 30 <= timeout <= 3600:
+        raise ValueError("Editor timeout must be an integer between 30 and 3600 seconds.")
+    manifest_path = Path(manifest_path)
+    loaded = load_story_bible_for_editor_only(manifest_path, model)
+    source = loaded["manifest"]
+    story_bible = loaded["story_bible"]
+    output_directory = manifest_path.parent
+    run_id = (
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        + "_"
+        + uuid.uuid4().hex[:8]
+    )
+    manifest_filename = f"artifact_manifest_{run_id}.json"
+    report_filename = f"story_editor_only_report_{run_id}.json"
+    stage_record = {
+        "stage": "story_editor",
+        "label": "Stage B - Independent Story Editor (Editor-only)",
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "timeout_seconds": timeout,
+        "status": "not_started",
+        "request_duration_seconds": None,
+        "response_status": None,
+        "token_usage": None,
+        "structural_validation": "not_run",
+        "error_category": None,
+        "provider_error": None,
+        "validation_error": None,
+        "output_file": None,
+        "rejected_output_file": None,
+    }
+    report = {
+        "test_date_time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pipeline": "story_editor_only_from_existing_story_bible",
+        "run_id": run_id,
+        "source_manifest_file": manifest_path.name,
+        "source_run_id": source["run_id"],
+        "source_manifest_sha256": loaded["manifest_sha256"],
+        "story_bible_sha256": loaded["story_bible_sha256"],
+        "model": model,
+        "thinking_level": MYSTERY_THINKING_LEVEL,
+        "requests_made": 0,
+        "status": "running",
+        "failed_stage": None,
+        "cancelled_stage": None,
+        "error_category": None,
+        "structural_validation": "not_run",
+        "editor_review": "not_run",
+        "editor_issue_count": 0,
+        "editor_severity_counts": {},
+        "owner_approval": "pending",
+        "story_editor_review_file": None,
+        "artifact_manifest_file": None,
+        "report_file": report_filename,
+        "stages": [stage_record],
+    }
+
+    say("Existing Story Bible artifact validated locally; Stage A is not repeated.")
+    if not confirm(
+        f"Stage B - Independent Story Editor (Editor-only) - {model}, High "
+        f"thinking, {timeout} second timeout, one request, no retry, fallback, "
+        "or TTS; read-only review, no story rewrites; owner approval remains required"
+    ):
+        report["status"] = "cancelled"
+        report["cancelled_stage"] = "story_editor"
+        stage_record["status"] = "cancelled"
+        say("Editor-only run cancelled; no request was made and nothing was written.")
+        return report
+
+    manifest = copy.deepcopy(source)
+    manifest["run_id"] = run_id
+    manifest["created_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    manifest["status"] = "in_progress"
+    requests_before = client.request_count
+    stage_response_text = None
+    response = None
+    try:
+        try:
+            payload = _foundation_payload_for_stage(
+                "story_editor",
+                manifest["theme"],
+                manifest["difficulty"],
+                story_bible=story_bible,
+            )
+            response = client.generate(
+                model,
+                payload,
+                timeout=timeout,
+                min_interval_seconds=MIN_GENERATION_INTERVAL_SECONDS,
+                capture_provider_error=True,
+                schema_field_names=_schema_property_names(
+                    payload["generationConfig"]["responseJsonSchema"]
+                ),
+            )
+            stage_response_text = _extract_text(response, strip=False)
+            try:
+                review = json.loads(stage_response_text)
+            except (TypeError, ValueError):
+                raise DiagnosticError("invalid_response") from None
+            _validate_story_editor_review(review, story_bible)
+            dependency_hashes = {"story_bible": loaded["story_bible_sha256"]}
+            filename, digest, _envelope = _save_foundation_artifact(
+                output_directory,
+                "story_editor_review",
+                run_id,
+                review,
+                dependency_hashes,
+            )
+            _register_manifest_artifact(
+                manifest,
+                "story_editor_review",
+                filename,
+                digest,
+                "review_complete_pending_owner_decision",
+                dependency_hashes,
+            )
+            severity_counts = {}
+            for issue in review["issues"]:
+                severity_counts[issue["severity"]] = (
+                    severity_counts.get(issue["severity"], 0) + 1
+                )
+            stage_record["output_file"] = filename
+            stage_record["status"] = "success"
+            stage_record["structural_validation"] = "passed"
+            report["story_editor_review_file"] = filename
+            report["editor_issue_count"] = len(review["issues"])
+            report["editor_severity_counts"] = severity_counts
+            report["editor_review"] = (
+                "issues_reported_requires_owner_decision"
+                if review["issues"]
+                else "no_issues_reported_not_an_approval"
+            )
+            report["structural_validation"] = "passed"
+            report["status"] = "requires_owner_review"
+            manifest["status"] = "awaiting_owner_story_review"
+        except (DiagnosticError, MysteryStructureError, OSError) as error:
+            if isinstance(error, DiagnosticError):
+                category = error.category
+                if error.provider_error:
+                    stage_record["provider_error"] = error.provider_error
+            elif isinstance(error, MysteryStructureError):
+                category = "invalid_stage_structure"
+                stage_record["structural_validation"] = "failed"
+                stage_record["validation_error"] = error.category
+                report["structural_validation"] = "failed"
+            else:
+                category = "local_output_error"
+            stage_record["status"] = "failure"
+            stage_record["error_category"] = category
+            report["status"] = "failure"
+            report["failed_stage"] = "story_editor"
+            report["error_category"] = category
+            if isinstance(stage_response_text, str) and not isinstance(
+                error, DiagnosticError
+            ):
+                rejected_filename = f"rejected_story_editor_{run_id}.txt"
+                try:
+                    _save_pipeline_text(
+                        output_directory, rejected_filename, stage_response_text
+                    )
+                except OSError:
+                    say("Rejected response could not be preserved locally.")
+                else:
+                    stage_record["rejected_output_file"] = rejected_filename
+            manifest["status"] = "failure"
+            manifest["artifacts"].pop("story_editor_review", None)
+            manifest["approvals"]["story_bible"].update({
+                "story_editor_review_sha256": None,
+            })
+    finally:
+        stage_record["response_status"] = client.last_response_status
+        stage_record["request_duration_seconds"] = (
+            round(client.last_request_duration, 2)
+            if client.last_request_duration is not None
+            else None
+        )
+        if isinstance(response, dict):
+            stage_record["token_usage"] = _extract_token_usage(response)
+        report["requests_made"] = client.request_count - requests_before
+        _validate_artifact_manifest(manifest)
+        _write_json_atomically(output_directory / manifest_filename, manifest)
+        report["artifact_manifest_file"] = manifest_filename
+        _write_json_atomically(output_directory / report_filename, report)
+
+    say(f"Editor-only status: {report['status']}")
     say(f"Requests made: {report['requests_made']}")
     say(f"Owner approval: {report['owner_approval']}")
     say(f"Local artifacts and sanitised report: {output_directory}")
@@ -4777,6 +5077,22 @@ def main(argv=None):
             "without minItems/maxItems array bounds"
         ),
     )
+    story_mode.add_argument(
+        "--story-editor-only-35-flash-lite",
+        action="store_true",
+        help=(
+            "validate an existing Story Bible artifact locally, then offer one "
+            "confirmed independent story-editor request; Stage A is not repeated"
+        ),
+    )
+    parser.add_argument(
+        "--story-bible-manifest",
+        help=(
+            "artifact_manifest_<run>.json from a prior Story Foundation run "
+            "(file name inside the output folder, or a full path); required "
+            "with --story-editor-only-35-flash-lite"
+        ),
+    )
     parser.add_argument(
         "--timeout-seconds",
         type=int,
@@ -4845,6 +5161,13 @@ def main(argv=None):
         )
     ):
         parser.error("Foundation stage timeouts must each be between 30 and 3600 seconds.")
+    if args.story_editor_only_35_flash_lite:
+        if not args.story_bible_manifest:
+            parser.error("--story-bible-manifest is required for Editor-only mode.")
+        if not 30 <= args.story_editor_timeout_seconds <= 3600:
+            parser.error("Editor timeout must be between 30 and 3600 seconds.")
+    elif args.story_bible_manifest:
+        parser.error("--story-bible-manifest requires --story-editor-only-35-flash-lite.")
     if (
         (
             args.story_request_isolation_35_flash_lite
@@ -4890,6 +5213,12 @@ def main(argv=None):
             "sequential requests, each separately confirmed; no TTS or retries. "
             "The editor reports issues but does not rewrite or approve the story."
         )
+    if args.story_editor_only_35_flash_lite:
+        print(
+            "Editor-only mode: Gemini 3.5 Flash Lite at High thinking; one "
+            "confirmed request using an existing validated Story Bible; Stage A "
+            "is not repeated; no TTS, retries, model fallback, or approval."
+        )
     if args.story_request_isolation_35_flash_lite:
         print(
             "Request-isolation mode: Gemini 3.5 Flash Lite at High thinking; "
@@ -4926,6 +5255,40 @@ def main(argv=None):
         print("No API key entered. No requests were made.")
         return
     client = GeminiClient(api_key)
+    if args.story_editor_only_35_flash_lite:
+        manifest_path = Path(args.story_bible_manifest)
+        if not manifest_path.is_absolute() and manifest_path.parent == Path("."):
+            manifest_path = Path(OUTPUT_DIRECTORY) / manifest_path
+        try:
+            report = run_story_editor_only_test(
+                client,
+                manifest_path,
+                FLASH_LITE_35_STORY_MODEL,
+                args.story_editor_timeout_seconds,
+                _confirm_from_console,
+            )
+        except ArtifactReuseError as error:
+            print(
+                "The existing Story Bible artifact was rejected locally; no "
+                f"request was made. Sanitised reason: {error.category}"
+            )
+            return
+        if report["status"] == "failure":
+            print(
+                "Story Editor failed. "
+                f"Sanitised category: {report['error_category']}"
+            )
+            provider_error = report["stages"][0].get("provider_error")
+            if isinstance(provider_error, dict) and provider_error:
+                print(f"Sanitised provider metadata: {json.dumps(provider_error)}")
+        elif report["status"] == "cancelled":
+            print("Editor-only run cancelled; no request was made.")
+        else:
+            print(
+                "Story Editor review saved locally and awaits owner review; "
+                "the Story Bible was not changed or approved."
+            )
+        return
     if args.story_schema_constraint_isolation_35_flash_lite:
         report = run_story_request_isolation_test(
             client,

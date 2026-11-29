@@ -4429,5 +4429,269 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertNotIn("hidden-key", captured.getvalue())
 
 
+class StoryEditorOnlyTests(unittest.TestCase):
+    MODEL = diagnostic.FLASH_LITE_35_STORY_MODEL
+
+    def make_source(self, directory, editor_review=False):
+        story = valid_story_bible()
+        run_id = "20260101_000000_000000_aaaaaaaa"
+        output = Path(directory)
+        manifest = diagnostic._new_artifact_manifest(
+            run_id, self.MODEL, story["theme"], story["difficulty"]
+        )
+        filename, digest, _ = diagnostic._save_foundation_artifact(
+            output, "story_bible", run_id, story
+        )
+        diagnostic._register_manifest_artifact(
+            manifest, "story_bible", filename, digest,
+            "validated_pending_owner_approval",
+        )
+        manifest["status"] = "failure"
+        path = output / f"artifact_manifest_{run_id}.json"
+        diagnostic._write_json_atomically(path, manifest)
+        return story, path, output / filename
+
+    def run_editor(self, path, opener, confirm=lambda _label: True):
+        client = diagnostic.GeminiClient(
+            "editor-only-secret", opener=opener,
+            clock=FakeClock().clock, sleeper=lambda _s: None,
+        )
+        return client, diagnostic.run_story_editor_only_test(
+            client, path, self.MODEL, 123, confirm, say=lambda _m: None
+        )
+
+    def test_editor_schema_has_no_api_array_bounds_but_local_limits_remain(self):
+        schema = json.loads(
+            diagnostic.STORY_EDITOR_REVIEW_SCHEMA.read_text(encoding="utf-8")
+        )
+        inspection = diagnostic._inspect_gemini_json_schema(schema)
+        self.assertTrue(inspection["valid"])
+        self.assertEqual(inspection["unsupported_keywords"], [])
+        self.assertEqual(inspection["array_constraint_count"], 0)
+        story = valid_story_bible()
+        issue = {
+            "issue_id": "issue_a", "category": "continuity", "severity": "note",
+            "source_paths": ["/case_title"], "related_fact_ids": [],
+            "observation": "x", "impact": "y",
+        }
+        for bad in (
+            {"schema_version": 1, "issues": [
+                dict(issue, issue_id=f"issue_{n}") for n in range(101)
+            ]},
+            {"schema_version": 1, "issues": [dict(issue, source_paths=[])]},
+        ):
+            with self.assertRaises(diagnostic.MysteryStructureError):
+                diagnostic._validate_story_editor_review(bad, story)
+
+    def test_editor_only_makes_one_confirmed_request_without_touching_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            story, path, story_file = self.make_source(directory)
+            before = (path.read_bytes(), story_file.read_bytes())
+            review = {"schema_version": 1, "issues": [{
+                "issue_id": "issue_one", "category": "continuity",
+                "severity": "minor", "source_paths": ["/case_title"],
+                "related_fact_ids": [], "observation": "SECRET-OBSERVATION",
+                "impact": "SECRET-IMPACT",
+            }]}
+            requests = []
+            confirmations = []
+
+            def opener(request, timeout):
+                requests.append((request, timeout))
+                return FakeResponse(full_mystery_response(review))
+
+            client, report = self.run_editor(
+                path, opener, lambda label: confirmations.append(label) or True
+            )
+            self.assertEqual((path.read_bytes(), story_file.read_bytes()), before)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(len(confirmations), 1)
+            self.assertEqual(requests[0][1], 123)
+            payload = json.loads(requests[0][0].data.decode("utf-8"))
+            self.assertEqual(
+                payload,
+                diagnostic._foundation_payload_for_stage(
+                    "story_editor", story["theme"], story["difficulty"], story
+                ),
+            )
+            self.assertEqual(report["status"], "requires_owner_review")
+            self.assertEqual(report["owner_approval"], "pending")
+            self.assertEqual(report["editor_severity_counts"], {"minor": 1})
+            new_manifest = json.loads(
+                (Path(directory) / report["artifact_manifest_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertNotEqual(new_manifest["run_id"], "20260101_000000_000000_aaaaaaaa")
+            self.assertEqual(
+                new_manifest["approvals"]["story_bible"]["status"],
+                "pending_owner_review",
+            )
+            entry = new_manifest["artifacts"]["story_editor_review"]
+            self.assertEqual(
+                entry["dependency_hashes"]["story_bible"],
+                new_manifest["artifacts"]["story_bible"]["sha256"],
+            )
+            saved_report = (Path(directory) / report["report_file"]).read_text(
+                encoding="utf-8"
+            )
+            for private in (
+                "SECRET-OBSERVATION", "SECRET-IMPACT", story["case_title"],
+                "editor-only-secret",
+            ):
+                self.assertNotIn(private, saved_report)
+
+    def test_editor_only_rejects_bad_artifacts_before_any_request(self):
+        def mutate_manifest(change):
+            def apply(path, _story_file):
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                change(manifest)
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+            return apply
+
+        def tamper_story(_path, story_file):
+            story_file.write_text(
+                story_file.read_text(encoding="utf-8") + " ", encoding="utf-8"
+            )
+
+        def invalid_payload(path, story_file):
+            envelope = json.loads(story_file.read_text(encoding="utf-8"))
+            envelope["payload"]["case_title"] = ""
+            story_file.write_text(json.dumps(envelope), encoding="utf-8")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(story_file.read_bytes()).hexdigest()
+            manifest["artifacts"]["story_bible"]["sha256"] = digest
+            manifest["approvals"]["story_bible"]["story_bible_sha256"] = digest
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        def stale(manifest):
+            manifest["artifacts"]["story_bible"]["status"] = "stale"
+            manifest["artifacts"]["story_bible"]["invalidated_by"] = "story_bible"
+
+        cases = {
+            "missing_file": (lambda _p, f: f.unlink(), "story_bible_unreadable"),
+            "hash_mismatch": (tamper_story, "story_bible_hash_mismatch"),
+            "invalid_story": (invalid_payload, "story_bible_invalid"),
+            "stale": (mutate_manifest(stale), "story_bible_not_current"),
+            "approved": (
+                mutate_manifest(
+                    lambda m: m["approvals"]["story_bible"].update(status="rejected")
+                ),
+                "story_bible_not_current",
+            ),
+            "wrong_model": (
+                mutate_manifest(lambda m: m.update(model="other-model")),
+                "source_manifest_mismatch",
+            ),
+            "bad_manifest": (
+                mutate_manifest(lambda m: m.update(thinking_level="low")),
+                "source_manifest_invalid",
+            ),
+        }
+        for name, (mutate, reason) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                _story, path, story_file = self.make_source(directory)
+                mutate(path, story_file)
+                requests = []
+                with self.assertRaises(diagnostic.ArtifactReuseError) as raised:
+                    self.run_editor(
+                        path, lambda r, timeout: requests.append(r) or None
+                    )
+                self.assertEqual(raised.exception.category, reason)
+                self.assertEqual(requests, [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(diagnostic.ArtifactReuseError):
+                self.run_editor(Path(directory) / "missing.json", lambda r, timeout: None)
+
+    def test_editor_only_cancellation_makes_no_request_or_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _story, path, _file = self.make_source(directory)
+            names = sorted(p.name for p in Path(directory).iterdir())
+            requests = []
+            _client, report = self.run_editor(
+                path, lambda r, timeout: requests.append(r), lambda _l: False
+            )
+            self.assertEqual(report["status"], "cancelled")
+            self.assertEqual(requests, [])
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), names)
+
+    def test_editor_only_http_400_records_sanitised_metadata_without_retry(self):
+        body = json.dumps({"error": {
+            "status": "INVALID_ARGUMENT",
+            "message": "private prompt text at 'generationConfig.responseJsonSchema.properties.issues'",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "API_KEY_INVALID",
+            }],
+        }}).encode("utf-8")
+        requests = []
+
+        def opener(request, timeout):
+            requests.append(request)
+            raise urllib.error.HTTPError(
+                request.full_url, 400, "Bad Request", {}, io.BytesIO(body)
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            story, path, _file = self.make_source(directory)
+            _client, report = self.run_editor(path, opener)
+            saved = (Path(directory) / report["report_file"]).read_text(
+                encoding="utf-8"
+            )
+            names = [p.name for p in Path(directory).iterdir()]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["error_category"], "http_error")
+        stage = report["stages"][0]
+        self.assertEqual(stage["response_status"], 400)
+        self.assertEqual(stage["provider_error"]["provider_status"], "INVALID_ARGUMENT")
+        self.assertEqual(
+            stage["provider_error"]["schema_field_locations"],
+            ["generationConfig.responseJsonSchema.properties.issues"],
+        )
+        for private in ("private prompt", "editor-only-secret", story["case_title"]):
+            self.assertNotIn(private, saved)
+        self.assertFalse(any(n.startswith("story_editor_review_") for n in names))
+
+    def test_editor_only_invalid_review_is_quarantined_and_not_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _story, path, _file = self.make_source(directory)
+            bad = {"schema_version": 1, "issues": [{"issue_id": "bad"}]}
+            _client, report = self.run_editor(
+                path, lambda r, timeout: FakeResponse(full_mystery_response(bad))
+            )
+            names = [p.name for p in Path(directory).iterdir()]
+        self.assertEqual(report["error_category"], "invalid_stage_structure")
+        self.assertTrue(report["stages"][0]["rejected_output_file"])
+        self.assertFalse(any(n.startswith("story_editor_review_") for n in names))
+
+    def test_editor_only_cli_dispatch_and_validation(self):
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="mock-key"),
+            patch.object(diagnostic, "GeminiClient"),
+            patch.object(
+                diagnostic, "run_story_editor_only_test",
+                return_value={"status": "requires_owner_review"},
+            ) as runner,
+            patch("builtins.print"),
+        ):
+            diagnostic.main([
+                "--story-editor-only-35-flash-lite",
+                "--story-bible-manifest", "artifact_manifest_x.json",
+            ])
+        args = runner.call_args.args
+        self.assertEqual(args[1], diagnostic.OUTPUT_DIRECTORY / "artifact_manifest_x.json")
+        self.assertEqual(args[2:4], (self.MODEL, 600))
+        with patch.object(diagnostic.getpass, "getpass") as key_prompt, patch("builtins.print"):
+            for argv in (
+                ["--story-editor-only-35-flash-lite"],
+                ["--story-bible-manifest", "x.json"],
+            ):
+                with self.assertRaises(SystemExit):
+                    diagnostic.main(argv)
+        key_prompt.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
