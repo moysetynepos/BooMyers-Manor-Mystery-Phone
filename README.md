@@ -18,7 +18,7 @@ New cases contain 5–10 stages, with stage length weighted by difficulty and sa
 
 The change preserves the current add-on startup configuration, including `init: false`. Automated tests do not establish compatibility with a particular Home Assistant OS/Supervisor installation or telephone hardware; validate there before upgrading.
 
-Speech uses the documented Gemini 3.8 Flash TTS models. The Gemini API documentation supports one-request multi-speaker speech for up to two speakers with prebuilt voices; larger stage casts are synthesized one turn at a time and assembled before the existing 8 kHz mono WAV conversion. A multi-speaker failure falls back to one voice, then to the add-on's existing offline message if speech generation is unavailable. The active stage audio is cached in `/data` for resume; replay continues to reuse the latest recording. See the [Gemini speech-generation documentation](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation). Model availability, account quota and current pricing still depend on the owner's Gemini project.
+Speech uses the documented Gemini 3.8 Flash TTS models. The Gemini API documentation supports one-request multi-speaker speech for up to two speakers with prebuilt voices; larger stage casts are synthesized one turn at a time and assembled before the existing 8 kHz mono WAV conversion. If multi-speaker synthesis fails, turns are synthesized separately; if that also fails, the dialogue falls back to one voice before the add-on's offline message. Stage dialogue PCM is cached separately from the Operator's action-specific line in `/data`, so resuming reuses character dialogue without replaying an outdated introduction. Dialling `0202` continues to copy the latest complete recording. See the [Gemini speech-generation documentation](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation). Model availability, account quota and current pricing still depend on the owner's Gemini project.
 
 ## Optional private personalisation
 
@@ -26,7 +26,7 @@ The add-on can read an optional `private_profile.json` from its persistent `/dat
 
 The profile is validated and bounded before use. If it is missing or malformed, the game continues with generic fictional defaults. Only story-relevant fields are sent in a Gemini prompt; profile contents are not logged or returned by the HTTP API. Do not put addresses, neighbours' identities, credentials, or sensitive personal histories in the profile. It is not populated from external sources.
 
-Existing saved cases remain playable without conversion. New cases use speaker-tagged dialogue and store their selected voice assignments in the private case save. Gemini TTS recordings for the active stage are cached in `/data` for resume; telephone replay continues to use the latest prepared WAV.
+Existing saved cases remain playable without conversion. New cases use speaker-tagged dialogue and store their selected voice assignments in the private case save. Stage cache keys include the case, stage, dialogue, voice profiles, and (for the Operator) the exact current line.
 
 ## Important
 

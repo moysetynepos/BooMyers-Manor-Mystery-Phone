@@ -111,6 +111,15 @@ RECURRING_CHARACTER_VOICES = {
     },
 }
 
+RECURRING_CHARACTER_ALIASES = {
+    "william murdoch": ("william murdoch", "murdoch"),
+    "george crabtree": ("george crabtree", "crabtree"),
+    "thomas brackenreid": ("thomas brackenreid", "brackenreid"),
+    "julia ogden": ("julia ogden", "dr julia ogden", "doctor julia ogden", "ogden"),
+    "henry higgins": ("henry higgins", "higgins"),
+    "george watts": ("george watts", "watts"),
+}
+
 VOICE_PROFILE_POOL = (
     {"voice": "Zephyr", "style": "Bright English diction, light mid-range pitch, "
      "quick pacing and a curious, open delivery."},
@@ -1155,14 +1164,22 @@ def _operator_voice_profile():
     return {"voice": OPERATOR_VOICE, "style": OPERATOR_STYLE}
 
 
+def _recurring_character_identity(speaker):
+    normalized = " ".join(str(speaker).casefold().split()).replace(".", "")
+    for character_name, aliases in RECURRING_CHARACTER_ALIASES.items():
+        if normalized in aliases:
+            return character_name
+    return None
+
+
 def voice_profile_for_character(speaker):
     """Return a stable prebuilt voice and descriptive style for a speaker."""
     normalized = " ".join(str(speaker).casefold().split())
     if normalized == OPERATOR_NAME.casefold():
         return _operator_voice_profile()
-    for character_name, profile in RECURRING_CHARACTER_VOICES.items():
-        if character_name in normalized or normalized == character_name.split()[-1]:
-            return dict(profile)
+    character_name = _recurring_character_identity(speaker)
+    if character_name:
+        return dict(RECURRING_CHARACTER_VOICES[character_name])
     digest = hashlib.sha256(normalized.encode("utf-8")).digest()
     profile = VOICE_PROFILE_POOL[digest[0] % len(VOICE_PROFILE_POOL)]
     return dict(profile)
@@ -1220,13 +1237,15 @@ def _case_voice_profiles(case_data, villain_name, recent_history=None):
     profiles = {}
     used_voices = set()
     for speaker in speakers:
-        normalized = " ".join(speaker.casefold().split())
-        is_recurring = any(
-            character in normalized or normalized == character.split()[-1]
-            for character in RECURRING_CHARACTER_VOICES
-        )
-        if speaker.casefold() == OPERATOR_NAME.casefold() or is_recurring:
-            profile = voice_profile_for_character(speaker)
+        character_name = _recurring_character_identity(speaker)
+        normalized_speaker = " ".join(speaker.casefold().split())
+        is_operator = normalized_speaker == OPERATOR_NAME.casefold()
+        if is_operator or character_name:
+            profile = (
+                _operator_voice_profile()
+                if is_operator
+                else dict(RECURRING_CHARACTER_VOICES[character_name])
+            )
             profiles[speaker] = profile
             used_voices.add(profiles[speaker]["voice"])
 
@@ -1527,8 +1546,9 @@ def copy_audio(source, destination):
 
 def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                 caller_style="", sfx_tag=None, output_wav=OUTPUT_WAV,
-                dialogue_turns=None, speaker_profiles=None):
-    """Synthesize a call, falling back to one voice if multi-speaker TTS fails."""
+                dialogue_turns=None, speaker_profiles=None,
+                dialogue_cache_key=None, operator_cache_key=None):
+    """Synthesize a call with per-turn and single-voice fallbacks."""
     turns = dialogue_turns or []
     profiles = speaker_profiles or {
         turn["speaker"]: voice_profile_for_character(turn["speaker"])
@@ -1545,39 +1565,29 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
 
     segments = []
     if op_text:
-        op_pcm = gemini_tts_pcm24k(op_text, OPERATOR_VOICE, OPERATOR_STYLE, api_key)
+        def render_operator():
+            return gemini_tts_pcm24k(
+                op_text, OPERATOR_VOICE, OPERATOR_STYLE, api_key
+            )
+
+        op_pcm = (
+            _cached_stage_pcm("active_stage_operator", operator_cache_key, render_operator)
+            if operator_cache_key
+            else render_operator()
+        )
         segments.append((op_pcm, False))
     if turns:
-        speaker_names = list(dict.fromkeys(turn["speaker"] for turn in turns))
-        try:
-            if len(speaker_names) == 2:
-                dialogue_pcm = gemini_tts_multi_pcm24k(turns, profiles, api_key)
-                segments.append((dialogue_pcm, bool(segments)))
-            else:
-                previous_speaker = None
-                for turn in turns:
-                    speaker = turn["speaker"]
-                    profile = profiles[speaker]
-                    turn_pcm = gemini_tts_pcm24k(
-                        turn["text"], profile["voice"], profile["style"],
-                        api_key, max_attempts=2,
-                    )
-                    segments.append((turn_pcm, bool(segments) and speaker != previous_speaker))
-                    previous_speaker = speaker
-        except Exception as error:
-            LOGGER.warning(
-                "Multi-character speech failed (%s); trying the established single-voice path.",
-                type(error).__name__,
+        def render_dialogue():
+            return synthesize_dialogue_pcm24k(
+                turns, profiles, caller_voice, caller_style, api_key
             )
-            segments = segments[:1] if op_text else []
-            caller_pcm = gemini_tts_pcm24k(
-                spoken_dialogue,
-                caller_voice,
-                caller_style,
-                api_key,
-                max_attempts=2,
-            )
-            segments.append((caller_pcm, bool(segments)))
+
+        dialogue_pcm = (
+            _cached_stage_pcm("active_stage_dialogue", dialogue_cache_key, render_dialogue)
+            if dialogue_cache_key
+            else render_dialogue()
+        )
+        segments.append((dialogue_pcm, bool(segments)))
     elif caller_text:
         c_pcm = gemini_tts_pcm24k(caller_text, caller_voice, caller_style, api_key)
         segments.append((c_pcm, bool(op_text)))
@@ -1585,6 +1595,85 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
     build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=output_wav)
     if output_wav != OUTPUT_WAV:
         copy_audio(output_wav, OUTPUT_WAV)
+
+
+def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_style, api_key):
+    """Render tagged turns, retaining a single-voice fallback for API failures."""
+    speaker_names = list(dict.fromkeys(turn["speaker"] for turn in turns))
+    if len(speaker_names) == 2:
+        try:
+            return gemini_tts_multi_pcm24k(turns, speaker_profiles, api_key)
+        except Exception as error:
+            LOGGER.warning(
+                "Multi-character speech failed (%s); trying separate single-speaker turns.",
+                type(error).__name__,
+            )
+
+    try:
+        pcm_parts = []
+        previous_speaker = None
+        for turn in turns:
+            speaker = turn["speaker"]
+            profile = speaker_profiles[speaker]
+            turn_pcm = gemini_tts_pcm24k(
+                turn["text"],
+                profile["voice"],
+                profile["style"],
+                api_key,
+                max_attempts=2,
+            )
+            if pcm_parts:
+                pcm_parts.append(
+                    synth_switchboard_patch_pcm24k()
+                    if speaker != previous_speaker
+                    else synth_silence_pcm24k(0.35)
+                )
+            pcm_parts.append(turn_pcm)
+            previous_speaker = speaker
+        return b"".join(pcm_parts)
+    except Exception as error:
+        LOGGER.warning(
+            "Per-character speech failed (%s); trying the established single-voice path.",
+            type(error).__name__,
+        )
+        spoken_dialogue = " ".join(
+            clean_spoken(turn["text"]) for turn in turns if turn.get("text")
+        )
+        return gemini_tts_pcm24k(
+            spoken_dialogue, caller_voice, caller_style, api_key, max_attempts=2
+        )
+
+
+def _cached_stage_pcm(cache_name, cache_key, render):
+    cache_path = os.path.join(BASE_DIR, f"{cache_name}.pcm")
+    metadata_path = os.path.join(BASE_DIR, f"{cache_name}.json")
+    try:
+        with open(metadata_path, "r", encoding="utf-8") as metadata_file:
+            metadata = json.load(metadata_file)
+        if metadata == {"key": cache_key}:
+            with open(cache_path, "rb") as audio_file:
+                cached_pcm = audio_file.read()
+            if cached_pcm and len(cached_pcm) % 2 == 0:
+                return cached_pcm
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+    pcm = render()
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        temporary_path = f"{cache_path}.tmp"
+        with open(temporary_path, "wb") as audio_file:
+            audio_file.write(pcm)
+            audio_file.flush()
+            os.fsync(audio_file.fileno())
+        os.replace(temporary_path, cache_path)
+        _atomic_write_json(metadata_path, {"key": cache_key})
+    except OSError as error:
+        LOGGER.warning(
+            "Could not cache stage audio (%s); the current call can still continue.",
+            type(error).__name__,
+        )
+    return pcm
 
 
 def _render_case_stage(state, api_key, op_text, theme, output_wav=OUTPUT_WAV):
@@ -1597,52 +1686,58 @@ def _render_case_stage(state, api_key, op_text, theme, output_wav=OUTPUT_WAV):
             json.dumps(case, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
 
-    cache_path = os.path.join(BASE_DIR, "active_stage_audio.wav")
-    metadata_path = os.path.join(BASE_DIR, "active_stage_audio.json")
-    cache_key = {"case_id": case_id, "stage": stage_index}
-    try:
-        with open(metadata_path, "r", encoding="utf-8") as metadata_file:
-            metadata = json.load(metadata_file)
-        if metadata == cache_key and os.path.isfile(cache_path):
-            copy_audio(cache_path, output_wav)
-            if output_wav != OUTPUT_WAV:
-                copy_audio(output_wav, OUTPUT_WAV)
-            return
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        pass
-
-    turns = stage.get("dialogue_turns")
-    profiles = case.get("voice_profiles", {})
-    if isinstance(turns, list) and turns:
-        profiles = {
-            turn["speaker"]: profiles.get(
-                turn["speaker"], voice_profile_for_character(turn["speaker"])
+    turns = _stage_dialogue_turns(stage, state.get("villain_name"))
+    stored_profiles = case.get("voice_profiles", {})
+    profiles = {}
+    for turn in turns:
+        speaker = turn["speaker"]
+        profile = stored_profiles.get(speaker) if isinstance(stored_profiles, dict) else None
+        if not (
+            isinstance(profile, dict)
+            and _profile_string(profile.get("voice"), 40)
+            and _profile_string(profile.get("style"), 240)
+        ):
+            profile = (
+                {"voice": theme["voice"], "style": theme["voice_style"]}
+                if "dialogue_turns" not in stage
+                else voice_profile_for_character(speaker)
             )
-            for turn in turns
-        }
-        render_call(
-            api_key,
-            op_text=op_text,
-            dialogue_turns=turns,
-            speaker_profiles=profiles,
-            caller_voice=theme["voice"],
-            caller_style=theme["voice_style"],
-            sfx_tag=theme["sfx_tag"],
-            output_wav=output_wav,
-        )
-    else:
-        render_call(
-            api_key,
-            op_text=op_text,
-            caller_text=stage.get("caller_speech", ""),
-            caller_voice=theme["voice"],
-            caller_style=theme["voice_style"],
-            sfx_tag=theme["sfx_tag"],
-            output_wav=output_wav,
-        )
+        profiles[speaker] = profile
 
-    copy_audio(output_wav, cache_path)
-    _atomic_write_json(metadata_path, cache_key)
+    dialogue_descriptor = {
+        "case_id": case_id,
+        "stage": stage_index,
+        "turns": turns,
+        "profiles": profiles,
+    }
+    dialogue_key = hashlib.sha256(
+        json.dumps(dialogue_descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    operator_key = None
+    if op_text:
+        operator_descriptor = {
+            "case_id": case_id,
+            "stage": stage_index,
+            "text": op_text,
+            "voice": OPERATOR_VOICE,
+            "style": OPERATOR_STYLE,
+        }
+        operator_key = hashlib.sha256(
+            json.dumps(operator_descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    render_call(
+        api_key,
+        op_text=op_text,
+        dialogue_turns=turns,
+        speaker_profiles=profiles,
+        caller_voice=theme["voice"],
+        caller_style=theme["voice_style"],
+        sfx_tag=theme["sfx_tag"],
+        output_wav=output_wav,
+        dialogue_cache_key=dialogue_key,
+        operator_cache_key=operator_key,
+    )
 
 
 # =============================================================================
