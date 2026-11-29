@@ -1,0 +1,58 @@
+alias: Christmas Call Window
+mode: single
+max_exceeded: silent
+fields:
+  job_id:
+    description: Numeric ID of the prepared Christmas opening WAV
+sequence:
+  - wait_template: "{{ states('sensor.mystery_phone_christmas_status') == 'ready' }}"
+    timeout: "00:00:30"
+    continue_on_timeout: false
+  - variables:
+      closing_time: "{{ as_timestamp(now().replace(hour=21, minute=0, second=0, microsecond=0)) }}"
+  - repeat:
+      while:
+        - condition: template
+          value_template: >-
+            {{ repeat.index <= 6
+               and as_timestamp(now()) < as_timestamp(closing_time)
+               and states('sensor.mystery_phone_christmas_status') in ['ready', 'ringing'] }}
+      sequence:
+        - action: rest_command.mystery_phone_christmas_status
+          data:
+            event: ringing
+            job_id: "{{ job_id }}"
+        - action: script.ring_christmas_phone
+          data:
+            job_id: "{{ job_id }}"
+            rehearsal: false
+          continue_on_error: true
+        - wait_template: >-
+            {{ states('sensor.mystery_phone_christmas_status')
+               in ['answered', 'cancelled', 'completed', 'failed'] }}
+          timeout: "00:01:25"
+          continue_on_timeout: true
+        - if:
+            - condition: template
+              value_template: >-
+                {{ states('sensor.mystery_phone_christmas_status')
+                   in ['ready', 'ringing'] }}
+          then:
+            - action: rest_command.mystery_phone_christmas_status
+              data:
+                event: timeout
+                job_id: "{{ job_id }}"
+            - wait_template: >-
+                {{ states('sensor.mystery_phone_christmas_status')
+                   in ['ready', 'answered', 'cancelled', 'failed'] }}
+              timeout: "00:00:30"
+              continue_on_timeout: false
+            - delay: "00:05:00"
+  - if:
+      - condition: template
+        value_template: "{{ states('sensor.mystery_phone_christmas_status') in ['ready', 'ringing'] }}"
+    then:
+      - action: rest_command.mystery_phone_christmas_status
+        data:
+          event: exhausted
+          job_id: "{{ job_id }}"

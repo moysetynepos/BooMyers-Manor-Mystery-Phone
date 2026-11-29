@@ -1,0 +1,54 @@
+alias: Christmas Rehearsal Window
+mode: single
+max_exceeded: silent
+fields:
+  job_id:
+    description: Numeric ID of the prepared Christmas opening WAV
+sequence:
+  - wait_template: >-
+      {{ state_attr('sensor.mystery_phone_christmas_status', 'rehearsal_status')
+         in ['queued', 'ready'] }}
+    timeout: "00:00:30"
+    continue_on_timeout: false
+  - repeat:
+      while:
+        - condition: template
+          value_template: >-
+            {{ repeat.index <= 2
+               and state_attr('sensor.mystery_phone_christmas_status', 'rehearsal_status')
+                   in ['queued', 'ringing', 'ready'] }}
+      sequence:
+        - action: rest_command.mystery_phone_christmas_status
+          data:
+            event: rehearsal_ringing
+            job_id: "{{ job_id }}"
+        - action: script.ring_christmas_phone
+          data:
+            job_id: "{{ job_id }}"
+            rehearsal: true
+          continue_on_error: true
+        - wait_template: >-
+            {{ state_attr('sensor.mystery_phone_christmas_status', 'rehearsal_status')
+               in ['answered', 'cancelled', 'failed', 'no_answer'] }}
+          timeout: "00:01:25"
+          continue_on_timeout: true
+        - if:
+            - condition: template
+              value_template: >-
+                {{ state_attr('sensor.mystery_phone_christmas_status', 'rehearsal_status')
+                   in ['ringing', 'queued', 'ready'] }}
+          then:
+            - action: rest_command.mystery_phone_christmas_status
+              data:
+                event: rehearsal_timeout
+                job_id: "{{ job_id }}"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ state_attr('sensor.mystery_phone_christmas_status', 'rehearsal_status')
+             in ['queued', 'ringing', 'ready'] }}
+    then:
+      - action: rest_command.mystery_phone_christmas_status
+        data:
+          event: rehearsal_exhausted
+          job_id: "{{ job_id }}"

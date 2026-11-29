@@ -14,6 +14,24 @@ condition:
       {% set job_id = trigger.json.job_id | default('') | string %}
       {{ job_id | length == 12 and job_id.isdigit() }}
 action:
-  - action: script.ring_mystery_phone
-    data:
-      job_id: "{{ trigger.json.job_id }}"
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.json.christmas | default(false) }}"
+          - condition: template
+            value_template: "{{ trigger.json.rehearsal | default(false) }}"
+        sequence:
+          - action: script.christmas_rehearsal_window
+            data:
+              job_id: "{{ trigger.json.job_id }}"
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.json.christmas | default(false) }}"
+        sequence:
+          - action: script.christmas_call_window
+            data:
+              job_id: "{{ trigger.json.job_id }}"
+    default:
+      - action: script.ring_mystery_phone
+        data:
+          job_id: "{{ trigger.json.job_id }}"
