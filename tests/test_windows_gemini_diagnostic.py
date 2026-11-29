@@ -1455,6 +1455,43 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.category, "missing_initial_story_fact")
 
+    def test_story_bible_local_validation_keeps_fact_limit_without_api_max_items(self):
+        story = valid_story_bible()
+        story["story_facts"].extend(
+            {
+                "fact_id": f"fact_extra_{index:02d}",
+                "statement": f"Additional catalog fact {index}.",
+                "first_revealed_stage": 0,
+                "first_revealed_moment": "before_case",
+            }
+            for index in range(40)
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_story_bible(
+                story, story["theme"], story["difficulty"]
+            )
+        self.assertEqual(raised.exception.category, "invalid_story_facts")
+
+        schema = json.loads(
+            diagnostic.STORY_BIBLE_SCHEMA.read_text(encoding="utf-8")
+        )
+        maximum_items = []
+
+        def collect_max_items(node):
+            if isinstance(node, dict):
+                if "maxItems" in node:
+                    maximum_items.append(node["maxItems"])
+                for child in node.values():
+                    collect_max_items(child)
+            elif isinstance(node, list):
+                for child in node:
+                    collect_max_items(child)
+
+        collect_max_items(schema)
+        self.assertNotIn(50, maximum_items)
+        self.assertIn(5, maximum_items)
+        self.assertIn(6, maximum_items)
+
     def test_story_foundation_payloads_use_versioned_structured_json_schemas(self):
         story = valid_story_bible()
         architect_payload = diagnostic._foundation_payload_for_stage(
@@ -1472,8 +1509,8 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(
             story_schema["properties"]["story_facts"]["minItems"], 11
         )
-        self.assertEqual(
-            story_schema["properties"]["story_facts"]["maxItems"], 50
+        self.assertNotIn(
+            "maxItems", story_schema["properties"]["story_facts"]
         )
         self.assertEqual(
             story_schema["properties"]["knowledge_ledger"]["minItems"], 5
@@ -1482,6 +1519,21 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             story_schema["properties"]["knowledge_ledger"]["maxItems"], 5
         )
         self.assertIn("first_revealed_moment", story_schema["properties"]["story_facts"]["items"]["properties"])
+        baseline_generation_config = diagnostic._mystery_payload(
+            story["theme"], story["difficulty"]
+        )["generationConfig"]
+        self.assertEqual(
+            architect_payload["generationConfig"]["responseMimeType"],
+            baseline_generation_config["responseMimeType"],
+        )
+        self.assertEqual(
+            architect_payload["generationConfig"]["thinkingConfig"],
+            baseline_generation_config["thinkingConfig"],
+        )
+        self.assertEqual(
+            set(architect_payload["generationConfig"]),
+            set(baseline_generation_config) | {"responseJsonSchema"},
+        )
 
         editor_payload = diagnostic._foundation_payload_for_stage(
             "story_editor", story["theme"], story["difficulty"], story
@@ -1679,6 +1731,88 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             self.assertNotIn("speechConfig", payload["generationConfig"])
             self.assertEqual(request.get_header("X-goog-api-key"), secret)
         self.assertNotIn(secret, requests[1][2]["contents"][0]["parts"][0]["text"])
+
+    def test_story_foundation_http_400_report_excludes_request_and_response_secrets(self):
+        secret_key = "private-foundation-api-key"
+        private_prompt_text = "PRIVATE_ARCHITECT_PROMPT_DETAIL"
+        private_response_text = "PRIVATE_GOOGLE_ERROR_DETAIL"
+        error_body = json.dumps({
+            "error": {
+                "code": 400,
+                "message": (
+                    f"Schema complexity: {private_response_text}; "
+                    f"request context {private_prompt_text}; key {secret_key}"
+                ),
+            }
+        }).encode("utf-8")
+        requests = []
+
+        def opener(request, timeout):
+            requests.append((request, timeout))
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(error_body),
+            )
+
+        client = diagnostic.GeminiClient(secret_key, opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_story_foundation_test(
+                client,
+                directory,
+                diagnostic.FLASH_LITE_35_STORY_MODEL,
+                diagnostic.DEFAULT_FOUNDATION_TIMEOUTS.copy(),
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                theme="Save Santa and the Mischief Cats",
+                difficulty=3,
+            )
+            saved_report = json.loads(
+                (Path(directory) / report["report_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(report["status"], "failure")
+        self.assertEqual(report["failed_stage"], "story_architect")
+        self.assertEqual(report["error_category"], "http_error")
+        self.assertEqual(report["structural_validation"], "not_run")
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["stages"][0]["response_status"], 400)
+        self.assertEqual(report["stages"][0]["token_usage"], None)
+        self.assertEqual(len(requests), 1)
+
+        request, timeout = requests[0]
+        self.assertEqual(timeout, 600)
+        self.assertEqual(
+            request.full_url,
+            diagnostic.API_URL.format(
+                model=diagnostic.FLASH_LITE_35_STORY_MODEL
+            ),
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), secret_key)
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(
+            payload["generationConfig"]["responseMimeType"],
+            "application/json",
+        )
+        self.assertEqual(
+            payload["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "high"},
+        )
+        self.assertIn(
+            "responseJsonSchema", payload["generationConfig"]
+        )
+        report_text = json.dumps(saved_report)
+        for sensitive_value in (
+            secret_key,
+            private_prompt_text,
+            private_response_text,
+            error_body.decode("utf-8"),
+        ):
+            self.assertNotIn(sensitive_value, report_text)
 
     def test_story_foundation_cancellation_never_requests_unconfirmed_stage(self):
         for confirmed_requests in (0, 1):
