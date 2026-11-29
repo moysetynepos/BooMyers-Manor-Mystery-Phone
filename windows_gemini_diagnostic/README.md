@@ -76,10 +76,14 @@ for the Radio Drama Writer. Each can be set independently with
    opposing force's objective, the five discoveries and their consequences,
    escalation, confrontation, and outcomes. It does not design puzzles.
 2. **Puzzle Designer** receives that validated blueprint. It must create
-   exactly five deduction puzzles tied to the approved discoveries, with
-   spoken evidence plans, reserved-code checks, private solution proofs, and
-   ordered hint intentions. A puzzle that would require rewriting the story
-   should be reported as a design problem, not silently retcon the blueprint.
+   exactly five deduction puzzles tied to the approved discoveries. The
+   standalone [difficulty reference library](PUZZLE_DIFFICULTY_REFERENCE.md)
+   defines all five reasoning levels, supplies varied worked examples, and
+   selects two distinct mechanisms for this request. A pre-Stage-C gate checks
+   evidence and derivation structure, difficulty minimums, and cross-stage
+   references; subjective concerns are written to a local review file for
+   human inspection. A puzzle that would require rewriting the story should
+   be reported as a design problem, not silently retcon the blueprint.
 3. **Radio Drama Writer** receives both validated blueprints and writes the
    complete case: speaker-tagged scenes, clues, progressive hints,
    acknowledgements, post-solution transitions, and endings. The diagnostic
@@ -93,6 +97,11 @@ for the Radio Drama Writer. Each can be set independently with
 The final writer produces all five investigation scenes, hints, reactions,
 and transitions in one response. Its 75-115-word and one-to-six-turn
 investigation bounds match the existing production-compatible validator;
+only whitespace-separated words in each stage's `dialogue_turns[*].text`
+count toward that bound, not speaker labels, transitions, hints, or recaps.
+The prompt aims for 85-100 spoken words to leave a margin without changing the
+validator's bounds. The word count is a format check, not a puzzle-difficulty
+measure.
 transitions have no word-count or fixed-format limit, and characters are not
 forced into scenes where they do not belong. The response is still a
 substantial structured-generation task. No live Gemini call was used to test
@@ -101,7 +110,8 @@ guarantee that the model will meet every structural requirement.
 
 The output is saved locally under `diagnostic_output` with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
-`generated_case_*.json`, `evidence_review_*.json`, and
+`puzzle_quality_review_*.json`, `generated_case_*.json`,
+`evidence_review_*.json`, and
 `generation_report_*.json`. The story and puzzle blueprints contain private
 design material, including answers and proofs; keep them local. The report
 contains per-stage request duration, response status, token usage when
@@ -118,7 +128,25 @@ blueprints to identify what needs owner attention. On success, the local
 `evidence_review_*.json` pairs each approved discovery/clue with the quoted
 spoken text and marks any paraphrase needing owner review. Reports contain
 only fixed categories and evidence IDs, not generated story text or error
-details. Do not send API keys or authentication details when asking for help.
+details. If Stage C output is malformed or fails structural validation, its
+response text is kept separately as `rejected_stage_c_*.txt` for local
+inspection. It is not saved as a generated case or accepted by the pipeline;
+the output directory is Git-ignored. Keep rejected output private and do not
+add it to a PR. If a local file write fails, the report records that
+preservation failed. Do not send API keys or authentication details when
+asking for help.
+
+The difficulty-3 findings supplied for Assignment 10B describe later puzzles
+that mostly copy or concatenate numbers and a `cross_stage_deduction` label
+without necessary prior-stage evidence. The reference library uses these as
+negative examples. The earlier difficulty-1 findings documented below include
+a fifth-stage scene with 71 spoken words; that previous count is not evidence
+of the exact stage or word total in the separate live three-stage run.
+The live difficulty-1 and difficulty-3 reports and generated attachments were
+not present in this checkout, so the exact failing stage/count and the
+specific mismatched Stage C theme value could not be inspected. The exact
+validator conditions and these limits are documented in
+[the difficulty reference notes](PUZZLE_DIFFICULTY_REFERENCE.md).
 
 To compare with the prior one-request full-mystery method, run the same theme
 and difficulty separately:
@@ -133,21 +161,28 @@ remain available. Do not run any comparison automatically.
 
 Automated checks enforce required fields and discovery order, exactly five
 distinct non-reserved four-digit answers, puzzle-to-story IDs, proof answer
-and evidence references, valid speaker tags and production-compatible
-dialogue lengths (75-115 words in one to six turns), The Operator in at least
-three stages, three distinct hints, numeric and spoken-digit answer-leakage
-checks, literal presence of verbatim claims, and script consistency with the
-approved blueprints. They
-also require quoted dialogue locations for every approved discovery and
-evidence item. Paraphrase wording is never semantically auto-validated; it is
+and evidence references, difficulty-specific evidence/step/dependency
+minimums, ordered derivation dependencies, cross-stage evidence references
+and labels, valid speaker tags and production-compatible dialogue lengths
+(75-115 words in one to six turns), The Operator in at least three stages,
+three distinct hints, numeric and spoken-digit answer-leakage checks, literal
+presence of verbatim claims, and script consistency with the approved
+blueprints. They also require quoted dialogue locations for every approved
+discovery and evidence item. The pre-Stage-C gate blocks objective structural
+weaknesses and writes subjective quality concerns to
+`puzzle_quality_review_*.json`; its digit-assembly pattern is only a human
+review warning unless the exact digit sequence is present and the proof
+explicitly declares concatenation/copying as the method, which blocks the
+blueprint. Paraphrase wording is never semantically auto-validated; it is
 explicitly marked for human comparison in `evidence_review_*.json` and the
 report. Hint order is prompted to progress from observation to method, but
 hint usefulness is not inferred from word count and remains a human judgment.
 Final-case validation reuses the diagnostic's production-compatible
 structural checks. These checks cannot prove that a deduction is logically
-unique, that a proof is correct, or that a story is compelling, coherent, or
-well acted. A model-generated proof is not verification. Human review of
-every puzzle and the complete drama is required before any use.
+unique, fair, or genuinely solvable, that a proof is correct, or that a story
+is compelling, coherent, or well acted. A model-generated proof is not
+verification. Human review of every puzzle and the complete drama is required
+before any use.
 
 **Production limits:** the saved final case is a diagnostic case JSON, not a
 complete active production save, and direct save loading is not tested. The

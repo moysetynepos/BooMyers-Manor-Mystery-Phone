@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "examples_per_request": 2,
+  "selection_policy": "Choose examples from the requested difficulty only. Select two distinct reasoning mechanisms without replacement; randomly choose among available mechanisms and examples.",
+  "example_safeguards": [
+    "Examples illustrate reasoning principles only; they are not templates, content suggestions, or answer sources.",
+    "Never copy an example's answer, characters, names, locations, objects, wording, clue order, or exact puzzle structure.",
+    "Invent fresh evidence and a fresh solution path that fit the approved story blueprint.",
+    "Do not repeat a selected example set as a fixed prompt template. Select a varied set for each Stage B request.",
+    "Puzzle styles are not assigned to difficulty levels. Any supported style may appear at any level when its label accurately describes the reasoning."
+  ],
+  "difficulties": [
+    {
+      "level": 1,
+      "name": "Approachable",
+      "definition": "One clear inference from plain, relevant evidence. Players interpret or compare a small number of facts; they do not merely read off the answer.",
+      "reasoning_requirements": [
+        "Use one main inference, ordinarily with two or three essential facts.",
+        "Make the clue wording direct and the inference easy to explain aloud.",
+        "Do not add a chain, extra numbers, red herrings, or decorative clues just to make the puzzle look substantial.",
+        "A simple style is welcome, but copying a stated answer or concatenating unrelated digits is not deduction."
+      ],
+      "objective_gate": {
+        "minimum_evidence_items": 2,
+        "minimum_derivation_steps": 1,
+        "minimum_step_dependencies": 0,
+        "review_above_evidence_items": 4,
+        "review_above_derivation_steps": 2
+      },
+      "examples": [
+        {
+          "id": "d1_single_constraint",
+          "mechanism": "single-constraint elimination",
+          "sketch": "A caretaker says the archive key was the only key carried across a room whose door was still sealed. A second account places the other keys in a locked cabinet.",
+          "worked_reasoning": "The sealed door rules out entry from the corridor, and the cabinet account rules out the spare keys. The archive key is the only supported way the room could have been opened.",
+          "why_this_fits": "Two plain facts combine in one short elimination; there is no hidden convention or extra inference chain."
+        },
+        {
+          "id": "d1_local_sequence",
+          "mechanism": "direct event ordering",
+          "sketch": "A bell rings only after the exchange lever is lifted. The operator reports hearing the bell, while the written log confirms the lever was not moved earlier in the call.",
+          "worked_reasoning": "The bell condition makes the lever movement necessary. Since the bell was heard during this call, the lever was lifted during this call.",
+          "why_this_fits": "Players connect one stated condition to one observed event; the conclusion is not a copied code."
+        },
+        {
+          "id": "d1_cross_stage_recall",
+          "mechanism": "one earlier fact plus one current observation",
+          "sketch": "An earlier scene establishes that only the west circuit reaches the service bell. In the current scene, the service bell rings while the east circuit is visibly disconnected.",
+          "worked_reasoning": "The earlier fact identifies the only route to the bell. The current observation rules out the east circuit, so the west circuit carried the signal.",
+          "why_this_fits": "A prior-stage fact matters, but only one straightforward inference is needed. Cross-stage evidence alone does not make a puzzle difficult."
+        }
+      ],
+      "weak_example": {
+        "example": "A witness says the answer is 4826, and the player is asked to enter 4826.",
+        "why_weak": "This tests copying, not interpretation or deduction. More spoken words would not repair it."
+      },
+      "evidence_guidance": {
+        "sufficiency": "Include every fact needed for the one inference, and make each included fact useful.",
+        "ambiguity": "State the relevant condition plainly; do not rely on an unstated rule or an ambiguous pronoun.",
+        "misleading_clues": "Usually avoid them at this level. If a detail could mislead, resolve it with an explicit, nearby fact.",
+        "uniqueness": "Explain why the stated facts support one conclusion and rule out the nearest alternative."
+      },
+      "hint_guidance": [
+        "Hint 1 points to the one relevant observation without naming what it implies.",
+        "Hint 2 invites the player to connect the two essential facts.",
+        "Hint 3 states the simple reasoning operation, but leaves the conclusion and four-digit entry to the player."
+      ]
+    },
+    {
+      "level": 2,
+      "name": "Light",
+      "definition": "Two connected reasoning operations using clearly stated evidence. Players make a small intermediate inference, then use it to reach the conclusion.",
+      "reasoning_requirements": [
+        "Use at least two linked derivation steps; identify which earlier step supports the later one.",
+        "Keep the evidence and intermediate result easy to track without notes being essential.",
+        "Do not turn two steps into a disguised list of digits to copy or concatenate."
+      ],
+      "objective_gate": {
+        "minimum_evidence_items": 2,
+        "minimum_derivation_steps": 2,
+        "minimum_step_dependencies": 1,
+        "review_above_evidence_items": 5,
+        "review_above_derivation_steps": 3
+      },
+      "examples": [
+        {
+          "id": "d2_timeline_then_route",
+          "mechanism": "timeline window followed by route elimination",
+          "sketch": "A ferry leaves after the second fog signal. The radio log places a call between the first and second signals. Only one of the two landing routes is open before the second signal.",
+          "worked_reasoning": "First place the call before the ferry's departure by comparing the signals. Then use the route condition to eliminate the landing that is closed during that interval.",
+          "why_this_fits": "The player makes one ordering inference and applies its result to a simple choice; both operations are directly supported."
+        },
+        {
+          "id": "d2_record_intersection",
+          "mechanism": "intersection of two independent records",
+          "sketch": "A roster lists who could enter the records room, while a delivery slip lists who was on the loading floor at the relevant time. One name appears in the first record and is excluded by the second.",
+          "worked_reasoning": "Use the roster to form the eligible set, then remove the person shown on the loading floor. The remaining eligible person is the only supported entrant.",
+          "why_this_fits": "A small set is formed and narrowed in a second operation, with no need for specialist knowledge."
+        },
+        {
+          "id": "d2_cause_then_consequence",
+          "mechanism": "simple causal inference",
+          "sketch": "A lamp can go dark only if its shutter closes or its supply is cut. A witness saw the shutter open throughout, and the circuit report records a brief interruption.",
+          "worked_reasoning": "The open shutter rules out the first cause. The interruption is therefore the supported cause of the darkness.",
+          "why_this_fits": "The first step eliminates one cause; the second interprets the remaining evidence."
+        }
+      ],
+      "weak_example": {
+        "example": "Four unrelated witnesses each state one digit; the player reads the four digits in the same order.",
+        "why_weak": "It has four clues but no linked inference. A clue count is not a reasoning-step count."
+      },
+      "evidence_guidance": {
+        "sufficiency": "The intermediate conclusion must follow from named evidence, and the final conclusion must use that intermediate result.",
+        "ambiguity": "Make the sequence, candidate set, or cause alternatives explicit enough that different reasonable readings do not survive.",
+        "misleading_clues": "A harmless distractor is acceptable only if it can be dismissed from stated evidence and does not carry required information.",
+        "uniqueness": "Show each elimination or link in order and explain why the remaining alternative cannot also fit."
+      },
+      "hint_guidance": [
+        "Hint 1 points to the evidence that establishes the intermediate result.",
+        "Hint 2 suggests what to do with that result in combination with the other clue.",
+        "Hint 3 names the two reasoning operations in order without stating the answer."
+      ]
+    },
+    {
+      "level": 3,
+      "name": "Layered",
+      "definition": "Genuine multi-clue reasoning: combine at least three relevant evidence items through a dependent chain of at least two derivation steps. At least one intermediate conclusion must materially constrain the next step.",
+      "reasoning_requirements": [
+        "Use at least three essential evidence items and at least two derivation steps, with a later step explicitly depending on an earlier one.",
+        "Make the dependency substantive; rephrasing the same fact or splitting one trivial action into several labels does not add difficulty.",
+        "The evidence may come from one stage or naturally from earlier stages. Cross-stage recall is optional and is not itself a difficulty measure.",
+        "Do not substitute extra numbers, concatenation, obscure knowledge, or elaborate wording for linked reasoning."
+      ],
+      "objective_gate": {
+        "minimum_evidence_items": 3,
+        "minimum_derivation_steps": 2,
+        "minimum_step_dependencies": 1,
+        "review_above_evidence_items": 5,
+        "review_above_derivation_steps": 3
+      },
+      "examples": [
+        {
+          "id": "d3_timeline_crosscheck",
+          "mechanism": "timeline intersection with an independent log",
+          "sketch": "A signal happens after the first warning but before the final departure. A witness places one suspect at the station only after the warning, while an independent gate record shows which platform was accessible before departure.",
+          "worked_reasoning": "First intersect the warning and departure times to establish the valid interval. Then combine the witness's arrival with the gate record; only one platform and one arrival fit both constraints.",
+          "why_this_fits": "Three sources constrain an intermediate time window and then a distinct choice. The second inference depends on the first rather than merely collecting more facts."
+        },
+        {
+          "id": "d3_physical_and_testimonial",
+          "mechanism": "physical trace checked against testimony",
+          "sketch": "A damp footprint points toward two possible exits. A witness says one exit was bolted before the rain began, and a maintenance note establishes that the other exit leaves a distinctive grit pattern.",
+          "worked_reasoning": "The bolt timing removes one route. The grit pattern then tests whether the remaining route matches the footprint; together the facts identify the supported path and rule out the other explanation.",
+          "why_this_fits": "The player first narrows the alternatives, then checks the survivor against an independent physical clue."
+        },
+        {
+          "id": "d3_prior_evidence_chain",
+          "mechanism": "earlier-stage constraint combined with current evidence",
+          "sketch": "An earlier discovery fixes which relay was active. A current message could have travelled through either of two branches, but a separate power log rules out one branch during the established interval.",
+          "worked_reasoning": "Carry forward the earlier relay fact, use the power log to eliminate a branch, then test the message path against the remaining route. The answer depends on both the previous discovery and current-stage evidence.",
+          "why_this_fits": "The earlier clue is necessary and explicitly referenced, while the current clues form a separate chain. The style label must reflect this dependency."
+        }
+      ],
+      "weak_example": {
+        "example": "Four clues each provide one number, and the answer is those numbers concatenated in clue order. Another puzzle is labelled cross-stage deduction although no earlier-stage evidence is required.",
+        "why_weak": "The first is mechanical copying with no dependent inference. The second mislabels an ordinary within-stage puzzle. Both patterns appeared in the supplied difficulty-3 findings and should be treated as negative examples, not repaired by adding more numbers.",
+        "observed_failure": "A reported difficulty-3 blueprint used mostly copying or concatenation for later stages and labelled one stage cross-stage without relying on earlier evidence."
+      },
+      "evidence_guidance": {
+        "sufficiency": "Every inference step must cite the exact evidence IDs it uses; every necessary clue must be available to the player in the originating spoken stage.",
+        "ambiguity": "Define the candidate alternatives and relevant time, direction, or category boundaries. If two explanations remain, the evidence is not sufficient.",
+        "misleading_clues": "Any apparent contradiction or red herring needs a fair, explicit resolution. Do not hide a required rule in the proof.",
+        "uniqueness": "Trace the dependency chain and test the strongest alternative against all cited facts, not only the intended answer."
+      },
+      "hint_guidance": [
+        "Hint 1 identifies one important clue or relationship to revisit.",
+        "Hint 2 points toward the intermediate inference and the clue that can check it.",
+        "Hint 3 describes the chain of reasoning in plain language but leaves the final inference and answer for the player."
+      ]
+    },
+    {
+      "level": 4,
+      "name": "Challenging",
+      "definition": "Several interacting constraints and at least three meaningful derivation steps. Players compare alternatives, carry intermediate results forward, and resolve a tension or competing explanation using explicit evidence.",
+      "reasoning_requirements": [
+        "Use at least three derivation steps and at least two genuine dependency links.",
+        "Include multiple interacting constraints, but keep each fact short, relevant, and independently understandable.",
+        "A contradiction is useful only when the evidence explains how it is resolved; conflicting testimony is not difficulty by itself.",
+        "Do not force a cross-stage dependency, a false suspect, or a particular puzzle style."
+      ],
+      "objective_gate": {
+        "minimum_evidence_items": 3,
+        "minimum_derivation_steps": 3,
+        "minimum_step_dependencies": 2,
+        "review_above_evidence_items": 6,
+        "review_above_derivation_steps": 4
+      },
+      "examples": [
+        {
+          "id": "d4_clock_reconciliation",
+          "mechanism": "reconcile offset clocks with a physical sequence",
+          "sketch": "Two clocks disagree, but a maintenance note records the offset. A door contact records order rather than time, and a witness identifies which clock they used.",
+          "worked_reasoning": "Correct the witness's time using the stated offset. Use the door-contact order to place the event relative to the other visit, then compare the corrected interval with the access record. Only one sequence fits all three sources.",
+          "why_this_fits": "The solver must normalize one source, derive an event order, and then apply that result to a separate access constraint."
+        },
+        {
+          "id": "d4_route_constraint_network",
+          "mechanism": "interlocking route and access constraints",
+          "sketch": "A radio message can reach the tower by two routes. One route requires a working bridge, another requires a staffed relay; a roster, weather report, and signal log constrain those conditions at different points.",
+          "worked_reasoning": "Establish which route conditions were possible, eliminate the route that fails its required condition, and check the remaining route against the signal timing. The independent roster and weather facts jointly rule out the alternate.",
+          "why_this_fits": "Several facts interact across a small candidate set, and later checks depend on earlier eliminations without requiring outside geography."
+        },
+        {
+          "id": "d4_testimony_and_material_trace",
+          "mechanism": "resolve competing explanations with independent evidence",
+          "sketch": "Two accounts place a package in different rooms. A seal record establishes when it could move, while a material trace and a delivery schedule constrain which account can be true.",
+          "worked_reasoning": "Use the seal record to establish the possible movement window. Compare each account with the trace, then use the schedule to test the surviving explanation. The accounts conflict, but the independent records resolve the conflict fairly.",
+          "why_this_fits": "The solution requires successive cross-checks and explicit alternative testing rather than trusting one narrator."
+        }
+      ],
+      "weak_example": {
+        "example": "A puzzle requires remembering an obscure fact not stated in the call, then performing several arbitrary conversions.",
+        "why_weak": "Unstated specialist knowledge and arbitrary operations create friction, not fair challenge. More steps do not make unsupported reasoning valid."
+      },
+      "evidence_guidance": {
+        "sufficiency": "Keep a compact evidence set where each item rules out, confirms, or connects a real possibility.",
+        "ambiguity": "State clock offsets, access rules, and the candidate set when they matter; do not expect players to infer the rules of the puzzle world.",
+        "misleading_clues": "Competing testimony may be used, but independent facts must show which part is mistaken and why.",
+        "uniqueness": "Test plausible alternatives across the entire constraint set and explain where each fails."
+      },
+      "hint_guidance": [
+        "Hint 1 directs attention to the constraint that changes how another clue should be read.",
+        "Hint 2 recommends an order for comparing the evidence or eliminating alternatives.",
+        "Hint 3 explains the sequence of checks while withholding which candidate survives."
+      ]
+    },
+    {
+      "level": 5,
+      "name": "Demanding but fair",
+      "definition": "A compact network of multiple dependent inferences, at least four meaningful derivation steps, and more than one evidence path that converges on a uniquely supported conclusion. Cross-stage evidence may be used when natural, but is never required solely to signal level 5.",
+      "reasoning_requirements": [
+        "Use at least four meaningful steps and two or more dependency links; repeated restatements do not count.",
+        "Provide independent constraints or branches that converge, so one mistaken interpretation does not decide the answer.",
+        "Keep every required fact explicit and test plausible alternatives. Challenge comes from integrating evidence, not obscure knowledge, verbosity, or arbitrary arithmetic.",
+        "Do not force a particular style, misleading clue, or cross-stage structure."
+      ],
+      "objective_gate": {
+        "minimum_evidence_items": 3,
+        "minimum_derivation_steps": 4,
+        "minimum_step_dependencies": 2,
+        "review_above_evidence_items": null,
+        "review_above_derivation_steps": null
+      },
+      "examples": [
+        {
+          "id": "d5_converging_chains",
+          "mechanism": "two constraint chains converge on one event",
+          "sketch": "A damaged recording fixes a broad time window. A dispatch ledger narrows who could have sent it, while a power report independently constrains which transmitter could have been active.",
+          "worked_reasoning": "First derive the window from the recording. Next use the ledger to narrow the sender, and separately use the power report to narrow the transmitter. Finally intersect the sender and transmitter results; only one event satisfies both independent chains.",
+          "why_this_fits": "Two evidence paths have intermediate results and converge. Each branch is useful, and the final intersection is not a routine concatenation."
+        },
+        {
+          "id": "d5_causal_sequence",
+          "mechanism": "causal chain tested against a counterfactual",
+          "sketch": "A signal changes after a generator fault. Earlier-stage evidence establishes which circuit was already isolated; current logs show two possible causes, while an independent instrument records whether the backup circuit engaged.",
+          "worked_reasoning": "Carry forward the isolated-circuit fact, use the current log to identify the possible causes, and compare the instrument reading with the consequence each cause predicts. Eliminate the cause whose predicted backup response did not occur, then check the remaining cause against the timing record.",
+          "why_this_fits": "The answer follows from a prior constraint, a current causal comparison, and a confirming timing check. The extra steps each eliminate a real alternative."
+        },
+        {
+          "id": "d5_partial_order",
+          "mechanism": "partial-order deduction with independent confirmation",
+          "sketch": "Several events are only partially ordered by calls and door contacts. A written instruction constrains which event must precede another, and a separate inventory change confirms one branch of the sequence.",
+          "worked_reasoning": "Build only the order relations stated by the clues, derive the necessary intermediate sequence, and compare it with the instruction. Use the inventory change as an independent check; any alternate ordering violates at least one stated relation.",
+          "why_this_fits": "The solver integrates a small network rather than guessing a complete timeline from missing information, and an independent clue confirms the result."
+        }
+      ],
+      "weak_example": {
+        "example": "A long chain of calculations depends on a convention the caller never states, with two answers that both fit the clues.",
+        "why_weak": "Length and opacity are not difficulty. If the convention is unstated or alternatives survive, the puzzle is unfair rather than demanding."
+      },
+      "evidence_guidance": {
+        "sufficiency": "Use the smallest set that supports the chain and the independent check; each required fact must have a clear source.",
+        "ambiguity": "State the relevant rules, units, and boundaries. If multiple interpretations are reasonable, revise the evidence rather than relying on a hint to disambiguate.",
+        "misleading_clues": "A red herring must be explainable from available evidence and must not require players to guess the author's intent.",
+        "uniqueness": "Work through credible competing hypotheses and show that each fails at least one independent constraint."
+      },
+      "hint_guidance": [
+        "Hint 1 points toward one evidence branch without choosing an interpretation.",
+        "Hint 2 identifies how the branches or intermediate results can constrain one another.",
+        "Hint 3 lays out the order of the major checks, but does not state which branch survives or give the answer."
+      ]
+    }
+  ],
+  "human_review_limits": [
+    "A structurally complete proof is not proof that its deductions are valid.",
+    "Automated checks cannot establish that the evidence is genuinely sufficient, unambiguous, fairly misleading, or uniquely solvable.",
+    "Human review must compare each clue, inference, answer, style label, narrative discovery, and progressive hint against the full spoken script."
+  ]
+}
