@@ -191,7 +191,7 @@ class GeminiClient:
             if remaining > 0:
                 self._sleep(remaining)
 
-    def generate(self, model, payload, is_tts=False):
+    def generate(self, model, payload, is_tts=False, timeout=60):
         if is_tts:
             self._pace_tts()
             self._last_tts_request = self._clock()
@@ -208,7 +208,7 @@ class GeminiClient:
         self.request_count += 1
         started = self._clock()
         try:
-            with self._opener(request, timeout=60) as response:
+            with self._opener(request, timeout=timeout) as response:
                 raw_response = response.read()
             return json.loads(raw_response.decode("utf-8"))
         except urllib.error.HTTPError as error:
@@ -438,7 +438,10 @@ def _story_payload():
                 )
             }],
         }],
-        "generationConfig": {"responseMimeType": "application/json"},
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": "low"},
+        },
     }
 
 
@@ -470,7 +473,11 @@ def run_diagnostics(client, output_directory, confirm, say=print, story_only=Fal
     say(f"{story_label} ({STORY_MODEL})")
     if confirm(story_label):
         try:
-            response = client.generate(STORY_MODEL, _story_payload())
+            response = client.generate(
+                STORY_MODEL,
+                _story_payload(),
+                timeout=120 if story_only else 60,
+            )
             text = _extract_text(response)
             story = json.loads(text)
             if (

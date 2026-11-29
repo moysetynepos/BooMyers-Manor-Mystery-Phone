@@ -82,6 +82,14 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(request.get_header("X-goog-api-key"), secret)
         self.assertNotIn(secret, request.data.decode("utf-8"))
         self.assertEqual(client.request_count, 1)
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(
+            payload["generationConfig"],
+            {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "low"},
+            },
+        )
 
     def test_tts_requests_are_paced_and_counted(self):
         clock = FakeClock()
@@ -141,6 +149,27 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.category, "timeout")
         self.assertNotIn("private diagnostic detail", str(raised.exception))
+
+    def test_story_only_uses_120_second_timeout(self):
+        requests = []
+
+        def opener(request, timeout):
+            requests.append((request, timeout))
+            return FakeResponse(story_response())
+
+        client = diagnostic.GeminiClient("mock-key", opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_diagnostics(
+                client,
+                directory,
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                story_only=True,
+            )
+
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][1], 120)
 
     def test_invalid_story_json_and_shape_are_reported_as_invalid_response(self):
         class InvalidResponse:
@@ -284,6 +313,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
 
         def opener(request, timeout):
             calls.append(request)
+            self.assertEqual(timeout, 120)
             return FakeResponse(story_response())
 
         client = diagnostic.GeminiClient("mock-key", opener=opener)
