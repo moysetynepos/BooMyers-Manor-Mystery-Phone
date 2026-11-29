@@ -83,25 +83,42 @@ for the Radio Drama Writer. Each can be set independently with
 3. **Radio Drama Writer** receives both validated blueprints and writes the
    complete case: speaker-tagged scenes, clues, progressive hints,
    acknowledgements, post-solution transitions, and endings. The diagnostic
-   checks that required evidence occurs in the spoken dialogue and that the
-   script agrees with the approved plans.
+   checks that every approved discovery and evidence item has a quoted
+   dialogue location and that the script preserves the approved story and
+   puzzle plans. A verbatim claim is checked literally. A paraphrase is only
+   checked for a quoted location in the dialogue; the report explicitly marks
+   its meaning as unverified and requiring human review. No semantic matcher
+   is used as proof.
+
+The final writer produces all five investigation scenes, hints, reactions,
+and transitions in one response. Its 75-115-word and one-to-six-turn
+investigation bounds match the existing production-compatible validator;
+transitions have no word-count or fixed-format limit, and characters are not
+forced into scenes where they do not belong. The response is still a
+substantial structured-generation task. No live Gemini call was used to test
+completion reliability or literary quality; the configured timeout does not
+guarantee that the model will meet every structural requirement.
 
 The output is saved locally under `diagnostic_output` with a unique run
 identifier: `story_blueprint_*.json`, `puzzle_blueprint_*.json`,
-`generated_case_*.json`, and `generation_report_*.json`. The story and puzzle
-blueprints contain private design material, including answers and proofs; keep
-them local. The report contains per-stage request duration, response status,
-token usage when provided, validation status, and a sanitized failure
-category. It contains no API key, authentication header, prompt, or generated
-story text. Runs use unique filenames and do not overwrite a previous
-successful case or modify active game saves.
+`generated_case_*.json`, `evidence_review_*.json`, and
+`generation_report_*.json`. The story and puzzle blueprints contain private
+design material, including answers and proofs; keep them local. The report
+contains per-stage request duration, response status, token usage when
+provided, validation status, and a sanitized failure category. It contains no
+API key, authentication header, prompt, or generated story text. Runs use
+unique filenames and do not overwrite a previous successful case or modify
+active game saves.
 
 If a request or validation fails, the pipeline stops without retrying or
 requesting a later stage. Previously validated blueprint files are preserved.
 The report names the failed stage and sanitized category (and, for structural
 failures, a fixed validation category); review it alongside the local
-blueprints to identify what needs owner attention. Do not send API keys or
-authentication details when asking for help.
+blueprints to identify what needs owner attention. On success, the local
+`evidence_review_*.json` pairs each approved discovery/clue with the quoted
+spoken text and marks any paraphrase needing owner review. Reports contain
+only fixed categories and evidence IDs, not generated story text or error
+details. Do not send API keys or authentication details when asking for help.
 
 To compare with the prior one-request full-mystery method, run the same theme
 and difficulty separately:
@@ -115,19 +132,27 @@ older story-only, 3.1 comparison, default diagnostic, and voice tests also
 remain available. Do not run any comparison automatically.
 
 Automated checks enforce required fields and discovery order, exactly five
-distinct non-reserved four-digit answers, puzzle-to-story IDs, solution-proof
-references, valid speaker tags and dialogue lengths, answer-free and
-progressively longer hints, evidence appearing in spoken dialogue, and
-consistency between the final script and approved blueprints. Final-case
-validation reuses the diagnostic's production-compatible structural checks.
-These are structural checks only: they cannot prove that a deduction is
-logically unique, that a proof is correct, or that a story is compelling,
-coherent, or well acted. A model-generated proof is not verification. Human
-review of every puzzle and the complete drama is required before any use.
+distinct non-reserved four-digit answers, puzzle-to-story IDs, proof answer
+and evidence references, valid speaker tags and production-compatible
+dialogue lengths (75-115 words in one to six turns), The Operator in at least
+three stages, three distinct hints, numeric and spoken-digit answer-leakage
+checks, literal presence of verbatim claims, and script consistency with the
+approved blueprints. They
+also require quoted dialogue locations for every approved discovery and
+evidence item. Paraphrase wording is never semantically auto-validated; it is
+explicitly marked for human comparison in `evidence_review_*.json` and the
+report. Hint order is prompted to progress from observation to method, but
+hint usefulness is not inferred from word count and remains a human judgment.
+Final-case validation reuses the diagnostic's production-compatible
+structural checks. These checks cannot prove that a deduction is logically
+unique, that a proof is correct, or that a story is compelling, coherent, or
+well acted. A model-generated proof is not verification. Human review of
+every puzzle and the complete drama is required before any use.
 
 **Production limits:** the saved final case is a diagnostic case JSON, not a
 complete active production save, and direct save loading is not tested. The
-pipeline-only evidence map is removed before saving the case. Existing
+Stage C coverage map is kept in the separate local evidence-review file and
+removed before saving the case. Existing
 diagnostic fields such as `theme`, `difficulty`, `story_arc`, `antagonist`,
 `narrative_consequence`, and `success_transition` are not new production
 features; see the compatibility notes below. No production gameplay,
@@ -215,14 +240,16 @@ uploaded case's fifth-stage investigation dialogue had 71 words against the
 unchanged 75-word minimum, so it would still fail with
 `dialogue_word_count` after the proof-format issue was corrected. That genuine
 structural limit is preserved. The diagnostic still requires every listed
-supporting character to speak and all dialogue speakers to match the declared
+supporting character to speak in the legacy one-request mode; the three-stage
+pipeline allows supporting characters to remain off-mic when the scene does
+not call for them. Both modes require dialogue speakers to match the declared
 cast.
 
 The standalone validator retains production-compatible checks for stage order,
 speaker-tagged investigation-dialogue bounds, four-digit unique non-reserved
 answers, proof fields, recognized puzzle tags, hints, wrong-guess reactions,
 case metadata, and distinct failure endings. It additionally checks story-arc
-shape, distinct stage consequences, cast/speaker consistency, known
+shape, distinct stage consequences, known dialogue speakers,
 speaker-tagged transitions, and that hints do not state the exact answer. The
 repository tests also pass the normalized case fixture through the actual
 production `validate_case_data` function. Production validation is not imported

@@ -267,8 +267,10 @@ def valid_radio_script(story=None, puzzles=None):
         stage["puzzle_style"] = puzzle["puzzle_style"]
         stage["answer"] = puzzle["answer"]
         step_text = puzzle["solution_proof"]["derivation_steps"][0]["deduction"]
+        required_ids = puzzle["solution_proof"]["required_evidence_ids"]
         stage["solvability_proof"] = (
-            f"Derived four-digit answer: {puzzle['answer']}. {step_text}"
+            f"Derived four-digit answer: {puzzle['answer']} using "
+            f"{', '.join(required_ids)}. {step_text}"
         )
         stage["narrative_consequence"] = (
             story["discovery_sequence"][index - 1]["meaningful_consequence"]
@@ -282,6 +284,7 @@ def valid_radio_script(story=None, puzzles=None):
                 "speaker": "Mara Vale",
                 "text": (
                     f"{facts[0]} {facts[1]} I have kept watch at this house for many years, "
+                    f"{story['discovery_sequence'][index - 1]['discovery']} "
                     "and the storm has altered every familiar sound. The eastern passage "
                     "is still closed, although someone has moved the old lantern. I cannot "
                     "say why the register and the bell disagree, but I know both were "
@@ -304,9 +307,19 @@ def valid_radio_script(story=None, puzzles=None):
         for item in puzzle["evidence"]:
             evidence_dialogue_map.append({
                 "stage": index,
-                "evidence_id": item["evidence_id"],
+                "claim_type": "evidence",
+                "claim_id": item["evidence_id"],
+                "coverage_type": "verbatim",
                 "spoken_quote": item["fact"],
             })
+        discovery = story["discovery_sequence"][index - 1]
+        evidence_dialogue_map.append({
+            "stage": index,
+            "claim_type": "discovery",
+            "claim_id": discovery["discovery_id"],
+            "coverage_type": "verbatim",
+            "spoken_quote": discovery["discovery"],
+        })
     return {"case": case, "evidence_dialogue_map": evidence_dialogue_map}
 
 
@@ -772,6 +785,20 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         story = valid_story_blueprint()
         puzzles = valid_puzzle_blueprint(story)
         script = valid_radio_script(story, puzzles)
+        paraphrased_fact = "Mara heard the eastern clock chime at 6."
+        original_fact = puzzles["puzzles"][0]["evidence"][0]["fact"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                original_fact, paraphrased_fact
+            )
+        )
+        next(
+            item for item in script["evidence_dialogue_map"]
+            if item["claim_id"] == puzzles["puzzles"][0]["evidence"][0]["evidence_id"]
+        ).update({
+            "coverage_type": "paraphrase",
+            "spoken_quote": paraphrased_fact,
+        })
         generated = [story, puzzles, script]
         requests = []
         confirmations = []
@@ -812,8 +839,13 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             saved_report = json.loads(
                 (Path(directory) / report["report_file"]).read_text(encoding="utf-8")
             )
+            saved_evidence_review = json.loads(
+                (Path(directory) / report["evidence_review_file"]).read_text(
+                    encoding="utf-8"
+                )
+            )
             artifact_names = {path.name for path in Path(directory).iterdir()}
-            self.assertEqual(len(artifact_names), 4)
+            self.assertEqual(len(artifact_names), 5)
             self.assertTrue((Path(directory) / report["story_blueprint_file"]).is_file())
             self.assertTrue((Path(directory) / report["puzzle_blueprint_file"]).is_file())
             production_engine.validate_case_data(
@@ -838,6 +870,27 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["status"], "success")
         self.assertEqual(report["requests_made"], 3)
         self.assertEqual(report["structural_validation"], "passed")
+        self.assertEqual(
+            report["evidence_review"],
+            "paraphrase_semantics_require_human_review",
+        )
+        self.assertEqual(
+            report["paraphrases_requiring_human_review"],
+            [{
+                "stage": 1,
+                "claim_type": "evidence",
+                "claim_id": puzzles["puzzles"][0]["evidence"][0]["evidence_id"],
+            }],
+        )
+        self.assertEqual(
+            report["stages"][2]["evidence_coverage"],
+            "manual_review_required",
+        )
+        self.assertFalse(saved_evidence_review["semantic_equivalence_verified"])
+        self.assertEqual(
+            saved_evidence_review["automatic_check"],
+            "literal_quote_presence_only",
+        )
         self.assertEqual(
             [stage["stage"] for stage in report["stages"]],
             ["story_architect", "puzzle_designer", "radio_drama_writer"],
@@ -906,6 +959,236 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["requests_made"], 0)
         self.assertEqual(files, [report["report_file"]])
         self.assertTrue(all(stage["status"] == "not_started" for stage in report["stages"][1:]))
+
+    def test_multistage_cancellation_at_stage_b_or_c_preserves_validated_outputs(self):
+        for cancel_at in (1, 2):
+            with self.subTest(stage=cancel_at), tempfile.TemporaryDirectory() as directory:
+                story = valid_story_blueprint()
+                puzzles = valid_puzzle_blueprint(story)
+                script = valid_radio_script(story, puzzles)
+                response_data = [story, puzzles, script]
+
+                def make_client():
+                    calls = []
+
+                    def opener(request, timeout):
+                        calls.append(request)
+                        return FakeResponse(
+                            full_mystery_response(response_data[len(calls) - 1])
+                        )
+
+                    clock = FakeClock()
+                    client = diagnostic.GeminiClient(
+                        "mock-key",
+                        opener=opener,
+                        clock=clock.clock,
+                        sleeper=clock.sleep,
+                    )
+                    return client, calls
+
+                first_client, first_calls = make_client()
+                first_report = diagnostic.run_multistage_mystery_test(
+                    first_client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: True,
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+                self.assertEqual(first_report["status"], "success")
+                self.assertEqual(len(first_calls), 3)
+                preserved_names = [
+                    first_report["story_blueprint_file"],
+                    first_report["puzzle_blueprint_file"],
+                    first_report["generated_case_file"],
+                    first_report["evidence_review_file"],
+                ]
+                preserved_content = {
+                    name: Path(directory, name).read_bytes() for name in preserved_names
+                }
+
+                second_client, second_calls = make_client()
+                confirmations = []
+                second_report = diagnostic.run_multistage_mystery_test(
+                    second_client,
+                    directory,
+                    diagnostic.FLASH_LITE_35_STORY_MODEL,
+                    diagnostic.DEFAULT_PIPELINE_TIMEOUTS.copy(),
+                    confirm=lambda _label: (
+                        confirmations.append(_label)
+                        or len(confirmations) <= cancel_at
+                    ),
+                    say=lambda _message: None,
+                    theme=story["theme"],
+                    difficulty=story["difficulty"],
+                )
+
+                self.assertEqual(second_report["status"], "cancelled")
+                self.assertEqual(second_report["cancelled_stage"], (
+                    "puzzle_designer" if cancel_at == 1 else "radio_drama_writer"
+                ))
+                self.assertEqual(len(second_calls), cancel_at)
+                self.assertEqual(second_report["requests_made"], cancel_at)
+                self.assertEqual(
+                    second_report["story_blueprint_file"] is not None, True
+                )
+                self.assertEqual(
+                    second_report["puzzle_blueprint_file"] is not None,
+                    cancel_at == 2,
+                )
+                self.assertIsNone(second_report["generated_case_file"])
+                self.assertEqual(
+                    len(set(preserved_names + [
+                        second_report["story_blueprint_file"],
+                        second_report["puzzle_blueprint_file"],
+                        second_report["report_file"],
+                    ])),
+                    len(preserved_names) + 3,
+                )
+                for name, content in preserved_content.items():
+                    self.assertEqual(Path(directory, name).read_bytes(), content)
+
+    def test_multistage_pipeline_allows_shorter_later_hints_but_keeps_them_distinct(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        fact = puzzles["puzzles"][0]["evidence"][0]["fact"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                fact, fact.rstrip(".") + "!"
+            )
+        )
+        script["case"]["stages"][0]["hints"] = [
+            "Notice the clock's careful notation.",
+            "Check the clock.",
+            "Compare both records.",
+        ]
+
+        case, evidence_review = diagnostic._validate_radio_script(script, story, puzzles)
+
+        self.assertIs(case, script["case"])
+        self.assertEqual(
+            evidence_review["paraphrases_requiring_human_review"],
+            [],
+        )
+        script["case"]["stages"][0]["hints"][1] = script["case"]["stages"][0]["hints"][0]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "duplicate_hints")
+
+    def test_multistage_pipeline_flags_paraphrase_for_human_review_without_semantic_guessing(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        puzzle = puzzles["puzzles"][0]
+        evidence = puzzle["evidence"][0]
+        paraphrase = "Mara heard the eastern clock chime at 6."
+        stage_text = script["case"]["stages"][0]["dialogue_turns"][1]["text"]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = stage_text.replace(
+            evidence["fact"], paraphrase
+        )
+        entry = next(
+            item for item in script["evidence_dialogue_map"]
+            if item["claim_id"] == evidence["evidence_id"]
+        )
+        entry["coverage_type"] = "paraphrase"
+        entry["spoken_quote"] = paraphrase
+
+        case, review = diagnostic._validate_radio_script(script, story, puzzles)
+
+        self.assertIs(case, script["case"])
+        self.assertFalse(review["semantic_equivalence_verified"])
+        self.assertEqual(
+            review["paraphrases_requiring_human_review"],
+            [{
+                "stage": 1,
+                "claim_type": "evidence",
+                "claim_id": evidence["evidence_id"],
+            }],
+        )
+        self.assertEqual(
+            next(
+                claim for claim in review["claims"]
+                if claim["claim_id"] == evidence["evidence_id"]
+            )["status"],
+            "paraphrase_requires_human_review",
+        )
+
+        entry["coverage_type"] = "verbatim"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "required_evidence_not_spoken")
+
+    def test_multistage_pipeline_requires_discoveries_and_puzzle_proof_references(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        first_discovery = story["discovery_sequence"][0]
+        script["case"]["stages"][0]["dialogue_turns"][1]["text"] = (
+            script["case"]["stages"][0]["dialogue_turns"][1]["text"].replace(
+                first_discovery["discovery"], "A different observation occurs."
+            )
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "required_discovery_not_spoken")
+
+        script = valid_radio_script(story, puzzles)
+        script["case"]["stages"][0]["solvability_proof"] = (
+            "Derived four-digit answer: 2000, from unrelated evidence."
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "radio_script_puzzle_mismatch")
+
+        script = valid_radio_script(story, puzzles)
+        script["case"]["story_arc"]["character_motivations"][0]["motivation"] = (
+            "A different motivation."
+        )
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic._validate_radio_script(script, story, puzzles)
+        self.assertEqual(raised.exception.category, "radio_script_story_mismatch")
+
+    def test_pipeline_answer_leakage_detects_spoken_digit_names(self):
+        self.assertTrue(diagnostic._answer_leaks(
+            "The code is two, zero, zero, zero.",
+            "2000",
+        ))
+        self.assertTrue(diagnostic._answer_leaks(
+            "Dial two and zero and zero and zero.",
+            "2000",
+        ))
+        self.assertFalse(diagnostic._answer_leaks(
+            "The code is two, zero, zero, one.",
+            "2000",
+        ))
+
+    def test_pipeline_does_not_force_every_approved_character_to_speak(self):
+        story = valid_story_blueprint()
+        puzzles = valid_puzzle_blueprint(story)
+        script = valid_radio_script(story, puzzles)
+        extra_character = {
+            "name": "Ned Bell",
+            "role": "Night porter",
+            "motivation": "He wants the guests to stay safe.",
+            "personality": "Quiet and careful.",
+            "speech_style": "Brief, thoughtful replies.",
+            "what_they_know": "He knows which doors are locked.",
+        }
+        story["characters"].append(extra_character)
+        script["case"]["supporting_characters"].append(extra_character["name"])
+        script["case"]["story_arc"]["character_motivations"].append({
+            "character": extra_character["name"],
+            "motivation": extra_character["motivation"],
+        })
+
+        diagnostic._validate_radio_script(script, story, puzzles)
+
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(script["case"])
+        self.assertEqual(raised.exception.category, "missing_recurring_dialogue")
 
     def test_multistage_puzzle_designer_can_flag_a_story_design_problem(self):
         story = valid_story_blueprint()

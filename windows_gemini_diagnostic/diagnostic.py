@@ -716,7 +716,12 @@ def _validate_dialogue_turns(turns, category, known_speakers):
     return speakers
 
 
-def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=None):
+def validate_full_mystery(
+    case_data,
+    expected_theme=None,
+    expected_difficulty=None,
+    require_each_supporting_speaker=True,
+):
     """Mirror production case checks and enforce the diagnostic's five-stage brief."""
     if not isinstance(case_data, dict):
         raise MysteryStructureError("response_not_object")
@@ -831,9 +836,7 @@ def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=No
         turns = stage.get("dialogue_turns")
         if not isinstance(turns, list) or not 1 <= len(turns) <= 6:
             raise MysteryStructureError("invalid_dialogue_turns")
-        stage_speakers = _validate_dialogue_turns(
-            turns, "invalid_dialogue_turn", known_speakers
-        )
+        _validate_dialogue_turns(turns, "invalid_dialogue_turn", known_speakers)
         spoken_text = []
         stage_has_operator = False
         for turn in turns:
@@ -843,7 +846,6 @@ def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=No
                 stage_has_operator = True
             if speaker in normalized_characters:
                 supporting_speakers.add(speaker)
-        supporting_speakers.update(stage_speakers & set(normalized_characters))
         if not 75 <= len(" ".join(spoken_text).split()) <= 115:
             raise MysteryStructureError("dialogue_word_count")
         operator_stages += int(stage_has_operator)
@@ -853,13 +855,16 @@ def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=No
             raise MysteryStructureError("invalid_narrative_progression")
         consequences.add(consequence.casefold())
 
-        transition_speakers = _validate_dialogue_turns(
+        _validate_dialogue_turns(
             stage.get("success_transition"),
             "invalid_success_transition",
             known_speakers,
         )
-        supporting_speakers.update(transition_speakers & set(normalized_characters))
-
+        supporting_speakers.update(
+            turn["speaker"].casefold()
+            for turn in stage["success_transition"]
+            if turn["speaker"].casefold() in normalized_characters
+        )
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
             _required_string(hint) for hint in hints
@@ -875,9 +880,9 @@ def validate_full_mystery(case_data, expected_theme=None, expected_difficulty=No
         if not _required_string(stage.get("recap")):
             raise MysteryStructureError("missing_recap")
 
-    if (
-        operator_stages < 3
-        or supporting_speakers != set(normalized_characters)
+    if operator_stages < 3 or (
+        require_each_supporting_speaker
+        and supporting_speakers != set(normalized_characters)
     ):
         raise MysteryStructureError("missing_recurring_dialogue")
     return case_data
@@ -1324,10 +1329,17 @@ def _radio_drama_writer_prompt(story_blueprint, puzzle_blueprint):
 You are Stage C, the Radio Drama Writer. Write the complete player-facing
 radio drama using only the validated story and puzzle blueprints below. Both
 are authoritative. Do not change the plot, cast, motivations, discoveries,
-consequences, puzzle styles, answers, or proof. Do not introduce evidence
-needed for a solution except the approved evidence statements. Include every
-required evidence fact naturally in spoken investigation dialogue and quote
-the exact spoken wording in evidence_dialogue_map so it can be checked.
+consequences, puzzle styles, answers, or required evidence. Do not introduce
+new evidence needed for a solution. Include each approved discovery and every
+required evidence fact naturally in its stage's spoken investigation dialogue.
+For each claim, map an actual dialogue quote and label it "verbatim" if the
+approved wording is spoken or "paraphrase" if it is restated in different
+words. Never label a paraphrase as verbatim. The diagnostic checks only that
+the quoted words occur in dialogue; paraphrase meaning is not machine-verified
+and will be explicitly flagged for human review.
+Include exactly one map entry for every approved discovery ID and every
+required evidence ID. A quote must be a contiguous excerpt from that stage's
+investigation dialogue.
 
 APPROVED STORY BLUEPRINT:
 {json.dumps(story_blueprint, ensure_ascii=False, sort_keys=True)}
@@ -1348,15 +1360,20 @@ revelation or development before the next investigation. The fifth transition
 must lead naturally into the approved success ending. Do not force a
 transition format, length, or duration.
 
-For each stage use 75-115 spoken words in 1-6 speaker-tagged dialogue turns.
-Include The Operator in at least three stages and have every listed supporting
-character speak. Include three progressively clearer, answer-free hints;
-the last may explain the method but not state the answer. Preserve each
-approved narrative_consequence exactly. Keep answers and proof private in
-the case fields. Never say or write an answer in any player-facing field.
+For each stage use 75-115 spoken words in 1-6 speaker-tagged dialogue turns,
+matching the existing production-compatible case bounds. Include The Operator
+in at least three stages. Use supporting characters in scenes where they
+naturally belong; do not force every listed character into a scene. Include
+three distinct, progressively clearer, answer-free hints; the last may explain
+the method but not state the answer. Preserve each approved
+narrative_consequence exactly. Keep answers and proof private in the case
+fields. Include the approved answer and required evidence IDs in each private
+proof, but the proof may state its derivation naturally. Never say or write an
+answer in any player-facing field.
 
 Return ONLY JSON with this shape. The outer wrapper is diagnostic-only; the
-saved final case will contain only "case", not "evidence_dialogue_map".
+saved final case will contain only "case". A local evidence-review file
+records literal coverage and any paraphrase needing human review.
 {{
   "case": {{
     "theme": "Approved theme",
@@ -1400,7 +1417,20 @@ saved final case will contain only "case", not "evidence_dialogue_map".
     "failure_endings": ["The approved distinct failure endings"]
   }},
   "evidence_dialogue_map": [
-    {{"stage": 1, "evidence_id": "s1_e1", "spoken_quote": "Exact words in that stage's dialogue"}}
+    {{
+      "stage": 1,
+      "claim_type": "evidence",
+      "claim_id": "s1_e1",
+      "coverage_type": "verbatim or paraphrase",
+      "spoken_quote": "Exact excerpt from that stage's dialogue"
+    }},
+    {{
+      "stage": 1,
+      "claim_type": "discovery",
+      "claim_id": "discovery_1",
+      "coverage_type": "verbatim or paraphrase",
+      "spoken_quote": "Exact excerpt from that stage's dialogue"
+    }}
   ]
 }}
 The final case must contain exactly five stages. Do not include blueprint-only
@@ -1579,6 +1609,8 @@ def _validate_puzzle_blueprint(puzzles, story):
             or proof.get("answer") != answer
             or not isinstance(required_ids, list)
             or len(required_ids) != len(current_ids)
+            or not all(_pipeline_string(evidence_id) for evidence_id in required_ids)
+            or len(set(required_ids)) != len(required_ids)
             or set(required_ids) != set(current_ids)
             or not isinstance(steps, list)
             or not steps
@@ -1592,6 +1624,7 @@ def _validate_puzzle_blueprint(puzzles, story):
                 not isinstance(step, dict)
                 or not isinstance(step_ids, list)
                 or not step_ids
+                or not all(_pipeline_string(evidence_id) for evidence_id in step_ids)
                 or not _pipeline_string(step.get("deduction"))
                 or any(evidence_id not in current_ids for evidence_id in step_ids)
             ):
@@ -1625,11 +1658,29 @@ def _answer_leaks(text, answer):
         return True
     separator = r"[^0-9]{0,8}"
     pattern = r"(?<!\d)" + separator.join(re.escape(digit) for digit in answer) + r"(?!\d)"
-    return re.search(pattern, text) is not None
+    if re.search(pattern, text) is not None:
+        return True
+    digit_words = {
+        "0": r"(?:zero|oh)",
+        "1": "one",
+        "2": "two",
+        "3": "three",
+        "4": "four",
+        "5": "five",
+        "6": "six",
+        "7": "seven",
+        "8": "eight",
+        "9": "nine",
+    }
+    spoken_digits = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|[\s-]+)"
+    spoken_pattern = r"(?<![a-z])" + spoken_digits.join(
+        digit_words[digit] for digit in answer
+    ) + r"(?![a-z])"
+    return re.search(spoken_pattern, text, flags=re.IGNORECASE) is not None
 
 
 def _normalized_spoken_text(text):
-    return " ".join(text.casefold().split())
+    return " ".join(re.sub(r"[^\w]+", " ", text.casefold()).split())
 
 
 def _validate_radio_script(script, story, puzzles):
@@ -1643,6 +1694,7 @@ def _validate_radio_script(script, story, puzzles):
         case,
         expected_theme=story["theme"],
         expected_difficulty=story["difficulty"],
+        require_each_supporting_speaker=False,
     )
 
     if (
@@ -1698,29 +1750,43 @@ def _validate_radio_script(script, story, puzzles):
     ]
 
     planned = puzzles["puzzles"]
-    evidence_lookup = {}
+    approved_claims = {}
     for puzzle in planned:
-        evidence_lookup[puzzle["stage"]] = {
-            item["evidence_id"]: item["fact"] for item in puzzle["evidence"]
-        }
+        stage_number = puzzle["stage"]
+        approved_discovery = story["discovery_sequence"][stage_number - 1]
+        approved_claims[
+            (stage_number, "discovery", approved_discovery["discovery_id"])
+        ] = approved_discovery["discovery"]
+        for item in puzzle["evidence"]:
+            approved_claims[(stage_number, "evidence", item["evidence_id"])] = item["fact"]
     if not isinstance(evidence_map, list):
         raise MysteryStructureError("invalid_evidence_dialogue_map")
-    expected_map_size = sum(len(items) for items in evidence_lookup.values())
-    if len(evidence_map) != expected_map_size:
+    if len(evidence_map) != len(approved_claims):
         raise MysteryStructureError("invalid_evidence_dialogue_map")
     map_entries = {}
     for entry in evidence_map:
         if (
             not isinstance(entry, dict)
             or type(entry.get("stage")) is not int
-            or not _pipeline_string(entry.get("evidence_id"))
+            or not _pipeline_string(entry.get("claim_type"))
+            or entry["claim_type"] not in {"evidence", "discovery"}
+            or not _pipeline_string(entry.get("claim_id"))
+            or not _pipeline_string(entry.get("coverage_type"))
+            or entry["coverage_type"] not in {"verbatim", "paraphrase"}
             or not _pipeline_string(entry.get("spoken_quote"))
         ):
             raise MysteryStructureError("invalid_evidence_dialogue_map")
-        key = (entry["stage"], entry["evidence_id"])
-        if key in map_entries or entry["evidence_id"] not in evidence_lookup.get(entry["stage"], {}):
+        key = (entry["stage"], entry["claim_type"], entry["claim_id"])
+        if key in map_entries or key not in approved_claims:
             raise MysteryStructureError("invalid_evidence_dialogue_map")
-        map_entries[key] = entry["spoken_quote"]
+        map_entries[key] = entry
+
+    evidence_review = {
+        "automatic_check": "literal_quote_presence_only",
+        "semantic_equivalence_verified": False,
+        "human_review_required": True,
+        "claims": [],
+    }
 
     for index, (stage, puzzle, discovery) in enumerate(
         zip(case["stages"], planned, story["discovery_sequence"]), start=1
@@ -1733,14 +1799,15 @@ def _validate_radio_script(script, story, puzzles):
             raise MysteryStructureError("radio_script_puzzle_mismatch")
         proof = stage["solvability_proof"]
         if any(
-            step["deduction"] not in proof
-            for step in puzzle["solution_proof"]["derivation_steps"]
+            evidence_id not in proof
+            for evidence_id in puzzle["solution_proof"]["required_evidence_ids"]
         ):
             raise MysteryStructureError("radio_script_puzzle_mismatch")
 
-        spoken = _normalized_spoken_text(
-            " ".join(turn["text"] for turn in stage["dialogue_turns"])
-        )
+        spoken_turns = [
+            _normalized_spoken_text(turn["text"])
+            for turn in stage["dialogue_turns"]
+        ]
         all_player_text = [
             turn["text"] for turn in stage["dialogue_turns"]
         ] + [
@@ -1751,22 +1818,52 @@ def _validate_radio_script(script, story, puzzles):
         if any(_answer_leaks(text, stage["answer"]) for text in all_player_text + global_player_text):
             raise MysteryStructureError("answer_leakage")
         hints = stage["hints"]
-        hint_word_counts = [len(hint.split()) for hint in hints]
-        if (
-            len({_normalized_spoken_text(hint) for hint in hints}) != 3
-            or not hint_word_counts[0] < hint_word_counts[1] < hint_word_counts[2]
-        ):
-            raise MysteryStructureError("non_progressive_hints")
+        if len({_normalized_spoken_text(hint) for hint in hints}) != 3:
+            raise MysteryStructureError("duplicate_hints")
 
-        for evidence_id, fact in evidence_lookup[index].items():
-            quote = map_entries.get((index, evidence_id))
-            if (
-                quote is None
-                or _normalized_spoken_text(quote) not in spoken
-                or _normalized_spoken_text(fact) not in spoken
-            ):
-                raise MysteryStructureError("required_evidence_not_spoken")
-    return case
+        for key, approved_text in approved_claims.items():
+            stage_number, claim_type, claim_id = key
+            if stage_number != index:
+                continue
+            entry = map_entries.get(key)
+            quote = _normalized_spoken_text(entry["spoken_quote"])
+            if not any(quote in turn for turn in spoken_turns):
+                category = (
+                    "required_discovery_not_spoken"
+                    if claim_type == "discovery"
+                    else "required_evidence_not_spoken"
+                )
+                raise MysteryStructureError(category)
+            if entry["coverage_type"] == "verbatim":
+                if not any(_normalized_spoken_text(approved_text) in turn for turn in spoken_turns):
+                    category = (
+                        "required_discovery_not_spoken"
+                        if claim_type == "discovery"
+                        else "required_evidence_not_spoken"
+                    )
+                    raise MysteryStructureError(category)
+                status = "verbatim_text_present"
+            else:
+                status = "paraphrase_requires_human_review"
+            evidence_review["claims"].append({
+                "stage": index,
+                "claim_type": claim_type,
+                "claim_id": claim_id,
+                "coverage_type": entry["coverage_type"],
+                "status": status,
+                "approved_text": approved_text,
+                "spoken_quote": entry["spoken_quote"],
+            })
+    evidence_review["paraphrases_requiring_human_review"] = [
+        {
+            "stage": claim["stage"],
+            "claim_type": claim["claim_type"],
+            "claim_id": claim["claim_id"],
+        }
+        for claim in evidence_review["claims"]
+        if claim["coverage_type"] == "paraphrase"
+    ]
+    return case, evidence_review
 
 
 def _save_pipeline_json(output_directory, filename, data):
@@ -1790,11 +1887,25 @@ def run_multistage_mystery_test(
         raise ValueError("Pipeline timeouts must be integers between 30 and 3600 seconds.")
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
-    run_stamp = (
+    run_stamp_base = (
         datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         + "_"
         + uuid.uuid4().hex[:8]
     )
+    run_stamp = run_stamp_base
+    collision = 0
+    while any(
+        (output_directory / f"{prefix}_{run_stamp}.json").exists()
+        for prefix in (
+            "generation_report",
+            "story_blueprint",
+            "puzzle_blueprint",
+            "generated_case",
+            "evidence_review",
+        )
+    ):
+        collision += 1
+        run_stamp = f"{run_stamp_base}_{collision}"
     report_name = f"generation_report_{run_stamp}.json"
     report_path = output_directory / report_name
     stage_specs = (
@@ -1817,6 +1928,7 @@ def run_multistage_mystery_test(
             "structural_validation": "not_run",
             "error_category": None,
             "validation_error": None,
+            "evidence_coverage": "not_run",
             "output_file": None,
         }
         for stage_id, label in stage_specs
@@ -1837,6 +1949,9 @@ def run_multistage_mystery_test(
         "story_blueprint_file": None,
         "puzzle_blueprint_file": None,
         "generated_case_file": None,
+        "evidence_review_file": None,
+        "evidence_review": "not_run",
+        "paraphrases_requiring_human_review": [],
         "report_file": report_name,
         "stages": stage_records,
     }
@@ -1846,6 +1961,7 @@ def run_multistage_mystery_test(
         "story_architect": f"story_blueprint_{run_stamp}.json",
         "puzzle_designer": f"puzzle_blueprint_{run_stamp}.json",
         "radio_drama_writer": f"generated_case_{run_stamp}.json",
+        "evidence_review": f"evidence_review_{run_stamp}.json",
     }
 
     try:
@@ -1901,11 +2017,27 @@ def run_multistage_mystery_test(
                     _save_pipeline_json(output_directory, filename, generated)
                     report["puzzle_blueprint_file"] = filename
                 else:
-                    final_case = _validate_radio_script(
+                    final_case, evidence_review = _validate_radio_script(
                         generated,
                         artifacts["story_architect"],
                         artifacts["puzzle_designer"],
                     )
+                    evidence_review_name = output_filenames["evidence_review"]
+                    _save_pipeline_json(
+                        output_directory, evidence_review_name, evidence_review
+                    )
+                    report["evidence_review_file"] = evidence_review_name
+                    report["paraphrases_requiring_human_review"] = evidence_review[
+                        "paraphrases_requiring_human_review"
+                    ]
+                    if report["paraphrases_requiring_human_review"]:
+                        report["evidence_review"] = "paraphrase_semantics_require_human_review"
+                        stage_record["evidence_coverage"] = "manual_review_required"
+                    else:
+                        report["evidence_review"] = (
+                            "literal_coverage_checked_logical_review_still_required"
+                        )
+                        stage_record["evidence_coverage"] = "literal_coverage_checked"
                     filename = output_filenames[stage_id]
                     _save_pipeline_json(output_directory, filename, final_case)
                     report["generated_case_file"] = filename
@@ -1958,15 +2090,16 @@ def run_multistage_mystery_test(
             report["structural_validation"] = "passed"
     finally:
         report["requests_made"] = client.request_count - requests_before
-        report_path.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        with report_path.open("x", encoding="utf-8") as output:
+            json.dump(report, output, indent=2, ensure_ascii=False)
+            output.write("\n")
 
     say(f"Pipeline status: {report['status']}")
     say(f"Requests made: {report['requests_made']}")
     say(f"Local outputs and sanitised report: {output_directory}")
     say("Structural checks do not prove puzzle logic or literary quality; human review is required.")
+    if report["evidence_review"] == "paraphrase_semantics_require_human_review":
+        say("Paraphrased clues or discoveries are flagged for explicit human comparison.")
     return report
 
 
