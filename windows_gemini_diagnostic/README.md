@@ -76,21 +76,48 @@ labels, spoken-clue requirements, answer rules, hints, reactions, and endings.
 It generates exactly five stages using generic fictional details (never
 household personalization), and asks for the production-style recurring
 Operator, distinct supporting voices, an antagonist motive, and consequences.
-It additionally requires at least four distinct puzzle styles and every
-listed supporting character to speak. Antagonist details are supplemental
-JSON fields. These additions are diagnostic-only; the production engine is
-not imported or changed.
+It encourages natural puzzle variety but imposes no style count or distribution;
+all stage tags must still be supported values. It also requires every listed
+supporting character to speak. Antagonist details are supplemental JSON fields.
+These additions are diagnostic-only; the production engine is not imported or
+changed.
 
-The diagnostic checks the production-compatible JSON structure: ordered
-stages, speaker-tagged dialogue word count and bounds, four-digit unique
-non-reserved answers, proof fields, supported puzzle styles, hints, wrong-guess
-reactions, case metadata, and distinct failure endings. It also checks the
-assignment's five-stage, four-style, Operator, supporting-speaker, and
-antagonist requirements. A passing result means **structural validation
-passed**; it does not establish that clues are actually sound. **Editorial
-review is not run** because that would be another API request and needs
-separate owner confirmation. **Human review is still required**; Gemini must
-not be treated as proof of its own puzzles.
+The standalone validator mirrors the production engine's main structural
+checks: stage ordering, speaker-tagged dialogue bounds, four-digit unique
+non-reserved answers, proof fields, recognized puzzle tags, hints,
+wrong-guess reactions, case metadata, and distinct failure endings. The
+repository tests also pass the diagnostic's case fixture through
+the actual production `validate_case_data` function on current `main`.
+Production validation is not imported at runtime because this Windows utility
+is intended to run independently from this folder.
+
+**Compatibility limits:** the diagnostic always requests exactly five stages,
+while production accepts five to ten. The extra `antagonist` object
+(`name`, `motivation`, `consequences`) is not a production case field; the
+current production validator tolerates unknown fields but the engine does not
+use this object. Conversely, production validation adds a derived
+`caller_speech` field to each stage, and production generation adds
+`voice_profiles`; this diagnostic's saved case JSON contains neither. The
+diagnostic also requires The Operator in at least three stages and every
+listed supporting character to speak, which production validation does not
+require. It requires at least four wrong-answer reactions, matching the
+strictest production difficulty but exceeding the minimum for easier
+difficulties. Normal production generation has no minimum puzzle-style count;
+the separate Christmas preparation path currently requires four styles and is
+not what this diagnostic tests. The case JSON is not a complete
+`case_state.json`; production stores it inside a game-state envelope with
+theme, difficulty, lives,
+progress, villain, and case metadata. Therefore, a case that passes these
+checks may be accepted as production `case_data`, but the saved file cannot
+be loaded directly as an active game save without wrapping/populating that
+state. Direct gameplay loading is not tested, so full production compatibility
+is not claimed.
+
+A passing result means **structural validation passed**; it does not establish
+that clues are actually sound. **Editorial review is not run** because that
+would be another API request and needs separate owner confirmation. **Human
+review is still required**; Gemini must not be treated as proof of its own
+puzzles.
 
 To run the optional comparison only after the Gemini 3.5 test succeeds, issue
 this separate command:

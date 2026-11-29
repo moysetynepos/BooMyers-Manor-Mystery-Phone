@@ -41,7 +41,7 @@ def story_response():
 
 def valid_full_mystery():
     stages = []
-    styles = diagnostic.PUZZLE_STYLES[:5]
+    styles = (diagnostic.PUZZLE_STYLES[0],) * 5
     operator_text = "The line is clear. Listen closely, and I shall connect the next witness."
     witness_text = " ".join(f"clue{index}" for index in range(70))
     for index, (answer, style) in enumerate(
@@ -300,6 +300,13 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             generated_case = json.loads(
                 (Path(directory) / report["generated_case_file"]).read_text(encoding="utf-8")
             )
+            self.assertNotIn("caller_speech", generated_case["stages"][0])
+            self.assertNotIn("voice_profiles", generated_case)
+            self.assertIn("antagonist", generated_case)
+            self.assertEqual(
+                len({stage["puzzle_style"] for stage in generated_case["stages"]}),
+                1,
+            )
             production_engine.validate_case_data(
                 generated_case,
                 max_lives=5,
@@ -308,6 +315,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 min_dialogue_words=75,
                 max_dialogue_words=115,
             )
+            self.assertIn("caller_speech", generated_case["stages"][0])
             saved_report = json.loads(
                 (Path(directory) / report["report_file"]).read_text(encoding="utf-8")
             )
@@ -369,19 +377,34 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["human_review"], "required")
         self.assertTrue(report_path_exists)
 
-    def test_full_mystery_rejects_reserved_answers_and_insufficient_variety(self):
+    def test_full_mystery_accepts_repeated_styles_but_rejects_unknown_style(self):
+        self.assertEqual(diagnostic.PUZZLE_STYLES, production_engine.PUZZLE_STYLES)
+        self.assertTrue(diagnostic.RESERVED_CODES <= production_engine.RESERVED_CODES)
+        self.assertTrue(all(
+            code in diagnostic.RESERVED_CODES
+            or code.endswith(("01", "02", "03", "04", "05"))
+            for code in production_engine.RESERVED_CODES
+        ))
+
+        case = valid_full_mystery()
+        self.assertEqual(
+            {stage["puzzle_style"] for stage in case["stages"]},
+            {diagnostic.PUZZLE_STYLES[0]},
+        )
+        self.assertIs(diagnostic.validate_full_mystery(case), case)
+
+        case = valid_full_mystery()
+        case["stages"][0]["puzzle_style"] = "made_up_style"
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "invalid_puzzle_style")
+
+    def test_full_mystery_rejects_reserved_answers(self):
         case = valid_full_mystery()
         case["stages"][0]["answer"] = "1940"
         with self.assertRaises(diagnostic.MysteryStructureError) as raised:
             diagnostic.validate_full_mystery(case)
         self.assertEqual(raised.exception.category, "invalid_answer")
-
-        case = valid_full_mystery()
-        for stage in case["stages"][2:]:
-            stage["puzzle_style"] = case["stages"][0]["puzzle_style"]
-        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
-            diagnostic.validate_full_mystery(case)
-        self.assertEqual(raised.exception.category, "insufficient_puzzle_variety")
 
     def test_full_mystery_quota_failure_is_reported_without_retry_or_raw_error(self):
         calls = []

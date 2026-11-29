@@ -504,13 +504,14 @@ resolve the mystery, and failure endings must show distinct consequences.
 Every stage must be a playable telephone puzzle. Each answer is a unique,
 derivable four-digit string, with all necessary evidence spoken aloud. Do not
 rely on outside trivia, visual information, or unstated conventions other than
-standard telephone dial letters. Use varied, non-formulaic puzzle approaches
-from the supported styles below; use at least four distinct styles across the
-five stages, in an order that follows the story rather than a template. Each
-stage's dialogue must contain 75 to 115 spoken words total, in one to six
-speaker-tagged turns, with The Operator present in at least three stages and
-at least one supporting character speaking. Give every stage three useful
-hints, at least four distinct escalating wrong-answer reactions, and an
+standard telephone dial letters. Use puzzle approaches from the supported
+styles below where they naturally serve the story; variety is encouraged, not
+required, and styles may recur when coherent. Do not follow a fixed sequence
+or distribution. Each stage's dialogue must contain 75 to 115 spoken words
+total, in one to six
+speaker-tagged turns, with The Operator present in at least three stages.
+Give every stage three useful hints, at least four distinct escalating
+wrong-answer reactions, and an
 internal derivation that shows the exact answer and why the spoken clues rule
 out reasonable alternatives. Every listed supporting character must speak in
 at least one stage and have a distinct voice.
@@ -614,7 +615,6 @@ def validate_full_mystery(case_data):
         raise MysteryStructureError("stage_count")
 
     answers = set()
-    styles = set()
     operator_stages = 0
     supporting_speakers = set()
     for index, stage in enumerate(stages, start=1):
@@ -634,7 +634,6 @@ def validate_full_mystery(case_data):
         style = stage.get("puzzle_style")
         if style not in PUZZLE_STYLES:
             raise MysteryStructureError("invalid_puzzle_style")
-        styles.add(style)
 
         proof = stage.get("solvability_proof")
         if not _required_string(proof) or answer not in proof:
@@ -682,8 +681,6 @@ def validate_full_mystery(case_data):
         if not _required_string(stage.get("recap")):
             raise MysteryStructureError("missing_recap")
 
-    if len(styles) < 4:
-        raise MysteryStructureError("insufficient_puzzle_variety")
     if (
         operator_stages < 3
         or supporting_speakers != {character.casefold() for character in characters}
