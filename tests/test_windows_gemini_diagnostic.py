@@ -17,6 +17,7 @@ from windows_gemini_diagnostic import diagnostic
 class FakeResponse:
     def __init__(self, value):
         self.value = json.dumps(value).encode("utf-8")
+        self.status = 200
 
     def __enter__(self):
         return self
@@ -170,6 +171,52 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["requests_made"], 1)
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0][1], 120)
+        self.assertIn(f"/models/{diagnostic.STORY_MODEL}:", requests[0][0].full_url)
+
+    def test_flash_lite_story_only_uses_documented_model_once_with_60_second_timeout(self):
+        secret = "comparison-key"
+        requests = []
+
+        def opener(request, timeout):
+            requests.append((request, timeout))
+            return FakeResponse(story_response())
+
+        client = diagnostic.GeminiClient(secret, opener=opener)
+        with tempfile.TemporaryDirectory() as directory:
+            report = diagnostic.run_diagnostics(
+                client,
+                directory,
+                confirm=lambda _label: True,
+                say=lambda _message: None,
+                story_only=True,
+                story_model=diagnostic.FLASH_LITE_STORY_MODEL,
+                story_timeout=60,
+            )
+
+        self.assertEqual(len(requests), 1)
+        request, timeout = requests[0]
+        self.assertEqual(timeout, 60)
+        self.assertEqual(
+            request.full_url,
+            "https://generativelanguage.googleapis.com/v1beta/"
+            "models/gemini-3.1-flash-lite:generateContent",
+        )
+        self.assertEqual(request.get_header("X-goog-api-key"), secret)
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(
+            payload["generationConfig"],
+            {
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "low"},
+            },
+        )
+        self.assertEqual(client.request_count, 1)
+        self.assertEqual(report["requests_made"], 1)
+        self.assertEqual(report["tests"][0]["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(report["tests"][0]["status"], "success")
+        self.assertEqual(report["tests"][0]["response_status"], 200)
+        self.assertIsNone(report["tests"][0]["error_category"])
+        self.assertNotIn(secret, json.dumps(report))
 
     def test_invalid_story_json_and_shape_are_reported_as_invalid_response(self):
         class InvalidResponse:
@@ -306,6 +353,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(client.request_count, 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(report["tests"][0]["error_category"], "quota_exhausted")
+        self.assertEqual(report["tests"][0]["response_status"], 429)
         self.assertEqual(len(report["tests"]), 1)
 
     def test_story_only_makes_at_most_one_confirmed_story_request_and_no_tts(self):
@@ -444,6 +492,25 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             self.assertNotIn(secret, captured.getvalue())
             report_text = (output_path / "test_report.json").read_text(encoding="utf-8")
             self.assertNotIn(secret, report_text)
+
+    def test_flash_lite_command_selects_only_the_new_story_test(self):
+        with (
+            patch.object(diagnostic.getpass, "getpass", return_value="hidden-key"),
+            patch.object(
+                diagnostic,
+                "run_diagnostics",
+                return_value={"tests": []},
+            ) as run_diagnostics,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            diagnostic.main(["--flash-lite-story-only"])
+
+        self.assertTrue(run_diagnostics.call_args.kwargs["story_only"])
+        self.assertEqual(
+            run_diagnostics.call_args.kwargs["story_model"],
+            diagnostic.FLASH_LITE_STORY_MODEL,
+        )
+        self.assertEqual(run_diagnostics.call_args.kwargs["story_timeout"], 60)
 
 
 if __name__ == "__main__":

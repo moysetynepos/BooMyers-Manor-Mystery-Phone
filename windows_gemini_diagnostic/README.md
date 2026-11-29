@@ -35,6 +35,17 @@ if you decline confirmation. Its single request uses a 120-second timeout and
 Gemini's documented low thinking level for a simple response. The same test
 report is updated locally.
 
+To compare Gemini 3.1 Flash Lite separately, open Command Prompt in this folder
+and run `py -3 diagnostic.py --flash-lite-story-only` (or
+`python diagnostic.py --flash-lite-story-only`). This separate mode uses the
+documented `gemini-3.1-flash-lite` model with the same small fictional JSON
+prompt and low thinking level, a 60-second timeout, and exactly one
+owner-confirmed request. It makes no TTS calls or retries and does nothing if
+confirmation is declined. The existing diagnostic and `--story-only` mode
+remain on Gemini 3.8 Flash. The request uses Google's documented
+[Gemini 3.1 Flash-Lite model identifier and JSON output configuration](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite)
+and [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-content/thinking).
+
 The script asks for Python 3. No extra packages are installed. If the launcher
 reports that Python is missing, install it as above and run the launcher again.
 
@@ -43,6 +54,8 @@ reports that Python is missing, install it as above and run the launcher again.
 - One small JSON response from `gemini-3.8-flash`, with JSON MIME output and
   low thinking level. The story-only mode uses a 120-second timeout; the
   default full diagnostic retains its 60-second timeout.
+- The separately selected Gemini 3.1 Flash Lite comparison uses the same JSON
+  request shape and low thinking level, with a 60-second timeout.
 - An original Operator sample using the engine's Kore voice and exact Operator
   style profile.
 - Samples using the engine's existing Algenib (Brackenreid) and Leda (Ogden)
@@ -71,13 +84,13 @@ successful speech test saves:
   Python packages are not required to run the Windows utility.
 
 `diagnostic_output/test_report.json` records local test date/time, model,
-success/failure and sanitised error category, request/audio durations, actual
-audio format, request count, and telephone conversion result. It contains no
-key, prompts, generated story text, full request/response bodies, or HTTP error
-details. Network timeouts, connection failures, general HTTP errors, quota
-exhaustion, rate limits, authentication errors, unavailable models, and invalid
-responses receive distinct sanitized categories. The report is safe to share
-for review.
+success/failure, HTTP response status, sanitised error category, request/audio
+durations, actual audio format, request count, and telephone conversion result.
+It contains no key, prompts, generated story text, full request/response bodies,
+or HTTP error details. Network timeouts, connection failures, general HTTP
+errors, quota exhaustion, rate limits, authentication errors, unavailable
+models, and invalid responses receive distinct sanitized categories. The report
+is safe to share for review.
 
 ## Automated tests and limits
 
