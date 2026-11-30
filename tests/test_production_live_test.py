@@ -52,6 +52,9 @@ class ProductionLiveTestControls(unittest.TestCase):
         ):
             self.assertEqual(production_live_test.main(), 0)
 
+        self.assertIn("gemini-3.8-flash", output.getvalue())
+        self.assertIn("Thinking level: medium", output.getvalue())
+        self.assertIn("Request timeout: 120 seconds", output.getvalue())
         self.assertIn("Maximum requests: 2", output.getvalue())
         self.assertIn("no API requests were made", output.getvalue())
         run_test.assert_not_called()
@@ -73,9 +76,30 @@ class ProductionLiveTestControls(unittest.TestCase):
         ):
             self.assertEqual(production_live_test.main(), 0)
 
+        self.assertIn("gemini-3.8-flash", output.getvalue())
+        self.assertIn("Thinking level: medium", output.getvalue())
+        self.assertIn("Request timeout: 120 seconds", output.getvalue())
         self.assertIn("Maximum requests: 2", output.getvalue())
         get_key.assert_called_once_with()
-        run_test.assert_called_once_with("test-key", confirmation="RUN")
+        run_test.assert_called_once_with(
+            "test-key",
+            confirmation="RUN",
+            request_timeout_seconds=120,
+        )
+
+    def test_confirmed_cli_displays_timeout_override_before_request_confirmation(self):
+        output = io.StringIO()
+        with (
+            patch("builtins.input", return_value="no"),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(
+                production_live_test.main(["--timeout-seconds", "180"]), 0
+            )
+
+        self.assertIn("Request timeout: 180 seconds", output.getvalue())
+        self.assertIn("Maximum requests: 2", output.getvalue())
+        self.assertIn("no API requests were made", output.getvalue())
 
     def test_confirmed_generation_is_capped_and_report_is_spoiler_free(self):
         case = valid_case()
@@ -84,6 +108,9 @@ class ProductionLiveTestControls(unittest.TestCase):
             model_response(case, (10, 20, 5)),
             model_response(review, (8, 12, 3)),
         ]
+        responses[0]["candidates"][0]["content"]["parts"].insert(
+            0, {"text": "private model thought", "thought": True}
+        )
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.object(
@@ -102,8 +129,15 @@ class ProductionLiveTestControls(unittest.TestCase):
                 )
 
             self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["model"], "gemini-3.8-flash")
+            self.assertEqual(report["thinking_level"], "medium")
+            self.assertEqual(report["request_timeout_seconds"], 120)
             self.assertEqual(report["maximum_request_count"], 2)
             self.assertEqual(report["actual_request_count"], 2)
+            self.assertEqual(len(report["request_durations_seconds"]), 2)
+            self.assertTrue(
+                all(isinstance(value, float) for value in report["request_durations_seconds"])
+            )
             self.assertEqual(report["token_usage"], {
                 "prompt": 18,
                 "candidate": 32,
@@ -125,6 +159,12 @@ class ProductionLiveTestControls(unittest.TestCase):
                     )
                 ),
                 case,
+            )
+            self.assertNotIn(
+                "private model thought",
+                (Path(directory) / "model-response-01.txt").read_text(
+                    encoding="utf-8"
+                ),
             )
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("The Test Case", saved_report)
@@ -153,7 +193,7 @@ class ProductionLiveTestControls(unittest.TestCase):
 
             self.assertEqual(report["status"], "failed")
             self.assertEqual(report["actual_request_count"], 1)
-            self.assertEqual(report["errors"], [{"category": "generation_failed"}])
+            self.assertEqual(report["errors"], [{"category": "case_response_not_object"}])
             self.assertEqual(report["error_category"], "case_response_not_object")
             self.assertEqual(
                 report["validation_failures"], ["case_response_not_object"]
@@ -165,6 +205,50 @@ class ProductionLiveTestControls(unittest.TestCase):
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("private generated text", saved_report)
             self.assertNotIn("private-test-key", saved_report)
+
+    def test_live_request_failures_are_sanitized_and_never_retried(self):
+        failures = (
+            (production_live_test.engine.GeminiRequestError("timeout"), "timeout", None),
+            (
+                production_live_test.engine.GeminiRequestError(
+                    "provider_error", status_code=503
+                ),
+                "provider_error",
+                503,
+            ),
+        )
+        for error, category, status_code in failures:
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
+                with (
+                    patch.object(
+                        production_live_test,
+                        "_create_artifact_directory",
+                        return_value=Path(directory),
+                    ),
+                    patch.object(
+                        production_live_test.engine,
+                        "api_post",
+                        side_effect=error,
+                    ) as post,
+                ):
+                    report, report_path = (
+                        production_live_test.run_confirmed_live_test(
+                            "private-test-key", confirmation="RUN"
+                        )
+                    )
+
+                self.assertEqual(report["status"], "failed")
+                self.assertEqual(report["actual_request_count"], 1)
+                self.assertEqual(report["error_category"], category)
+                expected_error = {"category": category}
+                if status_code is not None:
+                    expected_error["status_code"] = status_code
+                self.assertEqual(report["errors"], [expected_error])
+                self.assertEqual(post.call_count, 1)
+                self.assertEqual(len(report["request_durations_seconds"]), 1)
+                saved_report = report_path.read_text(encoding="utf-8")
+                self.assertNotIn("private-test-key", saved_report)
+                self.assertNotIn("private", saved_report)
 
     def test_saved_response_can_be_validated_offline_without_exposing_story(self):
         case = valid_case()
@@ -244,6 +328,12 @@ class ProductionLiveTestControls(unittest.TestCase):
                 "stage_dialogue_word_count",
                 lambda case: case["stages"][0]["dialogue_turns"][0].update(
                     text="private dialogue marker"
+                ),
+            ),
+            (
+                "stage_solvability_proof_invalid",
+                lambda case: case["stages"][0].update(
+                    solvability_proof="The clues lead to another result."
                 ),
             ),
             (

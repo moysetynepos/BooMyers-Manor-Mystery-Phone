@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.4"
+version: "0.1.5"
 slug: boomyers_mystery_phone
 description: Queued mystery game engine and audio return service for the BooMyers Manor telephone
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -17,11 +17,13 @@ ports_description:
   8765/tcp: Local dial request endpoint for the Asterisk add-on
 options:
   gemini_api_key: ""
+  gemini_request_timeout_seconds: 120
   request_token: ""
   home_assistant_url: http://homeassistant:8123
   webhook_id: ""
 schema:
   gemini_api_key: password
+  gemini_request_timeout_seconds: int(30,300)
   request_token: password
   home_assistant_url: str
   webhook_id: password

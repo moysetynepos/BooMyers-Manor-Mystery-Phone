@@ -6,7 +6,9 @@ Runs in the Home Assistant add-on worker (Python standard library only).
 
 import base64
 import copy
+from dataclasses import dataclass
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -15,11 +17,13 @@ import os
 import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import wave
@@ -44,13 +48,20 @@ UNAVAILABLE_AUDIO = os.environ.get(
     "MYSTERY_UNAVAILABLE_AUDIO", "/app/assets/unavailable_message.wav"
 )
 
-STORY_MODEL = "gemini-3.5-flash-lite"
-STORY_THINKING_LEVEL = "high"
+SUPPORTED_STORY_MODELS = frozenset({"gemini-3.8-flash"})
+SUPPORTED_STORY_THINKING_LEVELS = frozenset({"low", "medium", "high"})
+MIN_GEMINI_REQUEST_TIMEOUT_SECONDS = 30
+MAX_GEMINI_REQUEST_TIMEOUT_SECONDS = 300
+MAX_GEMINI_OUTPUT_TOKENS = 65536
+STORY_MAX_OUTPUT_TOKENS = 32768
+EASTER_EGG_TEXT_MODEL = "gemini-3.5-flash-lite"
+EASTER_EGG_THINKING_LEVEL = "high"
+EASTER_EGG_REQUEST_TIMEOUT_SECONDS = 30
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
 CHRISTMAS_STATUS_LOCK = threading.Lock()
-MAX_CASE_GENERATION_ATTEMPTS = 2
+GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
 MAX_DIALOGUE_TURNS = 6
@@ -58,6 +69,56 @@ PRODUCTION_DIALOGUE_MIN_WORDS = 50
 PRODUCTION_DIALOGUE_MAX_WORDS = 200
 PRODUCTION_DIALOGUE_RECOMMENDED_MIN_WORDS = 70
 PRODUCTION_DIALOGUE_RECOMMENDED_MAX_WORDS = 130
+
+
+@dataclass(frozen=True)
+class GeminiTextConfig:
+    model: str
+    thinking_level: str
+    request_timeout_seconds: int
+    max_output_tokens: int = STORY_MAX_OUTPUT_TOKENS
+
+    def __post_init__(self):
+        if self.model not in SUPPORTED_STORY_MODELS:
+            raise ValueError("Unsupported production story model.")
+        if self.thinking_level not in SUPPORTED_STORY_THINKING_LEVELS:
+            raise ValueError("Unsupported Gemini thinking level.")
+        if (
+            type(self.request_timeout_seconds) is not int
+            or not MIN_GEMINI_REQUEST_TIMEOUT_SECONDS
+            <= self.request_timeout_seconds
+            <= MAX_GEMINI_REQUEST_TIMEOUT_SECONDS
+        ):
+            raise ValueError(
+                "Gemini request timeout must be an integer between "
+                f"{MIN_GEMINI_REQUEST_TIMEOUT_SECONDS} and "
+                f"{MAX_GEMINI_REQUEST_TIMEOUT_SECONDS} seconds."
+            )
+        if (
+            type(self.max_output_tokens) is not int
+            or not 1 <= self.max_output_tokens <= MAX_GEMINI_OUTPUT_TOKENS
+        ):
+            raise ValueError("Invalid Gemini output-token limit.")
+
+
+DEFAULT_GEMINI_TEXT_CONFIG = GeminiTextConfig(
+    model="gemini-3.8-flash",
+    thinking_level="medium",
+    request_timeout_seconds=120,
+)
+GEMINI_TEXT_CONFIG = DEFAULT_GEMINI_TEXT_CONFIG
+
+
+def configure_gemini_request_timeout(timeout_seconds):
+    global GEMINI_TEXT_CONFIG
+    GEMINI_TEXT_CONFIG = GeminiTextConfig(
+        model=GEMINI_TEXT_CONFIG.model,
+        thinking_level=GEMINI_TEXT_CONFIG.thinking_level,
+        request_timeout_seconds=timeout_seconds,
+        max_output_tokens=GEMINI_TEXT_CONFIG.max_output_tokens,
+    )
+    return GEMINI_TEXT_CONFIG
+
 
 STAGE_COUNT_WEIGHTS = {
     1: {5: 8, 6: 6, 7: 3, 8: 2, 9: 1, 10: 1},
@@ -1283,6 +1344,19 @@ def _case_voice_profiles(case_data, villain_name, recent_history=None):
 # =============================================================================
 # GEMINI REST HELPERS (Standard Library Only — No pip installs required)
 # =============================================================================
+class GeminiRequestError(RuntimeError):
+    def __init__(self, category, status_code=None):
+        self.category = category
+        self.status_code = status_code
+        super().__init__(category)
+
+
+class GeminiGenerationError(RuntimeError):
+    def __init__(self, category):
+        self.category = category
+        super().__init__(f"Generated case failed validation ({category}).")
+
+
 def get_api_key():
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if key:
@@ -1297,39 +1371,240 @@ def get_api_key():
     raise RuntimeError("Missing gemini_mystery_api_key in /config/secrets.yaml")
 
 
-def api_post(model, payload, api_key, timeout=55):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+def _api_post_once(model, payload, api_key, timeout):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent"
+    )
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            response_body = response.read()
+    except urllib.error.HTTPError as error:
+        category = (
+            "provider_timeout"
+            if error.code in {408, 504}
+            else "provider_error"
+        )
+        if error.fp is not None:
+            error.close()
+        raise GeminiRequestError(category, status_code=error.code) from None
+    except http.client.IncompleteRead:
+        raise GeminiRequestError("provider_response_truncated") from None
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, (TimeoutError, socket.timeout)):
+            raise GeminiRequestError("timeout") from None
+        raise GeminiRequestError("network_error") from None
+    except (TimeoutError, socket.timeout):
+        raise GeminiRequestError("timeout") from None
+    except OSError:
+        raise GeminiRequestError("network_error") from None
+
+    try:
+        return json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise GeminiRequestError("provider_response_json_invalid") from None
 
 
-def gemini_text_json(prompt, api_key):
+def api_post(model, payload, api_key, timeout=55):
+    if not GEMINI_REQUEST_SLOT.acquire(blocking=False):
+        raise GeminiRequestError("request_in_progress")
+
+    outcome = {}
+    completed = threading.Event()
+
+    def request():
+        try:
+            outcome["response"] = _api_post_once(
+                model, payload, api_key, timeout
+            )
+        except BaseException as error:
+            outcome["error"] = error
+        finally:
+            GEMINI_REQUEST_SLOT.release()
+            completed.set()
+
+    worker = threading.Thread(
+        target=request, name="gemini-api-request", daemon=True
+    )
+    try:
+        worker.start()
+    except RuntimeError:
+        GEMINI_REQUEST_SLOT.release()
+        raise GeminiRequestError("request_worker_unavailable") from None
+
+    if not completed.wait(timeout):
+        raise GeminiRequestError("timeout")
+    if "error" in outcome:
+        raise outcome["error"]
+    if "response" not in outcome:
+        raise GeminiRequestError("request_worker_failed")
+    return outcome["response"]
+
+
+def _candidate_text(response):
+    if not isinstance(response, dict):
+        raise GeminiRequestError("response_shape_invalid")
+    candidates = response.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        prompt_feedback = response.get("promptFeedback")
+        if (
+            isinstance(prompt_feedback, dict)
+            and isinstance(prompt_feedback.get("blockReason"), str)
+        ):
+            raise GeminiRequestError("response_blocked")
+        raise GeminiRequestError("response_shape_invalid")
+
+    candidate = candidates[0]
+    if not isinstance(candidate, dict):
+        raise GeminiRequestError("response_shape_invalid")
+    finish_reason = candidate.get("finishReason")
+    if finish_reason == "MAX_TOKENS":
+        raise GeminiRequestError("response_output_truncated")
+    if finish_reason in {
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+    }:
+        raise GeminiRequestError("response_blocked")
+
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        raise GeminiRequestError("response_shape_invalid")
+    text_parts = [
+        part["text"]
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("text"), str)
+        and part.get("thought") is not True
+    ]
+    if not text_parts:
+        raise GeminiRequestError("response_shape_invalid")
+    return "\n".join(text_parts)
+
+
+def _response_token_counts(response):
+    usage = response.get("usageMetadata") if isinstance(response, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    fields = {
+        "prompt": "promptTokenCount",
+        "candidate": "candidatesTokenCount",
+        "thoughts": "thoughtsTokenCount",
+        "total": "totalTokenCount",
+    }
+    return {
+        name: usage.get(field)
+        if isinstance(usage.get(field), int)
+        and not isinstance(usage.get(field), bool)
+        else None
+        for name, field in fields.items()
+    }
+
+
+def _log_gemini_text_request(
+    request_purpose, started_at, *, response=None, error=None
+):
+    duration = time.monotonic() - started_at
+    if error is not None:
+        LOGGER.warning(
+            "Gemini text request failed model=%s thinking_level=%s "
+            "purpose=%s duration_seconds=%.3f category=%s status_code=%s "
+            "token_usage=%s",
+            GEMINI_TEXT_CONFIG.model,
+            GEMINI_TEXT_CONFIG.thinking_level,
+            request_purpose,
+            duration,
+            getattr(error, "category", "unexpected_error"),
+            getattr(error, "status_code", None),
+            _response_token_counts(response),
+        )
+        return
+
+    counts = _response_token_counts(response)
+    LOGGER.info(
+        "Gemini text request succeeded model=%s thinking_level=%s "
+        "purpose=%s duration_seconds=%.3f token_usage=%s",
+        GEMINI_TEXT_CONFIG.model,
+        GEMINI_TEXT_CONFIG.thinking_level,
+        request_purpose,
+        duration,
+        counts,
+    )
+
+
+def gemini_text_json(prompt, api_key, request_purpose="story_generation"):
+    if request_purpose not in {"story_generation", "puzzle_review"}:
+        raise ValueError("Unsupported Gemini request purpose.")
+    config = GEMINI_TEXT_CONFIG
+    started_at = time.monotonic()
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingLevel": STORY_THINKING_LEVEL},
+            "thinkingConfig": {"thinkingLevel": config.thinking_level},
+            "maxOutputTokens": config.max_output_tokens,
         },
     }
-    resp = api_post(STORY_MODEL, payload, api_key, timeout=55)
-    raw = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
-    return json.loads(raw)
+    response = None
+    try:
+        response = api_post(
+            config.model,
+            payload,
+            api_key,
+            timeout=config.request_timeout_seconds,
+        )
+        raw = _candidate_text(response).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError:
+            raise GeminiRequestError("response_json_invalid") from None
+    except GeminiRequestError as error:
+        _log_gemini_text_request(
+            request_purpose, started_at, response=response, error=error
+        )
+        raise
+    except Exception:
+        error = GeminiRequestError("unexpected_error")
+        _log_gemini_text_request(
+            request_purpose, started_at, response=response, error=error
+        )
+        raise
+
+    _log_gemini_text_request(
+        request_purpose, started_at, response=response
+    )
+    return result
 
 
 def gemini_text_plain(prompt, api_key):
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
-            "thinkingConfig": {"thinkingLevel": STORY_THINKING_LEVEL}
+            "thinkingConfig": {
+                "thinkingLevel": EASTER_EGG_THINKING_LEVEL
+            }
         },
     }
-    resp = api_post(STORY_MODEL, payload, api_key, timeout=30)
-    return clean_spoken(resp["candidates"][0]["content"]["parts"][0]["text"])
+    response = api_post(
+        EASTER_EGG_TEXT_MODEL,
+        payload,
+        api_key,
+        timeout=EASTER_EGG_REQUEST_TIMEOUT_SECONDS,
+    )
+    return clean_spoken(_candidate_text(response))
 
 
 def _tts_pcm_from_response(resp):
@@ -2101,6 +2376,20 @@ def choose_villain(theme, theme_code, recent_history=None):
     return random.choices(villains, weights=weights, k=1)[0]
 
 
+def _proof_contains_answer_digits(proof, answer):
+    contiguous = r"(?<!\d)" + re.escape(answer) + r"(?!\d)"
+    if re.search(contiguous, proof):
+        return True
+
+    separator = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+)"
+    separated = (
+        r"(?<!\d)"
+        + separator.join(re.escape(digit) for digit in answer)
+        + r"(?!\d)"
+    )
+    return re.search(separated, proof, flags=re.IGNORECASE) is not None
+
+
 def validate_case_data(
     case_data, max_lives, expected_stage_count=None, require_speaker_dialogue=False,
     min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
@@ -2155,8 +2444,14 @@ def validate_case_data(
                 f"to {max_dialogue_words} words"
             )
         proof = stage.get("solvability_proof")
-        if not isinstance(proof, str) or answer not in proof:
+        if not isinstance(proof, str) or not _proof_contains_answer_digits(
+            proof, answer
+        ):
             raise ValueError(f"stage {index} proof must show the exact derived answer")
+        if answer not in proof:
+            stage["solvability_proof"] = (
+                f"{proof.rstrip()} Derived four-digit answer: {answer}."
+            )
         puzzle_style = stage.get("puzzle_style")
         if puzzle_style not in PUZZLE_STYLES:
             raise ValueError(f"stage {index} has an unsupported puzzle style")
@@ -2261,6 +2556,44 @@ Return ONLY JSON in this shape, with one assessment for every stage:
 Puzzles:
 {json.dumps(puzzle_payload, ensure_ascii=False)}
 """
+
+
+def _case_validation_failure_category(error):
+    if isinstance(error, json.JSONDecodeError):
+        return "response_json_invalid"
+    if isinstance(error, (KeyError, IndexError, TypeError)):
+        return "response_shape_invalid"
+
+    message = str(error).casefold()
+    rules = (
+        ("the response must be a json object", "case_response_not_object"),
+        ("proof must show the exact derived answer", "stage_solvability_proof_invalid"),
+        ("dialogue must contain", "stage_dialogue_word_count"),
+        ("must contain between five and ten stages", "case_stage_count_invalid"),
+        ("must have three non-empty hints", "stage_hints_invalid"),
+        ("is missing wrong-guess reactions", "stage_wrong_reactions_insufficient"),
+        ("must return a stages list", "puzzle_review_schema_invalid"),
+        ("must assess every stage", "puzzle_review_incomplete"),
+    )
+    for phrase, category in rules:
+        if phrase in message:
+            return category
+
+    if "independent puzzle review rejected stage" in message:
+        checks = message.partition("(")[2].partition(")")[0].split(", ")
+        known_checks = {
+            "answer_follows",
+            "sufficient_information",
+            "unique_solution",
+            "explanation_matches",
+            "internally_consistent",
+            "spoken_only",
+            "difficulty_appropriate",
+        }
+        if len(checks) == 1 and checks[0] in known_checks:
+            return f"puzzle_review_{checks[0]}_failed"
+        return "puzzle_review_checks_failed"
+    return "structural_validation_failed"
 
 
 def _history_context(history=None):
@@ -2445,44 +2778,35 @@ failure_endings. The victory ending resolves the mystery; each failure ending is
 to the theme.
 """
 
-    last_error = None
-    case_data = None
-    for attempt in range(MAX_CASE_GENERATION_ATTEMPTS):
-        retry_note = (
-            f"\nThe previous response failed validation or independent review: {last_error}. "
-            "Correct every identified problem and return the complete case."
-            if last_error else ""
+    try:
+        case_data = validate_case_data(
+            gemini_text_json(
+                prompt, api_key, request_purpose="story_generation"
+            ),
+            max_lives,
+            expected_stage_count=stage_count,
+            require_speaker_dialogue=True,
+            min_dialogue_words=(
+                50 if christmas else PRODUCTION_DIALOGUE_MIN_WORDS
+            ),
+            max_dialogue_words=(
+                80 if christmas else PRODUCTION_DIALOGUE_MAX_WORDS
+            ),
+            minimum_distinct_styles=4 if christmas else 0,
         )
-        try:
-            case_data = validate_case_data(
-                gemini_text_json(prompt + retry_note, api_key),
-                max_lives,
-                expected_stage_count=stage_count,
-                require_speaker_dialogue=True,
-                min_dialogue_words=(
-                    50 if christmas else PRODUCTION_DIALOGUE_MIN_WORDS
-                ),
-                max_dialogue_words=(
-                    80 if christmas else PRODUCTION_DIALOGUE_MAX_WORDS
-                ),
-                minimum_distinct_styles=4 if christmas else 0,
-            )
-            case_data["voice_profiles"] = _case_voice_profiles(
-                case_data, villain["name"], recent_history
-            )
-            review = gemini_text_json(
-                _case_review_prompt(case_data, diff["name"]), api_key
-            )
-            validate_puzzle_review(review, case_data)
-            break
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as err:
-            last_error = str(err)
-            case_data = None
-    if case_data is None:
-        raise RuntimeError(
-            f"Gemini did not produce a case that passed validation after "
-            f"{MAX_CASE_GENERATION_ATTEMPTS} attempts."
+        case_data["voice_profiles"] = _case_voice_profiles(
+            case_data, villain["name"], recent_history
         )
+        review = gemini_text_json(
+            _case_review_prompt(case_data, diff["name"]),
+            api_key,
+            request_purpose="puzzle_review",
+        )
+        validate_puzzle_review(review, case_data)
+    except (KeyError, IndexError, TypeError, ValueError) as error:
+        category = _case_validation_failure_category(error)
+        LOGGER.warning("Generated case failed validation category=%s", category)
+        raise GeminiGenerationError(category) from None
 
     state = {
         "active": True,
@@ -2707,9 +3031,16 @@ def prepare_christmas_case(api_key=None, force=False):
     except Exception as error:
         if temporary_directory and os.path.isdir(temporary_directory):
             shutil.rmtree(temporary_directory)
-        LOGGER.error("Christmas preparation failed (%s).", type(error).__name__)
+        failure_category = (
+            error.category
+            if isinstance(error, (GeminiRequestError, GeminiGenerationError))
+            else type(error).__name__
+        )
+        LOGGER.error(
+            "Christmas preparation failed (category=%s).", failure_category
+        )
         set_christmas_status(
-            "failed", diagnostic=type(error).__name__, attempts=attempts
+            "failed", diagnostic=failure_category, attempts=attempts
         )
         raise
 
