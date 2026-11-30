@@ -1357,6 +1357,13 @@ class GeminiGenerationError(RuntimeError):
         super().__init__(f"Generated case failed validation ({category}).")
 
 
+def _is_terminal_tts_error(error):
+    return isinstance(error, GeminiRequestError) and (
+        error.category in {"quota_limit", "timeout", "provider_timeout"}
+        or error.status_code in {400, 401, 403, 429}
+    )
+
+
 def get_api_key():
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if key:
@@ -1393,6 +1400,8 @@ def _api_post_once(model, payload, api_key, timeout):
         category = (
             "provider_timeout"
             if error.code in {408, 504}
+            else "quota_limit"
+            if error.code == 429
             else "provider_error"
         )
         if error.fp is not None:
@@ -1659,11 +1668,19 @@ def gemini_tts_pcm24k(text, voice_name, style_prompt, api_key, max_attempts=4):
             (TTS_FALLBACK_MODEL, False),
         ]
     )[:max_attempts]
+    last_error = None
     for model, use_meta in attempts:
         try:
             return _tts_pcm_from_response(call_tts(model, use_meta))
-        except Exception:
-            continue
+        except Exception as error:
+            last_error = error
+            if _is_terminal_tts_error(error):
+                raise
+
+    if isinstance(last_error, GeminiRequestError):
+        raise GeminiRequestError(
+            last_error.category, status_code=last_error.status_code
+        ) from None
 
     raise RuntimeError("Gemini single-speaker TTS failed")
 
@@ -1705,12 +1722,19 @@ def gemini_tts_multi_pcm24k(turns, speaker_profiles, api_key):
             },
         },
     }
+    last_error = None
     for model in (TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL):
         try:
             response = api_post(model, payload, api_key, timeout=60)
             return _tts_pcm_from_response(response)
-        except Exception:
-            continue
+        except Exception as error:
+            last_error = error
+            if _is_terminal_tts_error(error):
+                raise
+    if isinstance(last_error, GeminiRequestError):
+        raise GeminiRequestError(
+            last_error.category, status_code=last_error.status_code
+        ) from None
     raise RuntimeError("Gemini multi-speaker TTS failed")
 
 
@@ -1762,7 +1786,8 @@ def build_final_call_wav(segments, sfx_tag=None, output_wav=OUTPUT_WAV):
     segments: list of (pcm_24k_bytes, is_patch_before_bool)
     Produces 8000 Hz, 16-bit mono PCM WAV at OUTPUT_WAV with vintage phone EQ.
     """
-    os.makedirs(os.path.dirname(output_wav), exist_ok=True)
+    output_directory = os.path.dirname(os.path.abspath(output_wav))
+    os.makedirs(output_directory, exist_ok=True)
     combined = synth_silence_pcm24k(0.45)
 
     for idx, (pcm, add_patch) in enumerate(segments):
@@ -1776,8 +1801,8 @@ def build_final_call_wav(segments, sfx_tag=None, output_wav=OUTPUT_WAV):
 
     combined += synth_silence_pcm24k(0.55)
 
-    tmp_in = os.path.join(MEDIA_DIR, "_tmp_in_24k.wav")
-    tmp_out = os.path.join(MEDIA_DIR, "_tmp_out_8k.wav")
+    tmp_in = os.path.join(output_directory, "_tmp_in_24k.wav")
+    tmp_out = os.path.join(output_directory, "_tmp_out_8k.wav")
     write_wav_24k(tmp_in, combined)
 
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1900,6 +1925,8 @@ def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_sty
         try:
             return gemini_tts_multi_pcm24k(turns, speaker_profiles, api_key)
         except Exception as error:
+            if _is_terminal_tts_error(error):
+                raise
             LOGGER.warning(
                 "Multi-character speech failed (%s); trying separate single-speaker turns.",
                 type(error).__name__,
@@ -1928,6 +1955,8 @@ def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_sty
             previous_speaker = speaker
         return b"".join(pcm_parts)
     except Exception as error:
+        if _is_terminal_tts_error(error):
+            raise
         LOGGER.warning(
             "Per-character speech failed (%s); trying the established single-voice path.",
             type(error).__name__,
