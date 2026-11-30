@@ -429,6 +429,26 @@ class MysteryEngineTests(unittest.TestCase):
                 )
         self.assertEqual(raised.exception.category, "timeout")
 
+        quota_error = engine.urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/test",
+            429,
+            "Too Many Requests",
+            None,
+            io.BytesIO(b"private provider response"),
+        )
+        with patch.object(
+            engine.urllib.request, "urlopen", side_effect=quota_error
+        ):
+            with self.assertRaises(engine.GeminiRequestError) as raised:
+                engine._api_post_once(
+                    engine.TTS_PRIMARY_MODEL,
+                    {},
+                    "private-api-key",
+                    timeout=45,
+                )
+        self.assertEqual(raised.exception.category, "quota_limit")
+        self.assertEqual(raised.exception.status_code, 429)
+
     def test_api_post_has_a_wall_clock_deadline_and_bounds_lingering_requests(self):
         started = threading.Event()
         release = threading.Event()
@@ -1104,6 +1124,50 @@ class MysteryEngineTests(unittest.TestCase):
         with patch.object(engine, "api_post", return_value=response):
             self.assertEqual(engine.gemini_tts_pcm24k("Hello", "Kore", "", "test-key"), pcm_frames)
 
+    def test_tts_quota_and_timeout_stop_without_model_fallback(self):
+        failures = (
+            engine.GeminiRequestError("quota_limit", status_code=429),
+            engine.GeminiRequestError("timeout"),
+        )
+        for failure in failures:
+            with self.subTest(category=failure.category):
+                with patch.object(
+                    engine, "api_post", side_effect=failure
+                ) as post:
+                    with self.assertRaises(engine.GeminiRequestError) as raised:
+                        engine.gemini_tts_pcm24k(
+                            "A short test line.",
+                            engine.OPERATOR_VOICE,
+                            engine.OPERATOR_STYLE,
+                            "test-key",
+                        )
+
+                self.assertEqual(raised.exception.category, failure.category)
+                post.assert_called_once()
+                self.assertEqual(
+                    post.call_args.args[0], engine.TTS_PRIMARY_MODEL
+                )
+
+    def test_terminal_multi_speaker_failure_does_not_render_single_voice_fallback(self):
+        turns = valid_case()["stages"][0]["dialogue_turns"]
+        profiles = engine._case_voice_profiles(valid_case(), "The Case Villain")
+        with (
+            patch.object(
+                engine,
+                "gemini_tts_multi_pcm24k",
+                side_effect=engine.GeminiRequestError(
+                    "quota_limit", status_code=429
+                ),
+            ),
+            patch.object(engine, "gemini_tts_pcm24k") as single_speaker,
+        ):
+            with self.assertRaises(engine.GeminiRequestError):
+                engine.synthesize_dialogue_pcm24k(
+                    turns, profiles, "Gacrux", "", "test-key"
+                )
+
+        single_speaker.assert_not_called()
+
     def test_render_call_writes_fallback_text_under_test_media_directory(self):
         pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
         with (
@@ -1252,6 +1316,28 @@ class MysteryEngineTests(unittest.TestCase):
                     (1, 2, 8000),
                 )
                 self.assertGreater(audio_file.getnframes(), 0)
+
+    def test_custom_wav_output_keeps_conversion_temporary_files_in_its_directory(self):
+        with (
+            tempfile.TemporaryDirectory() as output_directory,
+            tempfile.TemporaryDirectory() as media_directory,
+        ):
+            output_path = Path(output_directory) / "call.wav"
+            with (
+                patch.object(engine, "MEDIA_DIR", media_directory),
+                patch.object(engine.shutil, "which", return_value=None),
+            ):
+                engine.build_final_call_wav(
+                    [(engine.synth_tone_pcm24k(440, 0.1), False)],
+                    output_wav=str(output_path),
+                )
+
+            self.assertTrue(engine._validate_asterisk_wav(str(output_path)))
+            self.assertEqual(list(Path(media_directory).iterdir()), [])
+            self.assertEqual(
+                {path.name for path in Path(output_directory).iterdir()},
+                {"call.wav"},
+            )
 
     def test_game_state_survives_atomic_save_and_reload(self):
         with tempfile.TemporaryDirectory() as directory:

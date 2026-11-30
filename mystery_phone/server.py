@@ -173,6 +173,29 @@ def cleanup_old_job_audio():
             LOG.warning("Could not remove expired call audio (%s).", type(err).__name__)
 
 
+def ensure_regular_job_audio(audio_path, used_fallback):
+    if engine._validate_asterisk_wav(audio_path):
+        return True, used_fallback
+
+    LOG.error(
+        "Prepared telephone audio is missing or invalid; using the offline message."
+    )
+    try:
+        engine.copy_audio(engine.UNAVAILABLE_AUDIO, audio_path)
+        engine.copy_audio(audio_path, engine.OUTPUT_WAV)
+    except OSError as err:
+        LOG.error(
+            "Could not prepare offline audio (%s); this call cannot be returned.",
+            type(err).__name__,
+        )
+        return False, used_fallback
+
+    if not engine._validate_asterisk_wav(audio_path):
+        LOG.error("Offline message WAV is missing or invalid; this call cannot be returned.")
+        return False, used_fallback
+    return True, True
+
+
 def prepare_rehearsal_audio(job_id, audio_path):
     with christmas_call_lock:
         status = engine.load_christmas_status()
@@ -301,6 +324,14 @@ def process_queue():
                     "Could not prepare offline audio (%s); this call cannot be returned.",
                     type(fallback_error).__name__,
                 )
+                release_job_id(job_id)
+                work_queue.task_done()
+                continue
+        if not christmas and not rehearsal:
+            audio_ready, used_fallback = ensure_regular_job_audio(
+                audio_path, used_fallback
+            )
+            if not audio_ready:
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue

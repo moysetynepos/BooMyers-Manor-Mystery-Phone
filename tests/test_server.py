@@ -7,12 +7,16 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import wave
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mystery_phone import server
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class MysteryPhoneServerTests(unittest.TestCase):
@@ -100,6 +104,50 @@ class MysteryPhoneServerTests(unittest.TestCase):
         except urllib.error.HTTPError as error:
             return error
 
+    def write_asterisk_wav(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as audio_file:
+            audio_file.setnchannels(1)
+            audio_file.setsampwidth(2)
+            audio_file.setframerate(8000)
+            audio_file.writeframes(b"\x00\x00" * 800)
+
+    def run_one_audio_job(self, audio_writer, unavailable_audio=None):
+        job_id = "123456789012"
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            audio_path = media_directory / f"{job_id}.wav"
+            latest_path = media_directory / "last_call.wav"
+            worker_queue = Mock()
+            worker_queue.get.side_effect = [(job_id, "0001"), RuntimeError("stop")]
+            notifications = None
+            audio_is_valid = False
+            with (
+                patch.object(server, "work_queue", worker_queue),
+                patch.object(server, "pending_job_ids", {job_id}),
+                patch.object(server.engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(server.engine, "OUTPUT_WAV", str(latest_path)),
+                patch.object(
+                    server.engine,
+                    "UNAVAILABLE_AUDIO",
+                    str(
+                        unavailable_audio
+                        or ROOT / "mystery_phone/assets/unavailable_message.wav"
+                    ),
+                ),
+                patch.object(server.engine, "handle_dial", side_effect=audio_writer),
+                patch.object(server, "send_ready_webhook") as ready_webhook,
+                patch.object(server.time, "sleep"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    server.process_queue()
+                notifications = ready_webhook.call_args_list
+                audio_is_valid = server.engine._validate_asterisk_wav(
+                    str(audio_path)
+                )
+            return notifications, audio_is_valid
+
     def test_dial_endpoint_requires_token_and_queues_valid_codes(self):
         self.assertEqual(self.post({"code": "0001"}).status, 401)
         response = self.post({"code": "0001"}, self.token)
@@ -108,6 +156,50 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertRegex(job["job_id"], r"^\d{12}$")
         self.assertEqual(server.work_queue.get_nowait(), (job["job_id"], "0001"))
         server.release_job_id(job["job_id"])
+
+    def test_worker_notifies_only_after_creating_valid_asterisk_audio(self):
+        def write_valid_audio(code, path):
+            self.write_asterisk_wav(path)
+
+        notifications, audio_is_valid = self.run_one_audio_job(write_valid_audio)
+
+        self.assertTrue(audio_is_valid)
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(
+            notifications[0].args, ("123456789012", False)
+        )
+
+    def test_worker_uses_validated_offline_audio_after_tts_quota_failure(self):
+        def fail_for_quota(code, path):
+            raise server.engine.GeminiRequestError(
+                "quota_limit", status_code=429
+            )
+
+        with self.assertLogs(server.LOG, level="ERROR") as captured:
+            notifications, audio_is_valid = self.run_one_audio_job(
+                fail_for_quota
+            )
+
+        self.assertTrue(audio_is_valid)
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(
+            notifications[0].args, ("123456789012", True)
+        )
+        self.assertIn("quota_limit", "\n".join(captured.output))
+        self.assertNotIn("api key", "\n".join(captured.output).casefold())
+
+    def test_worker_does_not_notify_when_output_and_offline_audio_are_missing(self):
+        def write_invalid_audio(code, path):
+            Path(path).write_bytes(b"not a wav")
+
+        with tempfile.TemporaryDirectory() as missing_assets:
+            notifications, audio_is_valid = self.run_one_audio_job(
+                write_invalid_audio,
+                unavailable_audio=Path(missing_assets) / "missing.wav",
+            )
+
+        self.assertFalse(audio_is_valid)
+        self.assertEqual(notifications, [])
 
     def test_dial_endpoint_rejects_malformed_codes_without_queueing(self):
         response = self.post({"code": "0001;drop"}, self.token)
