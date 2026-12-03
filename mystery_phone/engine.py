@@ -66,6 +66,7 @@ GAMEPLAY_STATE_LOCK = threading.RLock()
 GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
+MAX_NOTIFICATION_RECOVERY_REPLAYS = 1
 MAX_DIALOGUE_TURNS = 6
 PRODUCTION_DIALOGUE_MIN_WORDS = 50
 PRODUCTION_DIALOGUE_MAX_WORDS = 200
@@ -2423,6 +2424,144 @@ def _has_notification_job(metadata):
     )
 
 
+def _is_new_game_code(code):
+    match = re.fullmatch(r"(\d{2})0([1-5])", code)
+    return bool(
+        match
+        and (match.group(1) in THEMES or match.group(1) == "50")
+    )
+
+
+def _notification_is_unresolved(metadata):
+    return isinstance(metadata, dict) and (
+        bool(metadata.get("technical_fallback"))
+        or (
+            _has_notification_job(metadata)
+            and metadata.get("notification_status")
+            in {None, "pending", "webhook_failed"}
+        )
+    )
+
+
+def _archive_recovery_transition(state, transition, reason):
+    if not isinstance(transition, dict):
+        return False
+    transition_id = transition.get("transition_id")
+    if not isinstance(transition_id, str):
+        return False
+    archive = state.get("recovery_archive")
+    if not isinstance(archive, list):
+        archive = []
+    if any(
+        isinstance(entry, dict)
+        and entry.get("transition_id") == transition_id
+        for entry in archive
+    ):
+        return False
+    recording_file = transition.get("recording_file")
+    if _gameplay_recording_path(recording_file) is None:
+        recording_file = None
+    entry = {
+        "transition_id": transition_id,
+        "action": transition.get("action"),
+        "case_id": transition.get("case_id"),
+        "source_stage": transition.get("source_stage"),
+        "recording_file": recording_file,
+        "phase": transition.get("phase"),
+        "notification_job_id": transition.get(
+            "notification_job_id", transition.get("job_id")
+        ),
+        "notification_status": transition.get("notification_status", "pending"),
+        "technical_fallback": bool(transition.get("technical_fallback")),
+        "archived_at": _utc_now(),
+        "archive_reason": reason,
+    }
+    if isinstance(transition.get("audio"), dict):
+        entry["pending_transition"] = copy.deepcopy(transition)
+    archive.append(entry)
+    state["recovery_archive"] = archive
+    retained_path = _gameplay_recording_path(recording_file)
+    retained = bool(
+        retained_path and _validate_asterisk_wav(retained_path)
+    )
+    LOGGER.info(
+        "Gameplay recovery transition archived transition_id=%s action=%s "
+        "case_id=%s stage=%s reason=%s recording=%s",
+        transition_id,
+        transition.get("action"),
+        transition.get("case_id"),
+        (transition.get("source_stage", 0) + 1)
+        if isinstance(transition.get("source_stage"), int)
+        else "unknown",
+        reason,
+        "retained" if retained else "unavailable",
+    )
+    return True
+
+
+def _archive_pending_gameplay_transition(state, reason):
+    archived = copy.deepcopy(state)
+    pending = archived.pop("pending_transition", None)
+    if not isinstance(pending, dict):
+        return archived
+    _archive_recovery_transition(archived, pending, reason)
+    if _notification_is_unresolved(archived.get("last_transition")):
+        _archive_recovery_transition(
+            archived, archived.get("last_transition"), reason
+        )
+    save_state(archived)
+    LOGGER.info(
+        "Pending gameplay transition archived transition_id=%s action=%s "
+        "reason=%s recording=%s",
+        pending.get("transition_id"),
+        pending.get("action"),
+        reason,
+        "retained"
+        if _gameplay_recording_path(pending.get("recording_file"))
+        and _validate_asterisk_wav(
+            _gameplay_recording_path(pending.get("recording_file"))
+        )
+        else "unavailable",
+    )
+    return archived
+
+
+def _restore_archived_answer_transition(state, code):
+    if (
+        not isinstance(state, dict)
+        or state.get("terminal_outcome") in {"success", "failure"}
+    ):
+        return state
+    archive = state.get("recovery_archive")
+    if not isinstance(archive, list):
+        return state
+    for index in range(len(archive) - 1, -1, -1):
+        entry = archive[index]
+        pending = entry.get("pending_transition") if isinstance(entry, dict) else None
+        if (
+            not isinstance(pending, dict)
+            or pending.get("action") != "correct_answer"
+            or pending.get("action_code") != code
+            or pending.get("case_id") != state.get("case_id")
+            or pending.get("source_stage") != state.get("current_stage")
+        ):
+            continue
+        restored = copy.deepcopy(state)
+        restored_archive = restored["recovery_archive"]
+        restored_archive.pop(index)
+        restored["pending_transition"] = copy.deepcopy(pending)
+        save_state(restored)
+        LOGGER.info(
+            "Accepted pending answer transition restored transition_id=%s "
+            "case_id=%s stage=%s",
+            pending.get("transition_id"),
+            pending.get("case_id"),
+            pending.get("source_stage", 0) + 1,
+        )
+        return restored
+    return state
+
+
 def _is_unavailable_recording(path):
     try:
         with open(path, "rb") as recording, open(UNAVAILABLE_AUDIO, "rb") as unavailable:
@@ -2444,6 +2583,103 @@ def _publish_gameplay_recording(recording_path, output_wav=None):
         copy_audio(recording_path, OUTPUT_WAV)
     if not _validate_asterisk_wav(OUTPUT_WAV):
         raise RuntimeError("Latest gameplay recording failed WAV validation.")
+
+
+def _current_stage_recording_path(state):
+    filename = state.get("current_stage_recording_file")
+    recording_path = _gameplay_recording_path(filename)
+    if recording_path and _validate_asterisk_wav(recording_path):
+        return recording_path
+
+    current_stage = state.get("current_stage")
+    case_id = state.get("case_id")
+    accepted_answers = state.get("accepted_answers")
+    if isinstance(current_stage, int) and current_stage > 0 and isinstance(
+        accepted_answers, list
+    ):
+        for accepted in reversed(accepted_answers):
+            if (
+                isinstance(accepted, dict)
+                and accepted.get("case_id") == case_id
+                and accepted.get("source_stage") == current_stage - 1
+            ):
+                recording_path = _gameplay_recording_path(
+                    accepted.get("recording_file")
+                )
+                if recording_path and _validate_asterisk_wav(recording_path):
+                    state["current_stage_recording_file"] = accepted[
+                        "recording_file"
+                    ]
+                    save_state(state)
+                    return recording_path
+
+    transition = state.get("last_transition")
+    if (
+        isinstance(transition, dict)
+        and transition.get("case_id") == case_id
+        and transition.get("target_stage") == current_stage
+        and transition.get("action") in {"case_opening", "correct_answer", "resume"}
+    ):
+        recording_path = _gameplay_recording_path(
+            transition.get("recording_file")
+        )
+        if recording_path and _validate_asterisk_wav(recording_path):
+            state["current_stage_recording_file"] = transition["recording_file"]
+            save_state(state)
+            return recording_path
+    return None
+
+
+def _replay_current_stage(state, output_wav):
+    if not isinstance(state, dict) or not state.get("active"):
+        return False
+    recording_path = _current_stage_recording_path(state)
+    if recording_path:
+        _publish_gameplay_recording(recording_path, output_wav)
+        LOGGER.info(
+            "Current-stage recording replayed case_id=%s stage=%s "
+            "recording=retained job_id=%s",
+            state.get("case_id"),
+            state.get("current_stage", 0) + 1,
+            _job_id_from_output(output_wav),
+        )
+        return True
+
+    transition_id = uuid.uuid4().hex
+    recording_file = f"transition-{transition_id}.wav"
+    recording_path = _gameplay_recording_path(recording_file)
+    temporary_path = f"{recording_path}.tmp"
+    try:
+        _render_case_stage(
+            state,
+            get_api_key(),
+            "Switchboard here. Repeating the current stage for your notes.",
+            THEMES[state["theme_code"]],
+            temporary_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        if not _validate_asterisk_wav(temporary_path):
+            raise RuntimeError("Current-stage recording failed WAV validation.")
+        os.replace(temporary_path, recording_path)
+    except Exception:
+        try:
+            os.remove(temporary_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+    state["current_stage_recording_file"] = recording_file
+    save_state(state)
+    _publish_gameplay_recording(recording_path, output_wav)
+    LOGGER.info(
+        "Current-stage recording prepared case_id=%s stage=%s "
+        "recording=retained job_id=%s",
+        state.get("case_id"),
+        state.get("current_stage", 0) + 1,
+        _job_id_from_output(output_wav),
+    )
+    return True
 
 
 def _apply_transition_updates(state, updates):
@@ -2515,6 +2751,17 @@ def _cleanup_gameplay_transition_audio(state):
         keep.update(
             item["recording_file"]
             for item in accepted_answers
+            if isinstance(item, dict)
+            and isinstance(item.get("recording_file"), str)
+        )
+    current_stage_file = state.get("current_stage_recording_file")
+    if isinstance(current_stage_file, str):
+        keep.add(current_stage_file)
+    recovery_archive = state.get("recovery_archive", [])
+    if isinstance(recovery_archive, list):
+        keep.update(
+            item["recording_file"]
+            for item in recovery_archive
             if isinstance(item, dict)
             and isinstance(item.get("recording_file"), str)
         )
@@ -2629,7 +2876,14 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         "committed_at": _utc_now(),
         "notification_status": "pending",
         "notification_job_id": pending.get("job_id"),
+        "recovery_replay_count": 0,
     }
+    if (
+        action in {"case_opening", "correct_answer", "resume"}
+        and pending.get("audio", {}).get("kind") == "stage"
+        and committed.get("active")
+    ):
+        committed["current_stage_recording_file"] = pending["recording_file"]
     save_state(committed)
     _cleanup_gameplay_transition_audio(committed)
     LOGGER.info(
@@ -2678,12 +2932,18 @@ def _finish_pending_gameplay_transition(state, output_wav=None):
                 if isinstance(error, (GeminiRequestError, GeminiGenerationError))
                 else type(error).__name__
             )
+            failures = pending.get("preparation_failures", 0)
+            pending["preparation_failures"] = (
+                failures + 1 if isinstance(failures, int) and failures >= 0 else 1
+            )
+            save_state(state)
             LOGGER.warning(
                 "Gameplay audio preparation failed transition_id=%s action=%s "
-                "category=%s state=unchanged",
+                "category=%s preparation_failures=%s state=unchanged",
                 pending.get("transition_id"),
                 pending.get("action"),
                 category,
+                pending["preparation_failures"],
             )
             raise
 
@@ -2712,6 +2972,12 @@ def _begin_gameplay_transition(
     _ensure_case_metadata(pending_state)
     if pending_state.get("pending_transition"):
         raise RuntimeError("A gameplay transition is already pending.")
+    if _notification_is_unresolved(pending_state.get("last_transition")):
+        _archive_recovery_transition(
+            pending_state,
+            pending_state.get("last_transition"),
+            "superseded_by_new_transition",
+        )
     transition_id = uuid.uuid4().hex
     pending_state["pending_transition"] = {
         "transition_id": transition_id,
@@ -2724,6 +2990,7 @@ def _begin_gameplay_transition(
         "recording_file": f"transition-{transition_id}.wav",
         "phase": "requested",
         "requested_at": _utc_now(),
+        "preparation_failures": 0,
         "job_id": _job_id_from_output(output_wav),
     }
     save_state(pending_state)
@@ -2778,102 +3045,113 @@ def recover_pending_gameplay_transition():
 def record_gameplay_notification(job_id, outcome, used_fallback=False):
     if outcome not in {"webhook_accepted", "webhook_failed"}:
         raise ValueError("Invalid gameplay notification outcome.")
-    state = load_state()
-    if not isinstance(state, dict):
+    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
         return False
-    transition = state.get("pending_transition")
-    if not isinstance(transition, dict) or transition.get("job_id") != job_id:
-        transition = state.get("last_transition")
-        if not isinstance(transition, dict) or transition.get(
-            "notification_job_id"
-        ) != job_id:
-            accepted_answers = state.get("accepted_answers")
-            if not isinstance(accepted_answers, list):
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if not isinstance(state, dict):
+            return False
+        pending = state.get("pending_transition")
+        if isinstance(pending, dict) and pending.get("job_id") == job_id:
+            transition = pending
+        else:
+            transition = state.get("last_transition")
+            if (
+                not isinstance(transition, dict)
+                or transition.get("notification_job_id") != job_id
+            ):
+                LOGGER.info(
+                    "Stale gameplay notification ignored job_id=%s",
+                    job_id,
+                )
                 return False
-            transition = next(
-                (
-                    item
-                    for item in accepted_answers
-                    if isinstance(item, dict)
-                    and item.get("notification_job_id") == job_id
-                ),
-                None,
+
+        current_outcome = transition.get("notification_status")
+        current_fallback = bool(transition.get("technical_fallback"))
+        if current_outcome == "webhook_accepted":
+            LOGGER.info(
+                "Duplicate or regressive gameplay notification ignored "
+                "transition_id=%s job_id=%s outcome=%s",
+                transition.get("transition_id"),
+                job_id,
+                outcome,
             )
-            if transition is None:
-                return False
-    transition["notification_status"] = outcome
-    transition["technical_fallback"] = bool(used_fallback)
-    transition["notification_updated_at"] = _utc_now()
-    _atomic_write_json(STATE_FILE, state)
-    LOGGER.info(
-        "Gameplay notification outcome transition_id=%s job_id=%s outcome=%s "
-        "technical_fallback=%s handset_acknowledged=false",
-        transition.get("transition_id"),
-        job_id,
-        outcome,
-        bool(used_fallback),
-    )
-    return True
+            return True
+        if (
+            current_outcome == outcome
+            and current_fallback == bool(used_fallback)
+        ):
+            return True
+
+        transition["notification_status"] = outcome
+        transition["technical_fallback"] = current_fallback or bool(used_fallback)
+        transition["notification_updated_at"] = _utc_now()
+        if transition is state.get("last_transition"):
+            accepted_answers = state.get("accepted_answers")
+            if isinstance(accepted_answers, list):
+                for accepted in accepted_answers:
+                    if (
+                        isinstance(accepted, dict)
+                        and accepted.get("transition_id")
+                        == transition.get("transition_id")
+                    ):
+                        accepted["notification_status"] = outcome
+                        accepted["technical_fallback"] = transition[
+                            "technical_fallback"
+                        ]
+                        accepted["notification_job_id"] = job_id
+        _atomic_write_json(STATE_FILE, state)
+        LOGGER.info(
+            "Gameplay notification outcome transition_id=%s job_id=%s outcome=%s "
+            "technical_fallback=%s handset_acknowledged=false",
+            transition.get("transition_id"),
+            job_id,
+            outcome,
+            transition["technical_fallback"],
+        )
+        return True
 
 
 def _replay_duplicate_gameplay_action(state, code, output_wav):
     if not isinstance(state, dict) or state.get("game_mode") == "christmas":
         return False
-    accepted_answers = state.get("accepted_answers")
-    if not isinstance(accepted_answers, list):
-        accepted_answers = []
-    for accepted in accepted_answers:
-        if (
-            isinstance(accepted, dict)
-            and accepted.get("case_id") == state.get("case_id")
-            and accepted.get("action_code") == code
-        ):
-            recording_path = _gameplay_recording_path(
-                accepted.get("recording_file")
-            )
-            if not recording_path or not _validate_asterisk_wav(recording_path):
-                raise RuntimeError(
-                    "Accepted gameplay transition recording is unavailable."
-                )
-            _publish_gameplay_recording(recording_path, output_wav)
-            job_id = _job_id_from_output(output_wav)
-            if job_id:
-                accepted["notification_job_id"] = job_id
-                accepted["notification_status"] = "pending"
-                accepted["technical_fallback"] = False
-                _atomic_write_json(STATE_FILE, state)
-            LOGGER.info(
-                "Accepted answer recovered transition_id=%s case_id=%s "
-                "stage=%s recording=available",
-                accepted.get("transition_id"),
-                accepted.get("case_id"),
-                accepted.get("source_stage", 0) + 1,
-            )
-            return True
-
     transition = state.get("last_transition")
-    if not isinstance(transition, dict) or transition.get("action_code") != code:
+    if (
+        not isinstance(transition, dict)
+        or transition.get("phase") != "state_committed"
+        or transition.get("case_id") != state.get("case_id")
+        or transition.get("action_code") != code
+        or not _notification_is_unresolved(transition)
+    ):
         return False
+    current_stage = state.get("current_stage")
+    source_stage = transition.get("source_stage")
+    target_stage = transition.get("target_stage")
+    terminal_answer_retry = (
+        transition.get("action") == "correct_answer"
+        and state.get("terminal_outcome") in {"success", "failure"}
+        and source_stage == current_stage
+    )
+    current_answer_retry = (
+        transition.get("action") == "correct_answer"
+        and state.get("terminal_outcome") not in {"success", "failure"}
+        and isinstance(current_stage, int)
+        and source_stage == current_stage - 1
+        and target_stage == current_stage
+    )
+    is_recent_accepted_answer = terminal_answer_retry or current_answer_retry
     is_duplicate_wrong_answer = (
         transition.get("action") == "incorrect_answer"
-        and transition.get("source_stage") == state.get("current_stage")
-        and _has_notification_job(transition)
-        and transition.get("notification_status")
-        in {"pending", "webhook_failed"}
+        and source_stage == current_stage
     )
     is_duplicate_hint = (
         transition.get("action") == "hint"
-        and transition.get("source_stage") == state.get("current_stage")
-        and _has_notification_job(transition)
-        and transition.get("notification_status")
-        in {"pending", "webhook_failed"}
-    )
-    is_terminal_recovery = (
-        state.get("terminal_outcome") in {"success", "failure"}
-        and transition.get("phase") == "state_committed"
+        and source_stage == current_stage
     )
     if not (
-        is_duplicate_wrong_answer or is_duplicate_hint or is_terminal_recovery
+        is_recent_accepted_answer
+        or is_duplicate_wrong_answer
+        or is_duplicate_hint
     ):
         return False
     recording_path = _gameplay_recording_path(
@@ -2887,29 +3165,42 @@ def _replay_duplicate_gameplay_action(state, code, output_wav):
         transition["notification_job_id"] = job_id
         transition["notification_status"] = "pending"
         transition["technical_fallback"] = False
+        transition["notification_updated_at"] = _utc_now()
+        accepted_answers = state.get("accepted_answers")
+        if isinstance(accepted_answers, list):
+            for accepted in accepted_answers:
+                if (
+                    isinstance(accepted, dict)
+                    and accepted.get("transition_id")
+                    == transition.get("transition_id")
+                ):
+                    accepted["notification_job_id"] = job_id
+                    accepted["notification_status"] = "pending"
+                    accepted["technical_fallback"] = False
         _atomic_write_json(STATE_FILE, state)
     LOGGER.info(
-        "Gameplay action recovered transition_id=%s action=%s case_id=%s "
-        "stage=%s recording=available",
+        "Recent gameplay action replayed transition_id=%s action=%s "
+        "case_id=%s stage=%s recording=available",
         transition.get("transition_id"),
         transition.get("action"),
         transition.get("case_id"),
-        transition.get("source_stage", 0) + 1,
+        source_stage + 1,
     )
     return True
 
 
-def _replay_unnotified_transition(state, output_wav):
+def _replay_unnotified_transition(state, code, output_wav):
+    if code in {"0000", "0202", "0404", "0505", "9999"} or _is_new_game_code(
+        code
+    ):
+        return False
     transition = state.get("last_transition") if isinstance(state, dict) else None
     if (
         not isinstance(transition, dict)
         or transition.get("phase") != "state_committed"
-        or not _has_notification_job(transition)
-        or (
-            transition.get("notification_status")
-            not in {"pending", "webhook_failed"}
-            and not transition.get("technical_fallback")
-        )
+        or not _notification_is_unresolved(transition)
+        or transition.get("recovery_replay_count", 0)
+        >= MAX_NOTIFICATION_RECOVERY_REPLAYS
     ):
         return False
     recording_path = _gameplay_recording_path(
@@ -2919,19 +3210,35 @@ def _replay_unnotified_transition(state, output_wav):
         raise RuntimeError("Unnotified gameplay recording is unavailable.")
     _publish_gameplay_recording(recording_path, output_wav)
     job_id = _job_id_from_output(output_wav)
+    transition["recovery_replay_count"] = (
+        transition.get("recovery_replay_count", 0) + 1
+    )
     if job_id:
         transition["notification_job_id"] = job_id
         transition["notification_status"] = "pending"
         transition["technical_fallback"] = False
-        _atomic_write_json(STATE_FILE, state)
+        transition["notification_updated_at"] = _utc_now()
+        accepted_answers = state.get("accepted_answers")
+        if isinstance(accepted_answers, list):
+            for accepted in accepted_answers:
+                if (
+                    isinstance(accepted, dict)
+                    and accepted.get("transition_id")
+                    == transition.get("transition_id")
+                ):
+                    accepted["notification_job_id"] = job_id
+                    accepted["notification_status"] = "pending"
+                    accepted["technical_fallback"] = False
+    _atomic_write_json(STATE_FILE, state)
     LOGGER.info(
-        "Unnotified gameplay recording recovered transition_id=%s action=%s "
-        "case_id=%s stage=%s job_id=%s next_action_deferred=true",
+        "Unresolved gameplay recording replayed transition_id=%s action=%s "
+        "case_id=%s stage=%s job_id=%s recovery_replay_count=%s",
         transition.get("transition_id"),
         transition.get("action"),
         transition.get("case_id"),
         transition.get("source_stage", 0) + 1,
         job_id,
+        transition["recovery_replay_count"],
     )
     return True
 
@@ -3700,29 +4007,102 @@ def _handle_dial(raw_code, output_wav=None):
         state and state.get("game_mode") == "christmas"
     )
 
+    if not christmas_game and isinstance(state, dict):
+        state = _restore_archived_answer_transition(state, code)
+
     pending = state.get("pending_transition") if isinstance(state, dict) else None
     if not christmas_game and isinstance(pending, dict):
         pending_code = pending.get("action_code")
         transition_id = pending.get("transition_id")
-        _finish_pending_gameplay_transition(state, output_wav)
-        if code != pending_code:
-            LOGGER.info(
-                "Pending transition recovery completed transition_id=%s "
-                "new_action_deferred=true job_id=%s",
-                transition_id,
-                _job_id_from_output(output_wav),
+        recording_path = _gameplay_recording_path(pending.get("recording_file"))
+        audio_is_prepared = bool(
+            recording_path and _validate_asterisk_wav(recording_path)
+        )
+        failures = pending.get("preparation_failures", 0)
+        failures = failures if isinstance(failures, int) and failures >= 0 else 0
+
+        if code == "0505" and pending_code != code and state.get("active"):
+            _replay_current_stage(state, output_wav)
+            return
+        if code == "0202":
+            pass
+        elif audio_is_prepared:
+            _finish_pending_gameplay_transition(state, output_wav)
+            if code != pending_code:
+                LOGGER.info(
+                    "Prepared transition committed; requested action deferred "
+                    "transition_id=%s job_id=%s",
+                    transition_id,
+                    _job_id_from_output(output_wav),
+                )
+            return
+        else:
+            explicit_escape = code in {"0000", "0404", "9999"} or _is_new_game_code(
+                code
             )
-        return
+            safe_current_action = code in {"0101", "0303"} or code in EASTER_EGGS
+            pending_answer = pending.get("action") in {
+                "case_opening",
+                "correct_answer",
+                "resume",
+            }
+            different_guess_blocked = (
+                pending_answer
+                and re.fullmatch(r"\d{4}", code)
+                and code not in {
+                    "0000", "0001", "0101", "0202", "0303", "0404",
+                    "0505", "9999",
+                }
+                and code not in EASTER_EGGS
+            )
+            distinct_guess_allowed = (
+                pending.get("action") in {"hint", "incorrect_answer"}
+                and re.fullmatch(r"\d{4}", code)
+                and code != pending_code
+            )
 
-    if not christmas_game and _replay_unnotified_transition(state, output_wav):
-        return
+            if code == pending_code or failures == 0:
+                _finish_pending_gameplay_transition(state, output_wav)
+                if code != pending_code:
+                    LOGGER.info(
+                        "Prepared transition committed; requested action deferred "
+                        "transition_id=%s job_id=%s",
+                        transition_id,
+                        _job_id_from_output(output_wav),
+                    )
+                return
+            elif explicit_escape or safe_current_action or distinct_guess_allowed:
+                state = _archive_pending_gameplay_transition(
+                    state, "explicit_action_after_audio_failure"
+                )
+            elif different_guess_blocked:
+                LOGGER.info(
+                    "Gameplay guess deferred while accepted transition awaits "
+                    "audio transition_id=%s action=%s",
+                    transition_id,
+                    pending.get("action"),
+                )
+                return
+            else:
+                LOGGER.info(
+                    "Gameplay action deferred while pending audio awaits retry "
+                    "transition_id=%s action=%s",
+                    transition_id,
+                    pending.get("action"),
+                )
+                return
 
-    if not christmas_game and _replay_duplicate_gameplay_action(
+    if not christmas_game and _replay_unnotified_transition(
         state, code, output_wav
     ):
         return
 
-    # 1. INSTANT REPLAY (0202) — Zero API calls!
+    if not christmas_game and code not in {"0202", "0505"} and _replay_duplicate_gameplay_action(
+        state, code, output_wav
+    ):
+        return
+
+    # 1. INSTANT REPLAY (0202) — Zero API calls when retained audio is available.
     if code == "0202":
         if christmas_game:
             if _validate_asterisk_wav(OUTPUT_WAV):
@@ -3750,20 +4130,10 @@ def _handle_dial(raw_code, output_wav=None):
                     state["last_transition"].get("transition_id"),
                     state.get("case_id"),
                 )
-            elif state.get("active"):
-                api_key = get_api_key()
-                _render_case_stage(
-                    state,
-                    api_key,
-                    "Switchboard here. Repeating the current stage for your notes.",
-                    THEMES[state["theme_code"]],
-                    output_wav,
-                )
-                LOGGER.info(
-                    "Replay recording regenerated from current stage case_id=%s stage=%s",
-                    state.get("case_id"),
-                    state.get("current_stage", 0) + 1,
-                )
+            elif state and state.get("active") and _replay_current_stage(
+                state, output_wav
+            ):
+                pass
             else:
                 api_key = get_api_key()
                 render_response(
@@ -3771,19 +4141,7 @@ def _handle_dial(raw_code, output_wav=None):
                     op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
                 )
         elif state and state.get("active"):
-            api_key = get_api_key()
-            _render_case_stage(
-                state,
-                api_key,
-                "Switchboard here. Repeating the current stage for your notes.",
-                THEMES[state["theme_code"]],
-                output_wav,
-            )
-            LOGGER.info(
-                "Replay recording regenerated from current stage case_id=%s stage=%s",
-                state.get("case_id"),
-                state.get("current_stage", 0) + 1,
-            )
+            _replay_current_stage(state, output_wav)
         else:
             api_key = get_api_key()
             render_response(
@@ -3889,6 +4247,11 @@ def _handle_dial(raw_code, output_wav=None):
             )
             return
         if state:
+            if state.get("active") and _notification_is_unresolved(
+                state.get("last_transition")
+            ):
+                _replay_current_stage(state, output_wav)
+                return
             was_paused = not state.get("active")
             theme = THEMES[state["theme_code"]]
             message = (
@@ -3922,7 +4285,25 @@ def _handle_dial(raw_code, output_wav=None):
     ):
         t_code = m_start.group(1)
         diff_lvl = int(m_start.group(2))
-        state = generate_full_case(t_code, diff_lvl, api_key)
+        recovery_archive = []
+        if isinstance(state, dict):
+            preserved_state = copy.deepcopy(state)
+            previous_transition = preserved_state.get("last_transition")
+            if _notification_is_unresolved(previous_transition):
+                _archive_recovery_transition(
+                    preserved_state,
+                    previous_transition,
+                    "superseded_by_new_case",
+                )
+            recovery_archive = preserved_state.get("recovery_archive", [])
+            if recovery_archive != state.get("recovery_archive", []):
+                save_state(preserved_state)
+
+        state = generate_full_case(
+            t_code, diff_lvl, api_key, persist_active=False
+        )
+        if recovery_archive:
+            state["recovery_archive"] = copy.deepcopy(recovery_archive)
         actual_theme = THEMES[state["theme_code"]]
         op_intro = state["case"].get("operator_intro") or (
             f"Switchboard here. Connecting your {actual_theme['name']} case "

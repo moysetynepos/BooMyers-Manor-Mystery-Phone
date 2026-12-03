@@ -1704,7 +1704,7 @@ class MysteryEngineTests(unittest.TestCase):
                 if outcome == "exhausted_lives":
                     self.assertEqual(terminal["lives_left"], 0)
 
-    def test_new_action_is_deferred_while_pending_transition_is_recovered(self):
+    def test_failed_answer_transition_blocks_guess_without_penalty_and_can_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "case_state.json"
             history_path = Path(directory) / "case_history.json"
@@ -1728,8 +1728,22 @@ class MysteryEngineTests(unittest.TestCase):
                     engine,
                     "render_call",
                     side_effect=self.write_synthetic_audio,
-                ):
+                ) as render:
                     engine.handle_dial("1111")
+                deferred = engine.load_state()
+                self.assertEqual(deferred["current_stage"], 0)
+                self.assertEqual(deferred["lives_left"], deferred["max_lives"])
+                self.assertEqual(
+                    deferred["pending_transition"]["action_code"], answer
+                )
+                render.assert_not_called()
+
+                with patch.object(
+                    engine,
+                    "render_call",
+                    side_effect=self.write_synthetic_audio,
+                ):
+                    engine.handle_dial(answer)
                 recovered = engine.load_state()
                 self.assertEqual(recovered["current_stage"], 1)
                 self.assertEqual(recovered["lives_left"], recovered["max_lives"])
@@ -1770,9 +1784,413 @@ class MysteryEngineTests(unittest.TestCase):
                     engine.handle_dial("1101")
                 recovered = engine.load_state()
 
-            generator.assert_called_once_with("11", 1, "offline-test-key")
+            generator.assert_called_once_with(
+                "11", 1, "offline-test-key", persist_active=False
+            )
             self.assertEqual(recovered["case_id"], case_id)
             self.assertNotIn("pending_transition", recovered)
+
+    def test_repeated_webhook_failures_defer_only_once_and_do_not_charge_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            first_job = "123456789012"
+            recovery_job = "123456789013"
+            guess_job = "123456789014"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine,
+                    "render_call",
+                    side_effect=self.write_synthetic_audio,
+                ) as render,
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{first_job}.wav")
+                )
+                self.assertTrue(
+                    engine.record_gameplay_notification(first_job, "webhook_failed")
+                )
+
+                engine.handle_dial(
+                    "1111", str(media_directory / f"{recovery_job}.wav")
+                )
+                after_recovery = engine.load_state()
+                self.assertEqual(after_recovery["current_stage"], 1)
+                self.assertEqual(after_recovery["lives_left"], state["max_lives"])
+                self.assertEqual(
+                    after_recovery["last_transition"]["recovery_replay_count"], 1
+                )
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        recovery_job, "webhook_failed"
+                    )
+                )
+
+                engine.handle_dial(
+                    "1111", str(media_directory / f"{guess_job}.wav")
+                )
+                after_guess = engine.load_state()
+
+            self.assertEqual(after_guess["current_stage"], 1)
+            self.assertEqual(after_guess["lives_left"], state["max_lives"] - 1)
+            self.assertEqual(
+                after_guess["last_transition"]["action"], "incorrect_answer"
+            )
+            self.assertEqual(render.call_count, 2)
+
+    def test_explicit_replay_and_current_stage_recovery_bypass_failed_notification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            first_job = "123456789012"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine,
+                    "render_call",
+                    side_effect=self.write_synthetic_audio,
+                ) as render,
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{first_job}.wav")
+                )
+                committed = engine.load_state()
+                retained = engine._gameplay_recording_path(
+                    committed["last_transition"]["recording_file"]
+                )
+                expected_audio = Path(retained).read_bytes()
+                self.assertTrue(
+                    engine.record_gameplay_notification(first_job, "webhook_failed")
+                )
+
+                replay_path = media_directory / "123456789013.wav"
+                engine.handle_dial("0202", str(replay_path))
+                stage_path = media_directory / "123456789014.wav"
+                engine.handle_dial("0505", str(stage_path))
+                recovered = engine.load_state()
+
+            self.assertEqual(replay_path.read_bytes(), expected_audio)
+            self.assertEqual(stage_path.read_bytes(), expected_audio)
+            self.assertEqual(recovered["current_stage"], 1)
+            self.assertEqual(recovered["lives_left"], state["max_lives"])
+            self.assertEqual(render.call_count, 1)
+
+    def test_give_up_is_available_after_unresolved_notification_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            answer_job = "123456789012"
+            give_up_job = "123456789013"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(engine.random, "choice", return_value="The villain escapes."),
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{answer_job}.wav")
+                )
+                retained = engine.load_state()["last_transition"]["recording_file"]
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        answer_job, "webhook_failed"
+                    )
+                )
+                engine.handle_dial(
+                    "9999", str(media_directory / f"{give_up_job}.wav")
+                )
+                terminal = engine.load_state()
+
+            self.assertFalse(terminal["active"])
+            self.assertEqual(terminal["terminal_outcome"], "failure")
+            self.assertEqual(terminal["current_stage"], 1)
+            self.assertTrue(
+                (media_directory / retained).is_file()
+            )
+            self.assertFalse(
+                engine.record_gameplay_notification(
+                    answer_job, "webhook_accepted"
+                )
+            )
+
+    def test_give_up_escapes_a_pending_answer_audio_failure_without_life_loss(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(engine.random, "choice", return_value="The villain escapes."),
+            ):
+                engine.save_state(state)
+                with patch.object(
+                    engine,
+                    "render_call",
+                    side_effect=engine.GeminiRequestError("timeout"),
+                ):
+                    with self.assertRaises(engine.GeminiRequestError):
+                        engine.handle_dial(answer)
+                failed_pending = engine.load_state()["pending_transition"]
+
+                with patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ):
+                    engine.handle_dial("9999")
+                terminal = engine.load_state()
+
+            self.assertEqual(terminal["terminal_outcome"], "failure")
+            self.assertEqual(terminal["lives_left"], state["max_lives"])
+            self.assertNotIn("pending_transition", terminal)
+            self.assertTrue(
+                any(
+                    entry.get("transition_id") == failed_pending["transition_id"]
+                    and entry.get("pending_transition", {}).get("audio")
+                    == failed_pending["audio"]
+                    for entry in terminal["recovery_archive"]
+                )
+            )
+
+    def test_new_case_escapes_pending_answer_failure_and_preserves_its_recipe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            replacement = active_state(valid_case(), theme_code="12")
+            replacement["case_id"] = "replacement-after-failure"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine, "generate_full_case", return_value=replacement
+                ) as generate,
+            ):
+                engine.save_state(state)
+                with patch.object(
+                    engine,
+                    "render_call",
+                    side_effect=engine.GeminiRequestError("timeout"),
+                ):
+                    with self.assertRaises(engine.GeminiRequestError):
+                        engine.handle_dial(answer)
+                pending = engine.load_state()["pending_transition"]
+
+                with patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ):
+                    engine.handle_dial("1201")
+                new_case = engine.load_state()
+
+            generate.assert_called_once_with(
+                "12", 1, "offline-test-key", persist_active=False
+            )
+            self.assertEqual(new_case["case_id"], "replacement-after-failure")
+            self.assertNotIn("pending_transition", new_case)
+            self.assertTrue(
+                any(
+                    entry.get("transition_id") == pending["transition_id"]
+                    and entry.get("pending_transition", {}).get("audio")
+                    == pending["audio"]
+                    for entry in new_case["recovery_archive"]
+                )
+            )
+
+    def test_new_case_after_unresolved_delivery_preserves_old_recording_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            answer_job = "123456789012"
+            new_state = active_state(valid_case(), theme_code="12")
+            new_state["case_id"] = "replacement-case"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine,
+                    "generate_full_case",
+                    return_value=new_state,
+                ) as generate,
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{answer_job}.wav")
+                )
+                old_transition = engine.load_state()["last_transition"]
+                old_recording = old_transition["recording_file"]
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        answer_job, "webhook_failed"
+                    )
+                )
+
+                engine.handle_dial("1201", str(media_directory / "123456789013.wav"))
+                replacement = engine.load_state()
+
+            generate.assert_called_once_with(
+                "12", 1, "offline-test-key", persist_active=False
+            )
+            self.assertEqual(replacement["case_id"], "replacement-case")
+            self.assertTrue(
+                any(
+                    entry["transition_id"] == old_transition["transition_id"]
+                    for entry in replacement["recovery_archive"]
+                )
+            )
+            self.assertTrue((media_directory / old_recording).is_file())
+
+    def test_obsolete_accepted_answer_is_a_current_stage_wrong_guess(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case(stage_count=5))
+            obsolete_answer = state["case"]["stages"][0]["answer"]
+
+            with (
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+            ):
+                engine.save_state(state)
+                for stage in state["case"]["stages"][:4]:
+                    engine.handle_dial(stage["answer"])
+                before_guess = engine.load_state()
+                engine.handle_dial(obsolete_answer)
+                after_guess = engine.load_state()
+
+            self.assertEqual(after_guess["current_stage"], 4)
+            self.assertEqual(
+                after_guess["lives_left"], before_guess["lives_left"] - 1
+            )
+            self.assertEqual(
+                after_guess["last_transition"]["action"], "incorrect_answer"
+            )
+
+    def test_notification_updates_are_idempotent_monotonic_and_transition_scoped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            first_job = "123456789012"
+            replay_job = "123456789013"
+            newer_job = "123456789014"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{first_job}.wav")
+                )
+                transition_id = engine.load_state()["last_transition"]["transition_id"]
+                self.assertTrue(
+                    engine.record_gameplay_notification(first_job, "webhook_failed")
+                )
+                engine.handle_dial(
+                    answer, str(media_directory / f"{replay_job}.wav")
+                )
+                self.assertFalse(
+                    engine.record_gameplay_notification(
+                        first_job, "webhook_accepted"
+                    )
+                )
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        replay_job, "webhook_accepted"
+                    )
+                )
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        replay_job, "webhook_accepted"
+                    )
+                )
+                self.assertTrue(
+                    engine.record_gameplay_notification(
+                        replay_job, "webhook_failed"
+                    )
+                )
+                self.assertEqual(
+                    engine.load_state()["last_transition"]["notification_status"],
+                    "webhook_accepted",
+                )
+
+                engine.handle_dial(
+                    "1111", str(media_directory / f"{newer_job}.wav")
+                )
+                self.assertFalse(
+                    engine.record_gameplay_notification(
+                        replay_job, "webhook_failed"
+                    )
+                )
+                current = engine.load_state()
+
+            self.assertNotEqual(
+                current["last_transition"]["transition_id"], transition_id
+            )
+            self.assertEqual(current["last_transition"]["action"], "incorrect_answer")
+            self.assertEqual(current["lives_left"], state["max_lives"] - 1)
 
     def test_success_ending_is_retained_and_repeat_answer_recovers_it(self):
         with tempfile.TemporaryDirectory() as directory:

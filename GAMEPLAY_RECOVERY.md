@@ -12,10 +12,12 @@ the only replay copy of the preceding narrative. The regression tests inject the
 provider failures offline and assert the committed state and recording remain
 recoverable.
 
-The assignment names `DEVELOPMENT_BASELINE.md` as the authoritative rehearsal
-record, but that file is not present or tracked in this checkout. This implementation
-uses the requirements supplied with Assignment 17; the physical incident details
-remain unverified.
+`DEVELOPMENT_BASELINE.md` is now present on `main` following Assignment 16 PR #30
+and is the authoritative owner-reported rehearsal record and requirements
+baseline. It distinguishes confirmed observations from the unverified
+reconstruction of the individual 4260 timeout incident. This recovery work
+addresses the confirmed state-before-audio weakness without claiming to prove
+the exact cause of that call.
 
 ## Persistence and recovery
 
@@ -36,15 +38,30 @@ process-local lock.
 
 On restart, a pending transition with a valid retained WAV is committed locally.
 This recovery never queues a telephone call or sends a webhook. If no valid WAV
-exists, the committed state is left unchanged; the next dial retries the saved
-action and its original audio recipe instead of generating another case or choosing
-a different ending. While a transition is pending, the first dial request recovers
-that transition and defers any different requested action; the caller can dial the
-new action again after recovery. A crash during rendering leaves only an incomplete
-temporary file, which is discarded on retry. A crash after the WAV rename but
-before the state commit reuses the validated recording. Terminal success and failure are
-saved as inactive terminal states with their ending audio retained; starting a new
-case can replace that save only as an explicit new-game request.
+exists, the committed state is left unchanged; a caller's repeat of the same
+action retries the saved transition ID and original audio recipe rather than
+generating another case or choosing a different ending. A transition that has
+already failed audio preparation can be superseded by an explicit give-up or
+new-case request, or by a safe control/replay action; its metadata and any
+prepared recording are archived before the new action is applied. If the
+transition's recording is already prepared, it is committed before another
+action is handled, so a ready ending or clue is not discarded. New-case
+generation does not replace the previous save until generation succeeds, and
+any unresolved recording archive is carried into the new save.
+
+A repeat of the exact pending action retries the same transition ID and recipe.
+For a pending correct answer, a different numeric guess is deferred without a
+life deduction; it cannot turn that already accepted answer into a wrong guess.
+If a safe action archived the pending answer, entering that answer again in the
+same case and stage restores the original pending transition and retained audio.
+After a prior preparation failure, non-answer actions can escape the pending
+transition without regenerating it; genuinely incorrect guesses against a
+committed stage still use the existing life rules. A crash during rendering
+leaves only an incomplete temporary file, which is discarded on retry. A crash
+after the WAV rename but before the state commit reuses the validated recording.
+Terminal success and failure are saved as inactive terminal states with their
+ending audio retained; starting a new case can replace that save only as an
+explicit new-game request.
 
 Old valid saves continue to load without conversion. New transaction fields are
 optional and are added when the existing game next changes state. There is no
@@ -58,27 +75,47 @@ the exact audio prepared for a job under the existing retention policy. The
 technical fallback does not overwrite the narrative replay. Dial `0202` replays
 the meaningful last recording; if it is missing or is the old unavailable
 recording, the current stage can be rendered again from the saved case and stage
-audio cache. Dial `0505` also remains the explicit current-stage replay.
+audio cache. Dial `0505` remains the explicit current-stage recovery command,
+including when the latest committed transition has an unresolved notification.
 
 The persisted transition metadata separates `requested` / `audio_prepared` work,
-`state_committed`, job ID, and `notification_status`. The worker records whether
-Home Assistant accepted or failed the ready webhook and whether it used a
-technical fallback. A webhook 2xx is not evidence that the phone rang or the
-recording was heard; the log explicitly reports handset acknowledgement as
-unknown. If a committed job has no recorded webhook outcome, its webhook failed,
-or it delivered only a technical fallback, the next explicit dial replays the
-retained gameplay recording and defers the requested new action. Restart alone
-never initiates a call. Correct-answer retries are idempotent after commitment.
-An unresolved hint or incorrect-answer notification can replay its retained
-response; new, distinct incorrect answers continue to consume lives normally.
+`state_committed`, job ID, notification outcome, and a bounded recovery replay
+count. Automatic notification recovery applies only to transitions associated
+with a valid job ID (or a known technical fallback); direct local operations
+without a telephone job are not treated as an unresolved call. The worker
+records whether Home Assistant accepted or failed the ready webhook and whether
+it used a technical fallback. A webhook 2xx is not evidence that the phone rang
+or the recording was heard; handset acknowledgement remains unknown.
+
+For each committed transition with an unresolved notification, at most one
+automatic replay can defer a subsequent ordinary action. Later actions proceed
+instead of being replayed forever. Explicit `0202`, current-stage `0505`,
+give-up `9999`, and new-case requests bypass that automatic deferral. A
+committed unresolved transition's narrative WAV is retained in the recovery
+archive rather than deleted when a later transition commits or a new case is
+started. A same-code retry of the immediately preceding unresolved correct
+answer, hint, or incorrect-answer response replays that exact response without
+duplicate progression or life loss. Older accepted answers are not searched
+during ordinary input handling, so an obsolete answer is evaluated against the
+current stage. Restart alone never initiates a call.
+
+Notification updates are serialized with gameplay state writes. Only the exact
+currently pending or committed transition/job pair can update status; superseded
+job IDs are ignored, identical updates are no-ops, and `webhook_accepted` cannot
+be regressed by a later failure for the same job. A later successful webhook
+result may resolve an earlier failed result for the same current job.
 
 Assignment 18 can correlate its handset-aware delivery lifecycle using the
 persisted `transition_id`, `notification_job_id` / job ID, `phase`, and
 `notification_status`. It should add a separate delivery/acknowledgement state
-keyed by both transition and job, treat duplicate callbacks idempotently, and
-bound any callback retries. It must not reinterpret webhook acceptance as an
-answer acknowledgement. These foundations do not implement AMI event
-coordination, handset timing, callback acknowledgement, or automatic call retries.
+keyed by both transition and job, treat duplicate and out-of-order callbacks
+idempotently, and bound callback retries. It must not reinterpret webhook
+acceptance as an answer acknowledgement. These foundations do not implement AMI
+event coordination, handset timing, callback acknowledgement, or automatic call
+retries. Explicit replay/current-stage jobs that do not change game state are
+not part of the current committed-transition callback record; Assignment 18
+should capture each delivery attempt separately and link it to its source
+transition and recording.
 
 ## Christmas and operational boundaries
 
