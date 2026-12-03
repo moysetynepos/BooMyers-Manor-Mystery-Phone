@@ -220,28 +220,34 @@ not reveal the plot, selected villain, puzzle answers, or ending scripts.
 
 ## 7. Revised modular generation direction
 
-The intended pipeline is:
+Assignment 20 implements an opt-in five-request experimental runtime pipeline:
 
 1. **Story Architect**
 2. **Puzzle Designer**
 3. **Radio Drama Writer**
-4. **Independent Editor and Puzzle Reviewer**
-5. **Audio Producer**
+4. **Answer-blind puzzle review, followed by an Independent Story Editor**
+5. **Existing Audio Producer workflow**
 
-Build on the existing experimental three-stage pipeline documented in
-[`windows_gemini_diagnostic/README.md`](windows_gemini_diagnostic/README.md).
-The separate two-request story-foundation experiment in
+The Windows three-stage experiment documented in
+[`windows_gemini_diagnostic/README.md`](windows_gemini_diagnostic/README.md)
+and the complementary story-foundation experiment in
 [`windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md`](windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md)
-is complementary work, not the same pipeline; reuse its validated artifacts,
-dependency tracking, and review gates where they fit. Extend rather than
-discard these experiments. Do not replace the production generator until
-comparative quality testing and integration requirements have both been
-satisfied.
+provided prior-art contracts for validated story facts, character knowledge,
+dependencies, and review gates. The runtime adapter and its contracts are
+described in [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md). The existing
+two-request whole-case production generator remains the default and
+comparison baseline. A20 adds no repair loop, model fallback, new callbacks,
+audio assets, or Christmas story content. Synthetic tests validate structure
+and boundaries, not real creative quality.
+A20A refines modular-only evidence, repetition history, bounded dialogue, and
+structured multi-character endings without changing the production or
+Christmas-preparation defaults; see the same architecture document.
 
 ## 8. Prioritised development backlog and traceability
 
-The assignment numbers below are proposed follow-on traceability labels, not
-GitHub issue numbers or authorization to deploy changes.
+The assignment numbers below are traceability labels, not GitHub issue numbers
+or authorization to deploy changes. Assignments 15–19 are part of the
+confirmed main-branch baseline; later assignments remain separate handoffs.
 
 `F-01`–`F-08` are confirmed rehearsal failures or shortcomings, but not all
 are diagnosed code defects. `H-01` is a suspected cause only. Sections 4–7
@@ -250,13 +256,14 @@ scope.
 
 | Priority / assignment | Scope | Traceability and completion focus |
 | --- | --- | --- |
-| **P0 — Assignment 17: Transactional progression and audio delivery** | Make answer, hint, and ending transitions recoverable; prevent TTS/preparation failures from silently consuming state; safely replay repeated accepted answers; add request/callback deduplication; preserve clues/audio; investigate the proof-invalid failure from sanitized evidence. | `F-01`, `F-04`–`F-06`, `F-08`, and hypothesis `H-01`. Test failures at each audio-preparation boundary and duplicate/repeated submissions without paid calls. |
-| **P0 — Assignment 18: Call lifecycle and handset recovery** | Separate readiness, origination, answer, and playback outcomes; handle busy, missed, and interrupted calls; implement the concurrent minimum-five-second delay only after reliable handset-replacement detection; investigate detection rather than assuming `Hangup` is sufficient. Keep Christmas safeguards separate and unchanged. | `F-02`, `F-07`, and the one-second delay observed in the audit. Demonstrate duplicate callbacks cannot originate extra calls. |
-| **P1 — Assignment 19: Adult story and puzzle quality** | Apply the adult-focused creative brief; improve variety, progressive hints, difficulty assessment, answer-blind review investigation, narrative progression, lives, and distinct ordinary endings. Inspect existing personalisation data/prompts before changing cat usage. | Creative requirements in §5; `F-06` also informs clue-to-puzzle consistency. |
-| **P1 — Assignment 20: Natural audio and asset production** | Improve acting, pace, Operator consistency, multi-character scenes, natural local recordings, effects/music, reusable asset identifiers, caching, and provenance while preserving the successful speech models. | `F-03` and audio requirements in §5. Verify clue intelligibility and avoid unnecessary regeneration. |
-| **P1 — Assignment 21: Save Santa content and validation** | Create the classic Christmas adventure and validate both pre-prepared outcomes, adult puzzle requirements, and accurate player acknowledgement without changing ordinary failure semantics or Christmas runtime safeguards. Keep plot and solution artifacts spoiler-protected. | Christmas requirements in §6. No selected plot, villain, answers, or scripts appear in this baseline. |
-| **P1 — Assignment 22: Comparative pipeline integration gate** | Extend the modular experiment through all five roles, compare output quality against production, verify case/save/review/audio/call integration, and meet the required safety checks before considering any production-generator replacement. | Pipeline in §7 and the existing modular foundation. This gate must pass before replacement. |
-| **Deferred — The Mystery Archives DLC** | Future optional library and replay-prevention features only; not a Christmas prerequisite and not part of the current implementation scope. | Deferred feature list below. Do not let this expand Assignments 17–22. |
+| **Completed — Assignment 17: Transactional progression and audio delivery** | Make answer, hint, and ending transitions recoverable; preserve pending outcomes and audio when preparation or delivery fails. | `F-01`, `F-04`–`F-06`, `F-08`, and hypothesis `H-01`; see [`GAMEPLAY_RECOVERY.md`](GAMEPLAY_RECOVERY.md). |
+| **Completed — Assignment 18: Call lifecycle and delivery reliability** | Bound retries, recover missed/interrupted calls, and preserve Christmas safeguards. | `F-02`, `F-07`; see [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md). Physical handset replacement detection remains a future hardware investigation. |
+| **Completed — Assignment 19: Adult story and puzzle quality** | Preserve the selected difficulty, varied reasoning, progressive hints, answer-blind review boundaries, and player-visible clue recovery. | Creative and puzzle contracts in §5 and [`PUZZLE_QUALITY.md`](PUZZLE_QUALITY.md). |
+| **Assignment 20 — Modular storytelling and interactive radio drama** | Add structured story-first generation, puzzle/script separation, independent editorial review, narrative fact recovery, and natural correct-answer continuation as an explicit experimental path. Keep production default and existing mechanics unchanged. | Implemented experimentally; architecture and limits in [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md). Comparative creative quality is not yet established. |
+| **Assignment 21 — Character casting and approved personalisation** | Develop detailed casting/voice distinctions and any optional accurate personalisation using approved information only. | Preserve the exclusive Operator voice and all privacy boundaries in §5. Do not invent household or real-world facts. |
+| **Assignment 22 — Detailed audio production** | Develop reusable Operator assets, licensed atmosphere/sound assets, mixing, production selection, and asset provenance without compromising clue intelligibility. | Preserve current TTS models, voice configuration, WAV playback, caching, and recovery architecture. |
+| **Assignment 23 — Comparative generation testing** | Compare production and modular paths offline and through separately owner-confirmed ordinary-case trials; measure creative quality, puzzle fairness, latency, request/token use, and rejection rates. | Keep production as default until the owner reviews comparative results and approves any change. Never include the real Christmas adventure in comparison fixtures. |
+| **Deferred — The Mystery Archives DLC** | Future optional library and replay-prevention features only; not a Christmas prerequisite and not part of the current implementation scope. | Deferred feature list below. Do not expand Assignments 20–23 with archive storage or content packs. |
 
 ### Deferred future feature: The Mystery Archives DLC
 

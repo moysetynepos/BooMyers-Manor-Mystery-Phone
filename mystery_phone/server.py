@@ -57,6 +57,15 @@ def load_options(options_path=OPTIONS_PATH):
     webhook_id = str(options.get("webhook_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", webhook_id):
         raise RuntimeError("Set a separate 32-to-128-character random alphanumeric webhook ID in the add-on options.")
+    options.setdefault("generation_pipeline", "production")
+    generation_pipeline = options.get("generation_pipeline")
+    if not isinstance(generation_pipeline, str) or generation_pipeline not in {
+        "production",
+        "modular_experimental",
+    }:
+        raise RuntimeError(
+            "Generation pipeline must be 'production' or 'modular_experimental'."
+        )
     options.setdefault(
         "handset_safety_delay_seconds", DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
     )
@@ -71,6 +80,7 @@ def load_options(options_path=OPTIONS_PATH):
             "(at least five seconds)."
         )
     os.environ["GEMINI_API_KEY"] = str(options.get("gemini_api_key", "")).strip()
+    os.environ["MYSTERY_GENERATION_PIPELINE"] = generation_pipeline
     os.environ["MYSTERY_BASE_DIR"] = "/data"
     os.environ["MYSTERY_ASTERISK_MEDIA_DIR"] = "/media/asterisk"
     return options, token

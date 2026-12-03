@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Owner-confirmed, isolated live test of the production story generator."""
+"""Owner-confirmed, isolated live test of a selected ordinary-case pipeline."""
 
 import argparse
 import getpass
@@ -17,6 +17,10 @@ from mystery_phone import engine
 
 
 MAX_API_REQUESTS = 2
+PIPELINE_REQUEST_BUDGETS = {
+    "production": MAX_API_REQUESTS,
+    "modular_experimental": engine.modular_generation.MAX_REQUESTS,
+}
 REVIEW_CHECKS = {
     "answer_follows",
     "sufficient_information",
@@ -180,6 +184,7 @@ def _sanitized_error(error):
 def _empty_metrics():
     return {
         "request_count": 0,
+        "request_purposes": [],
         "request_durations_seconds": [],
         "token_usage": {name: None for name in TOKEN_FIELDS},
         "candidate_finish_reasons": [],
@@ -298,10 +303,20 @@ def _validate_saved_response(response_path):
 
 
 def run_confirmed_live_test(
-    api_key, *, confirmation=None, request_timeout_seconds=None
+    api_key,
+    *,
+    confirmation=None,
+    request_timeout_seconds=None,
+    generation_path="production",
 ):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required")
+    if (
+        not isinstance(generation_path, str)
+        or generation_path not in PIPELINE_REQUEST_BUDGETS
+    ):
+        raise ValueError("Unsupported generation pipeline.")
+    maximum_request_count = PIPELINE_REQUEST_BUDGETS[generation_path]
 
     base_config = engine.GEMINI_TEXT_CONFIG
     config = engine.GeminiTextConfig(
@@ -322,6 +337,7 @@ def run_confirmed_live_test(
     validation_status = {
         "case_structure_validated": False,
         "puzzle_review_passed": False,
+        "story_editor_passed": False,
         "isolated_game_state_saved": False,
     }
     real_api_post = engine.api_post
@@ -333,7 +349,7 @@ def run_confirmed_live_test(
         if model != config.model:
             metrics["errors"].append({"category": "unexpected_model"})
             raise RuntimeError("Unexpected model selection")
-        if metrics["request_count"] >= MAX_API_REQUESTS:
+        if metrics["request_count"] >= maximum_request_count:
             metrics["errors"].append({"category": "request_limit_exceeded"})
             raise RuntimeError("The live request limit was reached")
 
@@ -379,6 +395,7 @@ def run_confirmed_live_test(
     def measured_gemini_text_json(
         prompt, request_key, request_purpose="story_generation"
     ):
+        metrics["request_purposes"].append(request_purpose)
         try:
             return real_gemini_text_json(
                 prompt, request_key, request_purpose=request_purpose
@@ -451,8 +468,16 @@ def run_confirmed_live_test(
             ),
         ):
             state = engine.generate_full_case(
-                "11", 1, api_key, stage_count=5, persist_active=True
+                "11",
+                1,
+                api_key,
+                stage_count=5,
+                persist_active=True,
+                generation_path=generation_path,
             )
+            if generation_path == "modular_experimental":
+                validation_status["puzzle_review_passed"] = True
+                validation_status["story_editor_passed"] = True
             saved_state = engine.load_state()
             if not saved_state or saved_state.get("case_id") != state.get("case_id"):
                 raise RuntimeError("The isolated game state could not be reloaded")
@@ -470,11 +495,13 @@ def run_confirmed_live_test(
     )
     report = {
         "status": "passed" if failure is None else "failed",
+        "generation_path": generation_path,
         "model": config.model,
         "thinking_level": config.thinking_level,
         "request_timeout_seconds": config.request_timeout_seconds,
-        "maximum_request_count": MAX_API_REQUESTS,
+        "maximum_request_count": maximum_request_count,
         "actual_request_count": metrics["request_count"],
+        "request_purposes": metrics["request_purposes"],
         "request_durations_seconds": metrics["request_durations_seconds"],
         "token_usage": metrics["token_usage"],
         "candidate_finish_reasons": metrics["candidate_finish_reasons"],
@@ -482,6 +509,7 @@ def run_confirmed_live_test(
         "tts_request_count": 0,
         "case_structure_validated": validation_status["case_structure_validated"],
         "puzzle_review_passed": validation_status["puzzle_review_passed"],
+        "story_editor_passed": validation_status["story_editor_passed"],
         "isolated_game_state_saved": validation_status["isolated_game_state_saved"],
         "stage_count": state.get("stage_count") if state else None,
         "error_category": error_category,
@@ -514,6 +542,15 @@ def main(argv=None):
             f"{engine.MAX_GEMINI_REQUEST_TIMEOUT_SECONDS} seconds)"
         ),
     )
+    parser.add_argument(
+        "--pipeline",
+        choices=tuple(PIPELINE_REQUEST_BUDGETS),
+        default="production",
+        help=(
+            "select production (2-request default) or the explicitly experimental "
+            "modular path (up to 5 requests)"
+        ),
+    )
     args = parser.parse_args([] if argv is None else argv)
     if args.validate_response:
         report = _validate_saved_response(args.validate_response)
@@ -522,7 +559,7 @@ def main(argv=None):
         print("No API requests were made.")
         return 0 if report["status"] == "passed" else 1
 
-    print("Optional live validation of the production story generator")
+    print("Optional owner-confirmed live validation of an ordinary story pipeline")
     try:
         request_config = engine.GeminiTextConfig(
             model=engine.GEMINI_TEXT_CONFIG.model,
@@ -539,9 +576,11 @@ def main(argv=None):
     print(f"Model: {request_config.model}")
     print(f"Thinking level: {request_config.thinking_level}")
     print(f"Request timeout: {request_config.request_timeout_seconds} seconds")
+    maximum_request_count = PIPELINE_REQUEST_BUDGETS[args.pipeline]
+    print(f"Generation pipeline: {args.pipeline}")
     print(
-        f"Maximum requests: {MAX_API_REQUESTS} Gemini text requests "
-        "(one case generation and one puzzle review; one attempt, no retries)."
+        f"Maximum requests: {maximum_request_count} Gemini text requests "
+        "(one request per pipeline step; no retries or model fallback)."
     )
     print("No TTS, Home Assistant, Asterisk, or telephone actions are used.")
     print(
@@ -566,6 +605,7 @@ def main(argv=None):
         api_key,
         confirmation="RUN",
         request_timeout_seconds=request_config.request_timeout_seconds,
+        generation_path=args.pipeline,
     )
     print("Spoiler-free live validation report:")
     print(json.dumps(report, indent=2))

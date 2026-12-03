@@ -8,6 +8,13 @@ from unittest.mock import patch
 
 import production_live_test
 from test_engine import valid_case, valid_review
+from test_modular_generation import (
+    valid_blind_review,
+    valid_foundation,
+    valid_puzzle_blueprint,
+    valid_script,
+    valid_story_editor_review,
+)
 
 
 def model_response(value, tokens):
@@ -121,6 +128,55 @@ class ProductionLiveTestControls(unittest.TestCase):
             "test-key",
             confirmation="RUN",
             request_timeout_seconds=120,
+            generation_path="production",
+        )
+
+    def test_modular_cli_shows_five_request_budget_before_owner_confirmation(self):
+        output = io.StringIO()
+        with (
+            patch("builtins.input", return_value="no"),
+            patch.object(
+                production_live_test.engine,
+                "get_api_key",
+                side_effect=AssertionError("credentials must not be read"),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(
+                production_live_test.main(["--pipeline", "modular_experimental"]),
+                0,
+            )
+
+        self.assertIn("Generation pipeline: modular_experimental", output.getvalue())
+        self.assertIn("Maximum requests: 5", output.getvalue())
+        self.assertIn("Cancelled; no API requests were made", output.getvalue())
+
+    def test_confirmed_modular_cli_passes_explicit_pipeline_to_live_harness(self):
+        output = io.StringIO()
+        with (
+            patch("builtins.input", return_value="RUN"),
+            patch.object(
+                production_live_test.engine, "get_api_key", return_value="test-key"
+            ),
+            patch.object(
+                production_live_test,
+                "run_confirmed_live_test",
+                return_value=({"status": "passed"}, Path("private-report.json")),
+            ) as run_test,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(
+                production_live_test.main(["--pipeline", "modular_experimental"]),
+                0,
+            )
+
+        self.assertIn("Generation pipeline: modular_experimental", output.getvalue())
+        self.assertIn("Maximum requests: 5", output.getvalue())
+        run_test.assert_called_once_with(
+            "test-key",
+            confirmation="RUN",
+            request_timeout_seconds=120,
+            generation_path="modular_experimental",
         )
 
     def test_confirmed_cli_displays_timeout_override_before_request_confirmation(self):
@@ -165,11 +221,16 @@ class ProductionLiveTestControls(unittest.TestCase):
                 )
 
             self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["generation_path"], "production")
             self.assertEqual(report["model"], "gemini-3.8-flash")
             self.assertEqual(report["thinking_level"], "medium")
             self.assertEqual(report["request_timeout_seconds"], 120)
             self.assertEqual(report["maximum_request_count"], 2)
             self.assertEqual(report["actual_request_count"], 2)
+            self.assertEqual(
+                report["request_purposes"],
+                ["story_generation", "puzzle_review"],
+            )
             self.assertEqual(len(report["request_durations_seconds"]), 2)
             self.assertTrue(
                 all(isinstance(value, float) for value in report["request_durations_seconds"])
@@ -207,6 +268,55 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertNotIn("3000", saved_report)
             self.assertNotIn("private-test-key", saved_report)
             self.assertNotIn(str(directory), saved_report)
+
+    def test_modular_comparison_harness_runs_five_mocked_requests(self):
+        foundation = valid_foundation(
+            theme=production_live_test.engine.THEMES["11"]["name"]
+        )
+        puzzles = valid_puzzle_blueprint(foundation)
+        script = valid_script(foundation, puzzles)
+        case = production_live_test.engine.modular_generation._build_case(
+            foundation, puzzles, script
+        )
+        responses = [
+            model_response(foundation, (10, 20, 5)),
+            model_response(puzzles, (10, 20, 5)),
+            model_response(script, (10, 20, 5)),
+            model_response(valid_blind_review(case), (10, 20, 5)),
+            model_response(valid_story_editor_review(), (10, 20, 5)),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
+                ),
+                patch.object(
+                    production_live_test.engine,
+                    "api_post",
+                    side_effect=responses,
+                ) as post,
+            ):
+                report, _ = production_live_test.run_confirmed_live_test(
+                    "private-test-key",
+                    confirmation="RUN",
+                    generation_path="modular_experimental",
+                )
+
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["generation_path"], "modular_experimental")
+        self.assertEqual(report["maximum_request_count"], 5)
+        self.assertEqual(report["actual_request_count"], 5)
+        self.assertEqual(
+            report["request_purposes"],
+            list(production_live_test.engine.modular_generation.REQUEST_SEQUENCE),
+        )
+        self.assertTrue(report["case_structure_validated"])
+        self.assertTrue(report["puzzle_review_passed"])
+        self.assertTrue(report["story_editor_passed"])
+        self.assertTrue(report["isolated_game_state_saved"])
+        self.assertEqual(post.call_count, 5)
 
     def test_failed_live_generation_does_not_retry_or_expose_model_text(self):
         response = model_response("private generated text", (4, 3, 1))
