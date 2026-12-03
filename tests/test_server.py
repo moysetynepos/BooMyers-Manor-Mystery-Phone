@@ -45,6 +45,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
 
     def test_persistent_addon_data_is_used_for_private_profile(self):
         self.assertEqual(os.environ["MYSTERY_BASE_DIR"], "/data")
+        self.assertEqual(os.environ["MYSTERY_GENERATION_PIPELINE"], "production")
         self.assertEqual(server.engine.BASE_DIR, "/data")
         self.assertEqual(
             os.path.join(server.engine.BASE_DIR, "private_profile.json"),
@@ -79,6 +80,39 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertEqual(
             server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
         )
+
+    def test_generation_pipeline_option_defaults_to_production_and_is_validated(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        self.assertNotIn("generation_pipeline", configured_options)
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["generation_pipeline"], "production")
+        self.assertEqual(os.environ["MYSTERY_GENERATION_PIPELINE"], "production")
+
+        configured_options["generation_pipeline"] = "modular_experimental"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["generation_pipeline"], "modular_experimental")
+        self.assertEqual(
+            os.environ["MYSTERY_GENERATION_PIPELINE"], "modular_experimental"
+        )
+
+        configured_options["generation_pipeline"] = "unexpected"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(RuntimeError, "Generation pipeline must be"):
+            server.load_options(str(self.options_path))
+
+        configured_options["generation_pipeline"] = ["production"]
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(RuntimeError, "Generation pipeline must be"):
+            server.load_options(str(self.options_path))
 
     def test_handset_safety_delay_defaults_to_five_and_rejects_shorter_values(self):
         configured_options = json.loads(

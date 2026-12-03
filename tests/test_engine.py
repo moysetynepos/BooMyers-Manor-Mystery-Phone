@@ -321,6 +321,10 @@ class MysteryEngineTests(unittest.TestCase):
                 patch.object(
                     engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
                 ),
+                patch.dict(
+                    engine.os.environ,
+                    {"MYSTERY_GENERATION_PIPELINE": "modular_experimental"},
+                ),
             ):
                 engine.generate_full_case(
                     "11",
@@ -350,6 +354,53 @@ class MysteryEngineTests(unittest.TestCase):
         for stage in case["stages"]:
             self.assertNotIn(stage["answer"], review_prompt)
             self.assertNotIn(stage["solvability_proof"], review_prompt)
+        self.assertEqual(generator.call_count, 2)
+
+    def test_modular_generation_is_opt_in_and_restricted_to_five_stages(self):
+        with patch.dict(engine.os.environ, {}, clear=True):
+            self.assertEqual(
+                engine._configured_generation_path(None, christmas=False),
+                "production",
+            )
+            with patch.dict(
+                engine.os.environ,
+                {"MYSTERY_GENERATION_PIPELINE": "modular_experimental"},
+                clear=True,
+            ):
+                with patch.object(
+                    engine,
+                    "_generate_modular_case_state",
+                    return_value={"pipeline": "modular"},
+                ) as generator:
+                    state = engine.generate_full_case(
+                        "11", 3, "test-key", stage_count=5
+                    )
+                self.assertEqual(state, {"pipeline": "modular"})
+                generator.assert_called_once_with(
+                    "11",
+                    engine.THEMES["11"],
+                    3,
+                    engine.DIFFICULTY_PROFILES[3],
+                    "test-key",
+                    True,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "supports exactly five stages"
+                ):
+                    engine.generate_full_case(
+                        "11", 3, "test-key", stage_count=6
+                    )
+
+        with self.assertRaisesRegex(
+            ValueError, "only supports production generation"
+        ):
+            engine.generate_full_case(
+                "11",
+                1,
+                "test-key",
+                christmas=True,
+                generation_path="modular_experimental",
+            )
 
     def test_complete_case_and_puzzle_review_share_gemini_38_medium_config(self):
         case = valid_case()
@@ -1610,6 +1661,57 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(render.call_count, 1)
                 self.assertTrue(engine._validate_asterisk_wav(str(retry_audio)))
                 self.assertTrue(engine._validate_asterisk_wav(engine.OUTPUT_WAV))
+
+    def test_modular_correct_answer_combines_story_transition_and_next_scene(self):
+        case = valid_case()
+        case["creative_contract_version"] = (
+            engine.modular_generation.ADVENTURE_CONTRACT_VERSION
+        )
+        transition = {
+            "speaker": case["stages"][0]["dialogue_turns"][0]["speaker"],
+            "text": "The signal shifts; compare the new reading with the tide marks.",
+        }
+        case["stages"][0]["success_transition"] = [transition]
+        state = active_state(case)
+        answer = case["stages"][0]["answer"]
+        rendered = {}
+
+        def render_stage(
+            target_state,
+            api_key,
+            operator_text,
+            theme,
+            output_wav=engine.OUTPUT_WAV,
+            **kwargs,
+        ):
+            rendered["operator_text"] = operator_text
+            rendered["opening_turns"] = kwargs["opening_turns"]
+            rendered["next_stage_dialogue"] = target_state["case"]["stages"][
+                target_state["current_stage"]
+            ]["dialogue_turns"]
+            self.write_synthetic_audio(output_wav=output_wav)
+
+        state_path = Path(self.temporary_directory.name) / "case_state.json"
+        history_path = Path(self.temporary_directory.name) / "case_history.json"
+        with (
+            patch.object(engine, "STATE_FILE", str(state_path)),
+            patch.object(engine, "HISTORY_FILE", str(history_path)),
+            patch.object(engine, "get_api_key", return_value="offline-test-key"),
+            patch.object(engine, "_render_case_stage", side_effect=render_stage) as render,
+        ):
+            engine.save_state(state)
+            engine.handle_dial(answer)
+            committed = engine.load_state()
+
+        self.assertEqual(committed["current_stage"], 1)
+        self.assertEqual(committed["lives_left"], committed["max_lives"])
+        self.assertEqual(render.call_count, 1)
+        self.assertIsNone(rendered["operator_text"])
+        self.assertEqual(rendered["opening_turns"], [transition])
+        self.assertEqual(
+            rendered["next_stage_dialogue"],
+            case["stages"][1]["dialogue_turns"],
+        )
 
     def test_accepted_answer_retry_after_failed_notification_replays_without_penalty(self):
         with tempfile.TemporaryDirectory() as directory:

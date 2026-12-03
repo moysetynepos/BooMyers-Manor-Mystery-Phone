@@ -18,6 +18,7 @@ ports_description:
 options:
   gemini_api_key: ""
   gemini_request_timeout_seconds: 120
+  generation_pipeline: production
   request_token: ""
   home_assistant_url: http://homeassistant:8123
   webhook_id: ""
@@ -25,6 +26,7 @@ options:
 schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
+  generation_pipeline: str
   request_token: password
   home_assistant_url: str
   webhook_id: password
