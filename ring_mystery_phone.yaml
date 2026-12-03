@@ -35,7 +35,7 @@ sequence:
       action: Originate
       parameters:
         Channel: "Local/{{ job_id }}@mystery-callback/n"
-        Context: mystery-callback
+        Context: mystery-callback-post-answer
         Exten: "{{ job_id }}"
         Priority: 1
         CallerID: "Switchboard <0000>"

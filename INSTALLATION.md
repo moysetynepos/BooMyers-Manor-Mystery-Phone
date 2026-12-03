@@ -163,11 +163,14 @@ The full architecture and state definitions are in
    configured webhook ID and `local_only: true`. The ordinary automation must
    pass `job_id`, `attempt_id`, and `transition_id`; the script must receive a
    successful authenticated claim before recording `origination_requested`
-   and calling `asterisk.send_action`.
+   and calling `asterisk.send_action`. Keep the script's
+   `Context: mystery-callback-post-answer`; do not point AMI's post-answer
+   destination back to `mystery-callback`.
 4. Open the Asterisk custom files under
    `/addon_configs/<your-asterisk-addon-id>/asterisk/custom/` (the add-on
    Documentation tab identifies the actual directory). Merge the
-   `[mystery-dial]`, `[mystery-callback]`, `[mystery-callback-play]`, and
+   `[mystery-dial]`, `[mystery-callback]`,
+   `[mystery-callback-post-answer]`, `[mystery-callback-play]`, and
    `[mystery-callback-hangup]` contexts from this repository's
    `extensions.conf`. Preserve every unrelated and Christmas context. Keep one
    `[globals]` section and retain the existing request token as

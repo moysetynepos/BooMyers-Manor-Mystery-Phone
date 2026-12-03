@@ -15,8 +15,8 @@ The PAP2-NA and STP1960 combination has no independent hook-state signal
 available to this add-on through the supported SIP/Asterisk configuration.
 Linphone likewise reports that its SIP call ended, not why a person ended it.
 The implementation therefore keeps the incoming SIP call open while audio is
-prepared and correlates its channel unique ID and job ID with the disconnect
-reported by the Asterisk dialplan. The add-on excludes its own marked
+prepared and correlates the disconnect by Asterisk channel unique ID, attaching
+it to the job once that request is recorded. The add-on excludes its own marked
 180-second timeout from callback eligibility. This is the safest practical
 signal available without PAP2-specific interfaces, firmware changes, new
 hardware, or an external service. It is not proof of physical receiver state
@@ -25,12 +25,14 @@ explicit timeout path cannot be distinguished reliably from a caller-side
 disconnect; this remains a limitation.
 
 The originating call has a bounded 180-second wait. If it remains connected,
-Asterisk reports it as expired and no callback is scheduled. Audio preparation
-and the five-second safety timer run independently. The timer begins only
-after a correlated caller disconnect, so a callback is eligible only after
-both the validated recording and the full configurable delay (default five
-seconds) are ready. If audio takes longer than five seconds to prepare, no
-additional five-second wait is added.
+Asterisk reports it as expired and no callback is scheduled. The add-on also
+expires an unconfirmed origin after 180 seconds, so a lost timeout webhook
+cannot leave gameplay waiting indefinitely. Audio preparation and the
+five-second safety timer run independently. The timer begins only after a
+correlated caller disconnect, so a callback is eligible only after both the
+validated recording and the full configurable delay (default five seconds)
+are ready. If audio takes longer than five seconds to prepare, no additional
+five-second wait is added.
 
 ## Delivery journal and event meanings
 
@@ -65,12 +67,58 @@ The supported lifecycle is:
 Authenticated delivery claims, validation requests, and delivery-outcome
 events require the configured bearer request token, job ID, attempt ID, and
 matching transition ID (empty only for non-game audio). Origin-call events use
-the same token and are correlated by the job ID and exact Asterisk channel
-unique ID captured at dial time. Identifiers and event order are validated;
-unknown and superseded attempts are rejected. Duplicate events are idempotent
-and terminal outcomes cannot regress. Gameplay state is updated only if the
-transition and attempt are still current. The Christmas claim and answer
-endpoints retain their separate existing single-use safeguards.
+the same token and the exact Asterisk channel unique ID captured at dial time.
+The caller-hangup event is correlated by channel ID, not by parsing the `/dial`
+response; if it arrives before the job exists, a bounded journal entry is
+attached when that request creates the job. The dialplan retries a missing
+event acknowledgement at most three times, while the add-on's 180-second
+origin timeout is the fail-closed fallback. The response body preserves the
+12-digit job ID as text, so leading zeroes are not lost. Identifiers and event
+order are validated; unknown and superseded attempts are rejected. Duplicate
+events are idempotent and terminal outcomes cannot regress. Gameplay state is
+updated only if the transition and attempt are still current. The Christmas
+claim and answer endpoints retain their separate existing single-use
+safeguards.
+
+## Asterisk and Home Assistant integration verification
+
+The add-on writes each numbered recording to
+`engine.MEDIA_DIR/<job_id>.wav`; with the production media mapping this is
+`/media/asterisk/mystery_phone/<12-digit-job-id>.wav`. Asterisk's ordinary
+playback path must therefore be
+`Playback(/media/asterisk/mystery_phone/${MYSTERY_JOB})`. Asterisk adds the
+audio format extension when resolving `Playback`; the existing Christmas path
+remains `Playback(/media/asterisk/mystery_phone/${EXTEN})`.
+
+The Home Assistant AMI `Originate` action first creates
+`Local/<job_id>@mystery-callback/n`. The `Local` channel executes the single
+ordinary callback route, which validates the attempt and calls `PJSIP/8000`.
+AMI's `Context`/`Exten`/`Priority` is its separate post-answer dialplan target;
+pointing it back to `mystery-callback` could enter the callback route again.
+It now targets `mystery-callback-post-answer`, which only keeps the Local leg
+waiting (bounded to 600 seconds) for the callback route to finish, then hangs
+up. It cannot run another `Dial` or initiate another call. The `/n` modifier
+prevents Local-channel optimization; it does not itself prevent repeat routing.
+
+The `Dial` `U()` handler runs on the called channel after answer but before
+bridging. Job, attempt, and transition IDs are passed as explicit Gosub
+arguments, avoiding a dependency on inherited variable scope. Successful
+playback is reported only when `PLAYBACKSTATUS=SUCCESS`. `GOSUB_RESULT=ABORT`
+then hangs up both legs before they can bridge; the called-channel hangup
+handler reports interruption/failure only while no terminal playback outcome
+has been set. Busy, unanswered, unavailable, and other failed dial results
+remain mapped separately. If an HTTP outcome acknowledgement fails, the
+attempt remains non-successful and expires into player-requested recovery; an
+AMI service error after `origination_requested` is likewise bounded by the
+12-minute active-call expiry. One claimed attempt can issue only one AMI
+Originate.
+
+The exact `extensions.conf` was loaded by `pbx_config` in an isolated Asterisk
+20.21.0 process, and `dialplan show` confirmed the callback and post-answer
+contexts parsed. The image reported no loaded `chan_local` module, so it could
+not exercise an AMI Local-channel call end to end. Deployment-specific AMI
+integration, dial results, audio access, and actual handset behavior remain
+unverified; no live Home Assistant or Asterisk system was accessed.
 
 ## Duplicate prevention, retries, and recovery
 
@@ -137,12 +185,14 @@ approving the pull request:
    `ring_mystery_phone.yaml` using Home Assistant's YAML editors. The ordinary
    branch must pass job, attempt, and transition IDs; claim before Originate;
    record `origination_requested`; and originate only after a successful
-   claim. Keep the configured webhook ID and `local_only: true`. Do not change
-   the Christmas automation or ring scripts.
+   claim. Preserve `Context: mystery-callback-post-answer` so AMI cannot
+   re-enter callback routing. Keep the configured webhook ID and `local_only:
+   true`. Do not change the Christmas automation or ring scripts.
 5. Merge the ordinary contexts from this repository's `extensions.conf`:
-   `[mystery-dial]`, `[mystery-callback]`, `[mystery-callback-play]`, and
-   `[mystery-callback-hangup]`. Keep unrelated and Christmas contexts. Set the
-   existing phone endpoint to context `mystery-dial`, keep its registered
+   `[mystery-dial]`, `[mystery-callback]`,
+   `[mystery-callback-post-answer]`, `[mystery-callback-play]`, and
+   `[mystery-callback-hangup]`. Keep unrelated and Christmas contexts. Set
+   the existing phone endpoint to context `mystery-dial`, keep its registered
    destination at `PJSIP/8000`, and ensure Asterisk's `CURL()` function is
    available. Leave `MYSTERY_PHONE_TOKEN` equal to the existing add-on request
    token.

@@ -43,6 +43,7 @@ PORT = 8765
 DEFAULT_HANDSET_SAFETY_DELAY_SECONDS = 5
 CHRISTMAS_READY_GRACE_SECONDS = 1
 ORIGINATION_CLAIM_TIMEOUT_SECONDS = 30
+ORIGIN_CALL_TIMEOUT_SECONDS = 180
 JOB_AUDIO_RETENTION_SECONDS = 24 * 60 * 60
 LOG = logging.getLogger("boomyers_mystery_phone")
 
@@ -381,11 +382,29 @@ def _expire_ordinary_call(job_id, attempt_id, transition_id):
         _record_engine_delivery_status(attempt, "expired")
 
 
+def _expire_origin_wait(job_id, origin_channel_id):
+    try:
+        attempt = DELIVERY_JOURNAL.expire_origin(job_id, origin_channel_id)
+    except DeliveryConflict:
+        return
+    except (OSError, RuntimeError) as error:
+        LOG.warning(
+            "Could not expire originating call job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return
+    if not attempt.get("origin_expired"):
+        return
+    if attempt.get("transition_id") and _attempt_is_current(attempt):
+        _record_engine_delivery_status(attempt, "expired")
+    if DELIVERY_COORDINATOR:
+        DELIVERY_COORDINATOR.cancel(job_id)
+
+
 def _handle_origin_event(body):
     job_id = body.get("job_id")
     origin_channel_id = body.get("origin_channel_id")
-    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
-        return 400, {"error": "invalid delivery identifier"}
     if (
         not isinstance(origin_channel_id, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", origin_channel_id)
@@ -394,12 +413,21 @@ def _handle_origin_event(body):
     event = body.get("event")
     try:
         if event == "origin_hangup":
-            DELIVERY_JOURNAL.caller_hung_up(
-                job_id, origin_channel_id
+            if job_id is not None and (
+                not isinstance(job_id, str)
+                or not re.fullmatch(r"\d{12}", job_id)
+            ):
+                return 400, {"error": "invalid delivery identifier"}
+            attempt = DELIVERY_JOURNAL.caller_hung_up_by_origin(
+                origin_channel_id, job_id
             )
-            DELIVERY_COORDINATOR.consider(job_id)
-            return 200, {"status": "recorded"}
+            if attempt:
+                DELIVERY_COORDINATOR.consider(attempt["job_id"])
+                return 200, {"status": "recorded"}
+            return 200, {"status": "pending"}
         if event == "origin_expired":
+            if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+                return 400, {"error": "invalid delivery identifier"}
             attempt = DELIVERY_JOURNAL.expire_origin(job_id, origin_channel_id)
             if attempt.get("transition_id") and _attempt_is_current(attempt):
                 _record_engine_delivery_status(attempt, "expired")
@@ -1257,7 +1285,10 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         if self.path == "/delivery/event":
             if body.get("event") in {"origin_hangup", "origin_expired"}:
                 status, result = _handle_origin_event(body)
-                self.send_json(status, result)
+                if status == 200:
+                    self.send_text(status, result["status"])
+                else:
+                    self.send_json(status, result)
             else:
                 self.record_ordinary_delivery_event(body)
             return
@@ -1509,6 +1540,13 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 )
             self.send_json(503, {"error": "telephone queue is full"})
             return
+        origin_expiry_timer = threading.Timer(
+            ORIGIN_CALL_TIMEOUT_SECONDS,
+            _expire_origin_wait,
+            args=(job_id, origin_channel_id),
+        )
+        origin_expiry_timer.daemon = True
+        origin_expiry_timer.start()
         self.send_json(
             202,
             {"job_id": job_id, "status": "queued"},

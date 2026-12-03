@@ -253,15 +253,52 @@ class MysteryPhoneServerTests(unittest.TestCase):
 
     def test_dial_endpoint_requires_token_and_queues_valid_codes(self):
         self.assertEqual(self.post({"code": "0001"}).status, 401)
-        response = self.post(
-            {"code": "0001", "origin_channel_id": "PJSIP-uniqueid-1"},
-            self.token,
-        )
+        with patch.object(server.secrets, "randbelow", return_value=123):
+            response = self.post(
+                {"code": "0001", "origin_channel_id": "PJSIP-uniqueid-1"},
+                self.token,
+            )
         self.assertEqual(response.status, 202)
         job = json.loads(response.read())
-        self.assertRegex(job["job_id"], r"^\d{12}$")
+        self.assertEqual(job["job_id"], "000000000123")
         self.assertEqual(server.work_queue.get_nowait(), (job["job_id"], "0001"))
         server.release_job_id(job["job_id"])
+
+    def test_ordinary_playback_path_matches_production_job_audio_directory(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        relative_media_directory = Path(server.engine.MEDIA_DIR).relative_to(
+            server.engine.ASTERISK_MEDIA_DIR
+        )
+        expected_playback = (
+            Path("/media/asterisk")
+            / relative_media_directory
+            / "${MYSTERY_JOB}"
+        ).as_posix()
+
+        self.assertIn(f"Playback({expected_playback})", dialplan)
+        self.assertIn(
+            "Playback(/media/asterisk/mystery_phone/${EXTEN})", dialplan
+        )
+
+    def test_ami_post_answer_context_cannot_repeat_callback_routing(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        home_assistant_script = (ROOT / "ring_mystery_phone.yaml").read_text(
+            encoding="utf-8"
+        )
+        post_answer_context = "mystery-callback-post-answer"
+        post_answer_section = dialplan.split(
+            f"[{post_answer_context}]", maxsplit=1
+        )[1].split("\n[", maxsplit=1)[0]
+
+        self.assertIn(f"Context: {post_answer_context}", home_assistant_script)
+        self.assertNotIn("Context: mystery-callback\n", home_assistant_script)
+        self.assertNotIn("Dial(", post_answer_section)
+        self.assertIn("Wait(600)", post_answer_section)
+        self.assertIn("Hangup()", post_answer_section)
+        self.assertIn(
+            "U(mystery-callback-play^s^1(${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
+            dialplan,
+        )
 
     def test_worker_waits_for_confirmed_origin_hangup_after_audio_ready(self):
         def write_valid_audio(code, path):
@@ -501,6 +538,55 @@ class MysteryPhoneServerTests(unittest.TestCase):
             )
         self.assertIsNotNone(
             server.DELIVERY_JOURNAL.get(attempt["job_id"])["origin_hung_up_at"]
+        )
+
+    def test_origin_hangup_before_dial_response_is_correlated_by_channel(self):
+        origin_channel_id = "PJSIP-origin-before-response"
+        hangup = self.post(
+            {
+                "event": "origin_hangup",
+                "origin_channel_id": origin_channel_id,
+            },
+            self.token,
+            "/delivery/event",
+        )
+        self.assertEqual(hangup.status, 200)
+        self.assertEqual(hangup.read(), b"pending")
+
+        with patch.object(server.threading, "Timer") as timer_factory:
+            response = self.post(
+                {"code": "0001", "origin_channel_id": origin_channel_id},
+                self.token,
+            )
+        self.assertEqual(response.status, 202)
+        job_id = json.loads(response.read())["job_id"]
+        attempt = server.DELIVERY_JOURNAL.get(job_id)
+        self.assertIsNotNone(attempt["origin_hung_up_at"])
+        self.assertEqual(
+            attempt["events"][0]["event"], "caller_disconnected"
+        )
+        timer_factory.assert_called_once_with(
+            server.ORIGIN_CALL_TIMEOUT_SECONDS,
+            server._expire_origin_wait,
+            args=(job_id, origin_channel_id),
+        )
+        timer_factory.return_value.start.assert_called_once()
+        server.release_job_id(job_id)
+
+    def test_origin_wait_times_out_if_hangup_ack_never_reaches_addon(self):
+        attempt, _ = server.DELIVERY_JOURNAL.create(
+            "123456789012", "a" * 32, "PJSIP-origin-timeout"
+        )
+
+        server._expire_origin_wait(
+            attempt["job_id"], attempt["origin_channel_id"]
+        )
+
+        expired = server.DELIVERY_JOURNAL.get(attempt["job_id"])
+        self.assertTrue(expired["origin_expired"])
+        self.assertEqual(expired["status"], "expired")
+        server.DELIVERY_COORDINATOR.cancel.assert_called_once_with(
+            attempt["job_id"]
         )
 
     def test_restart_cancels_pending_delivery_without_rescheduling_it(self):

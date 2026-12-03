@@ -14,6 +14,8 @@ IDENTIFIER_PATTERN = re.compile(r"[0-9a-f]{32}")
 MAX_ATTEMPTS = 500
 MAX_EVENTS_PER_ATTEMPT = 40
 MAX_CALLBACK_SECONDS = 720
+MAX_PENDING_ORIGIN_HANGUPS = 256
+PENDING_ORIGIN_HANGUP_SECONDS = 300
 
 TERMINAL_STATES = {
     "audio_preparation_failed",
@@ -90,7 +92,11 @@ class DeliveryJournal:
             with open(self.path, "r", encoding="utf-8") as journal_file:
                 data = json.load(journal_file)
         except FileNotFoundError:
-            return {"version": 1, "attempts": {}}
+            return {
+                "version": 1,
+                "attempts": {},
+                "pending_origin_hangups": {},
+            }
         except (json.JSONDecodeError, OSError) as error:
             raise RuntimeError("Delivery journal could not be loaded.") from error
         if (
@@ -99,6 +105,10 @@ class DeliveryJournal:
             or not isinstance(data.get("attempts"), dict)
         ):
             raise RuntimeError("Delivery journal has an unsupported format.")
+        if "pending_origin_hangups" not in data:
+            data["pending_origin_hangups"] = {}
+        elif not isinstance(data["pending_origin_hangups"], dict):
+            raise RuntimeError("Delivery journal has invalid pending origin events.")
         return data
 
     def _write(self):
@@ -146,6 +156,22 @@ class DeliveryJournal:
                 break
             attempts.pop(attempt.get("job_id"), None)
 
+    def _prune_pending_origin_hangups(self):
+        pending = self._data["pending_origin_hangups"]
+        cutoff = self.clock() - PENDING_ORIGIN_HANGUP_SECONDS
+        for channel_id, hung_up_at in list(pending.items()):
+            if (
+                not isinstance(channel_id, str)
+                or not isinstance(hung_up_at, (int, float))
+                or hung_up_at < cutoff
+                or hung_up_at > self.clock()
+            ):
+                pending.pop(channel_id, None)
+        if len(pending) > MAX_PENDING_ORIGIN_HANGUPS:
+            oldest = sorted(pending, key=pending.get)
+            for channel_id in oldest[: len(pending) - MAX_PENDING_ORIGIN_HANGUPS]:
+                pending.pop(channel_id, None)
+
     def get(self, job_id):
         with self._lock:
             attempt = self._data["attempts"].get(job_id)
@@ -183,6 +209,7 @@ class DeliveryJournal:
             raise ValueError("Invalid originating channel identifier.")
 
         with self._lock:
+            self._prune_pending_origin_hangups()
             existing = self._data["attempts"].get(job_id)
             if existing:
                 return copy.deepcopy(existing), False
@@ -191,6 +218,17 @@ class DeliveryJournal:
                     if attempt.get("origin_channel_id") == origin_channel_id:
                         return copy.deepcopy(attempt), False
             now = self.clock()
+            origin_hung_up_at = (
+                self._data["pending_origin_hangups"].pop(origin_channel_id, None)
+                if origin_channel_id
+                else None
+            )
+            events = [{"event": "queued", "at": now}]
+            if origin_hung_up_at is not None:
+                events.insert(
+                    0,
+                    {"event": "caller_disconnected", "at": origin_hung_up_at},
+                )
             attempt = {
                 "job_id": job_id,
                 "attempt_id": attempt_id,
@@ -203,12 +241,12 @@ class DeliveryJournal:
                 "recording_type": "pending",
                 "recording_file": f"{job_id}.wav",
                 "origin_channel_id": origin_channel_id,
-                "origin_hung_up_at": None,
+                "origin_hung_up_at": origin_hung_up_at,
                 "origin_expired": False,
                 "audio_prepared": False,
                 "fallback": False,
                 "status": "queued",
-                "events": [{"event": "queued", "at": now}],
+                "events": events,
                 "created_at": now,
                 "updated_at": now,
             }
@@ -315,20 +353,50 @@ class DeliveryJournal:
             return copy.deepcopy(attempt)
 
     def caller_hung_up(self, job_id, origin_channel_id):
+        attempt = self.caller_hung_up_by_origin(origin_channel_id, job_id)
+        if attempt is None:
+            raise DeliveryConflict("Originating call event is stale.")
+        return attempt
+
+    def caller_hung_up_by_origin(self, origin_channel_id, job_id=None):
+        if not isinstance(origin_channel_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,128}", origin_channel_id
+        ):
+            raise ValueError("Invalid originating channel identifier.")
+        if job_id is not None and (
+            not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id)
+        ):
+            raise ValueError("Invalid delivery job identifier.")
         with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or not origin_channel_id
-                or attempt.get("origin_channel_id") != origin_channel_id
-                or attempt.get("origin_expired")
-                or attempt.get("status") in TERMINAL_STATES
-            ):
-                raise DeliveryConflict("Originating call event is stale.")
-            if attempt.get("origin_hung_up_at") is None:
-                attempt["origin_hung_up_at"] = self.clock()
-                self._append_event(attempt, "caller_disconnected")
+            if job_id is not None:
+                attempt = self._data["attempts"].get(job_id)
+            else:
+                matches = [
+                    item
+                    for item in self._data["attempts"].values()
+                    if item.get("origin_channel_id") == origin_channel_id
+                ]
+                attempt = (
+                    max(matches, key=lambda item: item.get("created_at", 0))
+                    if matches
+                    else None
+                )
+            if attempt is None and job_id is None:
+                self._prune_pending_origin_hangups()
+                pending = self._data["pending_origin_hangups"]
+                pending.setdefault(origin_channel_id, self.clock())
+                self._prune_pending_origin_hangups()
                 self._write()
+                return None
+            if not attempt or attempt.get("origin_channel_id") != origin_channel_id:
+                raise DeliveryConflict("Originating call event is stale.")
+            if attempt.get("origin_hung_up_at") is not None:
+                return copy.deepcopy(attempt)
+            if attempt.get("origin_expired") or attempt.get("status") in TERMINAL_STATES:
+                raise DeliveryConflict("Originating call event is stale.")
+            attempt["origin_hung_up_at"] = self.clock()
+            self._append_event(attempt, "caller_disconnected")
+            self._write()
             return copy.deepcopy(attempt)
 
     def expire_origin(self, job_id, origin_channel_id):
@@ -481,6 +549,9 @@ class DeliveryJournal:
     def recover_after_restart(self):
         with self._lock:
             changed = False
+            if self._data["pending_origin_hangups"]:
+                self._data["pending_origin_hangups"].clear()
+                changed = True
             recovered = []
             for attempt in self._data["attempts"].values():
                 status = attempt.get("status")

@@ -118,6 +118,65 @@ class DeliveryJournalTests(unittest.TestCase):
         self.assertTrue(coordinator.consider(attempt["job_id"]))
         self.assertEqual(FakeTimer.instances[-1].delay, 5)
 
+    def test_disconnect_arriving_before_dial_response_is_attached_to_job(self):
+        channel_id = "PJSIP-origin-before-response"
+        self.assertIsNone(self.journal.caller_hung_up_by_origin(channel_id))
+        self.clock.advance(2)
+
+        attempt, created = self.journal.create(
+            "123456789012", "a" * 32, channel_id
+        )
+        self.assertTrue(created)
+        self.assertEqual(attempt["origin_hung_up_at"], 1000)
+        self.assertEqual(
+            attempt["events"][0],
+            {"event": "caller_disconnected", "at": 1000},
+        )
+
+        context = {
+            "transition_id": None,
+            "case_id": None,
+            "source_stage": None,
+            "current_transition_id": None,
+            "current_stage": None,
+            "action": None,
+        }
+        self.journal.prepare_audio(
+            attempt["job_id"],
+            attempt["attempt_id"],
+            context,
+            "technical_notification",
+            False,
+        )
+        callbacks = []
+        coordinator = DeliveryCoordinator(
+            self.journal,
+            5,
+            callbacks.append,
+            lambda current: True,
+            clock=self.clock,
+            timer_factory=FakeTimer,
+        )
+
+        self.assertTrue(coordinator.consider(attempt["job_id"]))
+        self.assertEqual(FakeTimer.instances[-1].delay, 3)
+        self.clock.advance(3)
+        FakeTimer.instances[-1].fire()
+        self.assertEqual(callbacks[0]["job_id"], attempt["job_id"])
+
+    def test_restart_discards_unmatched_origin_hangup_events(self):
+        channel_id = "PJSIP-origin-pre-restart"
+        self.assertIsNone(self.journal.caller_hung_up_by_origin(channel_id))
+
+        recovered = DeliveryJournal(self.journal.path, clock=self.clock)
+        recovered.recover_after_restart()
+        attempt, created = recovered.create(
+            "123456789012", "a" * 32, channel_id
+        )
+
+        self.assertTrue(created)
+        self.assertIsNone(attempt["origin_hung_up_at"])
+
     def test_hangup_before_audio_ready_and_five_second_delay_are_concurrent(self):
         attempt, created = self.journal.create(
             "123456789012", "a" * 32, "PJSIP-origin-1"
