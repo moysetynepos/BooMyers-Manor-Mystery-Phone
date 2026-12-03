@@ -2,6 +2,37 @@
 
 These steps install the files in this repository; they do not change your Home Assistant installation automatically. Make a backup of your Asterisk add-on configuration before editing it. The original guide is still available in `ORIGINAL_GEMINI_SETUP_GUIDE.docx`.
 
+The owner-reported physical rehearsal and next-phase requirements are recorded
+in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md). The PAP2 setup below
+reflects that rehearsal; it does not authorize a live configuration change or
+another call.
+
+## Verified PAP2 installation and rehearsal — Wednesday 2 December 2026
+
+The following non-secret configuration was confirmed during the successful
+physical rehearsal:
+
+| Item | Verified value or result |
+| --- | --- |
+| Adapter | Linksys PAP2-NA; firmware `3.1.9(LSc)`; hardware `0.03.4`. |
+| Web interface | Advanced administrator interface accessible without provider unlocking; no factory reset required. |
+| LAN addresses | PAP2 `192.168.1.252`; Home Assistant `192.168.1.133`. |
+| Proxy | Old proxy configuration replaced with the Home Assistant LAN IP. |
+| Telephone | Steepletone STP1960 reproduction rotary telephone on `PHONE 1`. |
+| SIP | Extension `8000` registered successfully. |
+| Voice and dialling | G711a preferred codec; AVT DTMF transmission; four-digit dial plan `(xxxxS0)`; rotary dialling confirmed. |
+| Provisioning | Automatic provisioning and firmware upgrade disabled. |
+| Results | Mechanical bell rang and telephone audio played clearly. |
+
+A `5V 1.5A` adapter was used for the rehearsal. It is below the documented
+`5V 2A` rating and is not the recommended permanent power supply; use a supply
+that meets the documented PAP2 rating.
+
+The telephone and PAP2 were disconnected after testing to preserve the
+Christmas surprise. Future private playtests should initially use Linphone
+with the existing SIP infrastructure. Do not reconnect the STP1960/PAP2 for
+routine playtests.
+
 ## 1. Install the mystery-phone add-on
 
 1. In Home Assistant, open **Settings → Apps** (called **Add-ons** in older versions), open the menu, and choose **Repositories**.
@@ -28,9 +59,14 @@ For the personalized Christmas opening, put the preferred first addressee first 
 
 After the owner reviews and merges the assignment PR, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.6` from **Settings → Apps**. The update preserves the existing `init: false` startup configuration and does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`. Do not install this draft branch or change the running system during development.
 
-## Production audio readiness for Wednesday 2 December 2026 (software-only)
+## Offline checks for future development changes
 
-The branch does not generate a story or puzzle and does not contact Gemini, Home Assistant, Asterisk, or the telephone during offline verification. Do not test `/dial` on the installed add-on: its ready webhook starts the return-call automation and can originate a real call.
+The commands in this section are offline checks; they do not contact Gemini,
+Home Assistant, Asterisk, or the telephone. Do not test `/dial` on the
+installed add-on as part of an offline check: its ready webhook starts the
+return-call automation and can originate a real call. The live results already
+reported for the 2 December rehearsal are documented above and in
+[`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
 
 ### Windows offline checks
 
@@ -55,6 +91,10 @@ The branch does not generate a story or puzzle and does not contact Gemini, Home
 The production case and puzzle-review requests remain on `gemini-3.8-flash` with Medium thinking and a 120-second bounded timeout. TTS uses `gemini-3.8-flash-tts`, with `gemini-3.8-flash-lite-tts` as the production fallback. A two-speaker dialogue normally needs one multi-speaker request plus one Operator request; larger casts are segmented by turn. Single-speaker paths allow up to four attempts and multi-speaker paths may try both configured models. HTTP 429 quota responses, authorization/invalid-request responses, and timeouts now stop additional attempts; other failures keep the existing fallback behavior. A scene's worst-case request count can be higher than its successful path (up to 20 with six turns and non-terminal errors), so monitor project quota and billing. Google lists standard output-audio prices through 31 December 2026 of about $0.00225 per 10 seconds for Flash TTS and $0.0015 per 10 seconds for Flash-Lite TTS; listed 2027 rates double those amounts. Text input is billed separately. Project-specific quotas and current rates are authoritative: see Google's [pricing](https://ai.google.dev/gemini-api/docs/pricing), [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits), and [TTS model details](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash-tts).
 
 ### Optional owner-confirmed live TTS sample
+
+This optional utility is not needed to reproduce the successful 2 December
+rehearsal. It can incur Gemini usage and is outside Assignment 16; do not run
+it without separate owner approval.
 
 1. Start with one Operator line:
 
@@ -84,12 +124,12 @@ The production case and puzzle-review requests remain on `gemini-3.8-flash` with
 3. Using existing read-only tools, confirm `/media/asterisk/mystery_phone` is visible to the mystery-phone add-on and the TECH7Fox Asterisk add-on uses the shared `/media/asterisk` folder. If already installed, inspect the `mystery-dial`/`mystery-ring` contexts and the Home Assistant ready-webhook automation, but do not edit Asterisk, credentials, Home Assistant configuration, or routing during this software-only check.
 4. Confirm the `asterisk.send_action` service is available without calling it. Keep both Christmas automations Off and retain their `initial_state: false` repository defaults. Do not run a Christmas prepare/rehearsal, the scheduled call, any `/dial` request, or any Originate action.
 
-### Wednesday blockers and boundaries
+### Verification boundaries
 
 - The Windows harness verifies the application audio code, not the actual Supervisor build, running add-on configuration, shared mount, Asterisk dialplan, webhook integration, or provider account. A successful GitHub test is not proof that the installed add-on works.
-- No live Gemini or TTS calls were made during development. Actual model access, account-specific quotas, billing, generated voice quality, and real network behavior remain unverified until the owner runs the optional one-line TTS test or performs an approved live check.
-- Without the PAP2, SIP registration, rotary-pulse conversion, the `PJSIP/8000` route, ring-back/originate, handset audio, answer behavior, and telephone playback cannot be demonstrated. Those are the remaining physical blockers for the Wednesday demonstration.
-- Cosmetic voice/accent tuning and story edits are not Wednesday blockers. Story generation, puzzle review, gameplay, Christmas scheduling, and the unfinished modular generation architecture are unchanged.
+- The owner reports successful Gemini generation, independent puzzle review, natural generated speech, and physical telephone playback during the 2 December rehearsal. Those observations apply to the reported session and do not guarantee every future request, game, or call.
+- The observed approximately £0.08 AI Studio usage was for that test session only; it is not a guaranteed cost per game. Current project quotas and charges remain account-specific.
+- The rehearsal confirms the listed PAP2 and Home Assistant LAN setup, not arbitrary adapters, deployments, or future repository changes. Use Linphone for initial private playtests and keep the surprise telephone disconnected.
 
 ## 2. Add the Asterisk dialplan
 
@@ -106,15 +146,20 @@ The TECH7Fox Asterisk add-on uses the shared media folder and host networking. T
 
 The return-call script targets `PJSIP/8000`, matching the original project. If your PAP2 extension is not `8000`, change the `Channel` value in `ring_mystery_phone.yaml` to the extension registered by your adapter.
 
-## 3. Make the first physical test
+## 3. Physical test record and private playtests
 
-1. Confirm the PAP2 is registered to Asterisk and that you can use the telephone to dial a four-digit extension.
-2. Pick up the handset, dial `0001`, and hang up.
-3. Wait for the return call, answer it, and listen to the bundled prerecorded demonstration message.
+The physical test was completed during the 2 December 2026 rehearsal:
+`0001` played the prerecorded demonstration and `0202` replayed audio
+successfully. Rotary dialling, extension `8000`, mechanical ringing, and clear
+audio playback were also confirmed. See
+[`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md) for all recorded results
+and known problems.
 
-This demo deliberately avoids Gemini and the internet. It verifies the path from the telephone, through Asterisk and the background add-on, to a ready WAV file and the ring-back automation before you try the full game. If the code does not reach Asterisk, check that the PAP2 can convert rotary pulses to digits and that its endpoint uses `mystery-dial`. If the add-on does not ring, check its log, the Asterisk add-on log, the shared media folder, the token in both places, and the Home Assistant automation. The add-on calls Home Assistant at `http://homeassistant:8123` by default; if that name is not reachable in your setup, change **Home Assistant URL** in the add-on configuration to an address it can reach.
-
-If a return call is unanswered, its audio remains available: dial `0202` to request the most recent recording again.
+Do not repeat a physical test on the current STP1960/PAP2; that hardware
+remains disconnected to preserve the Christmas surprise. For future private
+playtests, use Linphone as the initial endpoint on the existing SIP
+infrastructure. Confirm the playtest endpoint and return-call route before
+any separately approved call; do not copy credentials into documentation.
 
 ## 4. Start and play a mystery
 
@@ -130,17 +175,23 @@ Theme generation and speech require internet access and a working Gemini API key
 
 These are instructions for the owner's stated Home Assistant OS `18.4`, Core `2026.11.3`, Supervisor `2026.11.0`, Frontend `20261028.8`, and current add-on `0.1.2`. The PR raises the repository add-on version to `0.1.6`; it has not been installed or validated on the owner's Supervisor. Do this only after the owner reviews and approves the PR. No automation in this repository is enabled automatically.
 
+Assignment 16 did not update or modify live Home Assistant, Asterisk, model,
+or Christmas configuration; it did not prepare the Christmas case, initiate
+calls, or arm automations. Keep the existing Christmas safeguards and
+disabled-by-default settings. Any future private call rehearsal should
+initially use Linphone while the STP1960/PAP2 remain disconnected.
+
 1. Update the add-on to `0.1.6` after merge. Keep its existing Gemini key, request token, webhook ID, and other configuration. Keep the matching Asterisk `MYSTERY_PHONE_TOKEN`; do not rotate credentials for this change.
 2. Merge the `rest_command` and `rest` sections from `configuration_snippet.yaml` into `configuration.yaml`. Replace `<HOME_ASSISTANT_LAN_IP>` with the existing Home Assistant LAN IP, and merge rather than replace any existing `rest_command:` or `rest:` configuration. The single REST sensor is `sensor.mystery_phone_christmas_status`; its status and diagnostic attributes contain no case, answer, personal profile, or credentials.
 3. Keep the `mystery_phone_authorization` secret already used for dialling. The sensor and the new add-on endpoints, including the one-time per-originate claim, reuse that bearer token; Asterisk's callback uses the existing matching request token. Keep the webhook ID already configured in `mystery_phone_automation.yaml`.
 4. Merge the added Christmas-only lines from `extensions.conf` into the existing Asterisk custom dialplan. Do not replace contexts, credentials, or unrelated settings. The callback uses Asterisk's existing `CURL()` dialplan function. Restarting Asterisk applies the edited dialplan; do not make this change until the rehearsal is planned.
 5. Add the updated `mystery_phone_automation.yaml` and the scripts `ring_christmas_phone.yaml`, `christmas_call_window.yaml`, `christmas_rehearsal_window.yaml`, `christmas_prepare.yaml`, `christmas_rehearse.yaml`, and `christmas_cancel.yaml` using the Home Assistant YAML editors. Add both Christmas automations, `christmas_eve_2026.yaml` (19:40 preparation) and `christmas_eve_call_2026.yaml` (20:00 one-time call). Both intentionally contain `initial_state: false`, so a new installation starts with them off.
-6. Prepare the adventure manually as early as you like, including several days before Christmas; the 9 December rehearsal is a good opportunity. Run **Prepare Christmas Mystery Now** with `force: false`. Preparation runs in the add-on's serialized background queue and never rings. It generates/validates one five-stage case, checks every stage review, writes all stage prompts, hints, recaps, reusable wrong-answer responses, success/failure endings and short control-command responses into persistent `/data` and shared `/media/asterisk`, then verifies each file is mono 8 kHz PCM before publishing the prepared manifest. Once the sensor is `ready`, the 19:40 automation will reuse the valid adventure without regenerating the case or making paid API calls. Failed attempts preserve the previous manifest and are capped at three. Leave `force` false unless you intentionally want to pay for a fresh replacement case.
+6. Prepare the adventure manually as early as the owner separately approves, including several days before Christmas. Run **Prepare Christmas Mystery Now** with `force: false`. Preparation runs in the add-on's serialized background queue and never rings. It generates/validates one five-stage case, checks every stage review, writes all stage prompts, hints, recaps, reusable wrong-answer responses, success/failure endings and short control-command responses into persistent `/data` and shared `/media/asterisk`, then verifies each file is mono 8 kHz PCM before publishing the prepared manifest. Once the sensor is `ready`, the 19:40 automation will reuse the valid adventure without regenerating the case or making paid API calls. Failed attempts preserve the previous manifest and are capped at three. Leave `force` false unless you intentionally want to pay for a fresh replacement case. A private SIP rehearsal, if separately approved, should use Linphone rather than reconnecting the surprise telephone.
 7. Check the sensor privately before the event. `ready` means the prepared case and all required audio passed checks; `preparing` and `failed` are distinct, and `diagnostic` contains only a short error category. If preparation is still incomplete or audio is invalid at 20:00, the call request is rejected and the telephone does not ring. Do not enable the 20:00 automation unless the sensor is `ready`.
 
-### Rehearsal on Wednesday 9 December 2026
+### Planned private SIP rehearsal on Wednesday 9 December 2026 (only if separately approved)
 
-1. With the owner alone, confirm the PAP2 is registered as PJSIP extension `8000`, Asterisk is connected to the TECH7Fox integration, and the status sensor is `ready`. If it is not, run the preparation script manually; repeated requests reuse a valid case and are capped at three actual preparation attempts.
+1. Keep the STP1960/PAP2 disconnected. If the owner separately approves a private call rehearsal, use Linphone on the existing SIP infrastructure and confirm its extension and return-call route before proceeding. Also confirm Asterisk is connected to the TECH7Fox integration and the status sensor is `ready`. If it is not, run the preparation script manually only with separate approval; repeated requests reuse a valid case and are capped at three actual preparation attempts.
 2. Run **Rehearse Prepared Christmas Call**. It queues a copy of the prepared opening, not a new game, and does not overwrite the prepared case or normal saved game. It makes at most two controlled calls and stops as soon as the authenticated answer callback updates `rehearsal_status`.
 3. Answer once to confirm that the correct Christmas opening plays. On a separate rehearsal, leave the phone unanswered to test the 75-second timeout and one bounded retry. Run **Cancel Christmas Surprise or Rehearsal** with `rehearsal: true` to stop further attempts; the current Asterisk ring is allowed to expire within its 75-second limit.
 4. Confirm the main status remains `ready`, and that `rehearsal_status` reports `answered`, `no_answer`, or `cancelled` as appropriate. Do not dial `SURPRISE_CHRISTMAS`, trigger the scheduled automations, or use the real 20:00 path during rehearsal.
@@ -154,6 +205,12 @@ The call window is one Home Assistant script in `single` mode: at most six attem
 
 ## What is and is not verified
 
-The repository includes mocked unit tests for Christmas preparation and call-state behavior alongside existing compatibility tests. These do not contact Gemini, Home Assistant, Asterisk, or a physical telephone. They cannot establish compatibility with the actual Supervisor, prove an AI puzzle fair, or confirm that the PAP2 rings and plays audio. Those remain for the 9 December rehearsal. The Gemini model IDs and TTS response format follow the [Gemini API speech-generation documentation](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation).
-
-I cannot test your actual PAP2 dialing, SIP registration, ring voltage, adapter pulse-to-tone conversion, Home Assistant host networking, or the Asterisk add-on's physical audio playback from this repository. Those require the first physical test above. If the phone does not ring back, use the Home Assistant and Asterisk add-on logs to identify which step did not complete.
+The repository includes mocked unit tests for Christmas preparation and
+call-state behavior alongside compatibility tests. These do not contact
+Gemini, Home Assistant, Asterisk, or a physical telephone. They cannot
+establish compatibility with the actual Supervisor or prove an AI puzzle
+fair. The owner-reported physical and software rehearsal results, including
+their limits, are recorded in
+[`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md). The Gemini model IDs
+and TTS response format follow the
+[Gemini API speech-generation documentation](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation).

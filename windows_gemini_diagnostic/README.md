@@ -56,6 +56,12 @@ and [thinking configuration](https://ai.google.dev/gemini-api/docs/generate-cont
 
 ## Experimental three-stage generation pipeline
 
+Assignment 16's authoritative next-phase requirements and backlog are in the
+[development baseline](../DEVELOPMENT_BASELINE.md). This three-stage
+pipeline is the selected experimental starting point for subsequent work, not
+a production fallback. The separate two-request story-foundation experiment
+below remains complementary.
+
 This opt-in experiment builds the story first, then its puzzles, then the
 complete radio drama. It does not replace or change the existing
 single-request diagnostic mode below. Start it from this folder in Command
