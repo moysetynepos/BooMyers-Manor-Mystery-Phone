@@ -42,6 +42,7 @@ ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asteri
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
 OUTPUT_WAV = os.path.join(MEDIA_DIR, "last_call.wav")
+LAST_NOTIFICATION_WAV = os.path.join(MEDIA_DIR, "last_notification.wav")
 FALLBACK_TXT = os.path.join(MEDIA_DIR, "last_fallback.txt")
 DEMO_AUDIO = os.environ.get("MYSTERY_DEMO_AUDIO", "/app/assets/demo_message.wav")
 UNAVAILABLE_AUDIO = os.environ.get(
@@ -61,6 +62,7 @@ TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
 CHRISTMAS_STATUS_LOCK = threading.Lock()
+GAMEPLAY_STATE_LOCK = threading.RLock()
 GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
@@ -1913,9 +1915,24 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
         c_pcm = gemini_tts_pcm24k(caller_text, caller_voice, caller_style, api_key)
         segments.append((c_pcm, bool(op_text)))
 
-    build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=output_wav)
-    if update_latest and output_wav != OUTPUT_WAV:
-        copy_audio(output_wav, OUTPUT_WAV)
+    render_path = output_wav
+    if update_latest and output_wav == OUTPUT_WAV:
+        render_path = f"{OUTPUT_WAV}.{uuid.uuid4().hex}.tmp"
+    build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=render_path)
+    if update_latest:
+        if not _validate_asterisk_wav(render_path):
+            try:
+                os.remove(render_path)
+            except FileNotFoundError:
+                pass
+            raise RuntimeError("Prepared telephone audio failed WAV validation.")
+        if render_path != OUTPUT_WAV:
+            copy_audio(render_path, OUTPUT_WAV)
+        if render_path != output_wav and render_path != OUTPUT_WAV:
+            try:
+                os.remove(render_path)
+            except FileNotFoundError:
+                pass
 
 
 def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_style, api_key):
@@ -2357,9 +2374,13 @@ def _record_case_history_best_effort(state, status, completed_at=None):
 def save_state(state):
     _ensure_case_metadata(state)
     _atomic_write_json(STATE_FILE, state)
+    outcome = state.get("terminal_outcome")
+    if outcome not in {"success", "failure"}:
+        outcome = "in_progress" if state.get("active") else "paused"
     _record_case_history_best_effort(
         state,
-        "in_progress" if state.get("active") else "paused",
+        outcome,
+        state.get("terminal_completed_at") if outcome in {"success", "failure"} else None,
     )
 
 
@@ -2369,6 +2390,550 @@ def clear_state():
         os.remove(STATE_FILE)
     if state and state.get("game_mode") == "christmas":
         set_christmas_status("completed")
+
+
+def _gameplay_recording_path(filename):
+    if not isinstance(filename, str) or not re.fullmatch(
+        r"(?:transition-[0-9a-f]{32}|accepted-[0-9a-f]{32}-\d{1,2})\.wav",
+        filename,
+    ):
+        return None
+    return os.path.join(MEDIA_DIR, filename)
+
+
+def _accepted_recording_name(state, stage_index):
+    case_key = hashlib.sha256(
+        str(state.get("case_id", "")).encode("utf-8")
+    ).hexdigest()[:32]
+    return f"accepted-{case_key}-{stage_index + 1}.wav"
+
+
+def _job_id_from_output(output_wav):
+    if not output_wav:
+        return None
+    name = os.path.basename(os.fspath(output_wav))
+    return name[:-4] if re.fullmatch(r"\d{12}\.wav", name) else None
+
+
+def _has_notification_job(metadata):
+    return bool(
+        isinstance(metadata, dict)
+        and isinstance(metadata.get("notification_job_id"), str)
+        and re.fullmatch(r"\d{12}", metadata["notification_job_id"])
+    )
+
+
+def _is_unavailable_recording(path):
+    try:
+        with open(path, "rb") as recording, open(UNAVAILABLE_AUDIO, "rb") as unavailable:
+            return hashlib.sha256(recording.read()).digest() == hashlib.sha256(
+                unavailable.read()
+            ).digest()
+    except OSError:
+        return False
+
+
+def _publish_gameplay_recording(recording_path, output_wav=None):
+    if not _validate_asterisk_wav(recording_path):
+        raise RuntimeError("Retained gameplay recording is missing or invalid.")
+    if output_wav and os.path.abspath(output_wav) != os.path.abspath(OUTPUT_WAV):
+        copy_audio(recording_path, output_wav)
+        if not _validate_asterisk_wav(output_wav):
+            raise RuntimeError("Prepared job recording failed WAV validation.")
+    if os.path.abspath(recording_path) != os.path.abspath(OUTPUT_WAV):
+        copy_audio(recording_path, OUTPUT_WAV)
+    if not _validate_asterisk_wav(OUTPUT_WAV):
+        raise RuntimeError("Latest gameplay recording failed WAV validation.")
+
+
+def _apply_transition_updates(state, updates):
+    permitted = {
+        "active",
+        "current_stage",
+        "hint_index",
+        "lives_left",
+        "terminal_outcome",
+        "terminal_completed_at",
+    }
+    if not isinstance(updates, dict) or not set(updates).issubset(permitted):
+        raise RuntimeError("Pending gameplay transition contains invalid updates.")
+    state.update(updates)
+
+
+def _render_pending_gameplay_audio(state, pending, output_path):
+    target = copy.deepcopy(state)
+    _apply_transition_updates(target, pending.get("updates", {}))
+    audio = pending.get("audio", {})
+    kind = audio.get("kind")
+    if kind == "stage":
+        _render_case_stage(
+            target,
+            get_api_key(),
+            audio.get("operator_text"),
+            THEMES[target["theme_code"]],
+            output_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        return
+    if kind == "call":
+        render_call(
+            get_api_key(),
+            op_text=audio.get("operator_text"),
+            caller_text=audio.get("caller_text"),
+            caller_voice=audio.get("caller_voice", "Gacrux"),
+            caller_style=audio.get("caller_style", ""),
+            sfx_tag=audio.get("sfx_tag"),
+            output_wav=output_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        return
+    if kind == "operator":
+        render_call(
+            get_api_key(),
+            op_text=audio.get("operator_text"),
+            output_wav=output_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        return
+    raise RuntimeError("Pending gameplay transition has an unknown audio type.")
+
+
+def _cleanup_gameplay_transition_audio(state):
+    keep = set()
+    pending = state.get("pending_transition")
+    last_transition = state.get("last_transition")
+    accepted_answers = state.get("accepted_answers", [])
+    for metadata in (pending, last_transition):
+        if isinstance(metadata, dict) and isinstance(
+            metadata.get("recording_file"), str
+        ):
+            keep.add(metadata["recording_file"])
+    if isinstance(accepted_answers, list):
+        keep.update(
+            item["recording_file"]
+            for item in accepted_answers
+            if isinstance(item, dict)
+            and isinstance(item.get("recording_file"), str)
+        )
+
+    try:
+        filenames = os.listdir(MEDIA_DIR)
+    except FileNotFoundError:
+        return
+    for filename in filenames:
+        if not re.fullmatch(
+            r"(?:transition-[0-9a-f]{32}|accepted-[0-9a-f]{32}-\d{1,2})\.wav",
+            filename,
+        ):
+            continue
+        if filename in keep:
+            continue
+        try:
+            os.remove(os.path.join(MEDIA_DIR, filename))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            LOGGER.warning(
+                "Could not remove expired transition audio (%s).",
+                type(error).__name__,
+            )
+
+
+def _commit_pending_gameplay_transition(state, output_wav=None):
+    pending = state.get("pending_transition")
+    if not isinstance(pending, dict):
+        return state
+    recording_path = _gameplay_recording_path(pending.get("recording_file"))
+    if not recording_path or not _validate_asterisk_wav(recording_path):
+        raise RuntimeError("Pending gameplay recording is missing or invalid.")
+
+    action = pending.get("action")
+    code = pending.get("action_code")
+    source_stage = pending.get("source_stage")
+    case_id = pending.get("case_id")
+    transition_id = pending.get("transition_id")
+    case = state.get("case")
+    stages = case.get("stages") if isinstance(case, dict) else None
+    if (
+        action not in {
+            "case_opening",
+            "correct_answer",
+            "incorrect_answer",
+            "hint",
+            "give_up",
+            "pause",
+            "resume",
+            "directory",
+        }
+        or not isinstance(code, str)
+        or not isinstance(source_stage, int)
+        or case_id != state.get("case_id")
+        or source_stage != state.get("current_stage", 0)
+        or source_stage < 0
+        or not isinstance(stages, list)
+        or source_stage >= len(stages)
+        or not isinstance(transition_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        or pending.get("recording_file") != f"transition-{transition_id}.wav"
+    ):
+        raise RuntimeError("Pending gameplay transition metadata is invalid.")
+
+    committed = copy.deepcopy(state)
+    committed.pop("pending_transition", None)
+    _apply_transition_updates(committed, pending.get("updates", {}))
+
+    accepted = action == "correct_answer"
+    if accepted:
+        accepted_name = _accepted_recording_name(committed, source_stage)
+        accepted_path = _gameplay_recording_path(accepted_name)
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        copy_audio(recording_path, accepted_path)
+        if not _validate_asterisk_wav(accepted_path):
+            raise RuntimeError("Accepted-answer recording failed WAV validation.")
+        accepted_answers = committed.get("accepted_answers")
+        if not isinstance(accepted_answers, list):
+            accepted_answers = []
+        accepted_answers = [
+            item for item in accepted_answers
+            if not (
+                isinstance(item, dict)
+                and item.get("case_id") == case_id
+                and item.get("source_stage") == source_stage
+            )
+        ]
+        accepted_answers.append({
+            "case_id": case_id,
+            "source_stage": source_stage,
+            "action_code": code,
+            "transition_id": transition_id,
+            "recording_file": accepted_name,
+            "notification_job_id": pending.get("job_id"),
+            "notification_status": "pending",
+            "technical_fallback": False,
+        })
+        committed["accepted_answers"] = accepted_answers
+
+    _publish_gameplay_recording(recording_path, output_wav)
+    committed["last_transition"] = {
+        "transition_id": transition_id,
+        "action": action,
+        "action_code": code,
+        "case_id": case_id,
+        "source_stage": source_stage,
+        "target_stage": committed.get("current_stage"),
+        "recording_file": pending["recording_file"],
+        "phase": "state_committed",
+        "committed_at": _utc_now(),
+        "notification_status": "pending",
+        "notification_job_id": pending.get("job_id"),
+    }
+    save_state(committed)
+    _cleanup_gameplay_transition_audio(committed)
+    LOGGER.info(
+        "Gameplay transition committed transition_id=%s action=%s case_id=%s "
+        "stage=%s recording=retained notification=pending",
+        transition_id,
+        action,
+        case_id,
+        source_stage + 1,
+    )
+    return committed
+
+
+def _finish_pending_gameplay_transition(state, output_wav=None):
+    pending = state.get("pending_transition")
+    recording_path = _gameplay_recording_path(
+        pending.get("recording_file") if isinstance(pending, dict) else None
+    )
+    if not recording_path:
+        raise RuntimeError("Pending gameplay recording path is invalid.")
+    job_id = _job_id_from_output(output_wav)
+    if job_id:
+        pending["job_id"] = job_id
+        save_state(state)
+
+    if not _validate_asterisk_wav(recording_path):
+        temporary_path = f"{recording_path}.tmp"
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        for stale_path in (recording_path, temporary_path):
+            try:
+                os.remove(stale_path)
+            except FileNotFoundError:
+                pass
+        try:
+            _render_pending_gameplay_audio(state, pending, temporary_path)
+            if not _validate_asterisk_wav(temporary_path):
+                raise RuntimeError("Prepared gameplay recording failed WAV validation.")
+            os.replace(temporary_path, recording_path)
+        except Exception as error:
+            try:
+                os.remove(temporary_path)
+            except FileNotFoundError:
+                pass
+            category = (
+                error.category
+                if isinstance(error, (GeminiRequestError, GeminiGenerationError))
+                else type(error).__name__
+            )
+            LOGGER.warning(
+                "Gameplay audio preparation failed transition_id=%s action=%s "
+                "category=%s state=unchanged",
+                pending.get("transition_id"),
+                pending.get("action"),
+                category,
+            )
+            raise
+
+    pending["phase"] = "audio_prepared"
+    pending["audio_prepared_at"] = pending.get("audio_prepared_at") or _utc_now()
+    save_state(state)
+    LOGGER.info(
+        "Gameplay audio prepared transition_id=%s action=%s case_id=%s stage=%s",
+        pending.get("transition_id"),
+        pending.get("action"),
+        pending.get("case_id"),
+        pending.get("source_stage", 0) + 1,
+    )
+    return _commit_pending_gameplay_transition(state, output_wav)
+
+
+def _begin_gameplay_transition(
+    state,
+    action,
+    action_code,
+    updates,
+    audio,
+    output_wav,
+):
+    pending_state = copy.deepcopy(state)
+    _ensure_case_metadata(pending_state)
+    if pending_state.get("pending_transition"):
+        raise RuntimeError("A gameplay transition is already pending.")
+    transition_id = uuid.uuid4().hex
+    pending_state["pending_transition"] = {
+        "transition_id": transition_id,
+        "action": action,
+        "action_code": action_code,
+        "case_id": pending_state["case_id"],
+        "source_stage": pending_state.get("current_stage", 0),
+        "updates": updates,
+        "audio": audio,
+        "recording_file": f"transition-{transition_id}.wav",
+        "phase": "requested",
+        "requested_at": _utc_now(),
+        "job_id": _job_id_from_output(output_wav),
+    }
+    save_state(pending_state)
+    LOGGER.info(
+        "Gameplay transition pending transition_id=%s action=%s case_id=%s stage=%s",
+        transition_id,
+        action,
+        pending_state["case_id"],
+        pending_state.get("current_stage", 0) + 1,
+    )
+    return _finish_pending_gameplay_transition(pending_state, output_wav)
+
+
+def recover_pending_gameplay_transition():
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if not isinstance(state, dict) or not isinstance(
+            state.get("pending_transition"), dict
+        ):
+            return False
+        pending = state["pending_transition"]
+        recording_path = _gameplay_recording_path(
+            pending.get("recording_file")
+        )
+        if not recording_path or not _validate_asterisk_wav(recording_path):
+            LOGGER.warning(
+                "Gameplay transition awaits retry transition_id=%s action=%s "
+                "case_id=%s stage=%s recording=unavailable",
+                pending.get("transition_id"),
+                pending.get("action"),
+                pending.get("case_id"),
+                pending.get("source_stage", 0) + 1,
+            )
+            return False
+        try:
+            _finish_pending_gameplay_transition(state)
+        except (OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Prepared gameplay transition recovery failed transition_id=%s "
+                "category=%s",
+                pending.get("transition_id"),
+                type(error).__name__,
+            )
+            return False
+        LOGGER.info(
+            "Gameplay transition recovered transition_id=%s recovery=commit_prepared_audio",
+            pending.get("transition_id"),
+        )
+        return True
+
+
+def record_gameplay_notification(job_id, outcome, used_fallback=False):
+    if outcome not in {"webhook_accepted", "webhook_failed"}:
+        raise ValueError("Invalid gameplay notification outcome.")
+    state = load_state()
+    if not isinstance(state, dict):
+        return False
+    transition = state.get("pending_transition")
+    if not isinstance(transition, dict) or transition.get("job_id") != job_id:
+        transition = state.get("last_transition")
+        if not isinstance(transition, dict) or transition.get(
+            "notification_job_id"
+        ) != job_id:
+            accepted_answers = state.get("accepted_answers")
+            if not isinstance(accepted_answers, list):
+                return False
+            transition = next(
+                (
+                    item
+                    for item in accepted_answers
+                    if isinstance(item, dict)
+                    and item.get("notification_job_id") == job_id
+                ),
+                None,
+            )
+            if transition is None:
+                return False
+    transition["notification_status"] = outcome
+    transition["technical_fallback"] = bool(used_fallback)
+    transition["notification_updated_at"] = _utc_now()
+    _atomic_write_json(STATE_FILE, state)
+    LOGGER.info(
+        "Gameplay notification outcome transition_id=%s job_id=%s outcome=%s "
+        "technical_fallback=%s handset_acknowledged=false",
+        transition.get("transition_id"),
+        job_id,
+        outcome,
+        bool(used_fallback),
+    )
+    return True
+
+
+def _replay_duplicate_gameplay_action(state, code, output_wav):
+    if not isinstance(state, dict) or state.get("game_mode") == "christmas":
+        return False
+    accepted_answers = state.get("accepted_answers")
+    if not isinstance(accepted_answers, list):
+        accepted_answers = []
+    for accepted in accepted_answers:
+        if (
+            isinstance(accepted, dict)
+            and accepted.get("case_id") == state.get("case_id")
+            and accepted.get("action_code") == code
+        ):
+            recording_path = _gameplay_recording_path(
+                accepted.get("recording_file")
+            )
+            if not recording_path or not _validate_asterisk_wav(recording_path):
+                raise RuntimeError(
+                    "Accepted gameplay transition recording is unavailable."
+                )
+            _publish_gameplay_recording(recording_path, output_wav)
+            job_id = _job_id_from_output(output_wav)
+            if job_id:
+                accepted["notification_job_id"] = job_id
+                accepted["notification_status"] = "pending"
+                accepted["technical_fallback"] = False
+                _atomic_write_json(STATE_FILE, state)
+            LOGGER.info(
+                "Accepted answer recovered transition_id=%s case_id=%s "
+                "stage=%s recording=available",
+                accepted.get("transition_id"),
+                accepted.get("case_id"),
+                accepted.get("source_stage", 0) + 1,
+            )
+            return True
+
+    transition = state.get("last_transition")
+    if not isinstance(transition, dict) or transition.get("action_code") != code:
+        return False
+    is_duplicate_wrong_answer = (
+        transition.get("action") == "incorrect_answer"
+        and transition.get("source_stage") == state.get("current_stage")
+        and _has_notification_job(transition)
+        and transition.get("notification_status")
+        in {"pending", "webhook_failed"}
+    )
+    is_duplicate_hint = (
+        transition.get("action") == "hint"
+        and transition.get("source_stage") == state.get("current_stage")
+        and _has_notification_job(transition)
+        and transition.get("notification_status")
+        in {"pending", "webhook_failed"}
+    )
+    is_terminal_recovery = (
+        state.get("terminal_outcome") in {"success", "failure"}
+        and transition.get("phase") == "state_committed"
+    )
+    if not (
+        is_duplicate_wrong_answer or is_duplicate_hint or is_terminal_recovery
+    ):
+        return False
+    recording_path = _gameplay_recording_path(
+        transition.get("recording_file")
+    )
+    if not recording_path or not _validate_asterisk_wav(recording_path):
+        raise RuntimeError("Committed gameplay recording is unavailable.")
+    _publish_gameplay_recording(recording_path, output_wav)
+    job_id = _job_id_from_output(output_wav)
+    if job_id:
+        transition["notification_job_id"] = job_id
+        transition["notification_status"] = "pending"
+        transition["technical_fallback"] = False
+        _atomic_write_json(STATE_FILE, state)
+    LOGGER.info(
+        "Gameplay action recovered transition_id=%s action=%s case_id=%s "
+        "stage=%s recording=available",
+        transition.get("transition_id"),
+        transition.get("action"),
+        transition.get("case_id"),
+        transition.get("source_stage", 0) + 1,
+    )
+    return True
+
+
+def _replay_unnotified_transition(state, output_wav):
+    transition = state.get("last_transition") if isinstance(state, dict) else None
+    if (
+        not isinstance(transition, dict)
+        or transition.get("phase") != "state_committed"
+        or not _has_notification_job(transition)
+        or (
+            transition.get("notification_status")
+            not in {"pending", "webhook_failed"}
+            and not transition.get("technical_fallback")
+        )
+    ):
+        return False
+    recording_path = _gameplay_recording_path(
+        transition.get("recording_file")
+    )
+    if not recording_path or not _validate_asterisk_wav(recording_path):
+        raise RuntimeError("Unnotified gameplay recording is unavailable.")
+    _publish_gameplay_recording(recording_path, output_wav)
+    job_id = _job_id_from_output(output_wav)
+    if job_id:
+        transition["notification_job_id"] = job_id
+        transition["notification_status"] = "pending"
+        transition["technical_fallback"] = False
+        _atomic_write_json(STATE_FILE, state)
+    LOGGER.info(
+        "Unnotified gameplay recording recovered transition_id=%s action=%s "
+        "case_id=%s stage=%s job_id=%s next_action_deferred=true",
+        transition.get("transition_id"),
+        transition.get("action"),
+        transition.get("case_id"),
+        transition.get("source_stage", 0) + 1,
+        job_id,
+    )
+    return True
 
 
 def choose_stage_count(difficulty):
@@ -3094,6 +3659,11 @@ def failure_ending_for_case(state):
 # MAIN DIAL HANDLER
 # =============================================================================
 def handle_dial(raw_code, output_wav=None):
+    with GAMEPLAY_STATE_LOCK:
+        return _handle_dial(raw_code, output_wav)
+
+
+def _handle_dial(raw_code, output_wav=None):
     output_wav = output_wav or OUTPUT_WAV
     def render_response(*args, **kwargs):
         return render_call(*args, output_wav=output_wav, **kwargs)
@@ -3110,11 +3680,6 @@ def handle_dial(raw_code, output_wav=None):
         copy_audio(DEMO_AUDIO, output_wav)
         if output_wav != OUTPUT_WAV:
             copy_audio(output_wav, OUTPUT_WAV)
-        return
-
-    # Replays are also local and do not need Gemini access.
-    if code == "0202" and os.path.exists(OUTPUT_WAV):
-        copy_audio(OUTPUT_WAV, output_wav)
         return
 
     if code == "SURPRISE_CHRISTMAS":
@@ -3135,23 +3700,97 @@ def handle_dial(raw_code, output_wav=None):
         state and state.get("game_mode") == "christmas"
     )
 
+    pending = state.get("pending_transition") if isinstance(state, dict) else None
+    if not christmas_game and isinstance(pending, dict):
+        pending_code = pending.get("action_code")
+        transition_id = pending.get("transition_id")
+        _finish_pending_gameplay_transition(state, output_wav)
+        if code != pending_code:
+            LOGGER.info(
+                "Pending transition recovery completed transition_id=%s "
+                "new_action_deferred=true job_id=%s",
+                transition_id,
+                _job_id_from_output(output_wav),
+            )
+        return
+
+    if not christmas_game and _replay_unnotified_transition(state, output_wav):
+        return
+
+    if not christmas_game and _replay_duplicate_gameplay_action(
+        state, code, output_wav
+    ):
+        return
+
     # 1. INSTANT REPLAY (0202) — Zero API calls!
     if code == "0202":
         if christmas_game:
-            if os.path.exists(OUTPUT_WAV):
+            if _validate_asterisk_wav(OUTPUT_WAV):
                 copy_audio(OUTPUT_WAV, output_wav)
             else:
                 play_prepared_christmas(
                     state, f"stage_{state['current_stage'] + 1}"
                 )
-        elif os.path.exists(OUTPUT_WAV):
+        elif _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
+            OUTPUT_WAV
+        ):
             copy_audio(OUTPUT_WAV, output_wav)
+            LOGGER.info(
+                "Replay recording available source=last_call.wav job_id=%s",
+                _job_id_from_output(output_wav),
+            )
+        elif state and isinstance(state.get("last_transition"), dict):
+            recording_path = _gameplay_recording_path(
+                state["last_transition"].get("recording_file")
+            )
+            if recording_path and _validate_asterisk_wav(recording_path):
+                _publish_gameplay_recording(recording_path, output_wav)
+                LOGGER.info(
+                    "Replay recording available transition_id=%s case_id=%s",
+                    state["last_transition"].get("transition_id"),
+                    state.get("case_id"),
+                )
+            elif state.get("active"):
+                api_key = get_api_key()
+                _render_case_stage(
+                    state,
+                    api_key,
+                    "Switchboard here. Repeating the current stage for your notes.",
+                    THEMES[state["theme_code"]],
+                    output_wav,
+                )
+                LOGGER.info(
+                    "Replay recording regenerated from current stage case_id=%s stage=%s",
+                    state.get("case_id"),
+                    state.get("current_stage", 0) + 1,
+                )
+            else:
+                api_key = get_api_key()
+                render_response(
+                    api_key,
+                    op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
+                )
+        elif state and state.get("active"):
+            api_key = get_api_key()
+            _render_case_stage(
+                state,
+                api_key,
+                "Switchboard here. Repeating the current stage for your notes.",
+                THEMES[state["theme_code"]],
+                output_wav,
+            )
+            LOGGER.info(
+                "Replay recording regenerated from current stage case_id=%s stage=%s",
+                state.get("case_id"),
+                state.get("current_stage", 0) + 1,
+            )
         else:
             api_key = get_api_key()
             render_response(
                 api_key,
                 op_text="Switchboard here. I am afraid there is no recent recording on the reel yet. Dial zero, zero, zero, zero to open the directory."
             )
+            LOGGER.info("Replay recording unavailable; directory guidance prepared.")
         return
 
     # 2. SECRET EASTER EGG CALLS (Never disturb an active case!)
@@ -3186,9 +3825,6 @@ def handle_dial(raw_code, output_wav=None):
             save_state(state)
             play_prepared_christmas(state, "directory")
             return
-        if state and state.get("active"):
-            state["active"] = False
-            save_state(state)
         menu_text = (
             "Good evening. The private exchange is at your service. "
             "Have your printed Switchboard Directory and a pen and notepad handy! "
@@ -3202,7 +3838,17 @@ def handle_dial(raw_code, output_wav=None):
             "Remember, the final digit sets difficulty from one for Very Easy up to five for Mastermind. "
             "Dial zero, two, zero, two to replay the last recording."
         )
-        render_response(api_key, op_text=menu_text)
+        if state and state.get("active"):
+            _begin_gameplay_transition(
+                state,
+                "directory",
+                code,
+                {"active": False},
+                {"kind": "operator", "operator_text": menu_text},
+                output_wav,
+            )
+        else:
+            render_response(get_api_key(), op_text=menu_text)
         return
 
     if code == "0404":
@@ -3213,12 +3859,18 @@ def handle_dial(raw_code, output_wav=None):
             play_prepared_christmas(state, "pause")
             return
         if state and state.get("active"):
-            state["active"] = False
-            save_state(state)
             message = "Your case is safely paused. Dial zero, five, zero, five whenever you are ready to resume."
+            _begin_gameplay_transition(
+                state,
+                "pause",
+                code,
+                {"active": False},
+                {"kind": "operator", "operator_text": message},
+                output_wav,
+            )
         else:
             message = "There is no active case to pause. Dial zero, zero, zero, zero for the directory."
-        render_response(api_key, op_text=message)
+            render_response(api_key, op_text=message)
         return
 
     if code == "0505":
@@ -3230,11 +3882,14 @@ def handle_dial(raw_code, output_wav=None):
                 state, f"stage_{state['current_stage'] + 1}"
             )
             return
+        if state and state.get("terminal_outcome") in {"success", "failure"}:
+            render_response(
+                api_key,
+                op_text="That case is closed. Dial zero, zero, zero, zero for the directory, or select a new case from your printed card."
+            )
+            return
         if state:
             was_paused = not state.get("active")
-            if was_paused:
-                state["active"] = True
-                save_state(state)
             theme = THEMES[state["theme_code"]]
             message = (
                 f"Welcome back. Resuming stage {state['current_stage'] + 1} "
@@ -3243,7 +3898,14 @@ def handle_dial(raw_code, output_wav=None):
                 f"Your case is still active. Repeating stage "
                 f"{state['current_stage'] + 1} of {len(state['case']['stages'])}."
             )
-            _render_case_stage(state, api_key, message, theme, output_wav)
+            _begin_gameplay_transition(
+                state,
+                "resume",
+                code,
+                {"active": True} if was_paused else {},
+                {"kind": "stage", "operator_text": message},
+                output_wav,
+            )
         else:
             render_response(
                 api_key,
@@ -3267,7 +3929,14 @@ def handle_dial(raw_code, output_wav=None):
             f"on {state['difficulty_name']}. Do grab a pen and notepad—you have {state['max_lives']} chances "
             "per clue. Putting you through now!"
         )
-        _render_case_stage(state, api_key, op_intro, actual_theme, output_wav)
+        _begin_gameplay_transition(
+            state,
+            "case_opening",
+            code,
+            {},
+            {"kind": "stage", "operator_text": op_intro},
+            output_wav,
+        )
         return
 
     # Load active case for all in-game commands
@@ -3294,13 +3963,25 @@ def handle_dial(raw_code, output_wav=None):
         hints = stage.get("hints", [])
         h_idx = min(state["hint_index"], max(0, len(hints) - 1))
         hint_msg = hints[h_idx] if hints else "Check the exact numbers or four-letter words mentioned in your notes."
-        state["hint_index"] = min(state["hint_index"] + 1, max(0, len(hints) - 1))
-        save_state(state)
         op_line = f"Switchboard Hint Line, hint number {h_idx + 1}. {hint_msg}"
         if state.get("game_mode") == "christmas":
+            state["hint_index"] = min(
+                state["hint_index"] + 1, max(0, len(hints) - 1)
+            )
+            save_state(state)
             play_prepared_christmas(state, f"hint_{idx + 1}_{h_idx + 1}")
         else:
-            render_response(api_key, op_text=op_line)
+            next_hint_index = min(
+                state["hint_index"] + 1, max(0, len(hints) - 1)
+            )
+            _begin_gameplay_transition(
+                state,
+                "hint",
+                code,
+                {"hint_index": next_hint_index},
+                {"kind": "operator", "operator_text": op_line},
+                output_wav,
+            )
         return
 
     # 7. CASE RECAP (0303)
@@ -3325,108 +4006,161 @@ def handle_dial(raw_code, output_wav=None):
             f"was {ans_spoken}. Brace yourselves, someone else has just seized the line!"
         )
         bad_speech = failure_ending_for_case(state)
-        _record_case_history_best_effort(state, "failure", _utc_now())
-        if state.get("game_mode") == "christmas":
+        if christmas_game:
+            _record_case_history_best_effort(state, "failure", _utc_now())
             play_prepared_christmas(state, f"failure_{idx + 1}")
             clear_state()
-            return
-        clear_state()
-        render_response(
-            api_key,
-            op_text=op_line,
-            caller_text=bad_speech,
-            caller_voice=theme["villain_voice"],
-            caller_style=theme["villain_style"],
-            sfx_tag=theme["sfx_tag"]
-        )
+        else:
+            _begin_gameplay_transition(
+                state,
+                "give_up",
+                code,
+                {
+                    "active": False,
+                    "terminal_outcome": "failure",
+                    "terminal_completed_at": _utc_now(),
+                },
+                {
+                    "kind": "call",
+                    "operator_text": op_line,
+                    "caller_text": bad_speech,
+                    "caller_voice": theme["villain_voice"],
+                    "caller_style": theme["villain_style"],
+                    "sfx_tag": theme["sfx_tag"],
+                },
+                output_wav,
+            )
         return
 
     # 9. CHECK 4-DIGIT ANSWER GUESS
     if code == stage["answer"]:
-        # CORRECT! Advance stage & reset lives
+        # Correct answers commit only after the next required recording is retained.
         next_idx = idx + 1
         if next_idx >= len(stages):
-            # GRAND FINALE VICTORY!
             op_win = state["case"].get("victory_operator") or (
                 "Splendid work! You cracked the final exchange—connecting your caller now!"
             )
             caller_win = state["case"].get("victory_caller") or (
                 "Magnificent deduction! You solved every single clue and saved the day!"
             )
-            _record_case_history_best_effort(state, "success", _utc_now())
-            clear_state()
-            if state.get("game_mode") == "christmas":
+            if christmas_game:
+                _record_case_history_best_effort(state, "success", _utc_now())
                 play_prepared_christmas(state, "success")
+                clear_state()
             else:
-                render_response(
-                    api_key,
-                    op_text=op_win,
-                    caller_text=caller_win,
-                    caller_voice=theme["voice"],
-                    caller_style=theme["voice_style"],
-                    sfx_tag=theme["sfx_tag"]
+                _begin_gameplay_transition(
+                    state,
+                    "correct_answer",
+                    code,
+                    {
+                        "active": False,
+                        "terminal_outcome": "success",
+                        "terminal_completed_at": _utc_now(),
+                    },
+                    {
+                        "kind": "call",
+                        "operator_text": op_win,
+                        "caller_text": caller_win,
+                        "caller_voice": theme["voice"],
+                        "caller_style": theme["voice_style"],
+                        "sfx_tag": theme["sfx_tag"],
+                    },
+                    output_wav,
                 )
         else:
-            state["current_stage"] = next_idx
-            state["lives_left"] = state["max_lives"]
-            state["hint_index"] = 0
-            save_state(state)
             op_ok = (
                 f"Spot on! Stage {next_idx + 1} connected, and your "
                 f"{state['max_lives']} chances are freshly restored. Putting you through!"
             )
-            _render_case_stage(state, api_key, op_ok, theme, output_wav)
+            if christmas_game:
+                state["current_stage"] = next_idx
+                state["lives_left"] = state["max_lives"]
+                state["hint_index"] = 0
+                save_state(state)
+                play_prepared_christmas(
+                    state, f"stage_{next_idx + 1}"
+                )
+            else:
+                _begin_gameplay_transition(
+                    state,
+                    "correct_answer",
+                    code,
+                    {
+                        "current_stage": next_idx,
+                        "lives_left": state["max_lives"],
+                        "hint_index": 0,
+                    },
+                    {"kind": "stage", "operator_text": op_ok},
+                    output_wav,
+                )
     else:
-        # WRONG GUESS! Decrement lives & escalate villain tension
-        state["lives_left"] -= 1
-        strikes_used = state["max_lives"] - state["lives_left"]
-
-        if state["lives_left"] <= 0:
-            # OUT OF LIVES -> Story-matched Bad Ending!
+        next_lives = state["lives_left"] - 1
+        strikes_used = state["max_lives"] - next_lives
+        if next_lives <= 0:
             ans_spoken = ", ".join(list(stage["answer"]))
             op_fail = (
                 f"Oh no, that was your final chance on Stage {idx + 1}! "
                 f"The right exchange was {ans_spoken}. Hold on—the line has been hijacked!"
             )
             bad_speech = failure_ending_for_case(state)
-            _record_case_history_best_effort(state, "failure", _utc_now())
-            if state.get("game_mode") == "christmas":
+            if christmas_game:
+                state["lives_left"] = next_lives
+                _record_case_history_best_effort(state, "failure", _utc_now())
                 play_prepared_christmas(state, f"failure_{idx + 1}")
                 clear_state()
-                return
-            clear_state()
-            render_response(
-                api_key,
-                op_text=op_fail,
-                caller_text=bad_speech,
-                caller_voice=theme["villain_voice"],
-                caller_style=theme["villain_style"],
-                sfx_tag=theme["sfx_tag"]
-            )
+            else:
+                _begin_gameplay_transition(
+                    state,
+                    "incorrect_answer",
+                    code,
+                    {
+                        "lives_left": next_lives,
+                        "active": False,
+                        "terminal_outcome": "failure",
+                        "terminal_completed_at": _utc_now(),
+                    },
+                    {
+                        "kind": "call",
+                        "operator_text": op_fail,
+                        "caller_text": bad_speech,
+                        "caller_voice": theme["villain_voice"],
+                        "caller_style": theme["villain_style"],
+                        "sfx_tag": theme["sfx_tag"],
+                    },
+                    output_wav,
+                )
         else:
-            save_state(state)
             reactions = stage.get("wrong_reactions", [])
             r_idx = min(strikes_used - 1, max(0, len(reactions) - 1))
             tension = reactions[r_idx] if reactions else (
                 f"Trouble is closing in from {state['villain_name']}! Check your notes carefully!"
             )
-            chance_word = "chance" if state["lives_left"] == 1 else "chances"
+            chance_word = "chance" if next_lives == 1 else "chances"
             op_warn = (
-                f"Not quite—that line didn't connect. You have {state['lives_left']} "
+                f"Not quite—that line didn't connect. You have {next_lives} "
                 f"{chance_word} left on this clue, or dial zero-one-zero-one for a hint. Wait—listen to the line!"
             )
             if christmas_game:
+                state["lives_left"] = next_lives
+                save_state(state)
                 play_prepared_christmas(
-                    state, f"wrong_{state['lives_left']}"
+                    state, f"wrong_{next_lives}"
                 )
             else:
-                render_response(
-                    api_key,
-                    op_text=op_warn,
-                    caller_text=tension,
-                    caller_voice=theme["villain_voice"],
-                    caller_style=theme["villain_style"],
-                    sfx_tag=theme["sfx_tag"]
+                _begin_gameplay_transition(
+                    state,
+                    "incorrect_answer",
+                    code,
+                    {"lives_left": next_lives},
+                    {
+                        "kind": "call",
+                        "operator_text": op_warn,
+                        "caller_text": tension,
+                        "caller_voice": theme["villain_voice"],
+                        "caller_style": theme["villain_style"],
+                        "sfx_tag": theme["sfx_tag"],
+                    },
+                    output_wav,
                 )
 
 

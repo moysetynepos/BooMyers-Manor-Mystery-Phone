@@ -175,6 +175,15 @@ def cleanup_old_job_audio():
 
 def ensure_regular_job_audio(audio_path, used_fallback):
     if engine._validate_asterisk_wav(audio_path):
+        if used_fallback:
+            try:
+                engine.copy_audio(audio_path, engine.LAST_NOTIFICATION_WAV)
+            except OSError as err:
+                LOG.error(
+                    "Could not retain technical notification audio (%s).",
+                    type(err).__name__,
+                )
+                return False, used_fallback
         return True, used_fallback
 
     LOG.error(
@@ -182,7 +191,6 @@ def ensure_regular_job_audio(audio_path, used_fallback):
     )
     try:
         engine.copy_audio(engine.UNAVAILABLE_AUDIO, audio_path)
-        engine.copy_audio(audio_path, engine.OUTPUT_WAV)
     except OSError as err:
         LOG.error(
             "Could not prepare offline audio (%s); this call cannot be returned.",
@@ -192,6 +200,14 @@ def ensure_regular_job_audio(audio_path, used_fallback):
 
     if not engine._validate_asterisk_wav(audio_path):
         LOG.error("Offline message WAV is missing or invalid; this call cannot be returned.")
+        return False, used_fallback
+    try:
+        engine.copy_audio(audio_path, engine.LAST_NOTIFICATION_WAV)
+    except OSError as err:
+        LOG.error(
+            "Could not retain technical notification audio (%s).",
+            type(err).__name__,
+        )
         return False, used_fallback
     return True, True
 
@@ -311,13 +327,12 @@ def process_queue():
                 work_queue.task_done()
                 continue
             LOG.error(
-                "Could not prepare dialled code %s (%s); using the offline message.",
-                code,
+                "Could not prepare regular job_id=%s (%s); using the offline message.",
+                job_id,
                 failure_category,
             )
             try:
                 engine.copy_audio(engine.UNAVAILABLE_AUDIO, audio_path)
-                engine.copy_audio(audio_path, engine.OUTPUT_WAV)
                 used_fallback = True
             except OSError as fallback_error:
                 LOG.error(
@@ -351,7 +366,27 @@ def process_queue():
                 else:
                     LOG.info("Prepared Christmas call was cancelled or became stale.")
             else:
-                send_ready_webhook(job_id, used_fallback)
+                notified = send_ready_webhook(job_id, used_fallback)
+                try:
+                    engine.record_gameplay_notification(
+                        job_id,
+                        "webhook_accepted" if notified else "webhook_failed",
+                        used_fallback=used_fallback,
+                    )
+                except (OSError, RuntimeError, ValueError) as err:
+                    LOG.warning(
+                        "Could not persist gameplay notification metadata "
+                        "job_id=%s category=%s.",
+                        job_id,
+                        type(err).__name__,
+                    )
+                LOG.info(
+                    "Regular audio ready job_id=%s fallback=%s "
+                    "webhook_outcome=%s handset_acknowledged=false",
+                    job_id,
+                    used_fallback,
+                    "accepted" if notified else "failed",
+                )
         finally:
             release_job_id(job_id)
             work_queue.task_done()
@@ -791,6 +826,7 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
 def main():
     configure()
     recover_interrupted_christmas_work()
+    engine.recover_pending_gameplay_transition()
     os.makedirs(engine.MEDIA_DIR, exist_ok=True)
     threading.Thread(target=process_queue, name="mystery-phone-worker", daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), MysteryPhoneHandler)

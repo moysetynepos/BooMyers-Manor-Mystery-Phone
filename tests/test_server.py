@@ -119,15 +119,23 @@ class MysteryPhoneServerTests(unittest.TestCase):
             media_directory.mkdir()
             audio_path = media_directory / f"{job_id}.wav"
             latest_path = media_directory / "last_call.wav"
+            notification_path = media_directory / "last_notification.wav"
+            self.write_asterisk_wav(latest_path)
+            original_latest = latest_path.read_bytes()
             worker_queue = Mock()
             worker_queue.get.side_effect = [(job_id, "0001"), RuntimeError("stop")]
             notifications = None
             audio_is_valid = False
+            latest_is_preserved = False
+            notification_is_valid = False
             with (
                 patch.object(server, "work_queue", worker_queue),
                 patch.object(server, "pending_job_ids", {job_id}),
                 patch.object(server.engine, "MEDIA_DIR", str(media_directory)),
                 patch.object(server.engine, "OUTPUT_WAV", str(latest_path)),
+                patch.object(
+                    server.engine, "LAST_NOTIFICATION_WAV", str(notification_path)
+                ),
                 patch.object(
                     server.engine,
                     "UNAVAILABLE_AUDIO",
@@ -146,7 +154,16 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 audio_is_valid = server.engine._validate_asterisk_wav(
                     str(audio_path)
                 )
-            return notifications, audio_is_valid
+                latest_is_preserved = latest_path.read_bytes() == original_latest
+                notification_is_valid = server.engine._validate_asterisk_wav(
+                    str(notification_path)
+                )
+            return (
+                notifications,
+                audio_is_valid,
+                latest_is_preserved,
+                notification_is_valid,
+            )
 
     def test_dial_endpoint_requires_token_and_queues_valid_codes(self):
         self.assertEqual(self.post({"code": "0001"}).status, 401)
@@ -161,9 +178,12 @@ class MysteryPhoneServerTests(unittest.TestCase):
         def write_valid_audio(code, path):
             self.write_asterisk_wav(path)
 
-        notifications, audio_is_valid = self.run_one_audio_job(write_valid_audio)
+        notifications, audio_is_valid, latest_preserved, _ = self.run_one_audio_job(
+            write_valid_audio
+        )
 
         self.assertTrue(audio_is_valid)
+        self.assertTrue(latest_preserved)
         self.assertEqual(len(notifications), 1)
         self.assertEqual(
             notifications[0].args, ("123456789012", False)
@@ -176,11 +196,13 @@ class MysteryPhoneServerTests(unittest.TestCase):
             )
 
         with self.assertLogs(server.LOG, level="ERROR") as captured:
-            notifications, audio_is_valid = self.run_one_audio_job(
+            notifications, audio_is_valid, latest_preserved, notification_valid = self.run_one_audio_job(
                 fail_for_quota
             )
 
         self.assertTrue(audio_is_valid)
+        self.assertTrue(latest_preserved)
+        self.assertTrue(notification_valid)
         self.assertEqual(len(notifications), 1)
         self.assertEqual(
             notifications[0].args, ("123456789012", True)
@@ -193,12 +215,14 @@ class MysteryPhoneServerTests(unittest.TestCase):
             Path(path).write_bytes(b"not a wav")
 
         with tempfile.TemporaryDirectory() as missing_assets:
-            notifications, audio_is_valid = self.run_one_audio_job(
+            notifications, audio_is_valid, latest_preserved, notification_valid = self.run_one_audio_job(
                 write_invalid_audio,
                 unavailable_audio=Path(missing_assets) / "missing.wav",
             )
 
         self.assertFalse(audio_is_valid)
+        self.assertTrue(latest_preserved)
+        self.assertFalse(notification_valid)
         self.assertEqual(notifications, [])
 
     def test_dial_endpoint_rejects_malformed_codes_without_queueing(self):
