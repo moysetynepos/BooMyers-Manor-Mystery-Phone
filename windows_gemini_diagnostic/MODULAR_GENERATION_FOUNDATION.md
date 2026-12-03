@@ -378,8 +378,13 @@ Operational safeguards for a future implementation:
   case and progress.
 
 Before building the telephone state machine, the owner must approve the audio
-readiness policy and a TTS quota plan. Before moving beyond this foundation,
-the next assignment should add mechanism planning, grouped puzzle
-construction, and a genuinely answer-blind review with targeted repair,
-using the accepted story artifact and dependency manifest while retaining the
-three-request baseline for paired tests.
+readiness policy and a TTS quota plan. Assignment 16 revised the next-phase
+priority: the authoritative rehearsal findings, technical and creative
+requirements, proposed assignments, and traceability now live in
+[`DEVELOPMENT_BASELINE.md`](../DEVELOPMENT_BASELINE.md). Use that baseline for
+sequencing. The existing experimental three-role pipeline is documented in
+[`README.md`](README.md); this two-request story foundation is complementary
+work, not the same pipeline or a production replacement. The five-role
+pipeline must extend the existing experiments' artifacts and review gates,
+and production-generator replacement remains blocked on comparative quality
+testing and integration acceptance.
