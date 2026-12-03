@@ -33,6 +33,11 @@ class MysteryPhoneServerTests(unittest.TestCase):
         }), encoding="utf-8")
         server.configure(str(self.options_path))
         server.work_queue = queue.Queue(maxsize=server.QUEUE_SIZE)
+        server.pending_job_ids.clear()
+        server.DELIVERY_JOURNAL = server.DeliveryJournal(
+            Path(self.temporary_directory.name) / "delivery_attempts.json"
+        )
+        server.DELIVERY_COORDINATOR = Mock()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.MysteryPhoneHandler)
         self.thread = threading.Thread(target=self.httpd.serve_forever)
         self.thread.start()
@@ -75,7 +80,31 @@ class MysteryPhoneServerTests(unittest.TestCase):
             server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
         )
 
+    def test_handset_safety_delay_defaults_to_five_and_rejects_shorter_values(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        self.assertNotIn("handset_safety_delay_seconds", configured_options)
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["handset_safety_delay_seconds"], 5)
+
+        configured_options["handset_safety_delay_seconds"] = 4
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(RuntimeError, "at least five seconds"):
+            server.load_options(str(self.options_path))
+
+        configured_options["handset_safety_delay_seconds"] = 121
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(RuntimeError, "from 5 to 120"):
+            server.load_options(str(self.options_path))
+
     def tearDown(self):
+        if server.DELIVERY_COORDINATOR:
+            server.DELIVERY_COORDINATOR.cancel_all()
         self.httpd.shutdown()
         self.thread.join()
         self.httpd.server_close()
@@ -112,6 +141,36 @@ class MysteryPhoneServerTests(unittest.TestCase):
             audio_file.setframerate(8000)
             audio_file.writeframes(b"\x00\x00" * 800)
 
+    def create_ready_delivery(self, job_id, attempt_id, transition_id=None):
+        channel_id = f"PJSIP-origin-{job_id}"
+        attempt, _ = server.DELIVERY_JOURNAL.create(
+            job_id, attempt_id, channel_id
+        )
+        context = {
+            "transition_id": transition_id,
+            "case_id": None,
+            "source_stage": None,
+            "action": None,
+            "current_transition_id": transition_id,
+            "current_stage": None,
+        }
+        server.DELIVERY_JOURNAL.prepare_audio(
+            job_id,
+            attempt_id,
+            context,
+            "technical_notification",
+            False,
+        )
+        server.DELIVERY_JOURNAL.caller_hung_up(job_id, channel_id)
+        server.DELIVERY_JOURNAL.begin_webhook_dispatch(job_id, attempt_id)
+        server.DELIVERY_JOURNAL.record_event(
+            job_id,
+            attempt_id,
+            transition_id,
+            "ready_webhook_accepted",
+        )
+        return server.DELIVERY_JOURNAL.get(job_id)
+
     def run_one_audio_job(self, audio_writer, unavailable_audio=None):
         job_id = "123456789012"
         with tempfile.TemporaryDirectory() as directory:
@@ -124,6 +183,14 @@ class MysteryPhoneServerTests(unittest.TestCase):
             original_latest = latest_path.read_bytes()
             worker_queue = Mock()
             worker_queue.get.side_effect = [(job_id, "0001"), RuntimeError("stop")]
+            attempt_id = "a" * 32
+            server.DELIVERY_JOURNAL = server.DeliveryJournal(
+                media_directory / "delivery_attempts.json"
+            )
+            server.DELIVERY_JOURNAL.create(
+                job_id, attempt_id, "PJSIP-origin-uniqueid"
+            )
+            coordinator = Mock()
             notifications = None
             audio_is_valid = False
             latest_is_preserved = False
@@ -131,6 +198,8 @@ class MysteryPhoneServerTests(unittest.TestCase):
             with (
                 patch.object(server, "work_queue", worker_queue),
                 patch.object(server, "pending_job_ids", {job_id}),
+                patch.object(server, "DELIVERY_JOURNAL", server.DELIVERY_JOURNAL),
+                patch.object(server, "DELIVERY_COORDINATOR", coordinator),
                 patch.object(server.engine, "MEDIA_DIR", str(media_directory)),
                 patch.object(server.engine, "OUTPUT_WAV", str(latest_path)),
                 patch.object(
@@ -146,6 +215,19 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 ),
                 patch.object(server.engine, "handle_dial", side_effect=audio_writer),
                 patch.object(server, "send_ready_webhook") as ready_webhook,
+                patch.object(
+                    server.engine,
+                    "gameplay_delivery_context",
+                    return_value={
+                        "transition_id": None,
+                        "case_id": None,
+                        "source_stage": None,
+                        "action": None,
+                        "terminal_outcome": None,
+                        "current_transition_id": None,
+                        "current_stage": None,
+                    },
+                ),
                 patch.object(server.time, "sleep"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "stop"):
@@ -154,6 +236,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 audio_is_valid = server.engine._validate_asterisk_wav(
                     str(audio_path)
                 )
+                if audio_is_valid:
+                    coordinator.consider.assert_called_once_with(job_id)
+                else:
+                    coordinator.consider.assert_not_called()
                 latest_is_preserved = latest_path.read_bytes() == original_latest
                 notification_is_valid = server.engine._validate_asterisk_wav(
                     str(notification_path)
@@ -167,14 +253,66 @@ class MysteryPhoneServerTests(unittest.TestCase):
 
     def test_dial_endpoint_requires_token_and_queues_valid_codes(self):
         self.assertEqual(self.post({"code": "0001"}).status, 401)
-        response = self.post({"code": "0001"}, self.token)
+        with patch.object(server.secrets, "randbelow", return_value=123):
+            response = self.post(
+                {"code": "0001", "origin_channel_id": "PJSIP-uniqueid-1"},
+                self.token,
+            )
         self.assertEqual(response.status, 202)
         job = json.loads(response.read())
-        self.assertRegex(job["job_id"], r"^\d{12}$")
+        self.assertEqual(job["job_id"], "000000000123")
         self.assertEqual(server.work_queue.get_nowait(), (job["job_id"], "0001"))
         server.release_job_id(job["job_id"])
 
-    def test_worker_notifies_only_after_creating_valid_asterisk_audio(self):
+    def test_ordinary_playback_path_matches_production_job_audio_directory(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        relative_media_directory = Path(server.engine.MEDIA_DIR).relative_to(
+            server.engine.ASTERISK_MEDIA_DIR
+        )
+        expected_playback = (
+            Path("/media/asterisk")
+            / relative_media_directory
+            / "${MYSTERY_JOB}"
+        ).as_posix()
+
+        self.assertIn(f"Playback({expected_playback})", dialplan)
+        self.assertIn(
+            "Playback(/media/asterisk/mystery_phone/${EXTEN})", dialplan
+        )
+
+    def test_ami_post_answer_context_cannot_repeat_callback_routing(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        home_assistant_script = (ROOT / "ring_mystery_phone.yaml").read_text(
+            encoding="utf-8"
+        )
+        post_answer_context = "mystery-callback-post-answer"
+        post_answer_section = dialplan.split(
+            f"[{post_answer_context}]", maxsplit=1
+        )[1].split("\n[", maxsplit=1)[0]
+
+        self.assertIn(f"Context: {post_answer_context}", home_assistant_script)
+        self.assertNotIn("Context: mystery-callback\n", home_assistant_script)
+        self.assertNotIn("Dial(", post_answer_section)
+        self.assertIn("Wait(600)", post_answer_section)
+        self.assertIn("Hangup()", post_answer_section)
+
+    def test_dial_u_passes_job_attempt_and_transition_as_ordered_arguments(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        callback_play_section = dialplan.split(
+            "[mystery-callback-play]", maxsplit=1
+        )[1].split("\n[", maxsplit=1)[0]
+
+        self.assertIn(
+            "Dial(PJSIP/8000,60,U(mystery-callback-play^${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
+            dialplan,
+        )
+        self.assertIn("Set(MYSTERY_JOB=${ARG1})", callback_play_section)
+        self.assertIn("Set(MYSTERY_ATTEMPT_ID=${ARG2})", callback_play_section)
+        self.assertIn(
+            "Set(MYSTERY_TRANSITION_ID=${ARG3})", callback_play_section
+        )
+
+    def test_worker_waits_for_confirmed_origin_hangup_after_audio_ready(self):
         def write_valid_audio(code, path):
             self.write_asterisk_wav(path)
 
@@ -184,10 +322,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
 
         self.assertTrue(audio_is_valid)
         self.assertTrue(latest_preserved)
-        self.assertEqual(len(notifications), 1)
-        self.assertEqual(
-            notifications[0].args, ("123456789012", False)
-        )
+        self.assertEqual(notifications, [])
 
     def test_worker_uses_validated_offline_audio_after_tts_quota_failure(self):
         def fail_for_quota(code, path):
@@ -203,10 +338,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertTrue(audio_is_valid)
         self.assertTrue(latest_preserved)
         self.assertTrue(notification_valid)
-        self.assertEqual(len(notifications), 1)
-        self.assertEqual(
-            notifications[0].args, ("123456789012", True)
-        )
+        self.assertEqual(notifications, [])
         self.assertIn("quota_limit", "\n".join(captured.output))
         self.assertNotIn("api key", "\n".join(captured.output).casefold())
 
@@ -229,6 +361,260 @@ class MysteryPhoneServerTests(unittest.TestCase):
         response = self.post({"code": "0001;drop"}, self.token)
         self.assertEqual(response.status, 400)
         self.assertTrue(server.work_queue.empty())
+
+    def test_ordinary_dial_requires_origin_tracking(self):
+        response = self.post({"code": "0001"}, self.token)
+        self.assertEqual(response.status, 409)
+        self.assertTrue(server.work_queue.empty())
+
+    def test_duplicate_origin_requests_reuse_the_same_job(self):
+        payload = {
+            "code": "0001",
+            "origin_channel_id": "PJSIP-origin-duplicate",
+        }
+        first = self.post(payload, self.token)
+        second = self.post(payload, self.token)
+        self.assertEqual(first.status, 202)
+        self.assertEqual(second.status, 202)
+        first_job = json.loads(first.read())["job_id"]
+        second_body = json.loads(second.read())
+        self.assertEqual(second_body["job_id"], first_job)
+        self.assertEqual(second_body["status"], "already_queued")
+        self.assertEqual(server.work_queue.qsize(), 1)
+
+    def test_job_allocator_skips_ids_already_in_delivery_journal(self):
+        server.DELIVERY_JOURNAL.create(
+            "123456789012", "a" * 32, "PJSIP-old-origin"
+        )
+        with patch.object(
+            server.secrets,
+            "randbelow",
+            side_effect=(123456789012, 123456789013),
+        ):
+            job_id = server.allocate_job_id()
+        try:
+            self.assertEqual(job_id, "123456789013")
+        finally:
+            server.release_job_id(job_id)
+
+    def test_delivery_attempts_distinguish_replays_and_gameplay_recordings(self):
+        cases = (
+            ("0202", {"action": "correct_answer"}, False, "explicit_replay_0202"),
+            ("0505", {"action": "correct_answer"}, False, "current_stage_recovery_0505"),
+            ("1234", {"action": "correct_answer"}, False, "correct_answer_response"),
+            ("1234", {"action": "incorrect_answer"}, False, "incorrect_answer_response"),
+            ("0101", {"action": "hint"}, False, "hint"),
+            ("1101", {"action": "case_opening"}, False, "opening_scene"),
+            ("9999", {"action": "give_up"}, False, "ending_scene"),
+            ("0001", {"action": None, "case_id": None}, False, "technical_notification"),
+            ("1234", {"action": "correct_answer"}, True, "technical_notification"),
+        )
+        for code, context, fallback, expected in cases:
+            with self.subTest(code=code, context=context, fallback=fallback):
+                self.assertEqual(
+                    server._recording_type_for(code, context, fallback), expected
+                )
+
+    def test_delivery_endpoints_authenticate_and_claim_exactly_once(self):
+        attempt = self.create_ready_delivery(
+            "123456789012", "a" * 32, transition_id=None
+        )
+        payload = {
+            "job_id": attempt["job_id"],
+            "attempt_id": attempt["attempt_id"],
+            "transition_id": "",
+        }
+        self.assertEqual(self.post(payload, path="/delivery/claim").status, 401)
+        self.assertEqual(self.post(
+            {**payload, "event": "origination_requested"},
+            path="/delivery/event",
+        ).status, 401)
+
+        with (
+            patch.object(server.engine, "gameplay_delivery_is_current", return_value=True),
+            patch.object(server.time, "time", return_value=attempt["origin_hung_up_at"] + 5),
+        ):
+            claim = self.post(payload, self.token, "/delivery/claim")
+            self.assertEqual(claim.status, 200)
+            self.assertEqual(
+                self.post(payload, self.token, "/delivery/claim").status, 409
+            )
+            request_event = {**payload, "event": "origination_requested"}
+            self.assertEqual(
+                self.post(request_event, self.token, "/delivery/event").status,
+                200,
+            )
+            self.assertEqual(
+                self.post(request_event, self.token, "/delivery/event").status,
+                200,
+            )
+            out_of_order = {**payload, "event": "playback_completed"}
+            self.assertEqual(
+                self.post(out_of_order, self.token, "/delivery/event").status,
+                409,
+            )
+
+        self.assertEqual(
+            server.DELIVERY_JOURNAL.get(attempt["job_id"])["status"],
+            "origination_requested",
+        )
+
+    def test_delivery_event_rejects_invalid_and_stale_identifiers(self):
+        attempt = self.create_ready_delivery(
+            "123456789012", "a" * 32, transition_id="b" * 32
+        )
+        payload = {
+            "job_id": attempt["job_id"],
+            "attempt_id": attempt["attempt_id"],
+            "transition_id": "b" * 32,
+            "event": "origination_requested",
+        }
+        self.assertEqual(
+            self.post(
+                {**payload, "attempt_id": "invalid"},
+                self.token,
+                "/delivery/event",
+            ).status,
+            400,
+        )
+        self.assertEqual(
+            self.post(
+                {**payload, "transition_id": "c" * 32},
+                self.token,
+                "/delivery/event",
+            ).status,
+            409,
+        )
+        self.assertEqual(
+            self.post(
+                {**payload, "job_id": "999999999999"},
+                self.token,
+                "/delivery/event",
+            ).status,
+            409,
+        )
+
+    def test_superseded_gameplay_attempt_cannot_be_claimed_or_acknowledged(self):
+        attempt = self.create_ready_delivery(
+            "123456789012", "a" * 32, transition_id="b" * 32
+        )
+        payload = {
+            "job_id": attempt["job_id"],
+            "attempt_id": attempt["attempt_id"],
+            "transition_id": attempt["transition_id"],
+        }
+        with (
+            patch.object(server.engine, "gameplay_delivery_is_current", return_value=True),
+            patch.object(
+                server.engine,
+                "gameplay_delivery_attempt_is_current",
+                return_value=False,
+            ),
+            patch.object(server.time, "time", return_value=attempt["origin_hung_up_at"] + 5),
+        ):
+            self.assertEqual(
+                self.post(payload, self.token, "/delivery/claim").status, 409
+            )
+            self.assertEqual(
+                self.post(
+                    {**payload, "event": "answered"},
+                    self.token,
+                    "/delivery/event",
+                ).status,
+                409,
+            )
+        self.assertEqual(
+            server.DELIVERY_JOURNAL.get(attempt["job_id"])["status"],
+            "cancelled",
+        )
+
+    def test_origin_hangup_event_is_channel_correlated_and_idempotent(self):
+        attempt, _ = server.DELIVERY_JOURNAL.create(
+            "123456789012", "a" * 32, "PJSIP-origin-exact"
+        )
+        payload = {
+            "job_id": attempt["job_id"],
+            "origin_channel_id": "PJSIP-origin-wrong",
+            "event": "origin_hangup",
+        }
+        with patch.object(server.engine, "gameplay_delivery_is_current", return_value=True):
+            self.assertEqual(
+                self.post(payload, self.token, "/delivery/event").status, 409
+            )
+            payload["origin_channel_id"] = "PJSIP-origin-exact"
+            self.assertEqual(
+                self.post(payload, self.token, "/delivery/event").status, 200
+            )
+            self.assertEqual(
+                self.post(payload, self.token, "/delivery/event").status, 200
+            )
+        self.assertIsNotNone(
+            server.DELIVERY_JOURNAL.get(attempt["job_id"])["origin_hung_up_at"]
+        )
+
+    def test_origin_hangup_before_dial_response_is_correlated_by_channel(self):
+        origin_channel_id = "PJSIP-origin-before-response"
+        hangup = self.post(
+            {
+                "event": "origin_hangup",
+                "origin_channel_id": origin_channel_id,
+            },
+            self.token,
+            "/delivery/event",
+        )
+        self.assertEqual(hangup.status, 200)
+        self.assertEqual(hangup.read(), b"pending")
+
+        with patch.object(server.threading, "Timer") as timer_factory:
+            response = self.post(
+                {"code": "0001", "origin_channel_id": origin_channel_id},
+                self.token,
+            )
+        self.assertEqual(response.status, 202)
+        job_id = json.loads(response.read())["job_id"]
+        attempt = server.DELIVERY_JOURNAL.get(job_id)
+        self.assertIsNotNone(attempt["origin_hung_up_at"])
+        self.assertEqual(
+            attempt["events"][0]["event"], "caller_disconnected"
+        )
+        timer_factory.assert_called_once_with(
+            server.ORIGIN_CALL_TIMEOUT_SECONDS,
+            server._expire_origin_wait,
+            args=(job_id, origin_channel_id),
+        )
+        timer_factory.return_value.start.assert_called_once()
+        server.release_job_id(job_id)
+
+    def test_origin_wait_times_out_if_hangup_ack_never_reaches_addon(self):
+        attempt, _ = server.DELIVERY_JOURNAL.create(
+            "123456789012", "a" * 32, "PJSIP-origin-timeout"
+        )
+
+        server._expire_origin_wait(
+            attempt["job_id"], attempt["origin_channel_id"]
+        )
+
+        expired = server.DELIVERY_JOURNAL.get(attempt["job_id"])
+        self.assertTrue(expired["origin_expired"])
+        self.assertEqual(expired["status"], "expired")
+        server.DELIVERY_COORDINATOR.cancel.assert_called_once_with(
+            attempt["job_id"]
+        )
+
+    def test_restart_cancels_pending_delivery_without_rescheduling_it(self):
+        attempt = self.create_ready_delivery(
+            "123456789012", "a" * 32, transition_id=None
+        )
+        with patch.object(server, "send_ready_webhook") as ready_webhook:
+            server.recover_interrupted_delivery_work()
+
+        self.assertEqual(
+            server.DELIVERY_JOURNAL.get(attempt["job_id"])["status"],
+            "cancelled",
+        )
+        server.DELIVERY_COORDINATOR.cancel_all.assert_called_once_with()
+        server.DELIVERY_COORDINATOR.consider.assert_not_called()
+        ready_webhook.assert_not_called()
 
     def test_audio_cleanup_keeps_recent_files_latest_recording_and_queued_jobs(self):
         with tempfile.TemporaryDirectory() as directory:

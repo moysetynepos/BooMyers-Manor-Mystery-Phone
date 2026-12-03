@@ -2433,13 +2433,15 @@ def _is_new_game_code(code):
 
 
 def _notification_is_unresolved(metadata):
-    return isinstance(metadata, dict) and (
-        bool(metadata.get("technical_fallback"))
-        or (
-            _has_notification_job(metadata)
-            and metadata.get("notification_status")
-            in {None, "pending", "webhook_failed"}
-        )
+    if not isinstance(metadata, dict):
+        return False
+    delivery_status = metadata.get("delivery_status")
+    if delivery_status is not None:
+        return delivery_status != "playback_completed"
+    return bool(metadata.get("technical_fallback")) or (
+        _has_notification_job(metadata)
+        and metadata.get("notification_status")
+        in {None, "pending", "webhook_failed"}
     )
 
 
@@ -2680,6 +2682,27 @@ def _replay_current_stage(state, output_wav):
         _job_id_from_output(output_wav),
     )
     return True
+
+
+def _prepare_delivery_recovery_guidance(output_wav):
+    guidance_path = os.path.join(MEDIA_DIR, "delivery-recovery.wav")
+    if not _validate_asterisk_wav(guidance_path):
+        os.makedirs(MEDIA_DIR, exist_ok=True)
+        render_call(
+            get_api_key(),
+            op_text=(
+                "Switchboard here. Your last accepted request is still being "
+                "restored. Nothing has been lost and no life was used. Repeat "
+                "that code, dial zero-two-zero-two to replay, or zero-five-zero-five "
+                "for the current stage."
+            ),
+            output_wav=guidance_path,
+            update_latest=False,
+            write_fallback=False,
+        )
+        if not _validate_asterisk_wav(guidance_path):
+            raise RuntimeError("Delivery recovery guidance failed WAV validation.")
+    copy_audio(guidance_path, output_wav)
 
 
 def _apply_transition_updates(state, updates):
@@ -3109,6 +3132,244 @@ def record_gameplay_notification(job_id, outcome, used_fallback=False):
             outcome,
             transition["technical_fallback"],
         )
+        return True
+
+
+def gameplay_delivery_context(job_id, dial_code):
+    """Return sanitized source metadata for one prepared telephone recording."""
+    state = load_state()
+    if not isinstance(state, dict) or state.get("game_mode") == "christmas":
+        return {
+            "transition_id": None,
+            "case_id": None,
+            "source_stage": None,
+            "action": None,
+            "current_transition_id": None,
+            "current_stage": None,
+        }
+
+    pending = state.get("pending_transition")
+    latest = state.get("last_transition")
+    transition = None
+    if isinstance(pending, dict) and pending.get("job_id") == job_id:
+        transition = pending
+    elif (
+        isinstance(latest, dict)
+        and latest.get("notification_job_id") == job_id
+    ):
+        transition = latest
+    elif dial_code in {"0202", "0505"} and isinstance(latest, dict):
+        transition = latest
+
+    current_transition_id = (
+        latest.get("transition_id") if isinstance(latest, dict) else None
+    )
+    if transition:
+        return {
+            "transition_id": transition.get("transition_id"),
+            "case_id": transition.get("case_id"),
+            "source_stage": transition.get("source_stage"),
+            "action": transition.get("action"),
+            "terminal_outcome": state.get("terminal_outcome"),
+            "current_transition_id": current_transition_id,
+            "current_stage": state.get("current_stage"),
+        }
+    return {
+        "transition_id": None,
+        "case_id": state.get("case_id"),
+        "source_stage": state.get("current_stage"),
+        "action": None,
+        "terminal_outcome": state.get("terminal_outcome"),
+        "current_transition_id": current_transition_id,
+        "current_stage": state.get("current_stage"),
+    }
+
+
+def gameplay_delivery_is_current(attempt):
+    """Reject callbacks whose source case or transition has been superseded."""
+    if not isinstance(attempt, dict):
+        return False
+    state = load_state()
+    if not isinstance(state, dict) or state.get("game_mode") == "christmas":
+        return (
+            attempt.get("case_id") is None
+            and attempt.get("transition_id") is None
+            and state is None
+        )
+    if state.get("case_id") != attempt.get("case_id"):
+        return False
+    transition_id = attempt.get("transition_id")
+    if transition_id:
+        pending = state.get("pending_transition")
+        latest = state.get("last_transition")
+        return bool(
+            (isinstance(pending, dict) and pending.get("transition_id") == transition_id)
+            or (isinstance(latest, dict) and latest.get("transition_id") == transition_id)
+        )
+    latest = state.get("last_transition")
+    current_transition_id = (
+        latest.get("transition_id") if isinstance(latest, dict) else None
+    )
+    return (
+        current_transition_id == attempt.get("current_transition_id")
+        and state.get("current_stage") == attempt.get("current_stage")
+    )
+
+
+def gameplay_delivery_attempt_is_current(job_id, transition_id):
+    state = load_state()
+    if not isinstance(state, dict):
+        return False
+    for transition in (
+        state.get("pending_transition"),
+        state.get("last_transition"),
+    ):
+        if (
+            isinstance(transition, dict)
+            and transition.get("transition_id") == transition_id
+            and transition.get("delivery_attempt_job_id") == job_id
+        ):
+            return True
+    return False
+
+
+def register_gameplay_delivery_attempt(job_id, transition_id, outcome="audio_prepared"):
+    """Bind the latest ordinary call attempt to its current gameplay transition."""
+    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+        return False
+    if not isinstance(transition_id, str) or not re.fullmatch(
+        r"[0-9a-f]{32}", transition_id
+    ):
+        return False
+    if outcome != "audio_prepared":
+        raise ValueError("Invalid initial gameplay delivery outcome.")
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if not isinstance(state, dict):
+            return False
+        pending = state.get("pending_transition")
+        if isinstance(pending, dict) and pending.get("transition_id") == transition_id:
+            transition = pending
+        else:
+            transition = state.get("last_transition")
+            if (
+                not isinstance(transition, dict)
+                or transition.get("transition_id") != transition_id
+            ):
+                return False
+        transition["delivery_attempt_job_id"] = job_id
+        transition["delivery_status"] = outcome
+        transition["delivery_updated_at"] = _utc_now()
+        accepted_answers = state.get("accepted_answers")
+        if isinstance(accepted_answers, list):
+            for accepted in accepted_answers:
+                if (
+                    isinstance(accepted, dict)
+                    and accepted.get("transition_id") == transition_id
+                ):
+                    accepted["delivery_attempt_job_id"] = job_id
+                    accepted["delivery_status"] = outcome
+        _atomic_write_json(STATE_FILE, state)
+        return True
+
+
+def record_gameplay_delivery(job_id, transition_id, outcome):
+    """Persist an authenticated delivery state only for the current attempt."""
+    valid_outcomes = {
+        "ready_webhook_accepted",
+        "origination_claimed",
+        "origination_requested",
+        "ringing",
+        "answered",
+        "playback_started",
+        "playback_completed",
+        "playback_failed",
+        "playback_interrupted",
+        "busy",
+        "unanswered",
+        "unavailable",
+        "origination_failed",
+        "ready_webhook_failed",
+        "cancelled",
+        "expired",
+    }
+    if outcome not in valid_outcomes:
+        raise ValueError("Invalid gameplay delivery outcome.")
+    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+        return False
+    if not isinstance(transition_id, str) or not re.fullmatch(
+        r"[0-9a-f]{32}", transition_id
+    ):
+        return False
+
+    terminal = {
+        "playback_completed",
+        "playback_failed",
+        "playback_interrupted",
+        "busy",
+        "unanswered",
+        "unavailable",
+        "origination_failed",
+        "ready_webhook_failed",
+        "cancelled",
+        "expired",
+    }
+    rank = {
+        "audio_prepared": 0,
+        "ready_webhook_dispatching": 1,
+        "ready_webhook_accepted": 2,
+        "origination_claimed": 3,
+        "origination_requested": 4,
+        "ringing": 5,
+        "answered": 6,
+        "playback_started": 7,
+        "playback_completed": 8,
+    }
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if not isinstance(state, dict):
+            return False
+        pending = state.get("pending_transition")
+        if isinstance(pending, dict) and pending.get("transition_id") == transition_id:
+            transition = pending
+        else:
+            transition = state.get("last_transition")
+            if (
+                not isinstance(transition, dict)
+                or transition.get("transition_id") != transition_id
+            ):
+                return False
+        if transition.get("delivery_attempt_job_id") != job_id:
+            return False
+        current = transition.get("delivery_status")
+        if current in terminal:
+            return current == outcome
+        if current in rank and outcome in rank and rank[outcome] < rank[current]:
+            return False
+        if current in rank and outcome in terminal and outcome not in {
+            "ready_webhook_failed",
+            "cancelled",
+            "expired",
+        }:
+            minimum_rank = (
+                3 if outcome == "origination_failed"
+                else 4 if outcome in {"busy", "unanswered", "unavailable"}
+                else 7
+            )
+            if rank[current] < minimum_rank:
+                return False
+        transition["delivery_status"] = outcome
+        transition["delivery_updated_at"] = _utc_now()
+        accepted_answers = state.get("accepted_answers")
+        if isinstance(accepted_answers, list):
+            for accepted in accepted_answers:
+                if (
+                    isinstance(accepted, dict)
+                    and accepted.get("transition_id") == transition_id
+                ):
+                    accepted["delivery_attempt_job_id"] = job_id
+                    accepted["delivery_status"] = outcome
+        _atomic_write_json(STATE_FILE, state)
         return True
 
 
@@ -4082,6 +4343,7 @@ def _handle_dial(raw_code, output_wav=None):
                     transition_id,
                     pending.get("action"),
                 )
+                _prepare_delivery_recovery_guidance(output_wav)
                 return
             else:
                 LOGGER.info(
@@ -4090,6 +4352,7 @@ def _handle_dial(raw_code, output_wav=None):
                     transition_id,
                     pending.get("action"),
                 )
+                _prepare_delivery_recovery_guidance(output_wav)
                 return
 
     if not christmas_game and _replay_unnotified_transition(

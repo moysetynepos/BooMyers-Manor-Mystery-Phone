@@ -1736,7 +1736,11 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(
                     deferred["pending_transition"]["action_code"], answer
                 )
-                render.assert_not_called()
+                render.assert_called_once()
+                self.assertIn(
+                    "last accepted request is still being restored",
+                    render.call_args.kwargs["op_text"],
+                )
 
                 with patch.object(
                     engine,
@@ -1874,18 +1878,42 @@ class MysteryEngineTests(unittest.TestCase):
                     answer, str(media_directory / f"{first_job}.wav")
                 )
                 committed = engine.load_state()
+                transition_id = committed["last_transition"]["transition_id"]
                 retained = engine._gameplay_recording_path(
                     committed["last_transition"]["recording_file"]
                 )
                 expected_audio = Path(retained).read_bytes()
+                self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        first_job, transition_id
+                    )
+                )
                 self.assertTrue(
                     engine.record_gameplay_notification(first_job, "webhook_failed")
                 )
 
                 replay_path = media_directory / "123456789013.wav"
                 engine.handle_dial("0202", str(replay_path))
+                replay_context = engine.gameplay_delivery_context(
+                    "123456789013", "0202"
+                )
+                self.assertEqual(replay_context["transition_id"], transition_id)
+                self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        "123456789013", transition_id
+                    )
+                )
                 stage_path = media_directory / "123456789014.wav"
                 engine.handle_dial("0505", str(stage_path))
+                recovery_context = engine.gameplay_delivery_context(
+                    "123456789014", "0505"
+                )
+                self.assertEqual(recovery_context["transition_id"], transition_id)
+                self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        "123456789014", transition_id
+                    )
+                )
                 recovered = engine.load_state()
 
             self.assertEqual(replay_path.read_bytes(), expected_audio)
@@ -1893,6 +1921,10 @@ class MysteryEngineTests(unittest.TestCase):
             self.assertEqual(recovered["current_stage"], 1)
             self.assertEqual(recovered["lives_left"], state["max_lives"])
             self.assertEqual(render.call_count, 1)
+            self.assertEqual(
+                recovered["last_transition"]["delivery_attempt_job_id"],
+                "123456789014",
+            )
 
     def test_give_up_is_available_after_unresolved_notification_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2069,6 +2101,11 @@ class MysteryEngineTests(unittest.TestCase):
                 old_transition = engine.load_state()["last_transition"]
                 old_recording = old_transition["recording_file"]
                 self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        answer_job, old_transition["transition_id"]
+                    )
+                )
+                self.assertTrue(
                     engine.record_gameplay_notification(
                         answer_job, "webhook_failed"
                     )
@@ -2086,6 +2123,16 @@ class MysteryEngineTests(unittest.TestCase):
                     entry["transition_id"] == old_transition["transition_id"]
                     for entry in replacement["recovery_archive"]
                 )
+            )
+            self.assertFalse(
+                engine.record_gameplay_delivery(
+                    answer_job,
+                    old_transition["transition_id"],
+                    "playback_completed",
+                )
+            )
+            self.assertEqual(
+                replacement["last_transition"]["action"], "case_opening"
             )
             self.assertTrue((media_directory / old_recording).is_file())
 
@@ -2191,6 +2238,108 @@ class MysteryEngineTests(unittest.TestCase):
             )
             self.assertEqual(current["last_transition"]["action"], "incorrect_answer")
             self.assertEqual(current["lives_left"], state["max_lives"] - 1)
+
+    def test_delivery_attempts_are_transition_scoped_and_failed_answers_replay_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media_directory = Path(directory) / "media"
+            media_directory.mkdir()
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            answer = state["case"]["stages"][0]["answer"]
+            original_job = "123456789012"
+            replay_job = "123456789013"
+
+            with (
+                patch.object(engine, "MEDIA_DIR", str(media_directory)),
+                patch.object(engine, "OUTPUT_WAV", str(media_directory / "last_call.wav")),
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+            ):
+                engine.save_state(state)
+                engine.handle_dial(
+                    answer, str(media_directory / f"{original_job}.wav")
+                )
+                transition_id = engine.load_state()["last_transition"]["transition_id"]
+                self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        original_job, transition_id
+                    )
+                )
+                for event in (
+                    "ready_webhook_accepted",
+                    "origination_claimed",
+                    "origination_requested",
+                    "answered",
+                    "playback_started",
+                ):
+                    self.assertTrue(
+                        engine.record_gameplay_delivery(
+                            original_job, transition_id, event
+                        ),
+                        event,
+                    )
+                self.assertTrue(
+                    engine.record_gameplay_delivery(
+                        original_job, transition_id, "playback_failed"
+                    )
+                )
+                failed = engine.load_state()
+                self.assertTrue(engine._notification_is_unresolved(failed["last_transition"]))
+                self.assertEqual(failed["current_stage"], 1)
+                self.assertEqual(failed["lives_left"], state["max_lives"])
+
+                engine.handle_dial(
+                    answer, str(media_directory / f"{replay_job}.wav")
+                )
+                self.assertTrue(
+                    engine.register_gameplay_delivery_attempt(
+                        replay_job, transition_id
+                    )
+                )
+                replayed = engine.load_state()
+                self.assertEqual(replayed["current_stage"], 1)
+                self.assertEqual(replayed["lives_left"], state["max_lives"])
+                self.assertFalse(
+                    engine.record_gameplay_delivery(
+                        original_job, transition_id, "playback_completed"
+                    )
+                )
+
+                for event in (
+                    "ready_webhook_accepted",
+                    "origination_claimed",
+                    "origination_requested",
+                    "answered",
+                    "playback_started",
+                    "playback_completed",
+                ):
+                    self.assertTrue(
+                        engine.record_gameplay_delivery(
+                            replay_job, transition_id, event
+                        ),
+                        event,
+                    )
+                delivered = engine.load_state()
+                self.assertEqual(
+                    delivered["last_transition"]["delivery_status"],
+                    "playback_completed",
+                )
+                self.assertFalse(
+                    engine._notification_is_unresolved(
+                        delivered["last_transition"]
+                    )
+                )
+
+                engine.handle_dial(
+                    state["case"]["stages"][1]["answer"],
+                    str(media_directory / "123456789014.wav"),
+                )
+                self.assertEqual(engine.load_state()["current_stage"], 2)
 
     def test_success_ending_is_retained_and_repeat_answer_recovers_it(self):
         with tempfile.TemporaryDirectory() as directory:

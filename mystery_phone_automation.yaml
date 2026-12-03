@@ -35,3 +35,5 @@ action:
       - action: script.ring_mystery_phone
         data:
           job_id: "{{ trigger.json.job_id }}"
+          attempt_id: "{{ trigger.json.attempt_id }}"
+          transition_id: "{{ trigger.json.transition_id | default('') }}"

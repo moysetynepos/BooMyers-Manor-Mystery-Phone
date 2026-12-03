@@ -12,17 +12,38 @@ import secrets
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+if __package__:
+    from .delivery import (
+        DeliveryConflict,
+        DeliveryCoordinator,
+        DeliveryJournal,
+        EVENT_STATES,
+        MAX_CALLBACK_SECONDS,
+    )
+else:
+    from delivery import (
+        DeliveryConflict,
+        DeliveryCoordinator,
+        DeliveryJournal,
+        EVENT_STATES,
+        MAX_CALLBACK_SECONDS,
+    )
+
 
 OPTIONS_PATH = "/data/options.json"
 QUEUE_SIZE = 20
 PORT = 8765
-HANDSET_RELEASE_GRACE_SECONDS = 1
+DEFAULT_HANDSET_SAFETY_DELAY_SECONDS = 5
+CHRISTMAS_READY_GRACE_SECONDS = 1
+ORIGINATION_CLAIM_TIMEOUT_SECONDS = 30
+ORIGIN_CALL_TIMEOUT_SECONDS = 180
 JOB_AUDIO_RETENTION_SECONDS = 24 * 60 * 60
 LOG = logging.getLogger("boomyers_mystery_phone")
 
@@ -36,6 +57,19 @@ def load_options(options_path=OPTIONS_PATH):
     webhook_id = str(options.get("webhook_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", webhook_id):
         raise RuntimeError("Set a separate 32-to-128-character random alphanumeric webhook ID in the add-on options.")
+    options.setdefault(
+        "handset_safety_delay_seconds", DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
+    )
+    safety_delay = options.get(
+        "handset_safety_delay_seconds", DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
+    )
+    if isinstance(safety_delay, bool) or not isinstance(safety_delay, int) or not (
+        5 <= safety_delay <= 120
+    ):
+        raise RuntimeError(
+            "Handset safety delay must be an integer from 5 to 120 seconds "
+            "(at least five seconds)."
+        )
     os.environ["GEMINI_API_KEY"] = str(options.get("gemini_api_key", "")).strip()
     os.environ["MYSTERY_BASE_DIR"] = "/data"
     os.environ["MYSTERY_ASTERISK_MEDIA_DIR"] = "/media/asterisk"
@@ -46,17 +80,25 @@ OPTIONS = {}
 REQUEST_TOKEN = ""
 HA_URL = ""
 WEBHOOK_ID = ""
+HANDSET_SAFETY_DELAY_SECONDS = DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
 engine = None
 work_queue = queue.Queue(maxsize=QUEUE_SIZE)
 pending_job_ids = set()
 job_ids_lock = threading.Lock()
 christmas_call_lock = threading.Lock()
+DELIVERY_JOURNAL = None
+DELIVERY_COORDINATOR = None
 
 
 def configure(options_path=OPTIONS_PATH):
-    global OPTIONS, REQUEST_TOKEN, HA_URL, WEBHOOK_ID, engine
+    global OPTIONS, REQUEST_TOKEN, HA_URL, WEBHOOK_ID
+    global HANDSET_SAFETY_DELAY_SECONDS
+    global DELIVERY_JOURNAL, DELIVERY_COORDINATOR, engine
     OPTIONS, REQUEST_TOKEN = load_options(options_path)
     HA_URL = str(OPTIONS.get("home_assistant_url", "http://homeassistant:8123")).rstrip("/")
+    HANDSET_SAFETY_DELAY_SECONDS = OPTIONS.get(
+        "handset_safety_delay_seconds", DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
+    )
     parsed_ha_url = urllib.parse.urlsplit(HA_URL)
     if parsed_ha_url.scheme not in ("http", "https") or not parsed_ha_url.hostname:
         raise RuntimeError("Set Home Assistant URL to a reachable http or https address.")
@@ -68,6 +110,15 @@ def configure(options_path=OPTIONS_PATH):
             "gemini_request_timeout_seconds",
             engine.DEFAULT_GEMINI_TEXT_CONFIG.request_timeout_seconds,
         )
+    )
+    DELIVERY_JOURNAL = DeliveryJournal(
+        os.path.join(engine.BASE_DIR, "delivery_attempts.json")
+    )
+    DELIVERY_COORDINATOR = DeliveryCoordinator(
+        DELIVERY_JOURNAL,
+        HANDSET_SAFETY_DELAY_SECONDS,
+        on_eligible=dispatch_ready_webhook,
+        is_current=engine.gameplay_delivery_is_current,
     )
     LOG.info(
         "Story Gemini configuration model=%s thinking_level=%s "
@@ -112,16 +163,47 @@ def recover_interrupted_christmas_work():
         )
 
 
-def send_ready_webhook(job_id, used_fallback, christmas=False, rehearsal=False):
+def recover_interrupted_delivery_work():
+    if not DELIVERY_JOURNAL:
+        return
+    if DELIVERY_COORDINATOR:
+        DELIVERY_COORDINATOR.cancel_all()
+    for attempt in DELIVERY_JOURNAL.recover_after_restart():
+        if attempt.get("transition_id") and engine.gameplay_delivery_is_current(
+            attempt
+        ) and engine.gameplay_delivery_attempt_is_current(
+            attempt.get("job_id"), attempt["transition_id"]
+        ):
+            engine.record_gameplay_delivery(
+                attempt["job_id"],
+                attempt["transition_id"],
+                attempt["status"],
+            )
+
+
+def send_ready_webhook(
+    job_id,
+    used_fallback,
+    christmas=False,
+    rehearsal=False,
+    attempt_id=None,
+    transition_id=None,
+):
     target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
-    payload = json.dumps(
-        {
-            "job_id": job_id,
-            "fallback": used_fallback,
-            "christmas": christmas,
-            "rehearsal": rehearsal,
-        }
-    ).encode("utf-8")
+    payload_data = {
+        "job_id": job_id,
+        "fallback": used_fallback,
+        "christmas": christmas,
+        "rehearsal": rehearsal,
+    }
+    if not christmas and not rehearsal:
+        payload_data.update(
+            {
+                "attempt_id": attempt_id,
+                "transition_id": transition_id or "",
+            }
+        )
+    payload = json.dumps(payload_data).encode("utf-8")
     request = urllib.request.Request(
         target,
         data=payload,
@@ -140,12 +222,243 @@ def send_ready_webhook(job_id, used_fallback, christmas=False, rehearsal=False):
     return False
 
 
+def _recording_type_for(code, context, used_fallback):
+    if used_fallback:
+        return "technical_notification"
+    if code == "0202":
+        return "explicit_replay_0202"
+    if code == "0505":
+        return "current_stage_recovery_0505"
+    action = context.get("action")
+    if action == "case_opening":
+        return "opening_scene"
+    if action in {"give_up"} or context.get("terminal_outcome"):
+        return "ending_scene"
+    if action == "correct_answer":
+        return "correct_answer_response"
+    if action == "incorrect_answer":
+        return "incorrect_answer_response"
+    if action == "hint":
+        return "hint"
+    if code == "0001" or context.get("case_id") is None:
+        return "technical_notification"
+    return "original_narrative"
+
+
+def _attempt_is_current(attempt):
+    if not engine.gameplay_delivery_is_current(attempt):
+        return False
+    transition_id = attempt.get("transition_id")
+    return not transition_id or engine.gameplay_delivery_attempt_is_current(
+        attempt.get("job_id"), transition_id
+    )
+
+
+def _record_engine_delivery_status(attempt, event):
+    transition_id = attempt.get("transition_id")
+    if transition_id:
+        return engine.record_gameplay_delivery(
+            attempt["job_id"], transition_id, event
+        )
+    return True
+
+
+def dispatch_ready_webhook(attempt):
+    if not _attempt_is_current(attempt):
+        try:
+            DELIVERY_JOURNAL.cancel(
+                attempt["job_id"],
+                attempt["attempt_id"],
+                attempt.get("transition_id"),
+            )
+        except DeliveryConflict:
+            pass
+        return
+    expiry_timer = threading.Timer(
+        max(0, attempt.get("callback_expires_at", time.time()) - time.time()),
+        _expire_unclaimed_callback,
+        args=(
+            attempt["job_id"],
+            attempt["attempt_id"],
+            attempt.get("transition_id"),
+        ),
+    )
+    expiry_timer.daemon = True
+    expiry_timer.start()
+    accepted = send_ready_webhook(
+        attempt["job_id"],
+        attempt.get("fallback", False),
+        attempt_id=attempt["attempt_id"],
+        transition_id=attempt.get("transition_id"),
+    )
+    event = "ready_webhook_accepted" if accepted else "ready_webhook_failed"
+    try:
+        updated, applied = DELIVERY_JOURNAL.record_event(
+            attempt["job_id"],
+            attempt["attempt_id"],
+            attempt.get("transition_id"),
+            event,
+        )
+    except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+        LOG.warning(
+            "Could not persist ready webhook outcome job_id=%s category=%s.",
+            attempt["job_id"],
+            type(error).__name__,
+        )
+        return
+    if applied:
+        if not _record_engine_delivery_status(updated, event):
+            LOG.info(
+                "Stale gameplay delivery status ignored job_id=%s event=%s.",
+                attempt["job_id"],
+                event,
+            )
+        engine.record_gameplay_notification(
+            attempt["job_id"],
+            "webhook_accepted" if accepted else "webhook_failed",
+            used_fallback=attempt.get("fallback", False),
+        )
+    LOG.info(
+        "Regular ready notification job_id=%s outcome=%s "
+        "caller_disconnect_observed=true handset_state=unconfirmed",
+        attempt["job_id"],
+        "accepted" if accepted else "failed",
+    )
+
+
+def _expire_delivery_claim(job_id, attempt_id, transition_id):
+    attempt = DELIVERY_JOURNAL.get(job_id)
+    if (
+        not attempt
+        or attempt.get("attempt_id") != attempt_id
+        or attempt.get("status") != "origination_claimed"
+        or attempt.get("claim_expires_at", 0) > time.time()
+    ):
+        return
+    try:
+        updated, applied = DELIVERY_JOURNAL.record_event(
+            job_id, attempt_id, transition_id, "origination_failed"
+        )
+    except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+        LOG.warning(
+            "Could not expire callback claim job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return
+    if applied:
+        _record_engine_delivery_status(updated, "origination_failed")
+
+
+def _expire_unclaimed_callback(job_id, attempt_id, transition_id):
+    try:
+        attempt = DELIVERY_JOURNAL.expire_unclaimed_callback(
+            job_id, attempt_id, transition_id
+        )
+    except (OSError, RuntimeError) as error:
+        LOG.warning(
+            "Could not expire unclaimed callback job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return
+    if attempt:
+        _record_engine_delivery_status(attempt, "expired")
+
+
+def _expire_ordinary_call(job_id, attempt_id, transition_id):
+    try:
+        attempt = DELIVERY_JOURNAL.expire_active_call(
+            job_id, attempt_id, transition_id
+        )
+    except (OSError, RuntimeError) as error:
+        LOG.warning(
+            "Could not expire ordinary callback job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return
+    if attempt:
+        _record_engine_delivery_status(attempt, "expired")
+
+
+def _expire_origin_wait(job_id, origin_channel_id):
+    try:
+        attempt = DELIVERY_JOURNAL.expire_origin(job_id, origin_channel_id)
+    except DeliveryConflict:
+        return
+    except (OSError, RuntimeError) as error:
+        LOG.warning(
+            "Could not expire originating call job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return
+    if not attempt.get("origin_expired"):
+        return
+    if attempt.get("transition_id") and _attempt_is_current(attempt):
+        _record_engine_delivery_status(attempt, "expired")
+    if DELIVERY_COORDINATOR:
+        DELIVERY_COORDINATOR.cancel(job_id)
+
+
+def _handle_origin_event(body):
+    job_id = body.get("job_id")
+    origin_channel_id = body.get("origin_channel_id")
+    if (
+        not isinstance(origin_channel_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", origin_channel_id)
+    ):
+        return 400, {"error": "invalid originating channel identifier"}
+    event = body.get("event")
+    try:
+        if event == "origin_hangup":
+            if job_id is not None and (
+                not isinstance(job_id, str)
+                or not re.fullmatch(r"\d{12}", job_id)
+            ):
+                return 400, {"error": "invalid delivery identifier"}
+            attempt = DELIVERY_JOURNAL.caller_hung_up_by_origin(
+                origin_channel_id, job_id
+            )
+            if attempt:
+                DELIVERY_COORDINATOR.consider(attempt["job_id"])
+                return 200, {"status": "recorded"}
+            return 200, {"status": "pending"}
+        if event == "origin_expired":
+            if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+                return 400, {"error": "invalid delivery identifier"}
+            attempt = DELIVERY_JOURNAL.expire_origin(job_id, origin_channel_id)
+            if attempt.get("transition_id") and _attempt_is_current(attempt):
+                _record_engine_delivery_status(attempt, "expired")
+            if DELIVERY_COORDINATOR:
+                DELIVERY_COORDINATOR.cancel(job_id)
+            return 200, {"status": "expired"}
+    except DeliveryConflict:
+        return 409, {"error": "stale originating call event"}
+    except (OSError, RuntimeError) as error:
+        LOG.error(
+            "Could not persist originating call event job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return 500, {"error": "delivery event could not be saved"}
+    return 400, {"error": "invalid delivery event"}
+
+
 def allocate_job_id():
     with job_ids_lock:
         while True:
             job_id = f"{secrets.randbelow(10**12):012d}"
             audio_path = os.path.join(engine.MEDIA_DIR, f"{job_id}.wav")
-            if job_id not in pending_job_ids and not os.path.exists(audio_path):
+            journal_has_job = bool(
+                DELIVERY_JOURNAL and DELIVERY_JOURNAL.get(job_id)
+            )
+            if (
+                job_id not in pending_job_ids
+                and not journal_has_job
+                and not os.path.exists(audio_path)
+            ):
                 pending_job_ids.add(job_id)
                 return job_id
 
@@ -347,12 +660,26 @@ def process_queue():
                 audio_path, used_fallback
             )
             if not audio_ready:
+                try:
+                    DELIVERY_JOURNAL.fail_audio_preparation(job_id)
+                except (
+                    DeliveryConflict,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                ) as error:
+                    LOG.warning(
+                        "Could not record audio preparation failure job_id=%s "
+                        "category=%s.",
+                        job_id,
+                        type(error).__name__,
+                    )
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue
         try:
-            time.sleep(HANDSET_RELEASE_GRACE_SECONDS)
             if christmas:
+                time.sleep(CHRISTMAS_READY_GRACE_SECONDS)
                 with christmas_call_lock:
                     status = engine.load_christmas_status()
                     notify_ha = (
@@ -366,27 +693,64 @@ def process_queue():
                 else:
                     LOG.info("Prepared Christmas call was cancelled or became stale.")
             else:
-                notified = send_ready_webhook(job_id, used_fallback)
                 try:
-                    engine.record_gameplay_notification(
+                    context = engine.gameplay_delivery_context(job_id, code)
+                    attempt = DELIVERY_JOURNAL.prepare_audio(
                         job_id,
-                        "webhook_accepted" if notified else "webhook_failed",
-                        used_fallback=used_fallback,
+                        DELIVERY_JOURNAL.get(job_id)["attempt_id"],
+                        context,
+                        _recording_type_for(code, context, used_fallback),
+                        used_fallback,
                     )
-                except (OSError, RuntimeError, ValueError) as err:
-                    LOG.warning(
-                        "Could not persist gameplay notification metadata "
-                        "job_id=%s category=%s.",
+                    if attempt.get("transition_id"):
+                        registered = engine.register_gameplay_delivery_attempt(
+                            job_id, attempt["transition_id"]
+                        )
+                        if not registered:
+                            DELIVERY_JOURNAL.cancel(
+                                job_id,
+                                attempt["attempt_id"],
+                                attempt.get("transition_id"),
+                            )
+                            LOG.info(
+                                "Stale regular recording retained without "
+                                "callback job_id=%s.",
+                                job_id,
+                            )
+                            continue
+                    if not attempt.get("origin_channel_id"):
+                        DELIVERY_JOURNAL.cancel(
+                            job_id,
+                            attempt["attempt_id"],
+                            attempt.get("transition_id"),
+                        )
+                        if attempt.get("transition_id"):
+                            engine.record_gameplay_delivery(
+                                job_id,
+                                attempt["transition_id"],
+                                "cancelled",
+                            )
+                        LOG.warning(
+                            "Regular callback withheld job_id=%s "
+                            "reason=origin_hangup_tracking_unavailable.",
+                            job_id,
+                        )
+                    else:
+                        DELIVERY_COORDINATOR.consider(job_id)
+                        LOG.info(
+                            "Regular audio prepared job_id=%s type=%s "
+                            "fallback=%s caller_hangup_pending=true",
+                            job_id,
+                            attempt["recording_type"],
+                            used_fallback,
+                        )
+                except (AttributeError, DeliveryConflict, OSError, RuntimeError, ValueError) as err:
+                    LOG.error(
+                        "Could not register prepared delivery job_id=%s "
+                        "category=%s; no callback will be sent.",
                         job_id,
                         type(err).__name__,
                     )
-                LOG.info(
-                    "Regular audio ready job_id=%s fallback=%s "
-                    "webhook_outcome=%s handset_acknowledged=false",
-                    job_id,
-                    used_fallback,
-                    "accepted" if notified else "failed",
-                )
         finally:
             release_job_id(job_id)
             work_queue.task_done()
@@ -402,6 +766,14 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         response_body = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response_body)))
+        self.end_headers()
+        self.wfile.write(response_body)
+
+    def send_text(self, status, body):
+        response_body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
         self.wfile.write(response_body)
@@ -467,6 +839,291 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.send_json(200, engine.load_christmas_status())
             return
         self.send_json(404, {"error": "not found"})
+
+    def claim_ordinary_delivery(self, body):
+        job_id = body.get("job_id")
+        attempt_id = body.get("attempt_id")
+        transition_id = body.get("transition_id") or None
+        if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+            self.send_json(400, {"error": "invalid delivery identifier"})
+            return
+        if not isinstance(attempt_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", attempt_id
+        ):
+            self.send_json(400, {"error": "invalid delivery attempt"})
+            return
+        if transition_id is not None and (
+            not isinstance(transition_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        ):
+            self.send_json(400, {"error": "invalid transition identifier"})
+            return
+        attempt = DELIVERY_JOURNAL.get(job_id)
+        if (
+            not attempt
+            or attempt.get("attempt_id") != attempt_id
+            or attempt.get("transition_id") != transition_id
+        ):
+            self.send_json(409, {"error": "stale delivery request"})
+            return
+        if not _attempt_is_current(attempt):
+            try:
+                DELIVERY_JOURNAL.cancel(job_id, attempt_id, transition_id)
+            except DeliveryConflict:
+                pass
+            self.send_json(409, {"error": "stale delivery request"})
+            return
+        if (
+            attempt.get("origin_hung_up_at") is None
+            or time.time()
+            < attempt["origin_hung_up_at"] + HANDSET_SAFETY_DELAY_SECONDS
+        ):
+            self.send_json(409, {"error": "handset safety interval has not elapsed"})
+            return
+        try:
+            DELIVERY_JOURNAL.claim_origination(
+                job_id, attempt_id, transition_id
+            )
+        except DeliveryConflict:
+            self.send_json(409, {"error": "delivery is already claimed or unavailable"})
+            return
+        timer = threading.Timer(
+            ORIGINATION_CLAIM_TIMEOUT_SECONDS,
+            _expire_delivery_claim,
+            args=(job_id, attempt_id, transition_id),
+        )
+        timer.daemon = True
+        timer.start()
+        try:
+            if not _record_engine_delivery_status(
+                attempt, "origination_claimed"
+            ):
+                self.send_json(409, {"error": "stale gameplay delivery"})
+                return
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Could not persist origination claim job_id=%s category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "delivery claim could not be saved"})
+            return
+        self.send_json(200, {"status": "claimed"})
+
+    def validate_ordinary_delivery(self, body):
+        job_id = body.get("job_id")
+        attempt_id = body.get("attempt_id")
+        transition_id = body.get("transition_id") or None
+        if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+            self.send_text(400, "invalid")
+            return
+        if not isinstance(attempt_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", attempt_id
+        ):
+            self.send_text(400, "invalid")
+            return
+        if transition_id is not None and (
+            not isinstance(transition_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        ):
+            self.send_text(400, "invalid")
+            return
+        attempt = DELIVERY_JOURNAL.get(job_id)
+        if (
+            not attempt
+            or attempt.get("attempt_id") != attempt_id
+            or attempt.get("transition_id") != transition_id
+            or attempt.get("status")
+            not in {"origination_requested", "ringing", "answered"}
+        ):
+            self.send_text(409, "stale")
+            return
+        if not _attempt_is_current(attempt):
+            try:
+                updated = DELIVERY_JOURNAL.cancel_unstarted(
+                    job_id, attempt_id, transition_id
+                )
+            except DeliveryConflict:
+                pass
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Could not cancel stale delivery job_id=%s category=%s.",
+                    job_id,
+                    type(error).__name__,
+                )
+                self.send_text(500, "delivery state could not be saved")
+                return
+            else:
+                try:
+                    _record_engine_delivery_status(updated, "cancelled")
+                except (OSError, RuntimeError, ValueError) as error:
+                    LOG.error(
+                        "Could not persist stale delivery state job_id=%s "
+                        "category=%s.",
+                        job_id,
+                        type(error).__name__,
+                    )
+                    self.send_text(500, "delivery state could not be saved")
+                    return
+            self.send_text(409, "stale")
+            return
+        self.send_text(200, "current")
+
+    def record_ordinary_delivery_event(self, body):
+        job_id = body.get("job_id")
+        attempt_id = body.get("attempt_id")
+        transition_id = body.get("transition_id") or None
+        event = body.get("event")
+        public_events = EVENT_STATES - {
+            "audio_preparation_failed",
+            "ready_webhook_dispatching",
+            "ready_webhook_accepted",
+            "ready_webhook_failed",
+            "origination_claimed",
+        }
+        if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+            self.send_json(400, {"error": "invalid delivery identifier"})
+            return
+        if not isinstance(attempt_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", attempt_id
+        ):
+            self.send_json(400, {"error": "invalid delivery attempt"})
+            return
+        if transition_id is not None and (
+            not isinstance(transition_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        ):
+            self.send_json(400, {"error": "invalid transition identifier"})
+            return
+        if event not in public_events:
+            self.send_json(400, {"error": "invalid delivery event"})
+            return
+        attempt = DELIVERY_JOURNAL.get(job_id)
+        if (
+            not attempt
+            or attempt.get("attempt_id") != attempt_id
+            or attempt.get("transition_id") != transition_id
+        ):
+            self.send_json(409, {"error": "stale delivery event"})
+            return
+        if not _attempt_is_current(attempt):
+            self.send_json(409, {"error": "stale delivery event"})
+            return
+        try:
+            updated, applied = DELIVERY_JOURNAL.record_event(
+                job_id, attempt_id, transition_id, event
+            )
+        except DeliveryConflict:
+            self.send_json(409, {"error": "delivery event is out of order"})
+            return
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Could not persist delivery event job_id=%s category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "delivery event could not be saved"})
+            return
+        if applied and event == "origination_requested":
+            timer = threading.Timer(
+                MAX_CALLBACK_SECONDS,
+                _expire_ordinary_call,
+                args=(job_id, attempt_id, transition_id),
+            )
+            timer.daemon = True
+            timer.start()
+        try:
+            gameplay_state_updated = _record_engine_delivery_status(
+                updated, event
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Could not persist gameplay delivery event job_id=%s "
+                "category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "gameplay delivery state could not be saved"})
+            return
+        if not gameplay_state_updated:
+            if applied and event == "origination_requested":
+                try:
+                    DELIVERY_JOURNAL.record_event(
+                        job_id,
+                        attempt_id,
+                        transition_id,
+                        "origination_failed",
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    LOG.error(
+                        "Could not fail stale origination job_id=%s "
+                        "category=%s.",
+                        job_id,
+                        type(error).__name__,
+                    )
+            self.send_json(409, {"error": "stale gameplay delivery event"})
+            return
+        if not applied and (
+            event == "origination_requested"
+            and updated.get("status") != "origination_requested"
+        ):
+            self.send_json(409, {"error": "origination request is stale"})
+            return
+        self.send_json(200, {"status": updated["status"]})
+
+    def cancel_ordinary_delivery(self, body):
+        job_id = body.get("job_id")
+        attempt_id = body.get("attempt_id")
+        transition_id = body.get("transition_id") or None
+        if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
+            self.send_json(400, {"error": "invalid delivery identifier"})
+            return
+        if not isinstance(attempt_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", attempt_id
+        ):
+            self.send_json(400, {"error": "invalid delivery attempt"})
+            return
+        if transition_id is not None and (
+            not isinstance(transition_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        ):
+            self.send_json(400, {"error": "invalid transition identifier"})
+            return
+        attempt = DELIVERY_JOURNAL.get(job_id)
+        if not attempt or not _attempt_is_current(attempt):
+            self.send_json(409, {"error": "stale delivery request"})
+            return
+        try:
+            updated, _ = DELIVERY_JOURNAL.cancel(
+                job_id, attempt_id, transition_id
+            )
+        except DeliveryConflict:
+            self.send_json(409, {"error": "delivery cannot be cancelled"})
+            return
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Could not cancel delivery job_id=%s category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "delivery could not be cancelled"})
+            return
+        if DELIVERY_COORDINATOR:
+            DELIVERY_COORDINATOR.cancel(job_id)
+        try:
+            if not _record_engine_delivery_status(updated, "cancelled"):
+                self.send_json(409, {"error": "stale gameplay delivery"})
+                return
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Could not persist cancelled gameplay delivery job_id=%s "
+                "category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "delivery state could not be saved"})
+            return
+        self.send_json(200, {"status": "cancelled"})
 
     def update_christmas_status(self, body):
         event = body.get("event")
@@ -589,6 +1246,10 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path not in {
             "/dial",
+            "/delivery/claim",
+            "/delivery/validate",
+            "/delivery/event",
+            "/delivery/cancel",
             "/christmas/prepare",
             "/christmas/rehearse",
             "/christmas/status",
@@ -611,6 +1272,29 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 raise ValueError("invalid request")
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             self.send_json(400, {"error": "invalid request"})
+            return
+
+        if self.path == "/delivery/claim":
+            self.claim_ordinary_delivery(body)
+            return
+
+        if self.path == "/delivery/validate":
+            self.validate_ordinary_delivery(body)
+            return
+
+        if self.path == "/delivery/event":
+            if body.get("event") in {"origin_hangup", "origin_expired"}:
+                status, result = _handle_origin_event(body)
+                if status == 200:
+                    self.send_text(status, result["status"])
+                else:
+                    self.send_json(status, result)
+            else:
+                self.record_ordinary_delivery_event(body)
+            return
+
+        if self.path == "/delivery/cancel":
+            self.cancel_ordinary_delivery(body)
             return
 
         if self.path == "/christmas/prepare":
@@ -806,18 +1490,67 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.queue_scheduled_christmas_call()
             return
 
+        origin_channel_id = body.get("origin_channel_id")
+        if (
+            not isinstance(origin_channel_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", origin_channel_id)
+        ):
+            self.send_json(
+                409,
+                {"error": "originating call tracking is required for ordinary delivery"},
+            )
+            return
+
         job_id = allocate_job_id()
+        attempt_id = uuid.uuid4().hex
+        try:
+            attempt, created = DELIVERY_JOURNAL.create(
+                job_id, attempt_id, origin_channel_id
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            release_job_id(job_id)
+            LOG.error(
+                "Could not create delivery attempt job_id=%s category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            self.send_json(500, {"error": "delivery could not be recorded"})
+            return
+        if not created:
+            release_job_id(job_id)
+            self.send_json(
+                202,
+                {
+                    "job_id": attempt["job_id"],
+                    "status": "already_queued",
+                },
+            )
+            return
         try:
             work_queue.put_nowait((job_id, code))
         except queue.Full:
             release_job_id(job_id)
+            try:
+                DELIVERY_JOURNAL.cancel(job_id, attempt_id, None)
+            except DeliveryConflict:
+                pass
             if code == "SURPRISE_CHRISTMAS":
                 engine.set_christmas_status(
                     "failed", diagnostic="worker_queue_full"
                 )
             self.send_json(503, {"error": "telephone queue is full"})
             return
-        self.send_json(202, {"job_id": job_id, "status": "queued"})
+        origin_expiry_timer = threading.Timer(
+            ORIGIN_CALL_TIMEOUT_SECONDS,
+            _expire_origin_wait,
+            args=(job_id, origin_channel_id),
+        )
+        origin_expiry_timer.daemon = True
+        origin_expiry_timer.start()
+        self.send_json(
+            202,
+            {"job_id": job_id, "status": "queued"},
+        )
 
     def log_error(self, format_string, *args):
         LOG.error("HTTP request failed: %s", format_string % args)
@@ -826,6 +1559,7 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
 def main():
     configure()
     recover_interrupted_christmas_work()
+    recover_interrupted_delivery_work()
     engine.recover_pending_gameplay_transition()
     os.makedirs(engine.MEDIA_DIR, exist_ok=True)
     threading.Thread(target=process_queue, name="mystery-phone-worker", daemon=True).start()
