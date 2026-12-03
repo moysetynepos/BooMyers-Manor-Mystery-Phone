@@ -14,6 +14,7 @@ The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.doc
 - `production_live_test.py`: optional, owner-confirmed live validation of the production story generator; it is separate from Home Assistant and never calls TTS.
 - `windows_audio_readiness_test.py`: isolated offline checks for saved-case dialogue, voice assignment, caching, replay, conversion and WAV readiness.
 - `production_tts_live_test.py`: optional one-request-at-a-time TTS test; it requires `RUN` confirmation and saves only a short sample plus a sanitized report.
+- [`DEPLOYMENT_READINESS.md`](DEPLOYMENT_READINESS.md): Assignment 15's repository audit, safe `0.1.6` upgrade checklist and attended Wednesday telephone rehearsal.
 
 The phone can dial `0001` for the first physical test without an internet connection or Gemini key. After that works, add a Gemini API key to the add-on options and start a theme with its existing theme/difficulty code. The game retains its themes, characters, Easter eggs, lives, hints and endings; household-specific details are optional and private.
 
