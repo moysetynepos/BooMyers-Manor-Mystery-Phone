@@ -295,9 +295,21 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertNotIn("Dial(", post_answer_section)
         self.assertIn("Wait(600)", post_answer_section)
         self.assertIn("Hangup()", post_answer_section)
+
+    def test_dial_u_passes_job_attempt_and_transition_as_ordered_arguments(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        callback_play_section = dialplan.split(
+            "[mystery-callback-play]", maxsplit=1
+        )[1].split("\n[", maxsplit=1)[0]
+
         self.assertIn(
-            "U(mystery-callback-play^s^1(${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
+            "Dial(PJSIP/8000,60,U(mystery-callback-play^${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
             dialplan,
+        )
+        self.assertIn("Set(MYSTERY_JOB=${ARG1})", callback_play_section)
+        self.assertIn("Set(MYSTERY_ATTEMPT_ID=${ARG2})", callback_play_section)
+        self.assertIn(
+            "Set(MYSTERY_TRANSITION_ID=${ARG3})", callback_play_section
         )
 
     def test_worker_waits_for_confirmed_origin_hangup_after_audio_ready(self):

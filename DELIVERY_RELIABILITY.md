@@ -101,17 +101,21 @@ up. It cannot run another `Dial` or initiate another call. The `/n` modifier
 prevents Local-channel optimization; it does not itself prevent repeat routing.
 
 The `Dial` `U()` handler runs on the called channel after answer but before
-bridging. Job, attempt, and transition IDs are passed as explicit Gosub
-arguments, avoiding a dependency on inherited variable scope. Successful
-playback is reported only when `PLAYBACKSTATUS=SUCCESS`. `GOSUB_RESULT=ABORT`
-then hangs up both legs before they can bridge; the called-channel hangup
-handler reports interruption/failure only while no terminal playback outcome
-has been set. Busy, unanswered, unavailable, and other failed dial results
-remain mapped separately. If an HTTP outcome acknowledgement fails, the
-attempt remains non-successful and expires into player-requested recovery; an
-AMI service error after `origination_requested` is likewise bounded by the
-12-minute active-call expiry. One claimed attempt can issue only one AMI
-Originate.
+bridging. In Asterisk 20, `U(context^arg1^arg2^arg3)` starts the subroutine at
+the context's `s,1`; its implementation passes the remaining caret-separated
+values to Gosub as arguments, which Gosub exposes in order as `ARG1`, `ARG2`,
+and `ARG3`. The dialplan therefore uses
+`U(mystery-callback-play^${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID})`
+to supply the job, attempt, and transition IDs without relying on inherited
+variable scope. Successful playback is reported only when
+`PLAYBACKSTATUS=SUCCESS`. `GOSUB_RESULT=ABORT` then hangs up both legs before
+they can bridge; the called-channel hangup handler reports
+interruption/failure only while no terminal playback outcome has been set.
+Busy, unanswered, unavailable, and other failed dial results remain mapped
+separately. If an HTTP outcome acknowledgement fails, the attempt remains
+non-successful and expires into player-requested recovery; an AMI service
+error after `origination_requested` is likewise bounded by the 12-minute
+active-call expiry. One claimed attempt can issue only one AMI Originate.
 
 The exact `extensions.conf` was loaded by `pbx_config` in an isolated Asterisk
 20.21.0 process, and `dialplan show` confirmed the callback and post-answer
