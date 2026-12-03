@@ -32,23 +32,53 @@ whether the chosen level is too easy or otherwise inappropriate.
 
 ## Difficulty calibration and owner feedback
 
-`mystery_phone/puzzle_calibration.py` keeps a separate synthetic bank of 15
-positive references: three for each level. Each contains spoken dialogue, a
-four-digit solution, complete reasoning, mechanism and reasoning-pattern
-labels, level rationale, three progressive hints, and recoverable earlier facts
-where needed. Twelve negative contrasts illustrate direct answer leakage,
+`mystery_phone/puzzle_calibration.py` keeps a separate synthetic bank of 18
+positive references: at least three for each level. Each contains spoken
+dialogue, a four-digit solution, complete reasoning, mechanism and
+reasoning-pattern labels, level rationale, three progressive hints, and
+recoverable earlier facts where needed. Twelve negative contrasts illustrate direct answer leakage,
 over-explicit instructions, simplistic arithmetic, ambiguity, missing or
 contradictory information, visual-only dependencies, undisclosed keypad
 conventions, homophones, and superficial repetition.
 
-Offline solvers enumerate candidate filters, permutations, assignments,
-truth-table cases, and all 10,000 four-digit strings for equation examples.
-Every positive model currently returns exactly its declared answer, and the
+Offline solvers exhaustively enumerate permutations, assignments, ordering
+constraints, statement truth values, and digit-equation domains. Positive
+references no longer use private candidate-filter labels or precomputed truth
+rows. Every formal model currently returns exactly one declared answer, and the
 test suite checks uniqueness, answer-free review selection, and the earlier-fact
-recap invariant. These solvers
-verify the authored formal model, not the semantic equivalence of natural
-dialogue and model; that correspondence is editorially checked and remains a
-quality limit, not a mathematical guarantee about prose.
+recap invariant.
+
+Assignment 19B audited all 18 references against their player-visible dialogue
+and legitimately recoverable earlier facts. The editorial ledger records the
+independently derived solution, the source dialogue fragments used, the
+reasoning outline, and how the method is discoverable. Offline tests verify
+that each cited fact occurs in visible dialogue/recap and that the audited
+solution matches the exhaustive model. This checks traceability and catches
+model-only assumptions, but it does not parse natural language or prove that
+the dialogue semantically entails every formal constraint; that remains a
+human editorial judgment. An authored model's uniqueness alone is not evidence
+that a player can infer its constraints.
+
+The bank now progresses through distinct reasoning work: Easy references use
+physical-feature recognition, spoken-symbol transcription, and word
+association/keypad conversion rather than repeatedly matching a candidate to a
+register number. Casual examples include chronology, witness consistency,
+route conditions, and two-condition cross-scene elimination. Moderate examples
+include a numbered assignment, two interleaved sequences, recalled timeline
+constraints, badge placement, and linked equations. Hard examples combine
+coupled numerical relations, a branching timeline deduction, and dependent
+truth claims. Expert references include a person/room/arrival-time grid,
+five-person constrained ordering, and a linked checksum system.
+
+The former Level 4 open-route reference was replaced because it duplicated the
+Level 2 route-elimination structure. The former Expert badge-placement and
+short linked-sequence examples were reclassified to Moderate; the former
+two-condition cross-scene example was reclassified to Casual. The Level 1
+candidate/register examples were replaced with different recognition and
+transcription mechanisms. The new Expert grid and checksum references have
+exhaustively unique formal-model solutions; no synthetic Expert example has
+been human-playtested, and owner feedback about the Level 5 format is not
+evidence that its actual difficulty has been verified.
 
 Production generation receives one shuffled example from each level plus a
 second example at the selected level. Christmas preparation receives only Level
@@ -241,13 +271,17 @@ another hint-review call.
 
 This remains a bounded two-request generation flow: one case-generation
 request and one review request, with no automatic generation, review, or repair
-retries. Calibration blocks averaged 11,104 characters for generation
-(range 10,349–11,989) and 10,174 characters for review (range 9,558–10,929)
+retries. Calibration blocks averaged 11,881 characters for generation
+(range 10,794–12,988) and 9,713 characters for review (range 7,968–10,974)
 across 100 deterministic offline selections balanced across all five
 difficulties. Review measurements excluded five sample candidate answer
 sequences. These are additions to each request, not total prompt sizes; a rough
-characters/4 estimate is about 2,800 and 2,500 tokens respectively, but the
-model tokenizer and actual prompt contents vary. The request count, Gemini
+characters/4 estimate is about 2,970 and 2,430 tokens respectively, but the
+model tokenizer and actual prompt contents vary. Compared with the previously
+recorded 15-reference sample averages, this run's generation block is about
+777 characters larger and its review block about 461 characters smaller; the
+example mix and excluded candidate answers differ, so this is an approximate
+comparison rather than an exact like-for-like prompt diff. The request count, Gemini
 model, thinking level, text/TTS models, and transaction/recovery semantics are
 unchanged. Input/output tokens and cost per case may increase; actual charges
 depend on generated content and billing tier. No paid Gemini requests were
@@ -286,8 +320,8 @@ workflow, life accounting, and recovery behavior are unchanged.
 non-production examples for each level and cases for direct leakage,
 over-simple arithmetic, wrong/ambiguous answers, missing evidence, malformed
 and reserved answers, visual-only clues, and weak hints. The separate
-`tests/test_puzzle_calibration.py` exhaustively checks the 15 curated reference
-models and answer-blind calibration subset. Tests also cover mechanism and
+`tests/test_puzzle_calibration.py` exhaustively checks the 18 curated reference
+models, the editorial source-fragment ledger, and answer-blind calibration subset. Tests also cover mechanism and
 reasoning-pattern repetition, proof formatting, leading zeroes, reviewer
 contracts, cross-stage dependencies, and the Christmas level cap. These
 fixtures are separate from production adventures and contain no generated

@@ -82,63 +82,54 @@ POSITIVE_REFERENCES = (
             "The triangular notch rules out Iron and Copper; use the Brass entry.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["triangular_notch_matches"],
+            "kind": "attribute_match",
+            "required_attributes": {"notch": "triangular"},
             "candidates": [
-                {"answer": "3816", "evidence": ["triangular_notch_matches"]},
-                {"answer": "6248", "evidence": ["square_notch"]},
-                {"answer": "4728", "evidence": ["round_notch"]},
+                {"answer": "3816", "attributes": {"notch": "triangular"}},
+                {"answer": "6248", "attributes": {"notch": "square"}},
+                {"answer": "4728", "attributes": {"notch": "round"}},
             ],
         },
     ),
     _reference(
         "easy-east-exchange-pulse", 1, "The exchange pulse",
-        "sound_or_earlier_detail", "audio_pattern_recognition",
+        "sound_or_earlier_detail", "symbol_transcription",
         [
-            ("The Engineer", "The caller tapped the same four-beat signal twice: long, short, short, long."),
-            ("The Operator", "The directory records North as short, long, short, long with three, eight, one, six; East as long, short, short, long with four, seven, two, eight; and West as long, short, long, short with six, two, four, eight."),
+            ("The Engineer", "On this test line a short tap means one and a long tap means two. The caller sent four taps: short, long, long, short. I heard the same burst twice, so I know I did not miscount."),
+            ("The Operator", "The test lock records the tap values in the order they were heard."),
         ],
-        "4728",
-        "The repeated signal is long-short-short-long. Only the East entry has that rhythm, and its four digits are 4728.",
-        "This asks for a short observation and an exact match, not a long calculation or outside knowledge.",
+        "1221",
+        "Apply the spoken convention to the four taps in order: short is 1, long is 2, long is 2, and short is 1. The repeated burst confirms the observed sequence.",
+        "The player notices a repeated audio pattern and applies one explicitly supplied symbol-to-digit convention; no candidate register lookup or outside knowledge is needed.",
         [
-            "Listen for the detail that was repeated.",
-            "Compare the order of the four beats with the directory.",
-            "The East record is the only long-short-short-long pattern; use its listed digits.",
+            "The caller repeated one four-tap burst.",
+            "Use the test line's short/long convention on each tap.",
+            "Give each tap its mapped value, then keep the four values in the original order.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["rhythm_matches"],
-            "candidates": [
-                {"answer": "3816", "evidence": ["different_rhythm"]},
-                {"answer": "4728", "evidence": ["rhythm_matches"]},
-                {"answer": "6248", "evidence": ["different_rhythm"]},
-            ],
+            "kind": "symbol_transcription",
+            "symbols": ["short", "long", "long", "short"],
+            "symbol_to_digit": {"short": "1", "long": "2"},
         },
     ),
     _reference(
         "easy-dry-wax-parcel", 1, "The parcel under the awning",
-        "investigative_discovery", "object_relation_match",
+        "telephone_message", "word_association_keypad",
         [
-            ("The Porter", "Rain reached every parcel left on the loading step, but not the one kept beneath the awning."),
-            ("The Clerk", "The inventory says the parcel with dry blue wax was kept beneath the awning. Blue is listed as five, three, eight, six; red as six, two, four, eight; and green as four, seven, two, eight."),
+            ("The Porter", "Four letters name the moving air that bends garden branches, fills a sail, and carries a kite. Not a gust—that is one sudden burst. You can feel it through an open window, but you cannot see it."),
+            ("The Operator", "The lockmaker said his four-letter answer uses the letter groups printed on the telephone instruction card. That card is beside the handset."),
         ],
-        "5386",
-        "The awning kept one parcel dry. The clerk links dry blue wax to the awning, so the blue parcel is the unique match and its inventory digits are 5386.",
-        "The player connects two explicit observations to identify one of three inventory entries.",
+        "9463",
+        "The clues point to WIND. Using the supplied telephone mapping, W maps to 9, I to 4, N to 6, and D to 3, giving 9463.",
+        "The player infers a familiar four-letter word from several compatible clues, then applies the disclosed physical telephone keypad mapping. This is an accessible two-step recognition and conversion puzzle, not a candidate/register match.",
         [
-            "Which parcel was protected from the rain?",
-            "Connect the awning with the condition of the wax.",
-            "Dry blue wax marks the parcel beneath the awning; take the blue entry.",
+            "Think of a four-letter thing you can feel but cannot see.",
+            "The sail and kite clues point to the same natural force; convert its letters using the instruction card.",
+            "The word is WIND; use the card's letter groups from left to right, one letter at a time.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["dry_under_awning"],
-            "candidates": [
-                {"answer": "5386", "evidence": ["dry_under_awning"]},
-                {"answer": "6248", "evidence": ["wet_on_step"]},
-                {"answer": "4728", "evidence": ["wet_on_step"]},
-            ],
+            "kind": "keypad_word",
+            "word": "WIND",
         },
     ),
     _reference(
@@ -175,23 +166,40 @@ POSITIVE_REFERENCES = (
         "witness_contradiction", "two_constraint_elimination",
         [
             ("The Inspector", "Mara says the cellar key never left the cabinet. Jules says he carried it into the observatory at eight-oh-two."),
-            ("The Caretaker", "The second bell rang at eight. The cabinet seal was intact then; at eight-oh-five the key lay in the passage. The observatory remained locked until nine. The gardener says, 'The key stayed in the cabinet through the second bell at eight.' The register lists Mara's statement with five, eight, two, six; Jules's with seven, three, one, four; and the gardener's with six, four, eight, two."),
+            ("The Caretaker", "I locked the key in the cabinet at seven-fifty-five. Its seal was still intact at eight, and at eight-oh-five the key lay in the passage. The observatory stayed locked until nine. The gardener says, 'The key was still in the cabinet at eight.' Only the statement consistent with the timeline identifies the dial entry. The register lists Mara's statement with five, eight, two, six; Jules's with seven, three, one, four; and the gardener's with six, four, eight, two."),
         ],
         "6482",
-        "Mara's claim conflicts with the key being in the passage at eight-oh-five, and Jules could not enter the observatory at eight-oh-two because it remained locked until nine. The gardener's statement fits the intact seal at eight and the later movement, so the gardener's record is the only one supported by the timeline: 6482.",
-        "The player combines two stated constraints, rather than relying on a single conspicuous clue.",
+        "The key was in the cabinet at eight because it had been locked there and the seal remained intact. Mara's claim that it never left the cabinet is contradicted by its being in the passage at eight-oh-five. Jules could not have carried it into a room that remained locked until nine. The gardener's statement about eight is the only one consistent with the timeline, giving 6482.",
+        "The player checks three accounts against two time-dependent facts: a later location and a locked destination. The dialogue gives the timeline; no private evidence labels are needed.",
         [
             "Keep the eight o'clock seal check, the later key location, and the observatory's opening time in mind.",
             "Test each account against the eight-oh-five check and the nine o'clock opening.",
             "Mara's claim fails at eight-oh-five; Jules could not enter at eight-oh-two; the gardener's timing fits both checks.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["fits_eight_oclock_check", "fits_later_movement"],
-            "candidates": [
-                {"answer": "5826", "evidence": []},
-                {"answer": "7314", "evidence": []},
-                {"answer": "6482", "evidence": ["fits_eight_oclock_check", "fits_later_movement"]},
+            "kind": "witness_timeline",
+            "key_location_at_eight": "cabinet",
+            "key_location_at_eight_oh_five": "passage",
+            "observatory_open_at_eight_oh_two": False,
+            "claims": [
+                {
+                    "answer": "5826",
+                    "kind": "remained_in_location_until",
+                    "location": "cabinet",
+                    "until": "eight_oh_five",
+                },
+                {
+                    "answer": "7314",
+                    "kind": "was_in_locked_room",
+                    "room": "observatory",
+                    "time": "eight_oh_two",
+                },
+                {
+                    "answer": "6482",
+                    "kind": "location_at",
+                    "location": "cabinet",
+                    "time": "eight",
+                },
             ],
         },
     ),
@@ -200,7 +208,7 @@ POSITIVE_REFERENCES = (
         "alibi_timeline", "cross_character_corroboration",
         [
             ("The Switchboard Clerk", "The call came after the second bell but before the third. The west line closed at the second bell."),
-            ("The Engineer", "The west door was sealed before the second bell. The east line stayed open until the third bell, but its floor flooded from the second bell onward. North stayed open and dry throughout the interval. The log lists East as eight, three, five, one; West as four, seven, two, eight; and North as nine, one, three, seven."),
+            ("The Engineer", "The west door was sealed before the second bell. The east line stayed open until the third bell, but its floor flooded from the second bell onward. North stayed open and dry throughout the interval. The route book's return number is the code logged beside the route that carried the call. It lists East as eight, three, five, one; West as four, seven, two, eight; and North as nine, one, three, seven."),
         ],
         "9137",
         "Both characters place the call in the same interval. West was sealed before it and East's floor was flooded; North alone was open and dry throughout. The North log entry is 9137.",
@@ -211,12 +219,12 @@ POSITIVE_REFERENCES = (
             "North alone was open and dry throughout the interval; use the North log entry.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["open_during_interval", "dry_in_interval"],
-            "candidates": [
-                {"answer": "8351", "evidence": ["open_during_interval"]},
-                {"answer": "4728", "evidence": ["closed_at_second_bell"]},
-                {"answer": "9137", "evidence": ["open_during_interval", "dry_in_interval"]},
+            "kind": "route_selection",
+            "requirements": {"open_during_interval": True, "dry_during_interval": True},
+            "routes": [
+                {"answer": "8351", "open_during_interval": True, "dry_during_interval": False},
+                {"answer": "4728", "open_during_interval": False, "dry_during_interval": True},
+                {"answer": "9137", "open_during_interval": True, "dry_during_interval": True},
             ],
         },
     ),
@@ -253,173 +261,182 @@ POSITIVE_REFERENCES = (
     ),
     _reference(
         "moderate-witness-consistency", 3, "The three statements",
-        "witness_contradiction", "testimony_consistency",
+        "number_conversion", "interleaved_sequence",
         [
-            ("The Operator", "The alarm sounded once while the gallery was locked. Anyone inside would hear it; anyone in the corridor could not."),
-            ("The Detective", "Ada says she was inside and heard nothing. Ben says he was in the corridor and heard the alarm. Cora says she was inside and heard it. The sealed attendance book gives Ada as eight, four, one, six; Ben as six, two, four, eight; and Cora as three, seven, five, two."),
+            ("The Engineer", "The call-box clapper sent six readings: one, nine, two, seven, three, five. The maker said two separate counters drove the clapper: one steadily increases, the other steadily decreases. Their readings alternate, and both counters keep the same step each time."),
+            ("The Operator", "The answer is the next four clapper readings in their original alternating order."),
         ],
-        "3752",
-        "Ada's account conflicts with the rule that someone inside would hear the alarm. Ben's account conflicts with the rule that a corridor witness could not hear it. Cora's account is the only one consistent with both her location and what she heard, and her register entry is 3752.",
-        "The player applies two shared rules to three statements and must compare both location and reported sound.",
+        "4351",
+        "Read the odd positions as one increasing counter: 1, 2, 3, then 4, 5. Read the even positions as the other decreasing counter: 9, 7, 5, then 3, 1. Alternating the next four values gives 4, 3, 5, 1.",
+        "The player must notice that the six terms are two interwoven sequences, infer each constant step from multiple terms, and continue them in the original alternating order.",
         [
-            "Keep both the witness's location and the alarm report in view.",
-            "Test each account against what can be heard from inside and from the corridor.",
-            "Ada and Ben each contradict one part of the rule; Cora's account is the only one that fits.",
+            "The maker mentions two counters rather than one sequence.",
+            "Separate odd-position readings from even-position readings and compare their changes.",
+            "The odd-position counter rises by one and the even-position counter falls by two; alternate their next values.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["location_matches", "sound_report_matches"],
-            "candidates": [
-                {"answer": "8416", "evidence": []},
-                {"answer": "3752", "evidence": ["location_matches", "sound_report_matches"]},
-                {"answer": "6248", "evidence": ["sound_report_matches"]},
-            ],
+            "kind": "interleaved_sequence",
+            "sequence": [1, 9, 2, 7, 3, 5],
+            "odd_step": 1,
+            "even_step": -2,
+            "next_count": 4,
         },
     ),
     _reference(
         "moderate-stage-recall", 3, "The notched key",
         "cross_stage_deduction", "cross_stage_recall",
         [
-            ("The Locksmith", "The north cabinet bears a fresh mark from a notched key. Mara says she never opened it; the other two callers each handled a different key."),
-            ("The Operator", "The case register gives Mara as six, one, nine, four; Ellis as four, eight, two, six; and Noor as seven, three, one, four."),
+            ("The Inspector", "Four visitors wore numbered badges: Ada wore six, Bram wore three, Cora wore eight, and Dara wore two. The lockmaker said his four wheels remember the order people reached the desk, not their names."),
+            ("The Desk Clerk", "Dara arrived after Bram. Cora was neither first nor last. Ada arrived before Dara. Bram was not first, and Cora was not the second arrival."),
         ],
-        "6194",
-        "Stage two established that Mara held the only key with a notched bow. The current cabinet mark matches that key, so Mara's denial conflicts with the evidence; her uniquely identified register entry is 6194.",
-        "The deduction combines an earlier identifying fact with a current physical clue and a current statement.",
+        "6382",
+        "The earlier clue fixes Ada before Cora. Cora cannot be first, second, or last, so she must be third. Ada must be first or second. If Ada were second, Bram could not be first and Dara could not be after Bram; therefore Ada is first, Bram second, and Dara fourth. Reading badges in arrival order gives 6, 3, 8, 2.",
+        "The player combines one recoverable earlier ordering fact with several current ordering constraints, eliminates candidate positions, and then converts the unique order into badge digits.",
         [
-            "Recall which caller held the unusual key.",
-            "Compare that earlier detail with the mark on the north cabinet.",
-            "The current recap repeats that Mara held the notched key; the matching mark contradicts her denial, so use Mara's register entry.",
+            "The earlier scene established an order between Ada and Cora; the lockmaker's remark makes the order relevant.",
+            "Cora is not first, second, or last. Place her before assigning the other arrivals.",
+            "Cora must be third; Ada is first, Bram second, and Dara fourth. Read their badges in that order.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["earlier_key_holder", "current_mark_matches"],
-            "candidates": [
-                {"answer": "6194", "evidence": ["earlier_key_holder", "current_mark_matches"]},
-                {"answer": "4826", "evidence": ["current_mark_matches"]},
-                {"answer": "7314", "evidence": []},
+            "kind": "timeline_order",
+            "people": [
+                {"name": "Ada", "digit": "6"},
+                {"name": "Bram", "digit": "3"},
+                {"name": "Cora", "digit": "8"},
+                {"name": "Dara", "digit": "2"},
+            ],
+            "constraints": [
+                {"kind": "before", "first": "Ada", "second": "Cora"},
+                {"kind": "after", "first": "Dara", "second": "Bram"},
+                {"kind": "not_endpoint", "person": "Cora"},
+                {"kind": "before", "first": "Ada", "second": "Dara"},
+                {"kind": "not_first", "person": "Bram"},
+                {"kind": "not_position", "person": "Cora", "position": 2},
             ],
         },
         earlier_clues=[
-            {
-                "stage": 2,
-                "text": "During the first inspection, Mara held the only key with a notched bow.",
-            }
+            {"stage": 2, "text": "Ada arrived before Cora."}
         ],
-        recap="During the first inspection, Mara held the only key with a notched bow. The mark on the north cabinet matches it.",
+        recap=(
+            "Earlier, Ada arrived before Cora. The lockmaker's wheels remember "
+            "arrival order. Dara arrived after Bram; Cora was neither first nor "
+            "last, and not second; Ada arrived before Dara; Bram was not first."
+        ),
         current_stage=3,
     ),
     _reference(
         "hard-linked-numeric-relations", 4, "The brass shutters",
-        "cross_stage_deduction", "linked_numeric_relations",
+        "number_conversion", "linked_numeric_relations",
         [
-            ("The Engineer", "There are four brass shutters, each with a single digit. In the engraved row, the second is one greater than the first; the third is two greater than the second; the fourth is twice the first."),
-            ("The Operator", "The shutters are stored in four cabinets, but the code follows the engraved row from left to right."),
+            ("The Engineer", "The four brass shutters are read in their engraved order. Their different readings are digits from one to nine. The first and second readings together make eleven; the third and fourth together make seven."),
+            ("The Operator", "The old test sheet adds two links: the first reading is double the third, and the second plus the fourth makes twelve. The cabinets are storage only; the code follows the engraved row."),
         ],
-        "2354",
-        "The earlier inspection recorded the first digit as 2. The relationships make the second 3, the third 5, and the fourth 4. Following the engraved row gives 2354.",
-        "The player must recover an earlier value, apply three linked relationships, and distinguish the engraved row's order from the cabinet arrangement.",
+        "4725",
+        "Let the third reading be c. The first is 2c, so the first-pair sum makes the second 11−2c. The second-pair sum makes the fourth 7−c. Substituting these into second plus fourth equals twelve gives 18−3c=12, so c=2. The readings are 4, 7, 2, 5 in engraved order.",
+        "Four connected relations must be combined rather than followed as a single arithmetic chain. Solving one shared unknown determines all four digits; the spoken engraved-order convention fixes answer order.",
         [
-            "Start with the shutter value recorded in the earlier inspection.",
-            "Follow the chain from first to second, second to third, and first to fourth.",
-            "Use the earlier first value to derive the next two readings and double it for the last; then follow the engraved row.",
+            "Keep both pair totals and the two links between positions in view.",
+            "Express the first, second, and fourth readings in terms of the third.",
+            "Substitute those expressions into the final pair relation; it fixes the third reading, then the others follow.",
         ],
         {
             "kind": "digit_equations",
             "constraints": [
-                {
-                    "op": "eq",
-                    "left": {"digit": 1},
-                    "right": {"op": "add", "args": [{"digit": 0}, 1]},
-                },
-                {
-                    "op": "eq",
-                    "left": {"digit": 2},
-                    "right": {"op": "add", "args": [{"digit": 1}, 2]},
-                },
-                {
-                    "op": "eq",
-                    "left": {"digit": 3},
-                    "right": {"op": "mul", "args": [{"digit": 0}, 2]},
-                },
-                {"op": "eq", "left": {"digit": 0}, "right": {"value": 2}},
+                {"op": "all_different", "digits": [0, 1, 2, 3]},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 0}, {"digit": 1}]}, "right": {"value": 11}},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 2}, {"digit": 3}]}, "right": {"value": 7}},
+                {"op": "eq", "left": {"digit": 0}, "right": {"op": "mul", "args": [{"digit": 2}, 2]}},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 1}, {"digit": 3}]}, "right": {"value": 12}},
+                {"op": "range", "digits": [0, 1, 2, 3], "minimum": 1, "maximum": 9},
             ],
         },
-        earlier_clues=[
-            {"stage": 2, "text": "The first brass shutter bears the digit two."}
-        ],
-        recap=(
-            "The first brass shutter bears the digit two. The second is one greater "
-            "than the first, the third is two greater than the second, and the fourth "
-            "is twice the first. Follow the engraved row from left to right."
-        ),
-        current_stage=4,
+        current_stage=1,
         owner_feedback=(
             "The owner successfully solved an illustrative Level 4 puzzle about "
             "interconnected numerical relationships and was happy with its "
-            "difficulty and solving experience. This formal calibration reference "
-            "is not asserted to be the exact puzzle played."
+            "difficulty and solving experience. This synthetic reference deepens "
+            "that preferred format with several coupled relations; it is not "
+            "asserted to be the exact puzzle played."
         ),
     ),
     _reference(
         "hard-timeline-and-access", 4, "The service corridor",
-        "logical_elimination", "timeline_constraint_chain",
+        "alibi_timeline", "constraint_ordering",
         [
-            ("The Night Clerk", "The missing ledger crossed the service corridor after the second bell, but before the storm siren."),
-            ("The Engineer", "The west door was sealed before the second bell. The east door remained open until the siren, but its floor flooded from the second bell onward. The north door was open during the interval and dry throughout it. The route book lists east as four, eight, six, two; north as seven, one, nine, three; and west as six, two, four, eight."),
+            ("The Desk Clerk", "Four visitors wore badges: Mina wore two, Ivo seven, Jules four, and Tess nine. The recorder keeps their arrival order."),
+            ("The Night Clerk", "Mina was neither the first nor the last. Jules arrived immediately after Mina. Ivo arrived before Tess, and Tess arrived before Mina."),
         ],
-        "7193",
-        "The clerk fixes the crossing between the second bell and siren. West was already sealed. East stayed open, but was not dry throughout the interval; north was open and dry throughout. Only north meets both the timeline and condition, giving 7193.",
-        "Several temporal and route conditions must be combined across two characters; none depends on ambiguous spatial language.",
+        "7924",
+        "Mina cannot be first or last, Jules must be immediately after her, and Tess must be before her. If Mina were second, Ivo and Tess would occupy the remaining first and fourth positions, but Ivo-before-Tess and Tess-before-Mina cannot both hold. So Mina is third, Jules fourth, and Ivo and Tess take the first two positions in that order. The badge sequence is 7, 9, 2, 4.",
+        "The player must test competing placements for a linked pair, then combine precedence and endpoint constraints to eliminate the alternative. This is more than selecting a route that meets two conditions.",
         [
-            "Mark the interval between the second bell and the siren.",
-            "Test each door for both access and floor condition during that interval.",
-            "West fails access, east fails the dry-floor condition, and north passes both; use the north route entry.",
+            "The linked pair is Mina followed immediately by Jules; mark where that pair could fit.",
+            "Place Tess before Mina and Ivo before Tess, while keeping Mina away from both ends.",
+            "The pair must be third and fourth, leaving Ivo then Tess first; read badges in arrival order.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["open_in_interval", "dry_in_interval"],
-            "candidates": [
-                {"answer": "4862", "evidence": ["open_in_interval"]},
-                {"answer": "7193", "evidence": ["open_in_interval", "dry_in_interval"]},
-                {"answer": "6248", "evidence": ["dry_in_interval"]},
+            "kind": "timeline_order",
+            "people": [
+                {"name": "Mina", "digit": "2"},
+                {"name": "Ivo", "digit": "7"},
+                {"name": "Jules", "digit": "4"},
+                {"name": "Tess", "digit": "9"},
+            ],
+            "constraints": [
+                {"kind": "not_endpoint", "person": "Mina"},
+                {"kind": "immediately_after", "person": "Jules", "other": "Mina"},
+                {"kind": "before", "first": "Ivo", "second": "Tess"},
+                {"kind": "before", "first": "Tess", "second": "Mina"},
             ],
         },
     ),
     _reference(
-        "hard-three-record-logic", 4, "The three records",
+        "hard-three-record-logic", 4, "The four cabinet claims",
         "witness_contradiction", "conditional_truth_grid",
         [
-            ("The Archivist", "Exactly one of the three accounts is true. The key was either in the east cabinet or the west cabinet, never both."),
-            ("The Operator", "Mina says, 'The key was east.' Ivo says, 'Mina is wrong.' Jules says, 'Ivo is wrong.' The verified file index gives Mina as seven, one, nine, three; Ivo as four, eight, six, two; Jules as six, two, four, eight."),
+            ("The Archivist", "The key is in exactly one of four cabinets: east, west, north, or south. The dial code is the number filed for the cabinet that contains it: east six, five, eight, three; west seven, four, two, six; north three, one, nine, seven; south eight, two, five, four."),
+            ("The Operator", "Four claims are on the evidence card. One: the key is in east or west. Two: the key is in east or north. Three: the first two claims are both true. Four: exactly one of claims two and three is true. Exactly three claims are true."),
         ],
-        "4862",
-        "If the key were east, Mina would be true, Ivo false, and Jules true—two truths, impossible. Therefore the key was west: Mina is false, Ivo true, Jules false. Exactly one account is true, so Ivo's entry is 4862.",
-        "The player tests both possible states, tracks the truth values of linked statements, and uses the exactly-one condition to reject one branch.",
+        "6583",
+        "Test each cabinet. East makes claims one, two, and three true, while claim four is false: exactly three. West makes only claim one true; north makes claims two and four true; south makes none true. Only east satisfies the stated count, so its file code is 6583.",
+        "The player evaluates four dependent claims under four competing hypotheses, including a compound claim and a relationship between claims, then checks the exact truth count before looking up the cabinet code.",
         [
-            "Start with the two possible cabinet locations.",
-            "For each location, mark which of the three statements becomes true.",
-            "East creates two true statements; west creates exactly one, making Ivo's record the consistent one.",
+            "Separate the two location claims from the claims that depend on their truth values.",
+            "For each cabinet, mark claims one and two first, then evaluate claims three and four.",
+            "East yields exactly three true claims; compare that count with the evidence-card rule.",
         ],
         {
-            "kind": "truth_table",
-            "cases": [
+            "kind": "truth_statements",
+            "states": ["east", "west", "north", "south"],
+            "answer_by_state": {
+                "east": "6583",
+                "west": "7426",
+                "north": "3197",
+                "south": "8254",
+            },
+            "required_true": 3,
+            "statements": [
+                {"op": "state_in", "values": ["east", "west"]},
+                {"op": "state_in", "values": ["east", "north"]},
                 {
-                    "assumption": "east",
-                    "truth_values": [True, False, True],
-                    "accepted": False,
+                    "op": "and",
+                    "args": [
+                        {"op": "statement", "index": 0},
+                        {"op": "statement", "index": 1},
+                    ],
                 },
                 {
-                    "assumption": "west",
-                    "truth_values": [False, True, False],
-                    "accepted": True,
+                    "op": "exactly_one",
+                    "args": [
+                        {"op": "statement", "index": 1},
+                        {"op": "statement", "index": 2},
+                    ],
                 },
             ],
-            "accepted_answer": "4862",
         },
     ),
     _reference(
-        "expert-badge-positions", 5, "The four signal bays",
+        "moderate-badge-positions", 3, "The four signal bays",
         "logical_elimination", "multi_property_grid",
         [
             ("The Signal Keeper", "Four badges—two, four, six, and eight—were placed in four bays, read from left to right. Eight was not at either end. Four stood somewhere before two, and six was immediately after four."),
@@ -427,7 +444,7 @@ POSITIVE_REFERENCES = (
         ],
         "4682",
         "Badge two must be in bay two or four. If it is in bay two, four must be in bay one and six would have to follow it in the already occupied second bay. So two is in bay four. The four-six pair cannot start in bay two, because eight would then be forced to an end, or bay three, because six would collide with two. The pair must start in bay one, leaving eight in bay three. Reading left to right gives the unique arrangement 4, 6, 8, 2: 4682.",
-        "The player must combine position, adjacency, precedence, and endpoint constraints across two speakers, testing a small set of arrangements.",
+        "This is a moderate four-item placement puzzle: the player tests a small number of arrangements against an endpoint restriction, a precedence rule, and adjacency.",
         [
             "Track which conditions concern an exact position and which concern a relationship between badges.",
             "Place badge two in one of the even bays, then test where the four-six pair can fit.",
@@ -444,35 +461,45 @@ POSITIVE_REFERENCES = (
             ],
         },
         owner_feedback=(
-            "The owner liked the potential of a correctly constructed Level 5 "
-            "multi-variable deduction format, but the reviewed illustration had "
-            "contradictory constraints and was not successfully solved. This "
-            "synthetic reference is formally validated, not human-solved; Level 5 "
-            "difficulty remains unverified."
+            "Reclassified from Level 5 after audit: four positions and four "
+            "constraints fit Moderate better than Expert. This badge-placement "
+            "puzzle is not the owner's reviewed character-room-timeline example."
         ),
     ),
     _reference(
-        "expert-cross-scene-synthesis", 5, "The lantern and the ledger",
+        "casual-cross-scene-synthesis", 2, "The lantern and the ledger",
         "cross_stage_deduction", "cross_scene_synthesis",
         [
             ("The Night Watch", "The only lantern was carried on the west stair before the bell. The chart-room clerk said only the person carrying the dry ledger could enter."),
-            ("The Clerk", "The chart-room entrant was the lantern carrier. Ada carried the dry ledger but stood on the east stair before the bell; Ben stood on the west stair before the bell but carried a wet notebook; Cora carried the dry ledger and stood on the west stair before the bell. The register gives Ada two, six, four, nine; Ben five, eight, three, seven; and Cora nine, four, seven, two."),
+            ("The Clerk", "The chart-room entrant was the lantern carrier, and the dial reads the entrant's register code. Ada carried the dry ledger but stood on the east stair before the bell; Ben stood on the west stair before the bell but carried a wet notebook; Cora carried the dry ledger and stood on the west stair before the bell. The register gives Ada two, six, four, nine; Ben five, eight, three, seven; and Cora nine, four, seven, two."),
         ],
         "9472",
         "The entrant must be the lantern carrier and the dry-ledger carrier. The earlier clue places the lantern carrier on the west stair before the bell. Ada fails the location condition, Ben fails the access condition, and Cora satisfies both. Her register entry is 9472.",
-        "Four pieces of evidence from two earlier scenes and the current register must be integrated; the current recap makes the key earlier facts recoverable.",
+        "Two conditions identify one entrant from three people. The cross-scene clues are recapped, but the deduction is a short, straightforward elimination, so this is Casual rather than Expert.",
         [
             "Keep the lantern's earlier position and the chart-room access rule separate.",
             "The register links the entrant to the lantern carrier; test each person against both earlier facts.",
             "The entrant must be the dry-ledger carrier and match the lantern's west-before-bell location; Ada fails the location, Ben the ledger, and Cora remains.",
         ],
         {
-            "kind": "candidate_filter",
-            "required_evidence": ["west_before_bell", "dry_ledger_access"],
+            "kind": "attribute_match",
+            "required_attributes": {
+                "dry_ledger": True,
+                "west_before_bell": True,
+            },
             "candidates": [
-                {"answer": "2649", "evidence": ["dry_ledger_access"]},
-                {"answer": "5837", "evidence": ["west_before_bell"]},
-                {"answer": "9472", "evidence": ["dry_ledger_access", "west_before_bell"]},
+                {
+                    "answer": "2649",
+                    "attributes": {"dry_ledger": True, "west_before_bell": False},
+                },
+                {
+                    "answer": "5837",
+                    "attributes": {"dry_ledger": False, "west_before_bell": True},
+                },
+                {
+                    "answer": "9472",
+                    "attributes": {"dry_ledger": True, "west_before_bell": True},
+                },
             ],
         },
         earlier_clues=[
@@ -485,15 +512,13 @@ POSITIVE_REFERENCES = (
         ),
         current_stage=3,
         owner_feedback=(
-            "The owner liked the potential of a correctly constructed Level 5 "
-            "multi-variable deduction format, but the reviewed illustration had "
-            "contradictory constraints and was not successfully solved. This "
-            "synthetic reference is formally validated, not human-solved; Level 5 "
-            "difficulty remains unverified."
+            "Reclassified from Level 5 after audit: the recap preserves the "
+            "earlier facts, but the spoken clues reduce to a two-condition "
+            "three-person elimination. It is not a suitable Expert reference."
         ),
     ),
     _reference(
-        "expert-linked-sequence", 5, "The four relay shutters",
+        "moderate-linked-sequence", 3, "The four relay shutters",
         "cross_stage_deduction", "linked_numeric_relations",
         [
             ("The Engineer", "The four relay shutters are read in the order their signals were heard, not by cabinet position. The first reading is two greater than the second; the third reading is twice the second."),
@@ -501,7 +526,7 @@ POSITIVE_REFERENCES = (
         ],
         "5364",
         "The earlier log fixes the fourth reading at 4. If the second reading is x, the first is x+2 and the third is 2x. The total is (x+2)+x+2x+4=18, so x=3. The readings are 5, 3, 6, 4 in signal order: 5364.",
-        "The player must recover an earlier endpoint, interpret signal order, connect two relationships through a shared unknown, and use the total to solve the chain before assembling the answer.",
+        "The player combines one recoverable earlier endpoint with three linked arithmetic facts. Expressing the first and third values through the second reduces the short system to one unknown, fitting Moderate rather than Expert.",
         [
             "Bring the earlier receiver log together with the engineer's two relationships and total.",
             "Call the second reading x, then express the first and third readings using x.",
@@ -533,15 +558,345 @@ POSITIVE_REFERENCES = (
         ],
         recap="The receiver logged the last signal as four. The first reading is two above the second, the third is twice the second, and all four total eighteen in signal order.",
         owner_feedback=(
-            "The owner liked the potential of a correctly constructed Level 5 "
-            "multi-variable deduction format, but the reviewed illustration had "
-            "contradictory constraints and was not successfully solved. This "
-            "synthetic reference is formally validated, not human-solved; Level 5 "
-            "difficulty remains unverified."
+            "Reclassified from Level 5 after audit: the earlier endpoint and "
+            "short equation chain fit Moderate better than Expert. This synthetic "
+            "example is not human-playtested."
         ),
         current_stage=4,
     ),
+    _reference(
+        "expert-four-room-grid", 5, "The four rooms and four arrivals",
+        "logical_elimination", "multi_property_grid",
+        [
+            ("The Registrar", "Four investigators each used one room and wore one badge: Ada wore two, Bert five, Cleo seven, and Dara nine. The rooms were Gallery, Kitchen, Study, and Cellar. They arrived at eight, eight-ten, eight-twenty, and eight-thirty, one at each time. The lockmaker said his code remembers arrival order, not names or rooms."),
+            ("The Operator", "The Gallery visitor arrived immediately after the Kitchen visitor. The first arrival was from neither Cellar nor Gallery. Bert arrived before Cleo. The Cellar visitor arrived after Cleo. Ada was neither first nor last. The Study visitor arrived before Ada, and Ada arrived after the Kitchen visitor."),
+        ],
+        "5729",
+        "Enumerating the distinct room and arrival assignments, the unique arrangement is Bert in the Study at eight, Cleo in the Kitchen at eight-ten, Ada in the Gallery at eight-twenty, and Dara in the Cellar at eight-thirty. In arrival order their badges are 5, 7, 2, 9.",
+        "This Expert reference requires a four-person assignment across two linked attributes, with several constraints referring to room occupants' arrival times. Solving either the room allocation or the timeline alone is insufficient; the answer method is signalled by the lockmaker's remark.",
+        [
+            "Separate the room assignments from the arrival-order constraints, then connect them through the visitors.",
+            "Use the Kitchen/Gallery adjacency and the restrictions on the first arrival to test placements; keep Bert-before-Cleo and the Cellar timing in view.",
+            "Check each room/time assignment against all seven statements. The unique order is Bert, Cleo, Ada, Dara; read their badge digits.",
+        ],
+        {
+            "kind": "multi_variable_grid",
+            "people": [
+                {"name": "Ada", "digit": "2"},
+                {"name": "Bert", "digit": "5"},
+                {"name": "Cleo", "digit": "7"},
+                {"name": "Dara", "digit": "9"},
+            ],
+            "rooms": ["Gallery", "Kitchen", "Study", "Cellar"],
+            "times": [1, 2, 3, 4],
+            "constraints": [
+                {"kind": "room_immediately_after_room", "room": "Gallery", "other": "Kitchen"},
+                {"kind": "first_room_not", "rooms": ["Cellar", "Gallery"]},
+                {"kind": "person_before", "person": "Bert", "other": "Cleo"},
+                {"kind": "room_after_person", "room": "Cellar", "person": "Cleo"},
+                {"kind": "person_not_endpoint", "person": "Ada"},
+                {"kind": "room_before_person", "room": "Study", "person": "Ada"},
+                {"kind": "person_after_room", "person": "Ada", "room": "Kitchen"},
+            ],
+        },
+        owner_feedback=(
+            "The owner liked the potential of a correctly constructed character, "
+            "room, and arrival-time puzzle. This new synthetic example has been "
+            "independently enumerated from its spoken constraints; it is not the "
+            "contradictory illustrative puzzle and has not been human-solved. "
+            "Level 5 difficulty remains unverified."
+        ),
+    ),
+    _reference(
+        "expert-five-arrival-sequence", 5, "The locked switchboard",
+        "alibi_timeline", "constraint_ordering",
+        [
+            ("The Switchboard Chief", "Six technicians wore badges: Nell six, Omar one, Cora eight, Rafi three, Sana five, and Tomas four. The four-wheel lock records the first four arrivals; later badges are not entered."),
+            ("The Night Operator", "Cora arrived immediately before Rafi, Rafi immediately before Sana, and Sana immediately before Tomas. Nell arrived before Omar, but Nell was not next to Cora or Tomas in the line."),
+        ],
+        "6183",
+        "Cora, Rafi, Sana, and Tomas form a fixed four-person block. If the block starts first, Nell must occupy position five to precede Omar in position six, but then Nell is next to Tomas. If it starts second, Nell has to be outside the block at position one or six, adjacent to Cora or Tomas. The block therefore starts third. Nell and Omar fill positions one and two in that order. The first four badges are six, one, eight, and three.",
+        "The player must combine a four-person immediate-order chain with two non-adjacency restrictions and an independent precedence relation, test the block's possible positions, and distinguish the first four arrivals from the two later ones.",
+        [
+            "Three clues link consecutive arrivals into one longer chain.",
+            "Join Cora, Rafi, Sana, and Tomas in the stated order, then test where that block could fit.",
+            "The chain cannot start first or second without making Nell next to Tomas or Cora. It starts third; Nell and Omar occupy the first two places.",
+        ],
+        {
+            "kind": "ordered_constraints",
+            "digits": {
+                "Nell": "6",
+                "Omar": "1",
+                "Cora": "8",
+                "Rafi": "3",
+                "Sana": "5",
+                "Tomas": "4",
+            },
+            "constraints": [
+                {"kind": "before", "left": "Nell", "right": "Omar"},
+                {"kind": "immediately_before", "left": "Cora", "right": "Rafi"},
+                {"kind": "immediately_before", "left": "Rafi", "right": "Sana"},
+                {"kind": "immediately_before", "left": "Sana", "right": "Tomas"},
+                {"kind": "not_adjacent", "left": "Nell", "right": "Cora"},
+                {"kind": "not_adjacent", "left": "Nell", "right": "Tomas"},
+            ],
+            "take_first": 4,
+        },
+        owner_feedback=(
+            "Synthetic Expert ordering reference; it is independently enumerated "
+            "but has not been human-playtested. Level 5 difficulty remains "
+            "unverified."
+        ),
+    ),
+    _reference(
+        "expert-checksum-network", 5, "The relay checksum",
+        "number_conversion", "linked_numeric_relations",
+        [
+            ("The Engineer", "Four distinct relay digits, first through fourth, form the dial code. Each is from one to nine. The first and second total eleven; the third and fourth total seven; the first is double the third."),
+            ("The Operator", "A fifth, separate checksum digit is also between one and nine. It equals the second plus the fourth, and the checksum plus the third equals twelve. The checksum is a verification reading, not part of the dial code."),
+        ],
+        "6534",
+        "Let the third dial digit be c. Then the first is 2c, the second is 11−2c, and the fourth is 7−c. The checksum is the second plus fourth, or 18−3c. Since checksum plus c is twelve, 18−2c=12, so c=3. The four dial digits are 6, 5, 3, 4, and the checksum is 9.",
+        "This Expert reference couples four code variables to a fifth checksum variable. The player must distinguish the checksum from dial order, substitute across two pair sums and two linked relations, and then verify the distinct-digit condition.",
+        [
+            "Keep the fifth reading as a checksum rather than a code position; connect it to the second and fourth digits.",
+            "Express the first, second, fourth, and checksum readings using the third digit.",
+            "The checksum-plus-third relation determines the third digit; substitute back to recover the four code digits in order.",
+        ],
+        {
+            "kind": "digit_equations",
+            "digit_count": 5,
+            "digit_min": 1,
+            "digit_max": 9,
+            "answer_positions": [0, 1, 2, 3],
+            "constraints": [
+                {"op": "all_different", "digits": [0, 1, 2, 3, 4]},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 0}, {"digit": 1}]}, "right": {"value": 11}},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 2}, {"digit": 3}]}, "right": {"value": 7}},
+                {"op": "eq", "left": {"digit": 0}, "right": {"op": "mul", "args": [{"digit": 2}, 2]}},
+                {"op": "eq", "left": {"digit": 4}, "right": {"op": "add", "args": [{"digit": 1}, {"digit": 3}]}},
+                {"op": "eq", "left": {"op": "add", "args": [{"digit": 4}, {"digit": 2}]}, "right": {"value": 12}},
+                {"op": "range", "digits": [0, 1, 2, 3, 4], "minimum": 1, "maximum": 9},
+            ],
+        },
+        owner_feedback=(
+            "Synthetic Expert numerical reference. Its five-variable model has "
+            "one solution; it has not been human-playtested, and Level 5 actual "
+            "difficulty remains unverified."
+        ),
+    ),
 )
+
+EDITORIAL_PROSE_AUDIT = {
+    "easy-sealed-archive-key": {
+        "independent_solution": "3816",
+        "visible_facts": [
+            "The returned key had a triangular notch",
+            "Iron's notch is square, Copper's is round, and Brass is the remaining key",
+            "The register lists Brass as three, eight, one, six",
+        ],
+        "derivation": "The triangular notch identifies Brass; the Brass register entry supplies the code.",
+        "method": "Recognize the distinguishing feature, eliminate the other keys, then consult the associated register entry.",
+    },
+    "easy-east-exchange-pulse": {
+        "independent_solution": "1221",
+        "visible_facts": [
+            "a short tap means one and a long tap means two",
+            "short, long, long, short",
+            "records the tap values in the order they were heard",
+        ],
+        "derivation": "Transcribe each tap with the stated mapping while preserving order.",
+        "method": "Notice the repeated sound sequence and apply its explicitly supplied symbol mapping.",
+    },
+    "easy-dry-wax-parcel": {
+        "independent_solution": "9463",
+        "visible_facts": [
+            "Four letters name the moving air that bends garden branches, fills a sail, and carries a kite",
+            "Not a gust—that is one sudden burst",
+            "uses the letter groups printed on the telephone instruction card",
+        ],
+        "derivation": "The four-letter word is WIND; the supplied telephone groups map its letters.",
+        "method": "Infer the common word from converging clues, then convert it with the disclosed keypad mapping.",
+    },
+    "casual-arrival-badges": {
+        "independent_solution": "3962",
+        "visible_facts": [
+            "Nell arrived at eight and wore badge three",
+            "Omar arrived at eight-ten and wore badge nine",
+            "Pippa arrived at eight-twenty and wore badge six",
+            "Rafi arrived at eight-thirty and wore badge two",
+            "remember when each person joined the queue",
+        ],
+        "derivation": "The lockmaker's remark makes arrival time the ordering relation; sorting the four times yields the badge sequence.",
+        "method": "Infer that the lock records chronology rather than names or badge values, then order the visitors.",
+    },
+    "casual-key-and-witness": {
+        "independent_solution": "6482",
+        "visible_facts": [
+            "I locked the key in the cabinet at seven-fifty-five",
+            "Its seal was still intact at eight",
+            "at eight-oh-five the key lay in the passage",
+            "The observatory stayed locked until nine",
+            "Only the statement consistent with the timeline identifies the dial entry",
+        ],
+        "derivation": "The key is still in the cabinet at eight, leaves before eight-oh-five, and cannot enter the observatory at eight-oh-two; only the gardener's statement fits.",
+        "method": "Compare each witness account with the stated key locations and room access times.",
+    },
+    "casual-open-line-window": {
+        "independent_solution": "9137",
+        "visible_facts": [
+            "The call came after the second bell but before the third",
+            "The west line closed at the second bell",
+            "its floor flooded from the second bell onward",
+            "North stayed open and dry throughout the interval",
+            "return number is the code logged beside the route that carried the call",
+        ],
+        "derivation": "West is closed, East is not dry, and North alone stays open and dry for the entire call interval.",
+        "method": "Establish the interval, test both access and condition, and use the route-book convention.",
+    },
+    "moderate-numbered-shelves": {
+        "independent_solution": "2479",
+        "visible_facts": [
+            "The number printed on the candle's shelf is four",
+            "The number printed on the star's shelf is less than the candle's",
+            "The number printed on the key's shelf is two less than the number printed on the globe's shelf",
+            "The selector reads the objects in this order: star, candle, key, globe",
+        ],
+        "derivation": "The key/globe pair is either 2/4 or 7/9; candle 4 excludes 2/4, so the pair is 7/9, star is 2, and the specified object order yields the code.",
+        "method": "Combine the fixed label and pair difference, then use the remaining lower label and stated readout order.",
+    },
+    "moderate-witness-consistency": {
+        "independent_solution": "4351",
+        "visible_facts": [
+            "six readings: one, nine, two, seven, three, five",
+            "two separate counters drove the clapper",
+            "one steadily increases, the other steadily decreases",
+            "Their readings alternate, and both counters keep the same step each time",
+        ],
+        "derivation": "Odd positions rise by one and even positions fall by two; alternating their continuations gives the next four readings.",
+        "method": "Split the spoken sequence into alternating tracks, infer each track's constant step, then interleave again.",
+    },
+    "moderate-stage-recall": {
+        "independent_solution": "6382",
+        "visible_facts": [
+            "Ada arrived before Cora",
+            "Cora was neither first nor last",
+            "Cora was not the second arrival",
+            "Dara arrived after Bram",
+            "Bram was not first",
+        ],
+        "derivation": "Cora must be third. Dara-after-Bram and Bram-not-first rule out Ada second, leaving Ada, Bram, Cora, Dara.",
+        "method": "Recover the earlier Ada/Cora relation, place Cora, and use the remaining ordering constraints to resolve the first, second, and last arrivals.",
+    },
+    "hard-linked-numeric-relations": {
+        "independent_solution": "4725",
+        "visible_facts": [
+            "The first and second readings together make eleven",
+            "the third and fourth together make seven",
+            "the first reading is double the third",
+            "the second plus the fourth makes twelve",
+            "different readings are digits from one to nine",
+        ],
+        "derivation": "Express first, second, and fourth in terms of the third; the final pair relation fixes the third as two and determines all other positions.",
+        "method": "Substitute connected pair relations around one shared unknown, then read the values in engraved order.",
+    },
+    "hard-timeline-and-access": {
+        "independent_solution": "7924",
+        "visible_facts": [
+            "Mina was neither the first nor the last",
+            "Jules arrived immediately after Mina",
+            "Ivo arrived before Tess",
+            "Tess arrived before Mina",
+        ],
+        "derivation": "Mina cannot be second because Ivo must precede Tess and Tess precedes Mina; thus Mina/Jules are third/fourth, leaving Ivo/Tess first/second.",
+        "method": "Test the two possible placements for Mina and its adjacent Jules pair, then apply both precedence constraints.",
+    },
+    "hard-three-record-logic": {
+        "independent_solution": "6583",
+        "visible_facts": [
+            "One: the key is in east or west",
+            "Two: the key is in east or north",
+            "Three: the first two claims are both true",
+            "Four: exactly one of claims two and three is true",
+            "Exactly three claims are true",
+        ],
+        "derivation": "Evaluate all four claims for each cabinet; only East produces exactly three true claims.",
+        "method": "Work from the two location claims to the dependent claims, then test each location against the exact truth count.",
+    },
+    "moderate-badge-positions": {
+        "independent_solution": "4682",
+        "visible_facts": [
+            "Eight was not at either end",
+            "Four stood somewhere before two",
+            "six was immediately after four",
+            "badge two occupied an even-numbered bay",
+        ],
+        "derivation": "Two cannot be in bay two because the four-six pair would collide there; it must be bay four. The four-six pair then starts at bay one and eight occupies bay three.",
+        "method": "Test the even positions for badge two, then constrain the adjacent four-six pair and remaining badge.",
+    },
+    "casual-cross-scene-synthesis": {
+        "independent_solution": "9472",
+        "visible_facts": [
+            "The only lantern was carried on the west stair before the bell",
+            "Only the person carrying the dry ledger could enter the chart room",
+            "The chart-room entrant was the lantern carrier",
+            "Cora carried the dry ledger and stood on the west stair before the bell",
+        ],
+        "derivation": "The entrant must satisfy both dry-ledger access and the west-stair lantern condition; only Cora does.",
+        "method": "Combine the two necessary attributes, repeated in the recap, and eliminate the other two people.",
+    },
+    "moderate-linked-sequence": {
+        "independent_solution": "5364",
+        "visible_facts": [
+            "The first reading is two greater than the second",
+            "the third reading is twice the second",
+            "the receiver logged the last signal as four",
+            "The four readings together total eighteen",
+        ],
+        "derivation": "The known fourth value and total reduce the connected relations to the second value being three, which determines the first and third.",
+        "method": "Use the earlier endpoint, express the related values through the second reading, and satisfy the stated total.",
+    },
+    "expert-four-room-grid": {
+        "independent_solution": "5729",
+        "visible_facts": [
+            "The Gallery visitor arrived immediately after the Kitchen visitor",
+            "The first arrival was from neither Cellar nor Gallery",
+            "Bert arrived before Cleo",
+            "The Cellar visitor arrived after Cleo",
+            "Ada was neither first nor last",
+            "The Study visitor arrived before Ada",
+            "Ada arrived after the Kitchen visitor",
+        ],
+        "derivation": "Enumerating one-to-one room and time assignments leaves Bert/Study first, Cleo/Kitchen second, Ada/Gallery third, and Dara/Cellar fourth.",
+        "method": "Track room and arrival permutations together, using the room-based timing clues to eliminate assignments before reading the badge digits chronologically.",
+    },
+    "expert-five-arrival-sequence": {
+        "independent_solution": "6183",
+        "visible_facts": [
+            "The four-wheel lock records the first four arrivals",
+            "Cora arrived immediately before Rafi",
+            "Rafi immediately before Sana",
+            "Sana immediately before Tomas",
+            "Nell arrived before Omar",
+            "Nell was not next to Cora or Tomas in the line",
+        ],
+        "derivation": "Cora-Rafi-Sana-Tomas is a four-person block. Placing it first leaves Nell adjacent to Tomas; placing it second puts the only available Nell positions adjacent to Cora or Tomas. It must start third, leaving Nell and Omar in the first two positions.",
+        "method": "Build the immediate-order block, test its possible positions against both non-adjacency clues, and apply the lock's first-four readout rule.",
+    },
+    "expert-checksum-network": {
+        "independent_solution": "6534",
+        "visible_facts": [
+            "The first and second total eleven",
+            "the third and fourth total seven",
+            "the first is double the third",
+            "It equals the second plus the fourth",
+            "the checksum plus the third equals twelve",
+            "The checksum is a verification reading, not part of the dial code",
+        ],
+        "derivation": "Express the first, second, fourth, and checksum through the third; the last relation fixes the third as three, leaving the four dial values.",
+        "method": "Separate the checksum from answer order and substitute across the coupled pair sums and checksum relation.",
+    },
+}
 
 
 CONTRASTING_FAILURES = (
@@ -639,17 +994,105 @@ def _assignment_value(operand, assignment):
     return operand["value"]
 
 
+def _truth_expression_value(expression, state, previous_statements):
+    operation = expression.get("op")
+    if operation == "state_in":
+        return state in expression["values"]
+    if operation == "statement":
+        return previous_statements[expression["index"]]
+    arguments = [
+        _truth_expression_value(argument, state, previous_statements)
+        for argument in expression.get("args", [])
+    ]
+    if operation == "and":
+        return all(arguments)
+    if operation == "or":
+        return any(arguments)
+    if operation == "exactly_one":
+        return sum(arguments) == 1
+    raise ValueError("Unsupported calibration truth expression.")
+
+
 def solve_reference_model(reference):
     """Enumerate the explicitly authored finite model for one positive example."""
     model = reference["solver"]
     kind = model["kind"]
-    if kind == "candidate_filter":
-        required = set(model["required_evidence"])
+    if kind == "attribute_match":
+        required = model["required_attributes"]
         return [
             candidate["answer"]
             for candidate in model["candidates"]
-            if required.issubset(candidate["evidence"])
+            if all(
+                candidate["attributes"].get(key) == value
+                for key, value in required.items()
+            )
         ]
+    if kind == "symbol_transcription":
+        return [
+            "".join(
+                model["symbol_to_digit"][symbol]
+                for symbol in model["symbols"]
+            )
+        ]
+    if kind == "keypad_word":
+        letter_to_digit = {
+            letter: digit
+            for digit, letters in puzzle_quality.TELEPHONE_LETTER_MAPPING.items()
+            for letter in letters
+        }
+        return ["".join(letter_to_digit[letter] for letter in model["word"])]
+    if kind == "witness_timeline":
+        facts = {
+            "eight": model["key_location_at_eight"],
+            "eight_oh_five": model["key_location_at_eight_oh_five"],
+            "eight_oh_two_open": model["observatory_open_at_eight_oh_two"],
+        }
+        consistent_claims = []
+        for claim in model["claims"]:
+            claim_kind = claim["kind"]
+            if claim_kind == "remained_in_location_until":
+                consistent = facts[claim["until"]] == claim["location"]
+            elif claim_kind == "was_in_locked_room":
+                consistent = facts["eight_oh_two_open"]
+            elif claim_kind == "location_at":
+                consistent = facts[claim["time"]] == claim["location"]
+            else:
+                raise ValueError("Unsupported witness timeline claim.")
+            if consistent:
+                consistent_claims.append(claim["answer"])
+        return consistent_claims
+    if kind == "route_selection":
+        requirements = model["requirements"]
+        return [
+            route["answer"]
+            for route in model["routes"]
+            if all(route.get(key) is value for key, value in requirements.items())
+        ]
+    if kind == "interleaved_sequence":
+        sequence = model["sequence"]
+        odd_step = model["odd_step"]
+        even_step = model["even_step"]
+        if (
+            len(sequence) < 4
+            or any(
+                sequence[index + 2] - sequence[index]
+                != (odd_step if index % 2 == 0 else even_step)
+                for index in range(len(sequence) - 2)
+            )
+        ):
+            return []
+        next_values = []
+        odd_value, even_value = sequence[-2:]
+        for index in range(model["next_count"]):
+            if (len(sequence) + index) % 2 == 0:
+                odd_value += odd_step
+                next_values.append(odd_value)
+            else:
+                even_value += even_step
+                next_values.append(even_value)
+        if any(not 0 <= digit <= 9 for digit in next_values):
+            return []
+        return ["".join(str(digit) for digit in next_values)]
     if kind == "ordered_items":
         solutions = []
         expected_times = sorted(
@@ -689,17 +1132,174 @@ def solve_reference_model(reference):
                     )
                 )
         return solutions
+    if kind == "timeline_order":
+        people = model["people"]
+        solutions = []
+        for order in itertools.permutations(people):
+            positions = {
+                person["name"]: index + 1
+                for index, person in enumerate(order)
+            }
+            valid = True
+            for constraint in model["constraints"]:
+                constraint_kind = constraint["kind"]
+                if constraint_kind == "before":
+                    valid &= (
+                        positions[constraint["first"]]
+                        < positions[constraint["second"]]
+                    )
+                elif constraint_kind == "after":
+                    valid &= (
+                        positions[constraint["first"]]
+                        > positions[constraint["second"]]
+                    )
+                elif constraint_kind == "immediately_after":
+                    valid &= (
+                        positions[constraint["person"]]
+                        == positions[constraint["other"]] + 1
+                    )
+                elif constraint_kind == "not_endpoint":
+                    valid &= positions[constraint["person"]] not in {
+                        1, len(people)
+                    }
+                elif constraint_kind == "not_first":
+                    valid &= positions[constraint["person"]] != 1
+                elif constraint_kind == "not_position":
+                    valid &= (
+                        positions[constraint["person"]]
+                        != constraint["position"]
+                    )
+                else:
+                    raise ValueError("Unsupported timeline constraint.")
+            if valid:
+                solutions.append(
+                    "".join(person["digit"] for person in order)
+                )
+        return solutions
+    if kind == "multi_variable_grid":
+        people = model["people"]
+        rooms = model["rooms"]
+        times = model["times"]
+        solutions = []
+        for room_order in itertools.permutations(rooms):
+            assignments = dict(zip((person["name"] for person in people), room_order))
+            for time_order in itertools.permutations(times):
+                arrivals = dict(zip((person["name"] for person in people), time_order))
+                occupant = {
+                    room: person
+                    for person, room in assignments.items()
+                }
+                valid = True
+                for constraint in model["constraints"]:
+                    constraint_kind = constraint["kind"]
+                    if constraint_kind == "room_immediately_after_room":
+                        valid &= (
+                            arrivals[occupant[constraint["room"]]]
+                            == arrivals[occupant[constraint["other"]]] + 1
+                        )
+                    elif constraint_kind == "first_room_not":
+                        first_person = min(arrivals, key=arrivals.get)
+                        valid &= assignments[first_person] not in constraint["rooms"]
+                    elif constraint_kind == "person_before":
+                        valid &= (
+                            arrivals[constraint["person"]]
+                            < arrivals[constraint["other"]]
+                        )
+                    elif constraint_kind == "room_after_person":
+                        valid &= (
+                            arrivals[occupant[constraint["room"]]]
+                            > arrivals[constraint["person"]]
+                        )
+                    elif constraint_kind == "person_not_endpoint":
+                        valid &= arrivals[constraint["person"]] not in {
+                            min(times), max(times)
+                        }
+                    elif constraint_kind == "room_before_person":
+                        valid &= (
+                            arrivals[occupant[constraint["room"]]]
+                            < arrivals[constraint["person"]]
+                        )
+                    elif constraint_kind == "person_after_room":
+                        valid &= (
+                            arrivals[constraint["person"]]
+                            > arrivals[occupant[constraint["room"]]]
+                        )
+                    else:
+                        raise ValueError("Unsupported grid constraint.")
+                if valid:
+                    arrival_order = sorted(
+                        people, key=lambda person: arrivals[person["name"]]
+                    )
+                    solutions.append(
+                        "".join(person["digit"] for person in arrival_order)
+                    )
+        return solutions
+    if kind == "ordered_constraints":
+        digits = model["digits"]
+        items = tuple(digits)
+        solutions = []
+        for order in itertools.permutations(items):
+            positions = {item: index + 1 for index, item in enumerate(order)}
+            valid = True
+            for constraint in model["constraints"]:
+                constraint_kind = constraint["kind"]
+                if constraint_kind == "before":
+                    valid &= positions[constraint["left"]] < positions[constraint["right"]]
+                elif constraint_kind == "immediately_before":
+                    valid &= (
+                        positions[constraint["right"]]
+                        == positions[constraint["left"]] + 1
+                    )
+                elif constraint_kind == "not_endpoint":
+                    valid &= positions[constraint["item"]] not in {
+                        1, len(items)
+                    }
+                elif constraint_kind == "not_adjacent":
+                    valid &= abs(
+                        positions[constraint["left"]]
+                        - positions[constraint["right"]]
+                    ) != 1
+                else:
+                    raise ValueError("Unsupported ordered constraint.")
+            if valid:
+                solutions.append(
+                    "".join(digits[item] for item in order[:model["take_first"]])
+                )
+        return solutions
     if kind == "digit_equations":
         solutions = []
-        for value in range(10000):
-            answer = f"{value:04d}"
-            digits = [int(digit) for digit in answer]
-            if all(
-                _expression_value(constraint["left"], digits)
-                == _expression_value(constraint["right"], digits)
-                for constraint in model["constraints"]
-            ):
-                solutions.append(answer)
+        digit_count = model.get("digit_count", 4)
+        minimum = model.get("digit_min", 0)
+        maximum = model.get("digit_max", 9)
+        answer_positions = model.get(
+            "answer_positions", list(range(digit_count))
+        )
+        for digits in itertools.product(
+            range(minimum, maximum + 1), repeat=digit_count
+        ):
+            valid = True
+            for constraint in model["constraints"]:
+                operation = constraint["op"]
+                if operation == "eq":
+                    valid &= (
+                        _expression_value(constraint["left"], digits)
+                        == _expression_value(constraint["right"], digits)
+                    )
+                elif operation == "all_different":
+                    values = [digits[index] for index in constraint["digits"]]
+                    valid &= len(set(values)) == len(values)
+                elif operation == "range":
+                    valid &= all(
+                        constraint["minimum"] <= digits[index]
+                        <= constraint["maximum"]
+                        for index in constraint["digits"]
+                    )
+                else:
+                    raise ValueError("Unsupported digit-equation constraint.")
+            if valid:
+                solutions.append(
+                    "".join(str(digits[index]) for index in answer_positions)
+                )
         return solutions
     if kind == "permutation":
         solutions = []
@@ -727,16 +1327,17 @@ def solve_reference_model(reference):
             if valid:
                 solutions.append("".join(arrangement))
         return solutions
-    if kind == "truth_table":
-        accepted = [
-            row["accepted"] and sum(row["truth_values"]) == 1
-            for row in model["cases"]
-        ]
-        return (
-            [model["accepted_answer"]]
-            if sum(accepted) == 1
-            else []
-        )
+    if kind == "truth_statements":
+        solutions = []
+        for state in model["states"]:
+            values = []
+            for statement in model["statements"]:
+                values.append(
+                    _truth_expression_value(statement, state, values)
+                )
+            if sum(values) == model["required_true"]:
+                solutions.append(model["answer_by_state"][state])
+        return solutions
     raise ValueError(f"Unsupported calibration solver: {kind}")
 
 
@@ -764,6 +1365,26 @@ def validate_positive_references():
             errors.append(f"{identifier}: unsupported mechanism")
         if reference["reasoning_pattern"] not in REASONING_PATTERNS:
             errors.append(f"{identifier}: unsupported reasoning pattern")
+        audit = EDITORIAL_PROSE_AUDIT.get(identifier)
+        if audit is None:
+            errors.append(f"{identifier}: missing editorial prose audit")
+        else:
+            if audit.get("independent_solution") != reference["answer"]:
+                errors.append(f"{identifier}: prose audit solution mismatch")
+            if not audit.get("derivation") or not audit.get("method"):
+                errors.append(f"{identifier}: incomplete editorial prose audit")
+            player_visible_text = " ".join(
+                [
+                    *(turn["text"] for turn in reference["dialogue"]),
+                    *(item["text"] for item in reference["earlier_clues"]),
+                    reference["recap"],
+                ]
+            )
+            for fact in audit.get("visible_facts", []):
+                if fact not in player_visible_text:
+                    errors.append(
+                        f"{identifier}: audited fact is not player-visible"
+                    )
         if len(reference["hints"]) != 3:
             errors.append(f"{identifier}: must have three hints")
         if len({
@@ -798,9 +1419,15 @@ def validate_positive_references():
                 )
         if reference["earlier_clues"] and not reference["recap"]:
             errors.append(f"{identifier}: earlier clue has no recovery recap")
+    expected_counts = {1: 3, 2: 4, 3: 5, 4: 3, 5: 3}
+    unexpected_audits = set(EDITORIAL_PROSE_AUDIT) - identifiers
+    for identifier in sorted(unexpected_audits):
+        errors.append(f"{identifier}: prose audit has no positive reference")
     for level, count in level_counts.items():
-        if count != 3:
-            errors.append(f"Level {level}: expected three positive references")
+        if count < 3:
+            errors.append(f"Level {level}: fewer than three positive references")
+        elif count != expected_counts[level]:
+            errors.append(f"Level {level}: unexpected positive reference count")
     return errors
 
 

@@ -6,16 +6,16 @@ from mystery_phone import engine, puzzle_calibration, puzzle_quality
 
 
 class PuzzleCalibrationTests(unittest.TestCase):
-    def test_reference_bank_has_three_exhaustively_unique_examples_per_level(self):
+    def test_reference_bank_has_at_least_three_exhaustively_unique_examples_per_level(self):
         references = puzzle_calibration.POSITIVE_REFERENCES
-        self.assertEqual(len(references), 15)
+        self.assertEqual(len(references), 18)
         self.assertEqual(
             {level: sum(item["difficulty"] == level for item in references)
              for level in range(1, 6)},
-            {level: 3 for level in range(1, 6)},
+            {1: 3, 2: 4, 3: 5, 4: 3, 5: 3},
         )
         self.assertEqual(puzzle_calibration.validate_positive_references(), [])
-        self.assertEqual(len({item["answer"] for item in references}), 15)
+        self.assertEqual(len({item["answer"] for item in references}), 18)
         for reference in references:
             with self.subTest(reference=reference["id"]):
                 self.assertEqual(
@@ -29,21 +29,67 @@ class PuzzleCalibrationTests(unittest.TestCase):
                     ("01", "02", "03", "04", "05")
                 ))
 
+    def test_editorial_prose_audit_is_complete_and_matches_player_visible_facts(self):
+        references_by_id = {
+            reference["id"]: reference
+            for reference in puzzle_calibration.POSITIVE_REFERENCES
+        }
+        self.assertEqual(
+            set(puzzle_calibration.EDITORIAL_PROSE_AUDIT),
+            set(references_by_id),
+        )
+        for identifier, audit in puzzle_calibration.EDITORIAL_PROSE_AUDIT.items():
+            reference = references_by_id[identifier]
+            with self.subTest(reference=identifier):
+                self.assertEqual(
+                    audit["independent_solution"],
+                    reference["answer"],
+                )
+                self.assertEqual(
+                    puzzle_calibration.solve_reference_model(reference),
+                    [audit["independent_solution"]],
+                )
+                self.assertTrue(audit["derivation"])
+                self.assertTrue(audit["method"])
+                visible_text = " ".join(
+                    [
+                        *(turn["text"] for turn in reference["dialogue"]),
+                        *(item["text"] for item in reference["earlier_clues"]),
+                        reference["recap"],
+                    ]
+                )
+                for fact in audit["visible_facts"]:
+                    self.assertIn(fact, visible_text)
+
     def test_models_use_exhaustive_enumeration_for_interconnected_examples(self):
         exhaustive = [
             reference
             for reference in puzzle_calibration.POSITIVE_REFERENCES
             if reference["solver"]["kind"] in {
-                "assignment", "digit_equations", "permutation"
+                "assignment",
+                "digit_equations",
+                "permutation",
+                "multi_variable_grid",
+                "ordered_constraints",
+                "timeline_order",
+                "truth_statements",
             }
         ]
-        self.assertGreaterEqual(len(exhaustive), 4)
+        self.assertGreaterEqual(len(exhaustive), 9)
         for reference in exhaustive:
             with self.subTest(reference=reference["id"]):
                 self.assertEqual(
                     puzzle_calibration.solve_reference_model(reference),
                     [reference["answer"]],
                 )
+
+    def test_references_do_not_use_private_evidence_tags_or_precomputed_truth_rows(self):
+        solver_kinds = {
+            reference["solver"]["kind"]
+            for reference in puzzle_calibration.POSITIVE_REFERENCES
+        }
+        self.assertNotIn("candidate_filter", solver_kinds)
+        self.assertNotIn("truth_table", solver_kinds)
 
     def test_contrasting_failures_cover_common_rejection_categories(self):
         failure_ids = {
