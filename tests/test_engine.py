@@ -769,6 +769,27 @@ class MysteryEngineTests(unittest.TestCase):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
 
+    def test_expanded_dialogue_turn_limit_is_opt_in_for_modular_generation(self):
+        case = valid_case()
+        extra_turns = [
+            {
+                "speaker": "William Murdoch" if index % 2 else "Julia Ogden",
+                "text": "We should compare that with the earlier account.",
+            }
+            for index in range(5)
+        ]
+        case["stages"][0]["dialogue_turns"].extend(extra_turns)
+        with self.assertRaisesRegex(ValueError, "invalid number of dialogue turns"):
+            engine.validate_case_data(case, max_lives=5)
+
+        case = valid_case()
+        case["stages"][0]["dialogue_turns"].extend(extra_turns)
+        engine.validate_case_data(
+            case,
+            max_lives=5,
+            max_dialogue_turns=engine.modular_generation.MAX_DIALOGUE_TURNS,
+        )
+
     def test_ordinary_investigation_dialogue_hard_word_count_boundaries(self):
         for word_count, accepted in (
             (49, False),
@@ -2628,6 +2649,107 @@ class MysteryEngineTests(unittest.TestCase):
             self.assertFalse(repeated["active"])
             self.assertEqual(Path(engine.OUTPUT_WAV).read_bytes(), ending_audio)
             self.assertEqual(render.call_count, 1)
+
+    def test_modular_multi_character_endings_use_and_replay_transactional_audio(self):
+        success_turns = [
+            {"speaker": "William Murdoch", "text": "The records are safe."},
+            {"speaker": "Julia Ogden", "text": "Your deductions made that possible."},
+        ]
+        failure_turns = [
+            {"speaker": "William Murdoch", "text": "The records cannot all be saved."},
+            {"speaker": "Julia Ogden", "text": "The evidence still helped us protect the callers."},
+        ]
+        alternate_failure_turns = [
+            {"speaker": "William Murdoch", "text": "The west wing must be sealed."},
+            {"speaker": "Julia Ogden", "text": "We can still move everyone to safety."},
+        ]
+        third_failure_turns = [
+            {"speaker": "William Murdoch", "text": "The signal has gone quiet."},
+            {"speaker": "Julia Ogden", "text": "But the earlier warning kept the ferry clear."},
+        ]
+        for outcome in ("success", "failure"):
+            with self.subTest(outcome=outcome):
+                state = active_state(valid_case(stage_count=1))
+                state["case"]["creative_contract_version"] = (
+                    engine.modular_generation.ADVENTURE_CONTRACT_VERSION
+                )
+                state["case"]["success_ending_dialogue"] = success_turns
+                state["case"]["failure_ending_dialogues"] = [
+                    failure_turns,
+                    alternate_failure_turns,
+                    third_failure_turns,
+                ]
+                state["case"]["failure_endings"] = [
+                    " ".join(turn["text"] for turn in ending)
+                    for ending in state["case"]["failure_ending_dialogues"]
+                ]
+                state["case"]["voice_profiles"] = {
+                    "William Murdoch": {"voice": "Iapetus", "style": "Measured."},
+                    "Julia Ogden": {"voice": "Aoede", "style": "Calm."},
+                }
+                state_path = Path(self.temporary_directory.name) / f"{outcome}.json"
+                history_path = Path(self.temporary_directory.name) / f"{outcome}_history.json"
+                job_id = "123456789012"
+                output_path = Path(self.temporary_directory.name) / f"{job_id}.wav"
+                code = (
+                    state["case"]["stages"][0]["answer"]
+                    if outcome == "success"
+                    else "9999"
+                )
+                with (
+                    patch.object(engine, "STATE_FILE", str(state_path)),
+                    patch.object(engine, "HISTORY_FILE", str(history_path)),
+                    patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                    patch.object(
+                        engine.random,
+                        "choice",
+                        return_value=state["case"]["failure_endings"][0],
+                    ),
+                ):
+                    engine.save_state(state)
+                    with patch.object(
+                        engine,
+                        "render_call",
+                        side_effect=engine.GeminiRequestError("timeout"),
+                    ):
+                        with self.assertRaises(engine.GeminiRequestError):
+                            engine.handle_dial(code, str(output_path))
+                    pending = engine.load_state()
+                    expected_turns = (
+                        success_turns if outcome == "success" else failure_turns
+                    )
+                    self.assertEqual(
+                        pending["pending_transition"]["audio"]["dialogue_turns"],
+                        expected_turns,
+                    )
+                    with patch.object(
+                        engine,
+                        "render_call",
+                        side_effect=self.write_synthetic_audio,
+                    ) as render:
+                        engine.handle_dial(code, str(output_path))
+                    completed = engine.load_state()
+                    self.assertEqual(
+                        render.call_args.kwargs["dialogue_turns"],
+                        expected_turns,
+                    )
+                    retained_path = engine._gameplay_recording_path(
+                        completed["last_transition"]["recording_file"]
+                    )
+                    retained_audio = Path(retained_path).read_bytes()
+
+                    if outcome == "success":
+                        self.assertTrue(
+                            engine.record_gameplay_notification(
+                                job_id, "webhook_failed"
+                            )
+                        )
+                        engine.handle_dial(code)
+                        self.assertEqual(
+                            Path(engine.OUTPUT_WAV).read_bytes(),
+                            retained_audio,
+                        )
+                        self.assertEqual(render.call_count, 1)
 
     def test_restart_before_audio_preparation_keeps_pending_answer_retryable(self):
         with tempfile.TemporaryDirectory() as directory:

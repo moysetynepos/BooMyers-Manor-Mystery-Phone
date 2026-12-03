@@ -239,6 +239,9 @@ two-request whole-case production generator remains the default and
 comparison baseline. A20 adds no repair loop, model fallback, new callbacks,
 audio assets, or Christmas story content. Synthetic tests validate structure
 and boundaries, not real creative quality.
+A20A refines modular-only evidence, repetition history, bounded dialogue, and
+structured multi-character endings without changing the production or
+Christmas-preparation defaults; see the same architecture document.
 
 ## 8. Prioritised development backlog and traceability
 

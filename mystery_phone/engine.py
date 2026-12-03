@@ -1288,6 +1288,26 @@ def _case_voice_profiles(case_data, villain_name, recent_history=None):
         if isinstance(turn, dict)
         and isinstance(turn.get("speaker"), str)
     )
+    speakers.extend(
+        turn["speaker"]
+        for turn in (
+            case_data.get("success_ending_dialogue")
+            if isinstance(case_data.get("success_ending_dialogue"), list)
+            else []
+        )
+        if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+    )
+    speakers.extend(
+        turn["speaker"]
+        for ending in (
+            case_data.get("failure_ending_dialogues")
+            if isinstance(case_data.get("failure_ending_dialogues"), list)
+            else []
+        )
+        if isinstance(ending, list)
+        for turn in ending
+        if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+    )
     speakers = sorted({speaker for speaker in speakers if speaker})
     established_profiles = {}
     for entry in recent_history or []:
@@ -2762,6 +2782,13 @@ def _render_pending_gameplay_audio(state, pending, output_path):
         )
         return
     if kind == "call":
+        dialogue_options = {}
+        dialogue_turns = audio.get("dialogue_turns")
+        if isinstance(dialogue_turns, list):
+            dialogue_options["dialogue_turns"] = dialogue_turns
+            speaker_profiles = audio.get("speaker_profiles")
+            if isinstance(speaker_profiles, dict):
+                dialogue_options["speaker_profiles"] = speaker_profiles
         render_call(
             get_api_key(),
             op_text=audio.get("operator_text"),
@@ -2772,6 +2799,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             output_wav=output_path,
             update_latest=False,
             write_fallback=False,
+            **dialogue_options,
         )
         return
     if kind == "operator":
@@ -3573,10 +3601,12 @@ def validate_case_data(
     min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
     max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
     minimum_distinct_styles=0, difficulty=None, christmas=False,
-    require_puzzle_metadata=False
+    require_puzzle_metadata=False, max_dialogue_turns=MAX_DIALOGUE_TURNS
 ):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
+    if type(max_dialogue_turns) is not int or max_dialogue_turns < 1:
+        raise ValueError("max_dialogue_turns must be a positive integer")
     stages = case_data.get("stages")
     if not isinstance(stages, list) or not 5 <= len(stages) <= 10:
         raise ValueError("the case must contain between five and ten stages")
@@ -3603,7 +3633,7 @@ def validate_case_data(
 
         turns = stage.get("dialogue_turns")
         if turns is not None:
-            if not isinstance(turns, list) or not 1 <= len(turns) <= MAX_DIALOGUE_TURNS:
+            if not isinstance(turns, list) or not 1 <= len(turns) <= max_dialogue_turns:
                 raise ValueError(f"stage {index} has an invalid number of dialogue turns")
             for turn in turns:
                 if (
@@ -3950,8 +3980,37 @@ def _generate_modular_case_state(
     previous_state = load_state()
     recent_history = _recent_case_history()
     if previous_state and isinstance(previous_state.get("case"), dict):
+        previous_case = previous_state["case"]
+        foundation = previous_case.get("story_foundation", {})
+        opposing_force = (
+            foundation.get("opposing_force", {})
+            if isinstance(foundation, dict)
+            else {}
+        )
         recent_history.append({
-            "voice_profiles": previous_state["case"].get("voice_profiles", {}),
+            "theme_code": previous_state.get("theme_code"),
+            "theme_name": previous_state.get("theme_name"),
+            "title": previous_case.get("case_title"),
+            "principal_antagonist": (
+                previous_state.get("villain_name")
+                or (
+                    opposing_force.get("name")
+                    if isinstance(opposing_force, dict)
+                    else None
+                )
+            ),
+            "supporting_characters": previous_case.get(
+                "supporting_characters", []
+            ),
+            "puzzle_styles": [
+                stage.get("puzzle_style")
+                for stage in previous_case.get("stages", [])
+                if isinstance(stage, dict)
+                and stage.get("puzzle_style") in PUZZLE_STYLES
+            ],
+            "reasoning_patterns": _case_reasoning_patterns(previous_case),
+            "voice_profiles": previous_case.get("voice_profiles", {}),
+            "summary": previous_case.get("case_summary"),
         })
         recent_history = recent_history[-8:]
     try:
@@ -3967,6 +4026,7 @@ def _generate_modular_case_state(
             case_validation_category=_case_validation_failure_category,
             case_review_prompt=_case_review_prompt,
             request_timeout_seconds=GEMINI_TEXT_CONFIG.request_timeout_seconds,
+            repetition_history=_history_context(recent_history),
         )
     except modular_generation.ModularGenerationError as error:
         raise GeminiGenerationError(error.category) from None
@@ -4512,6 +4572,74 @@ def failure_ending_for_case(state):
     )
 
 
+def _terminal_ending_dialogue_options(state, outcome, ending_text=None):
+    case = state.get("case", {})
+    if (
+        case.get("creative_contract_version")
+        != modular_generation.ADVENTURE_CONTRACT_VERSION
+    ):
+        return {}
+    if outcome == "success":
+        turns = case.get("success_ending_dialogue")
+        if turns is None:
+            return {}
+    elif outcome == "failure":
+        endings = case.get("failure_endings", [])
+        ending_dialogues = case.get("failure_ending_dialogues")
+        if ending_dialogues is None:
+            return {}
+        ending_index = next(
+            (
+                index
+                for index, ending in enumerate(endings)
+                if ending == ending_text
+            ),
+            None,
+        )
+        if (
+            ending_index is None
+            or not isinstance(ending_dialogues, list)
+            or ending_index >= len(ending_dialogues)
+        ):
+            raise RuntimeError("Saved case has no matching structured failure ending.")
+        turns = ending_dialogues[ending_index]
+    else:
+        raise ValueError("Unsupported terminal outcome.")
+
+    if not isinstance(turns, list) or not turns:
+        raise RuntimeError("Saved case contains invalid structured ending dialogue.")
+    profiles = case.get("voice_profiles")
+    if (
+        any(
+            not isinstance(turn, dict)
+            or set(turn) != {"speaker", "text"}
+            or not _profile_string(turn.get("speaker"), 120)
+            or not _profile_string(turn.get("text"), 800)
+            for turn in turns
+        )
+    ):
+        raise RuntimeError("Saved case contains invalid structured ending dialogue.")
+    speakers = {turn["speaker"] for turn in turns}
+    if (
+        len(speakers) < 2
+        or not isinstance(profiles, dict)
+        or any(
+            not isinstance(profiles.get(speaker), dict)
+            or not _profile_string(profiles[speaker].get("voice"), 40)
+            or not _profile_string(profiles[speaker].get("style"), 240)
+            for speaker in speakers
+        )
+    ):
+        raise RuntimeError("Saved case has incomplete structured ending voice profiles.")
+    return {
+        "dialogue_turns": copy.deepcopy(turns),
+        "speaker_profiles": {
+            speaker: copy.deepcopy(profiles[speaker])
+            for speaker in speakers
+        },
+    }
+
+
 # =============================================================================
 # MAIN DIAL HANDLER
 # =============================================================================
@@ -4963,6 +5091,9 @@ def _handle_dial(raw_code, output_wav=None):
                     "caller_voice": theme["villain_voice"],
                     "caller_style": theme["villain_style"],
                     "sfx_tag": theme["sfx_tag"],
+                    **_terminal_ending_dialogue_options(
+                        state, "failure", bad_speech
+                    ),
                 },
                 output_wav,
             )
@@ -5000,6 +5131,9 @@ def _handle_dial(raw_code, output_wav=None):
                         "caller_voice": theme["voice"],
                         "caller_style": theme["voice_style"],
                         "sfx_tag": theme["sfx_tag"],
+                        **_terminal_ending_dialogue_options(
+                            state, "success", caller_win
+                        ),
                     },
                     output_wav,
                 )
@@ -5073,6 +5207,9 @@ def _handle_dial(raw_code, output_wav=None):
                         "caller_voice": theme["villain_voice"],
                         "caller_style": theme["villain_style"],
                         "sfx_tag": theme["sfx_tag"],
+                        **_terminal_ending_dialogue_options(
+                            state, "failure", bad_speech
+                        ),
                     },
                     output_wav,
                 )

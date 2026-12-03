@@ -16,10 +16,15 @@ else:
 
 
 LOGGER = logging.getLogger(__name__)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ADVENTURE_CONTRACT_VERSION = 1
 STAGE_COUNT = 5
 MAX_REQUESTS = 5
+MAX_DIALOGUE_TURNS = 12
+MAX_DIALOGUE_TURN_WORDS = 150
+MAX_INVESTIGATION_WORDS = 500
+MAX_TRANSITION_WORDS = 250
+MAX_ENDING_WORDS = 500
 REQUEST_SEQUENCE = (
     "modular_story_architect",
     "modular_puzzle_designer",
@@ -109,6 +114,7 @@ _PUZZLE_FIELDS = {
     "narrative_purpose",
     "player_task",
     "fact_ids",
+    "evidence_ids",
     "reasoning_mechanism",
     "puzzle_style",
     "reasoning_pattern",
@@ -117,14 +123,22 @@ _PUZZLE_FIELDS = {
     "earlier_clue_dependencies",
     "hints",
 }
+_EVIDENCE_FIELDS = {
+    "evidence_id",
+    "opportunity_stage",
+    "disclosure_stage",
+    "disclosed_by",
+    "statement",
+}
 _SCRIPT_FIELDS = {
     "schema_version",
     "operator_intro",
     "scenes",
     "fact_dialogue_map",
+    "evidence_dialogue_map",
     "victory_operator",
-    "success_ending",
-    "failure_endings",
+    "success_ending_dialogue",
+    "failure_ending_dialogues",
 }
 _SCENE_FIELDS = {
     "stage",
@@ -137,6 +151,13 @@ _SCENE_FIELDS = {
 }
 _DIRECTION_FIELDS = {"scene", "speaker", "direction"}
 _FACT_MAP_FIELDS = {"stage", "fact_id", "location", "speaker", "quote"}
+_EVIDENCE_MAP_FIELDS = {
+    "stage",
+    "evidence_id",
+    "location",
+    "speaker",
+    "quote",
+}
 _EDITOR_CHECKS = (
     "story_coherence",
     "continuity",
@@ -272,7 +293,7 @@ fictional details only.
 
 Return ONLY JSON with this exact structure. Do not add fields:
 {{
-  "schema_version": 1,
+  "schema_version": {SCHEMA_VERSION},
   "theme": {_prompt_json(theme)},
   "difficulty": {difficulty},
   "case_title": "Short evocative title",
@@ -365,7 +386,12 @@ be empty. Never include a puzzle mechanism or a four-digit solution.
 """
 
 
-def puzzle_designer_prompt(foundation, difficulty, reserved_codes):
+def puzzle_designer_prompt(
+    foundation,
+    difficulty,
+    reserved_codes,
+    repetition_history="No previous cases are recorded.",
+):
     calibration = puzzle_calibration.prompt_calibration_block(
         difficulty, random, allowed_levels=range(1, 6)
     )
@@ -385,8 +411,26 @@ never above, the requested level.
 Build exactly five audio-only puzzles from the foundation's puzzle
 opportunities. Each must serve its stated narrative purpose, use only
 established fact IDs available by that stage, and materially help answer the
-player question. Use varied reasoning mechanisms. A four-digit telephone
-entry is only the answer format; it need not represent a literal lock.
+player question. The Story Architect's facts, character motivations, major
+events, secrets, twists, and endings are canonical and cannot be changed.
+
+You may add limited puzzle-specific evidence, such as a badge number, arrival
+time, room assignment, or recorded observation, when the relevant opportunity
+needs it. Additional evidence must be internally consistent with the
+canonical world, chronology, characters, and plot; it must not revise or
+reinterpret a protected fact. Give each item a stable ID of the form
+"evidence_short_name", name the opportunity stage and the stage where it is
+first disclosed, and attribute it to an established character. For this
+bounded contract, disclose new evidence in the same stage as its opportunity.
+Use no more than 16 additional evidence items for an opportunity. Additional
+evidence is optional when the canonical facts already support the puzzle. The
+puzzle at that stage must reference each evidence ID it uses. Do not add
+unreferenced evidence or use canonical fact IDs for new evidence. The
+Radio Drama Writer must speak each required statement in that stage's
+investigation dialogue.
+
+Use varied reasoning mechanisms. A four-digit telephone entry is only the
+answer format; it need not represent a literal lock.
 Every answer must be uniquely supported by spoken evidence, with a precise
 private derivation. No visual-only information, obscure knowledge, hidden
 mapping, unstated assumptions, or answer copied directly from a clue.
@@ -399,6 +443,15 @@ connect facts, then explain the method without giving the result. Do not let a
 hint, mechanism label, or proof replace an independent solve.
 
 {creative_calibration_block("puzzle_designer")}
+
+RECENT CASE AND REASONING-PATTERN HISTORY:
+{repetition_history}
+
+Avoid repeating recent reasoning structures where practical. Do not disguise
+the same deduction by changing character names, numbers, or setting. Prefer
+a genuinely different constraint structure or inference, while preserving
+the selected difficulty and story purpose. History is non-spoiler guidance,
+not a mandate to avoid a whole mechanism family.
 
 STORY FOUNDATION:
 {_prompt_json(foundation)}
@@ -414,15 +467,25 @@ Use only supported reasoning-pattern identifiers:
 
 Return ONLY JSON with this exact structure:
 {{
-  "schema_version": 1,
+  "schema_version": {SCHEMA_VERSION},
   "theme": {_prompt_json(foundation["theme"])},
   "difficulty": {difficulty},
+  "additional_evidence": [
+    {{
+      "evidence_id": "evidence_short_name",
+      "opportunity_stage": 1,
+      "disclosure_stage": 1,
+      "disclosed_by": "Established character name",
+      "statement": "A concise new observation or detail"
+    }}
+  ],
   "puzzles": [
     {{
       "stage": 1,
       "narrative_purpose": "Copy the approved opportunity purpose exactly",
       "player_task": "The concrete inference the player must make",
       "fact_ids": ["fact_1", "fact_2"],
+      "evidence_ids": ["evidence_short_name"],
       "reasoning_mechanism": "Describe the actual reasoning",
       "puzzle_style": "An accurate supported style",
       "reasoning_pattern": "An accurate supported pattern",
@@ -439,17 +502,25 @@ Return ONLY JSON with this exact structure:
 def _writer_puzzle_cards(puzzle_blueprint):
     return [
         {
-            key: puzzle[key]
-            for key in (
-                "stage",
-                "narrative_purpose",
-                "player_task",
-                "fact_ids",
-                "reasoning_mechanism",
-                "puzzle_style",
-                "reasoning_pattern",
-                "earlier_clue_dependencies",
-            )
+            **{
+                key: puzzle[key]
+                for key in (
+                    "stage",
+                    "narrative_purpose",
+                    "player_task",
+                    "fact_ids",
+                    "evidence_ids",
+                    "reasoning_mechanism",
+                    "puzzle_style",
+                    "reasoning_pattern",
+                    "earlier_clue_dependencies",
+                )
+            },
+            "required_additional_evidence": [
+                evidence
+                for evidence in puzzle_blueprint["additional_evidence"]
+                if evidence["evidence_id"] in puzzle["evidence_ids"]
+            ],
         }
         for puzzle in puzzle_blueprint["puzzles"]
     ]
@@ -486,10 +557,15 @@ clue without announcing restored lives or a new stage. Stage 5 has no
 intermediate success transition; the existing final success recording
 delivers its resolution. Do not introduce any extra callback.
 
-Scenes may be short or long according to their dramatic purpose. About
-30-350 spoken words is indicative, not a minimum or maximum. Do not pad.
-Level 1 adventures target about 30 minutes or less including listening,
-solving, and reasonable hint use; this is a design target, not a guarantee.
+Scenes may be short or long according to their dramatic purpose. Aim for
+about 30-350 spoken words; this is guidance, not a required range. Each
+investigation has a hard ceiling of {MAX_INVESTIGATION_WORDS} spoken words
+and each success transition {MAX_TRANSITION_WORDS}; each individual turn is
+limited to {MAX_DIALOGUE_TURN_WORDS} words and at most {MAX_DIALOGUE_TURNS}
+turns. Use only as many turns as the scene needs; do not pad or force long
+conversations. Level 1 adventures target about 30 minutes or less including
+listening, solving, and reasonable hint use; this is a design target, not a
+guarantee. Keep the primary-path script concise enough to support that target.
 Keep spoken dialogue, speaker identity, performance directions, atmospheric
 cues, and narrative transitions in separate fields. Directions and cues are
 never spoken. Do not choose TTS voices, music, or sound-effect assets.
@@ -498,10 +574,14 @@ inside spoken text.
 
 For every established fact, provide a contiguous quote showing its first
 disclosure in the correct scene and speaker. For every puzzle fact, provide
-a quote in that stage's investigation dialogue or recap. A prior fact must be
-recoverable from the current scene or its existing recap; do not assume the
-player can replay every earlier recording. Recaps must use established facts
-only, avoid future revelations, and never give away an answer.
+a quote in that stage's investigation dialogue or recap. For every
+puzzle-specific evidence item, speak its statement faithfully in the
+specified character's investigation dialogue at the required stage and
+provide a matching evidence-map entry. Do not change or embellish evidence in
+a way that changes its meaning. A prior fact must be recoverable from the
+current scene or its existing recap; do not assume the player can replay
+every earlier recording. Recaps must use established facts only, avoid future
+revelations, and never give away an answer.
 
 {creative_calibration_block("radio_writer")}
 
@@ -513,12 +593,17 @@ ANSWER-FREE PUZZLE CARDS:
 
 Create at least {max_lives - 1} distinct escalating wrong-answer reactions
 per stage; they may add tension but must not alter puzzle facts. The story
-must have distinct success and failure resolutions. Do not tell players they
-solved the mystery in a failure ending. Do not copy the synthetic examples.
+must have distinct success and failure resolutions. Write a structured
+multi-character conversation for the success ending and for each of at least
+three distinct failure alternatives. Each resolution should give characters
+meaningful reactions and consequences; failure must not claim the player
+solved the problem. Keep each ending to at most {MAX_DIALOGUE_TURNS} turns
+and {MAX_ENDING_WORDS} spoken words, with at least two principal characters
+speaking. Do not copy the synthetic examples.
 
 Return ONLY JSON with this exact structure:
 {{
-  "schema_version": 1,
+  "schema_version": {SCHEMA_VERSION},
   "operator_intro": "Short, engaging opening by The Operator",
   "scenes": [
     {{
@@ -552,20 +637,44 @@ Return ONLY JSON with this exact structure:
       "quote": "Contiguous exact quote from the specified field"
     }}
   ],
+  "evidence_dialogue_map": [
+    {{
+      "stage": 1,
+      "evidence_id": "evidence_short_name",
+      "location": "investigation",
+      "speaker": "Established character name",
+      "quote": "Exact spoken evidence statement"
+    }}
+  ],
   "victory_operator": "Brief natural closing line by The Operator",
-  "success_ending": "Distinct spoken success resolution",
-  "failure_endings": [
-    "A coherent failure outcome",
-    "A different coherent failure outcome",
-    "A third distinct failure outcome"
+  "success_ending_dialogue": [
+    {{"speaker": "Character name", "text": "Spoken resolution"}},
+    {{"speaker": "Another character name", "text": "Meaningful response"}}
+  ],
+  "failure_ending_dialogues": [
+    [
+      {{"speaker": "Character name", "text": "Spoken failure outcome"}},
+      {{"speaker": "Another character name", "text": "Meaningful response"}}
+    ],
+    [
+      {{"speaker": "Character name", "text": "A distinct failure outcome"}},
+      {{"speaker": "Another character name", "text": "Meaningful response"}}
+    ],
+    [
+      {{"speaker": "Character name", "text": "A third failure outcome"}},
+      {{"speaker": "Another character name", "text": "Meaningful response"}}
+    ]
   ]
 }}
-Use 1-6 dialogue turns per investigation and transition, with each turn
-containing only speaker and spoken text. Stage 5's success_transition is an
-empty list. Use exactly five ordered scenes. The required dialogue speakers
-are the approved character names or The Operator; a final success_ending may
-use The Caller. Provide every required fact-map entry and no invented fact
-IDs. Do not repeat the synthetic examples' wording, names, setting, or plot.
+Use 1-{MAX_DIALOGUE_TURNS} dialogue turns per investigation and transition,
+with each turn containing only speaker and spoken text. Use only as many as
+needed. Stage 5's success_transition is an empty list. Use exactly five
+ordered scenes. Required dialogue speakers are the approved character names
+or The Operator. Endings use established character names, not an anonymous
+The Caller. Provide every required fact- and evidence-map entry and no
+invented IDs. The ending turn text is the complete ending; no separate
+monologue field is needed. Do not repeat the synthetic examples' wording,
+names, setting, or plot.
 """
 
 
@@ -751,7 +860,16 @@ def _validate_foundation(foundation, theme, difficulty):
 
 
 def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
-    if not _exact_fields(blueprint, {"schema_version", "theme", "difficulty", "puzzles"}):
+    if not _exact_fields(
+        blueprint,
+        {
+            "schema_version",
+            "theme",
+            "difficulty",
+            "additional_evidence",
+            "puzzles",
+        },
+    ):
         _reject("puzzle_blueprint_fields_invalid")
     if type(blueprint.get("schema_version")) is not int or blueprint["schema_version"] != SCHEMA_VERSION:
         _reject("puzzle_blueprint_version_invalid")
@@ -767,9 +885,48 @@ def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
 
     facts = {fact["fact_id"]: fact for fact in foundation["established_facts"]}
     opportunities = foundation["puzzle_opportunities"]
+    characters = {
+        character["name"].casefold()
+        for character in foundation["characters"]
+    }
+    canonical_statements = {
+        _normalized_text(fact["statement"])
+        for fact in foundation["established_facts"]
+    }
+    additional_evidence = blueprint.get("additional_evidence")
+    if (
+        not isinstance(additional_evidence, list)
+        or len(additional_evidence) > STAGE_COUNT * 16
+    ):
+        _reject("puzzle_blueprint_evidence_invalid")
+    evidence_by_id = {}
+    evidence_statements = set()
+    for evidence in additional_evidence:
+        evidence_id = evidence.get("evidence_id") if isinstance(evidence, dict) else None
+        statement = evidence.get("statement") if isinstance(evidence, dict) else None
+        if (
+            not _exact_fields(evidence, _EVIDENCE_FIELDS)
+            or not isinstance(evidence_id, str)
+            or re.fullmatch(r"evidence_[a-z0-9_]{1,48}", evidence_id) is None
+            or evidence_id in evidence_by_id
+            or type(evidence.get("opportunity_stage")) is not int
+            or not 1 <= evidence["opportunity_stage"] <= STAGE_COUNT
+            or type(evidence.get("disclosure_stage")) is not int
+            or evidence["disclosure_stage"] != evidence["opportunity_stage"]
+            or not isinstance(evidence.get("disclosed_by"), str)
+            or evidence["disclosed_by"].casefold() not in characters
+            or not _is_spoken_text(statement, 600)
+            or _normalized_text(statement) in canonical_statements
+            or _normalized_text(statement) in evidence_statements
+        ):
+            _reject("puzzle_blueprint_evidence_invalid")
+        evidence_by_id[evidence_id] = evidence
+        evidence_statements.add(_normalized_text(statement))
+
     answers = set()
     styles = []
     patterns = []
+    evidence_references = {}
     for index, puzzle in enumerate(puzzles, start=1):
         if (
             not _exact_fields(puzzle, _PUZZLE_FIELDS)
@@ -790,6 +947,16 @@ def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
             or not set(puzzle["fact_ids"]).issubset(
                 opportunities[index - 1]["relevant_fact_ids"]
             )
+            or not isinstance(puzzle.get("evidence_ids"), list)
+            or len(puzzle["evidence_ids"]) > 16
+            or any(
+                not isinstance(evidence_id, str)
+                or evidence_id not in evidence_by_id
+                or evidence_by_id[evidence_id]["opportunity_stage"] != index
+                or evidence_by_id[evidence_id]["disclosure_stage"] > index
+                for evidence_id in puzzle["evidence_ids"]
+            )
+            or len(set(puzzle["evidence_ids"])) != len(puzzle["evidence_ids"])
             or any(
                 facts[fact_id]["first_revealed_stage"] > index
                 or (
@@ -801,6 +968,10 @@ def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
             )
         ):
             _reject("puzzle_blueprint_stage_invalid")
+        for evidence_id in puzzle["evidence_ids"]:
+            evidence_references[evidence_id] = (
+                evidence_references.get(evidence_id, 0) + 1
+            )
 
         answer = puzzle.get("answer")
         if (
@@ -861,6 +1032,12 @@ def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
         ):
             _reject("puzzle_blueprint_hints_invalid")
 
+    if (
+        set(evidence_references) != set(evidence_by_id)
+        or any(count != 1 for count in evidence_references.values())
+    ):
+        _reject("puzzle_blueprint_evidence_reference_invalid")
+
     if max(styles.count(style) for style in set(styles)) > 2:
         _reject("puzzle_blueprint_style_variety_invalid")
     if len(set(styles)) < 4:
@@ -872,6 +1049,46 @@ def _validate_puzzle_blueprint(blueprint, foundation, reserved_codes):
     return blueprint
 
 
+def _valid_dialogue_sequence(
+    turns,
+    known_speakers,
+    *,
+    maximum_turns=MAX_DIALOGUE_TURNS,
+    maximum_total_words,
+    require_two_characters=False,
+):
+    if (
+        not isinstance(turns, list)
+        or not 1 <= len(turns) <= maximum_turns
+        or any(
+            not _exact_fields(turn, {"speaker", "text"})
+            or not _is_text(turn.get("speaker"), 120)
+            or turn["speaker"].casefold() not in known_speakers
+            or not _is_spoken_text(turn.get("text"), 800)
+            or _word_count(turn["text"]) > MAX_DIALOGUE_TURN_WORDS
+            for turn in turns
+        )
+        or sum(_word_count(turn["text"]) for turn in turns)
+        > maximum_total_words
+    ):
+        return False
+    if require_two_characters:
+        character_speakers = {
+            turn["speaker"].casefold()
+            for turn in turns
+            if turn["speaker"].casefold() not in {
+                speaker.casefold() for speaker in _SYSTEM_SPEAKERS
+            }
+        }
+        if len(character_speakers) < 2:
+            return False
+    return True
+
+
+def _dialogue_text(turns):
+    return " ".join(turn["text"] for turn in turns)
+
+
 def _validate_script(script, foundation, puzzle_blueprint, max_lives):
     if not _exact_fields(script, _SCRIPT_FIELDS):
         _reject("radio_script_fields_invalid")
@@ -879,18 +1096,7 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
         _reject("radio_script_version_invalid")
     if not _is_spoken_text(script.get("operator_intro"), 1200):
         _reject("radio_script_opening_invalid")
-    for field in ("victory_operator", "success_ending"):
-        if not _is_spoken_text(script.get(field), 2000):
-            _reject("radio_script_endings_invalid")
-    failure_endings = script.get("failure_endings")
-    if (
-        not isinstance(failure_endings, list)
-        or len(failure_endings) < 3
-        or not all(_is_spoken_text(ending, 2000) for ending in failure_endings)
-        or len({ending.casefold() for ending in failure_endings}) < 3
-        or script.get("success_ending", "").casefold()
-        in {ending.casefold() for ending in failure_endings}
-    ):
+    if not _is_spoken_text(script.get("victory_operator"), 1200):
         _reject("radio_script_endings_invalid")
 
     character_names = {
@@ -900,6 +1106,37 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
     known_speakers = character_names | {
         speaker.casefold() for speaker in _SYSTEM_SPEAKERS
     }
+    success_ending = script.get("success_ending_dialogue")
+    failure_endings = script.get("failure_ending_dialogues")
+    if (
+        not _valid_dialogue_sequence(
+            success_ending,
+            known_speakers,
+            maximum_total_words=MAX_ENDING_WORDS,
+            require_two_characters=True,
+        )
+        or not isinstance(failure_endings, list)
+        or not 3 <= len(failure_endings) <= 5
+        or any(
+            not _valid_dialogue_sequence(
+                ending,
+                known_speakers,
+                maximum_total_words=MAX_ENDING_WORDS,
+                require_two_characters=True,
+            )
+            for ending in failure_endings
+        )
+    ):
+        _reject("radio_script_endings_invalid")
+    ending_texts = [_dialogue_text(ending) for ending in failure_endings]
+    if (
+        len({_normalized_text(ending) for ending in ending_texts})
+        != len(ending_texts)
+        or _normalized_text(_dialogue_text(success_ending))
+        in {_normalized_text(ending) for ending in ending_texts}
+    ):
+        _reject("radio_script_endings_invalid")
+
     scenes = script.get("scenes")
     if not isinstance(scenes, list) or len(scenes) != STAGE_COUNT:
         _reject("radio_script_scene_count_invalid")
@@ -914,31 +1151,21 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
             _reject("radio_script_scene_invalid")
 
         turns = scene.get("dialogue_turns")
-        if (
-            not isinstance(turns, list)
-            or not 1 <= len(turns) <= 6
-            or any(
-                not _exact_fields(turn, {"speaker", "text"})
-                or not _is_text(turn.get("speaker"), 120)
-                or turn["speaker"].casefold() not in known_speakers
-                or not _is_spoken_text(turn.get("text"), 800)
-                for turn in turns
-            )
+        if not _valid_dialogue_sequence(
+            turns,
+            known_speakers,
+            maximum_total_words=MAX_INVESTIGATION_WORDS,
         ):
             _reject("radio_script_dialogue_invalid")
 
         transitions = scene.get("success_transition")
         if (
-            not isinstance(transitions, list)
-            or (index < STAGE_COUNT and not 1 <= len(transitions) <= 6)
+            (index < STAGE_COUNT and not _valid_dialogue_sequence(
+                transitions,
+                known_speakers,
+                maximum_total_words=MAX_TRANSITION_WORDS,
+            ))
             or (index == STAGE_COUNT and transitions != [])
-            or any(
-                not _exact_fields(turn, {"speaker", "text"})
-                or not _is_text(turn.get("speaker"), 120)
-                or turn["speaker"].casefold() not in known_speakers
-                or not _is_spoken_text(turn.get("text"), 800)
-                for turn in transitions
-            )
         ):
             _reject("radio_script_transition_invalid")
 
@@ -1040,7 +1267,8 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
             else:
                 valid_source = (
                     entry["location"] == "success_ending"
-                    and entry["speaker"].casefold() == "the caller"
+                    and entry["speaker"].casefold()
+                    == source["disclosed_by"].casefold()
                 )
             if not valid_source:
                 _reject("radio_script_fact_timing_invalid")
@@ -1071,9 +1299,12 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
             )
         elif entry["location"] == "success_ending":
             quote_present = (
-                entry["speaker"].casefold() == "the caller"
-                and _normalized_text(entry["quote"])
-                in _normalized_text(script["success_ending"])
+                any(
+                    turn["speaker"].casefold() == entry["speaker"].casefold()
+                    and _normalized_text(entry["quote"])
+                    in _normalized_text(turn["text"])
+                    for turn in script["success_ending_dialogue"]
+                )
             )
         else:
             quote_present = (
@@ -1087,6 +1318,54 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
 
     if set(entries) != expected_fact_uses:
         _reject("radio_script_fact_map_invalid")
+
+    evidence_by_id = {
+        evidence["evidence_id"]: evidence
+        for evidence in puzzle_blueprint["additional_evidence"]
+    }
+    expected_evidence_uses = set(evidence_by_id)
+    evidence_map = script.get("evidence_dialogue_map")
+    if (
+        not isinstance(evidence_map, list)
+        or len(evidence_map) != len(expected_evidence_uses)
+    ):
+        _reject("radio_script_evidence_map_invalid")
+    evidence_entries = {}
+    for entry in evidence_map:
+        if (
+            not _exact_fields(entry, _EVIDENCE_MAP_FIELDS)
+            or type(entry.get("stage")) is not int
+            or not 1 <= entry["stage"] <= STAGE_COUNT
+            or not _is_text(entry.get("evidence_id"), 64)
+            or entry["evidence_id"] not in evidence_by_id
+            or entry.get("location") != "investigation"
+            or not _is_text(entry.get("speaker"), 120)
+            or not _is_text(entry.get("quote"), 600)
+        ):
+            _reject("radio_script_evidence_map_invalid")
+        evidence = evidence_by_id[entry["evidence_id"]]
+        evidence_id = entry["evidence_id"]
+        if (
+            evidence_id in evidence_entries
+            or entry["stage"] != evidence["disclosure_stage"]
+            or entry["stage"] != evidence["opportunity_stage"]
+            or entry["speaker"].casefold()
+            != evidence["disclosed_by"].casefold()
+            or _normalized_text(evidence["statement"])
+            not in _normalized_text(entry["quote"])
+        ):
+            _reject("radio_script_evidence_timing_invalid")
+        stage_scene = scenes[entry["stage"] - 1]
+        if not any(
+            turn["speaker"].casefold() == entry["speaker"].casefold()
+            and _normalized_text(entry["quote"])
+            in _normalized_text(turn["text"])
+            for turn in stage_scene["dialogue_turns"]
+        ):
+            _reject("radio_script_evidence_quote_missing")
+        evidence_entries[evidence_id] = entry
+    if set(evidence_entries) != expected_evidence_uses:
+        _reject("radio_script_evidence_map_invalid")
 
     for stage, puzzle in enumerate(puzzle_blueprint["puzzles"], start=1):
         for fact_id in puzzle["fact_ids"]:
@@ -1108,6 +1387,17 @@ def _validate_script(script, foundation, puzzle_blueprint, max_lives):
             for text in player_visible
         ):
             _reject("radio_script_future_fact_leakage")
+
+    for evidence in puzzle_blueprint["additional_evidence"]:
+        statement = _normalized_text(evidence["statement"])
+        for scene in scenes[: evidence["disclosure_stage"] - 1]:
+            earlier_text = [
+                scene["recap"],
+                *(turn["text"] for turn in scene["dialogue_turns"]),
+                *(turn["text"] for turn in scene["success_transition"]),
+            ]
+            if any(statement in _normalized_text(text) for text in earlier_text):
+                _reject("radio_script_future_evidence_leakage")
 
     for fact in foundation["established_facts"]:
         first_stage = fact["first_revealed_stage"]
@@ -1204,6 +1494,7 @@ def _build_case(foundation, puzzle_blueprint, script):
                 "narrative_purpose",
                 "player_task",
                 "fact_ids",
+                "evidence_ids",
                 "reasoning_mechanism",
                 "puzzle_style",
                 "reasoning_pattern",
@@ -1226,13 +1517,22 @@ def _build_case(foundation, puzzle_blueprint, script):
         "character_profiles": foundation["characters"],
         "story_foundation": foundation,
         "puzzle_design": puzzle_design,
+        "additional_puzzle_evidence": puzzle_blueprint["additional_evidence"],
+        "additional_evidence_dialogue_map": script["evidence_dialogue_map"],
         "narrative_fact_ledger": narrative_fact_ledger,
         "operator_intro": script["operator_intro"],
         "stages": stages,
         "victory_operator": script["victory_operator"],
-        "victory_caller": script["success_ending"],
-        "bad_ending_villain": script["failure_endings"][0],
-        "failure_endings": script["failure_endings"],
+        "success_ending_dialogue": script["success_ending_dialogue"],
+        "victory_caller": _dialogue_text(script["success_ending_dialogue"]),
+        "failure_ending_dialogues": script["failure_ending_dialogues"],
+        "failure_endings": [
+            _dialogue_text(ending)
+            for ending in script["failure_ending_dialogues"]
+        ],
+        "bad_ending_villain": _dialogue_text(
+            script["failure_ending_dialogues"][0]
+        ),
     }
     return case
 
@@ -1271,6 +1571,10 @@ def _story_editor_prompt(case):
         "story_foundation": case["story_foundation"],
         "character_profiles": case["character_profiles"],
         "puzzle_design": case["puzzle_design"],
+        "additional_puzzle_evidence": case["additional_puzzle_evidence"],
+        "additional_evidence_dialogue_map": (
+            case["additional_evidence_dialogue_map"]
+        ),
         "narrative_fact_ledger": case["narrative_fact_ledger"],
         "operator_intro": case["operator_intro"],
         "stages": [
@@ -1283,8 +1587,10 @@ def _story_editor_prompt(case):
         ],
         "victory_operator": case["victory_operator"],
         "victory_caller": case["victory_caller"],
+        "success_ending_dialogue": case["success_ending_dialogue"],
         "bad_ending_villain": case["bad_ending_villain"],
         "failure_endings": case["failure_endings"],
+        "failure_ending_dialogues": case["failure_ending_dialogues"],
     }
     return f"""
 You are the Independent Story Editor. Review the complete story, character
@@ -1309,8 +1615,14 @@ dramatic pacing; puzzle relevance; selected difficulty; clue and recap
 availability; progressive hints; ending consistency; audio suitability;
 repetition; direct answer leakage; and unnecessary exposition. The player
 must matter. The story must not rely on its puzzles as its only source of
-interest. The failure ending must not claim success. Production directions
-and atmospheric notes are non-spoken and must remain separate from dialogue.
+interest. Check that additional evidence fits the established world,
+character knowledge, chronology, and relevant story opportunity; it may add
+local details but must not overwrite canonical facts, motivations, major
+events, secrets, twists, or endings. Confirm required evidence is spoken
+before its answer is required. Assess the multi-character success and failure
+conversations; failure must not claim the player solved the problem.
+Production directions and atmospheric notes are non-spoken and must remain
+separate from dialogue.
 Use the theme's natural complexity; do not force a genre formula.
 
 {creative_calibration_block("story_editor")}
@@ -1454,6 +1766,7 @@ def generate_modular_case(
     case_validation_category,
     case_review_prompt,
     request_timeout_seconds,
+    repetition_history="No previous cases are recorded.",
 ):
     """Run the fixed five-request experimental pipeline; never repair or retry."""
     if (
@@ -1524,7 +1837,12 @@ def generate_modular_case(
     try:
         puzzle_blueprint = _validate_puzzle_blueprint(
             request(
-                puzzle_designer_prompt(foundation, difficulty, reserved_codes),
+                puzzle_designer_prompt(
+                    foundation,
+                    difficulty,
+                    reserved_codes,
+                    repetition_history=repetition_history,
+                ),
                 REQUEST_SEQUENCE[1],
             ),
             foundation,
@@ -1560,7 +1878,8 @@ def generate_modular_case(
             expected_stage_count=STAGE_COUNT,
             require_speaker_dialogue=True,
             min_dialogue_words=1,
-            max_dialogue_words=6 * 800,
+            max_dialogue_words=MAX_INVESTIGATION_WORDS,
+            max_dialogue_turns=MAX_DIALOGUE_TURNS,
             difficulty=difficulty,
             christmas=False,
             require_puzzle_metadata=True,

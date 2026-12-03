@@ -1,6 +1,7 @@
 import copy
 import random
 import unittest
+from unittest.mock import patch
 
 from mystery_phone import engine, modular_generation, puzzle_quality
 
@@ -30,7 +31,7 @@ def valid_foundation(theme=THEME, difficulty=1):
         for index, (statement, stage, moment, speaker) in enumerate(fact_rows)
     ]
     return {
-        "schema_version": 1,
+        "schema_version": modular_generation.SCHEMA_VERSION,
         "theme": theme,
         "difficulty": difficulty,
         "case_title": "The North Landing Signal",
@@ -144,6 +145,7 @@ def valid_puzzle_blueprint(foundation=None):
             ],
             "player_task": f"Interpret the relevant evidence for stage {index}.",
             "fact_ids": [f"fact_{index - 1}", f"fact_{index}"],
+            "evidence_ids": [],
             "reasoning_mechanism": f"Use a distinct reasoning mechanism in stage {index}.",
             "puzzle_style": styles[index - 1],
             "reasoning_pattern": patterns[index - 1],
@@ -160,9 +162,10 @@ def valid_puzzle_blueprint(foundation=None):
             ],
         })
     return {
-        "schema_version": 1,
+        "schema_version": modular_generation.SCHEMA_VERSION,
         "theme": foundation["theme"],
         "difficulty": foundation["difficulty"],
+        "additional_evidence": [],
         "puzzles": puzzles,
     }
 
@@ -264,22 +267,56 @@ def valid_script(foundation=None, puzzle_blueprint=None):
             existing.add(key)
 
     return {
-        "schema_version": 1,
+        "schema_version": modular_generation.SCHEMA_VERSION,
         "operator_intro": (
             "The north landing is the only dry path to the archive. "
             "Mara and Elias need your help before the river rises further."
         ),
         "scenes": scenes,
         "fact_dialogue_map": fact_dialogue_map,
+        "evidence_dialogue_map": [],
         "victory_operator": "Operator here. You have given the keepers a chance.",
-        "success_ending": (
-            "The archive is safe, and the signal is restored because the keepers "
-            "followed the player's careful deductions."
-        ),
-        "failure_endings": [
-            "The lower archive is sealed before every record can be recovered.",
-            "The ferry route closes, and the keepers save only the upper shelves.",
-            "The old signal fades, leaving the missing records beneath the water.",
+        "success_ending_dialogue": [
+            {
+                "speaker": "Mara Vale",
+                "text": "The archive is safe, and the signal is restored because the player compared our records.",
+            },
+            {
+                "speaker": "Elias Fen",
+                "text": "We would never have found the safe route without that careful work.",
+            },
+        ],
+        "failure_ending_dialogues": [
+            [
+                {
+                    "speaker": "Mara Vale",
+                    "text": "The lower archive is sealed before every record can be recovered.",
+                },
+                {
+                    "speaker": "Elias Fen",
+                    "text": "We saved what we could, but the river keeps the rest.",
+                },
+            ],
+            [
+                {
+                    "speaker": "Elias Fen",
+                    "text": "The ferry route closes, and we can save only the upper shelves.",
+                },
+                {
+                    "speaker": "Mara Vale",
+                    "text": "At least the evidence we found helped us protect those.",
+                },
+            ],
+            [
+                {
+                    "speaker": "Mara Vale",
+                    "text": "The old signal fades, leaving the missing records beneath the water.",
+                },
+                {
+                    "speaker": "Elias Fen",
+                    "text": "Your earlier clues still helped us get people to safety.",
+                },
+            ],
         ],
     }
 
@@ -337,7 +374,12 @@ class ModularGenerationTests(unittest.TestCase):
         self.puzzles = valid_puzzle_blueprint(self.foundation)
         self.script = valid_script(self.foundation, self.puzzles)
 
-    def _run_pipeline(self, responses, difficulty=1):
+    def _run_pipeline(
+        self,
+        responses,
+        difficulty=1,
+        repetition_history="No previous cases are recorded.",
+    ):
         prompts = []
         purposes = []
 
@@ -364,6 +406,7 @@ class ModularGenerationTests(unittest.TestCase):
                 )
             ),
             request_timeout_seconds=120,
+            repetition_history=repetition_history,
         )
         return case, prompts, purposes
 
@@ -378,6 +421,32 @@ class ModularGenerationTests(unittest.TestCase):
             valid_blind_review(case),
             valid_story_editor_review(),
         ]
+
+    def _with_additional_evidence(self):
+        evidence = {
+            "evidence_id": "evidence_mara_badge_number",
+            "opportunity_stage": 3,
+            "disclosure_stage": 3,
+            "disclosed_by": "Mara Vale",
+            "statement": "My brass badge carries the number sixty-four.",
+        }
+        blueprint = copy.deepcopy(self.puzzles)
+        blueprint["additional_evidence"].append(evidence)
+        blueprint["puzzles"][2]["evidence_ids"] = [evidence["evidence_id"]]
+
+        script = copy.deepcopy(self.script)
+        script["scenes"][2]["dialogue_turns"].append({
+            "speaker": "Mara Vale",
+            "text": evidence["statement"],
+        })
+        script["evidence_dialogue_map"].append({
+            "stage": 3,
+            "evidence_id": evidence["evidence_id"],
+            "location": "investigation",
+            "speaker": "Mara Vale",
+            "quote": evidence["statement"],
+        })
+        return blueprint, script, evidence
 
     def test_pipeline_runs_five_bounded_requests_in_order_and_returns_provider_neutral_case(self):
         case, prompts, purposes = self._run_pipeline(self._responses())
@@ -445,6 +514,110 @@ class ModularGenerationTests(unittest.TestCase):
                 invalid, self.foundation, engine.RESERVED_CODES
             )
 
+    def test_puzzle_designer_adds_stable_opportunity_bound_evidence(self):
+        blueprint, script, evidence = self._with_additional_evidence()
+        validated = modular_generation._validate_puzzle_blueprint(
+            blueprint, self.foundation, engine.RESERVED_CODES
+        )
+        modular_generation._validate_script(
+            script, self.foundation, validated, max_lives=5
+        )
+        case = modular_generation._build_case(
+            self.foundation, validated, script
+        )
+
+        self.assertEqual(
+            case["additional_puzzle_evidence"],
+            [evidence],
+        )
+        self.assertEqual(
+            case["puzzle_design"][2]["evidence_ids"],
+            [evidence["evidence_id"]],
+        )
+        self.assertEqual(
+            case["additional_evidence_dialogue_map"][0]["quote"],
+            evidence["statement"],
+        )
+        self.assertIn(
+            evidence["statement"],
+            engine._stage_spoken_text(case["stages"][2]),
+        )
+
+    def test_puzzle_specific_evidence_rejects_bad_ids_references_and_canonical_overwrites(self):
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["additional_evidence"][0]["evidence_id"] = "fact_1"
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_evidence_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["additional_evidence"][0]["fact_id"] = "fact_1"
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_evidence_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["puzzles"][2]["evidence_ids"] = ["evidence_not_defined"]
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_stage_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["puzzles"][2]["evidence_ids"] = []
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_evidence_reference_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["additional_evidence"][0]["statement"] = (
+            self.foundation["established_facts"][1]["statement"]
+        )
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_evidence_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+    def test_puzzle_evidence_must_be_disclosed_at_its_opportunity_stage(self):
+        invalid, _, _ = self._with_additional_evidence()
+        invalid["additional_evidence"][0]["disclosure_stage"] = 4
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "puzzle_blueprint_evidence_invalid",
+        ):
+            modular_generation._validate_puzzle_blueprint(
+                invalid, self.foundation, engine.RESERVED_CODES
+            )
+
+    def test_radio_writer_must_speak_and_map_each_required_evidence_item(self):
+        blueprint, script, _ = self._with_additional_evidence()
+        script["scenes"][2]["dialogue_turns"].pop()
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "radio_script_evidence_quote_missing",
+        ):
+            modular_generation._validate_script(
+                script, self.foundation, blueprint, max_lives=5
+            )
+
         invalid = copy.deepcopy(self.puzzles)
         invalid["puzzles"][0]["answer"] = "0101"
         with self.assertRaisesRegex(
@@ -498,6 +671,102 @@ class ModularGenerationTests(unittest.TestCase):
         )
         self.assertIn("atmospheric_cues", self.script["scenes"][0])
 
+    def test_dialogue_bounds_allow_natural_multi_turn_scenes_without_unbounded_audio(self):
+        extended = copy.deepcopy(self.script)
+        extended["scenes"][0]["dialogue_turns"].extend(
+            [
+                {
+                    "speaker": CHARACTERS[index % 2],
+                    "text": f"A brief natural response in exchange {index}.",
+                }
+                for index in range(1, 7)
+            ]
+        )
+        extended["scenes"][0]["success_transition"].extend(
+            [
+                {
+                    "speaker": CHARACTERS[index % 2],
+                    "text": f"The situation changes in transition turn {index}.",
+                }
+                for index in range(1, 7)
+            ]
+        )
+        modular_generation._validate_script(
+            extended, self.foundation, self.puzzles, max_lives=5
+        )
+        self.assertEqual(len(extended["scenes"][0]["dialogue_turns"]), 8)
+        self.assertEqual(len(extended["scenes"][0]["success_transition"]), 7)
+
+        excessive_turns = copy.deepcopy(self.script)
+        excessive_turns["scenes"][0]["dialogue_turns"] = [
+            {"speaker": CHARACTERS[index % 2], "text": f"Turn {index}."}
+            for index in range(modular_generation.MAX_DIALOGUE_TURNS + 1)
+        ]
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "radio_script_dialogue_invalid",
+        ):
+            modular_generation._validate_script(
+                excessive_turns, self.foundation, self.puzzles, max_lives=5
+            )
+
+        excessive_words = copy.deepcopy(self.script)
+        excessive_words["scenes"][0]["dialogue_turns"].extend(
+            [
+                {"speaker": CHARACTERS[index % 2], "text": "detail " * 100}
+                for index in range(6)
+            ]
+        )
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "radio_script_dialogue_invalid",
+        ):
+            modular_generation._validate_script(
+                excessive_words, self.foundation, self.puzzles, max_lives=5
+            )
+
+    def test_structured_multi_character_endings_keep_legacy_case_text(self):
+        case = modular_generation._build_case(
+            self.foundation, self.puzzles, self.script
+        )
+        engine.validate_case_data(
+            case,
+            max_lives=5,
+            expected_stage_count=5,
+            require_speaker_dialogue=True,
+            min_dialogue_words=1,
+            max_dialogue_words=modular_generation.MAX_INVESTIGATION_WORDS,
+            max_dialogue_turns=modular_generation.MAX_DIALOGUE_TURNS,
+            difficulty=1,
+            require_puzzle_metadata=True,
+        )
+
+        self.assertIsInstance(case["victory_caller"], str)
+        self.assertEqual(
+            case["victory_caller"],
+            modular_generation._dialogue_text(
+                case["success_ending_dialogue"]
+            ),
+        )
+        self.assertGreaterEqual(len(case["failure_ending_dialogues"]), 3)
+        self.assertTrue(
+            all(
+                len({turn["speaker"] for turn in ending}) >= 2
+                for ending in case["failure_ending_dialogues"]
+            )
+        )
+        invalid = copy.deepcopy(self.script)
+        invalid["success_ending_dialogue"] = [
+            {"speaker": "Mara Vale", "text": "A lone closing monologue."}
+        ]
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "radio_script_endings_invalid",
+        ):
+            modular_generation._validate_script(
+                invalid, self.foundation, self.puzzles, max_lives=5
+            )
+
     def test_script_rejects_future_fact_leakage_and_non_distinct_endings(self):
         invalid = copy.deepcopy(self.script)
         future_fact = self.foundation["established_facts"][4]["statement"]
@@ -511,7 +780,9 @@ class ModularGenerationTests(unittest.TestCase):
             )
 
         invalid = copy.deepcopy(self.script)
-        invalid["failure_endings"][1] = invalid["failure_endings"][0]
+        invalid["failure_ending_dialogues"][1] = copy.deepcopy(
+            invalid["failure_ending_dialogues"][0]
+        )
         with self.assertRaisesRegex(
             modular_generation.ModularGenerationError,
             "radio_script_endings_invalid",
@@ -555,6 +826,95 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertIn("player-visible clues", prompts[3])
         self.assertIn("review the complete story", prompts[4].casefold())
         self.assertIn("different information boundary", prompts[4])
+
+    def test_blind_review_receives_spoken_evidence_not_hidden_evidence_metadata(self):
+        blueprint, script, evidence = self._with_additional_evidence()
+        case = modular_generation._build_case(
+            self.foundation, blueprint, script
+        )
+        responses = [
+            self.foundation,
+            blueprint,
+            script,
+            valid_blind_review(case),
+            valid_story_editor_review(),
+        ]
+        _, prompts, _ = self._run_pipeline(responses)
+
+        self.assertIn(evidence["statement"], prompts[3])
+        self.assertNotIn(evidence["evidence_id"], prompts[3])
+        self.assertNotIn("additional_puzzle_evidence", prompts[3])
+        self.assertIn(evidence["evidence_id"], prompts[4])
+        self.assertIn("must not overwrite canonical facts", prompts[4])
+
+    def test_puzzle_designer_prompt_receives_recent_repetition_history(self):
+        history = [
+            {
+                "theme_name": "Prior theme",
+                "title": "The Previous Signal",
+                "principal_antagonist": "The river",
+                "supporting_characters": ["Mara", "Elias"],
+                "summary": "A non-spoiler prior-case summary.",
+                "puzzle_styles": ["logical_elimination"],
+                "reasoning_patterns": ["multi_property_grid"],
+            }
+        ]
+        _, prompts, purposes = self._run_pipeline(
+            self._responses(),
+            repetition_history=engine._history_context(history),
+        )
+
+        self.assertEqual(purposes[1], "modular_puzzle_designer")
+        self.assertIn('"recent_reasoning_patterns": ["multi_property_grid"]', prompts[1])
+        self.assertIn('"recent_puzzle_styles": ["logical_elimination"]', prompts[1])
+        self.assertIn(
+            " ".join(
+                "Do not disguise the same deduction by changing character "
+                "names, numbers, or setting.".split()
+            ),
+            " ".join(prompts[1].split()),
+        )
+
+    def test_modular_engine_adds_active_case_patterns_to_existing_history(self):
+        previous_case = modular_generation._build_case(
+            self.foundation, self.puzzles, self.script
+        )
+        previous_state = {
+            "theme_code": "11",
+            "theme_name": "Prior theme",
+            "villain_name": "The rising river",
+            "case": previous_case,
+        }
+        returned_case = modular_generation._build_case(
+            self.foundation, self.puzzles, self.script
+        )
+        with (
+            patch.object(engine, "load_state", return_value=previous_state),
+            patch.object(engine, "_recent_case_history", return_value=[]),
+            patch.object(
+                engine.modular_generation,
+                "generate_modular_case",
+                return_value=returned_case,
+            ) as generate,
+        ):
+            engine._generate_modular_case_state(
+                "11",
+                engine.THEMES["11"],
+                1,
+                engine.DIFFICULTY_PROFILES[1],
+                "offline-test-key",
+                False,
+            )
+
+        repetition_history = generate.call_args.kwargs["repetition_history"]
+        self.assertIn(
+            '"recent_reasoning_patterns": ['
+            '"unique_evidence_match", "chronological_ordering", '
+            '"cross_character_corroboration", "two_constraint_elimination", '
+            '"spatial_assignment"]',
+            repetition_history,
+        )
+        self.assertIn("The North Landing Signal", repetition_history)
 
     def test_invalid_intermediate_responses_stop_without_repair_requests(self):
         bad_foundation = copy.deepcopy(self.foundation)

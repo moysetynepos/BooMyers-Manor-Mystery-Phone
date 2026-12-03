@@ -74,17 +74,26 @@ audio request:
    not a premature mechanism or combination. An opposition may be a hazard,
    circumstance, group, or character; no surprise villain is required.
 2. **Puzzle Designer — request 2.** Designs exactly five puzzles within the
-   approved foundation. Each puzzle must use established facts, advance the
-   story, satisfy the selected Assignment 19 difficulty, use varied reasoning,
-   support a unique four-digit answer, remain audio-solvable, provide
-   progressive hints, and respect reserved codes and earlier-stage
-   dependencies. The fictional meaning of the digits need not be a lock.
+   approved foundation. Story Architect facts, character motivations, major
+   events, secrets, twists, and endings are protected canonical content. The
+   Puzzle Designer may add stage-bound puzzle evidence such as badge numbers,
+   arrival times, room assignments, or observations, provided each item has a
+   stable `evidence_*` ID, belongs to that stage's narrative opportunity, names
+   its character source, and is disclosed during that same investigation.
+   Each puzzle references additional evidence separately from canonical
+   `fact_ids`. It must advance the story, satisfy the selected Assignment 19
+   difficulty, use varied reasoning, support a unique four-digit answer,
+   remain audio-solvable, provide progressive hints, and respect reserved
+   codes and earlier-stage dependencies. The fictional meaning of the digits
+   need not be a lock.
 3. **Radio Drama Writer — request 3.** Writes five complete playable scenes
    from the approved foundation and puzzle cards. It produces speaker-tagged
    spoken turns, stage transitions, recaps, escalating wrong-answer
    reactions, performance directions, atmospheric cues, and distinct
-   outcomes. The validated answer and proof fields are merged locally later;
-   this writer does not receive them.
+   multi-character success and failure endings. Required additional evidence
+   is spoken faithfully by its attributed character in the designated
+   investigation. The validated answer and proof fields are merged locally
+   later; this writer does not receive them.
 4. **Independent Editor — request 5.** Reviews story coherence, continuity,
    characterization, motivations, progression, dialogue, pacing,
    puzzle relevance, clue and recap availability, difficulty, hints,
@@ -124,11 +133,26 @@ requesting the next stage:
   player task, reasoning mechanism and pattern, answer, solvability proof,
   earlier-clue dependencies, and progressive hints. Existing reserved-code,
   answer-format, solution, and difficulty checks remain in force.
+- Additive puzzle evidence has a separate stable ID namespace and is linked
+  to the opportunity stage and the puzzle that uses it. Its disclosure stage
+  is fixed to that opportunity stage, and its source must be an established
+  character. The deterministic validator rejects malformed/colliding IDs,
+  orphaned or mis-referenced evidence, stage mismatches, missing attributions,
+  and evidence that exactly duplicates a canonical fact. The Radio Drama
+  Writer must include each statement in the right speaker's investigation
+  dialogue, with an exact quote map; later-stage leakage is rejected.
+- These structural checks cannot prove semantic consistency. They cannot
+  reliably infer whether a new badge number, observation, or testimony
+  contradicts an event, motivation, secret, twist, or world fact. Prompts
+  prohibit such rewrites and the Independent Editor explicitly assesses
+  compatibility and continuity, but that model review is not a deterministic
+  contradiction proof or a human playtest.
 - The versioned **radio script** contains an engaging opening; five stages of
   dialogue, transitions, recaps and wrong-answer reactions; separate
   performance and atmosphere fields; a fact-to-dialogue quote map; and
-  differentiated success and failure outcomes. Known speakers, fact timing,
-  answer leakage, and dialogue/direction separation are validated.
+  differentiated structured success and failure conversations. Known
+  speakers, fact/evidence timing, answer leakage, and dialogue/direction
+  separation are validated.
 - The provider-neutral engine case separates the foundation, character
   profiles, puzzle design metadata, player-visible dialogue, production
   directions, and a narrative fact ledger from runtime state. The ledger
@@ -136,6 +160,11 @@ requesting the next stage:
   and recovery route and quote. Facts needed later must be available in the
   current scene or its existing recap; the player is not assumed to replay an
   earlier recording. No new dial codes or recap controls are introduced.
+- The final answer-blind puzzle review is given spoken dialogue and recaps,
+  including additional evidence actually disclosed to the player. It does
+  not receive additional-evidence IDs, hidden evidence metadata, intended
+  answers, or proofs. The later Independent Editor receives the evidence
+  ledger and complete answer-free script so it can assess continuity.
 
 The engine still consumes its established case-shaped save. Existing valid
 saved cases remain playable without conversion. The modular path produces
@@ -171,6 +200,14 @@ and generic/distinct endings. Each creative prompt receives a proportionate,
 role-specific subset and is told not to copy the examples. The examples are
 not playable material and are not Christmas content.
 
+The Puzzle Designer also receives the existing recent-case history context:
+recent puzzle styles and reasoning patterns, along with non-spoiler case
+summaries. The modular path uses the existing case-history mechanism and
+current active case; it adds no history database. The prompt asks for
+structurally different deductions rather than cosmetic changes to names,
+numbers, or settings. History is advisory and does not override the selected
+difficulty or story opportunity.
+
 All five ordinary modular puzzles are assessed against the player's selected
 Assignment 19 difficulty; the pipeline does not silently start below that
 level or go above it. Within-level variation and narrative escalation can
@@ -180,12 +217,16 @@ comparative evidence and owner approval. The existing Christmas exception
 remains separate: Level 1 throughout, with an optional Level 2 final puzzle.
 
 Scene guidance is purpose-driven rather than a fixed word count: about
-30–350 spoken words is indicative, not a hard bound. The Radio Drama Writer
-prompt prioritises natural interaction, clarity, tension, and relevant
-information over padding. Runtime diagnostics estimate primary-path spoken
-minutes at 140 words per minute and report optional hint/reaction words.
-Level 1's approximately 30-minute target is diagnostic guidance, not a
-guarantee or generation gate.
+30–350 spoken words is indicative, not a required range. The Radio Drama
+Writer prompt prioritises natural interaction, clarity, tension, and relevant
+information over padding. Investigation scenes have a 500-word hard ceiling,
+transitions 250 words, and individual turns 150 words. Each investigation or
+transition can use up to 12 turns, without a required turn count. Structured
+endings can use up to 12 turns and 500 words each. These output ceilings bound
+pathological generations; they do not force scenes to be long. Runtime
+diagnostics estimate primary-path spoken minutes at 140 words per minute and
+report optional hint/reaction words. Level 1's approximately 30-minute total
+play target remains diagnostic guidance, not a guarantee or generation gate.
 
 ## Correct answers, recovery, and failure
 
@@ -204,6 +245,16 @@ that the player solved the problem. The Christmas-specific uplifting outcomes
 remain architectural safeguards only; no Christmas story, villain, answer,
 or script is generated here. Christmas preparation always selects the
 production path.
+
+Modular endings are arrays of speaker-tagged dialogue, with at least two
+principal characters in each resolution. For compatibility, the case also
+stores the joined legacy `victory_caller` and `failure_endings` text fields.
+The existing transaction stores the selected ending turns and voice profiles
+in its pending audio recipe, renders them through the current multi-speaker
+dialogue/TTS path, and retains/replays the prepared WAV as before. Production
+cases without structured fields continue through their existing single-text
+path. Christmas remains on prepared success/failure assets and never consumes
+the modular ending fields.
 
 ## Selection, request budget, and diagnostics
 
