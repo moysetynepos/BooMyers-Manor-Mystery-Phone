@@ -5,14 +5,39 @@ fields:
   job_id:
     description: Numeric ID of the audio file prepared by the mystery-phone add-on
     example: "123456789012"
+  attempt_id:
+    description: Unique delivery attempt identifier from the ready webhook
+    example: "0123456789abcdef0123456789abcdef"
+  transition_id:
+    description: Gameplay transition linked to this recording, empty for non-game audio
+    example: "0123456789abcdef0123456789abcdef"
 sequence:
+  - action: rest_command.mystery_phone_delivery_claim
+    data:
+      job_id: "{{ job_id }}"
+      attempt_id: "{{ attempt_id }}"
+      transition_id: "{{ transition_id | default('') }}"
+    response_variable: delivery_claim
+  - condition: template
+    value_template: "{{ delivery_claim is defined and delivery_claim.status == 200 }}"
+  - action: rest_command.mystery_phone_delivery_event
+    data:
+      job_id: "{{ job_id }}"
+      attempt_id: "{{ attempt_id }}"
+      transition_id: "{{ transition_id | default('') }}"
+      event: origination_requested
+    response_variable: origination_request
+  - condition: template
+    value_template: >-
+      {{ origination_request is defined and origination_request.status == 200 }}
   - action: asterisk.send_action
     data:
       action: Originate
       parameters:
-        Channel: PJSIP/8000
-        Context: mystery-ring
+        Channel: "Local/{{ job_id }}@mystery-callback/n"
+        Context: mystery-callback
         Exten: "{{ job_id }}"
         Priority: 1
         CallerID: "Switchboard <0000>"
         Timeout: 60000
+        Variable: "MYSTERY_DELIVERY_IDS={{ attempt_id }}:{{ transition_id | default('') }}"

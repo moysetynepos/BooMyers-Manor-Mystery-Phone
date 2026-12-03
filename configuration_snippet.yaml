@@ -7,7 +7,28 @@ rest_command:
     headers:
       Authorization: !secret mystery_phone_authorization
       Content-Type: application/json
-    payload: '{"code":"{{ code }}"}'
+    payload: >-
+      {"code":"{{ code }}","origin_channel_id":"{{ origin_channel_id | default('') }}"}
+    content_type: application/json
+    timeout: 5
+  mystery_phone_delivery_claim:
+    url: "http://<HOME_ASSISTANT_LAN_IP>:8765/delivery/claim"
+    method: POST
+    headers:
+      Authorization: !secret mystery_phone_authorization
+      Content-Type: application/json
+    payload: >-
+      {"job_id":"{{ job_id }}","attempt_id":"{{ attempt_id }}","transition_id":"{{ transition_id | default('') }}"}
+    content_type: application/json
+    timeout: 5
+  mystery_phone_delivery_event:
+    url: "http://<HOME_ASSISTANT_LAN_IP>:8765/delivery/event"
+    method: POST
+    headers:
+      Authorization: !secret mystery_phone_authorization
+      Content-Type: application/json
+    payload: >-
+      {"job_id":"{{ job_id }}","attempt_id":"{{ attempt_id }}","transition_id":"{{ transition_id | default('') }}","event":"{{ event }}"}
     content_type: application/json
     timeout: 5
   mystery_phone_prepare:

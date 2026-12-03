@@ -57,7 +57,13 @@ For the personalized Christmas opening, put the preferred first addressee first 
 
 ### Update an existing installation
 
-After the owner reviews and merges the assignment PR, refresh the repository in Home Assistant and update **BooMyers Mystery Phone** to version `0.1.6` from **Settings → Apps**. The update preserves the existing `init: false` startup configuration and does not require uninstalling the add-on or resetting its settings and game data. Start it after the update and confirm the log says it is listening on port `8765`. Do not install this draft branch or change the running system during development.
+Assignment 18 requires a coordinated update to the add-on, Asterisk dialplan,
+Home Assistant REST commands, script, and ready-webhook automation. Do not
+update the add-on by itself. After owner approval and merge, follow the
+step-by-step checklist in [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md).
+The add-on version is `0.1.7`; preserve `init: false`, existing credentials,
+and game data. Do not install this draft branch or change the running system
+during development.
 
 ## Offline checks for future development changes
 
@@ -111,18 +117,17 @@ it without separate owner approval.
 
    It has its own `RUN` confirmation and results folder. Neither command contacts Home Assistant or Asterisk, or synthesizes the five-stage case.
 
-### Home Assistant OS software-only checks
+### Home Assistant OS read-only checks
 
-1. Only after review and merge, back up the existing add-on options and update the installed add-on to `0.1.6` without uninstalling it. Verify the existing Gemini key, request token, webhook ID, and `init: false` startup option are preserved. Do not copy the draft branch into the live installation.
-2. Start the add-on and confirm its log reports that it is listening on port `8765`. From Windows on the Home Assistant LAN, the read-only health check is:
+1. After the separately approved coordinated deployment, confirm the add-on log reports that it is listening on port `8765`. From Windows on the Home Assistant LAN, the read-only health check is:
 
    ```powershell
    Invoke-RestMethod -Uri "http://<HA-LAN-IP>:8765/health" -Method Get
    ```
 
    A successful response is `status: ok`. This `GET` does not queue work or trigger the ready webhook.
-3. Using existing read-only tools, confirm `/media/asterisk/mystery_phone` is visible to the mystery-phone add-on and the TECH7Fox Asterisk add-on uses the shared `/media/asterisk` folder. If already installed, inspect the `mystery-dial`/`mystery-ring` contexts and the Home Assistant ready-webhook automation, but do not edit Asterisk, credentials, Home Assistant configuration, or routing during this software-only check.
-4. Confirm the `asterisk.send_action` service is available without calling it. Keep both Christmas automations Off and retain their `initial_state: false` repository defaults. Do not run a Christmas prepare/rehearsal, the scheduled call, any `/dial` request, or any Originate action.
+3. Using existing read-only tools, confirm `/media/asterisk/mystery_phone` is visible to the mystery-phone add-on and the TECH7Fox Asterisk add-on uses the shared `/media/asterisk` folder. Confirm the ordinary callback contexts and the Home Assistant ready-webhook automation are present, without sending `/dial` or Originate.
+4. Confirm the `asterisk.send_action` service is available without calling it. Keep both Christmas automations Off and retain their `initial_state: false` repository defaults. Do not run a Christmas prepare/rehearsal or the scheduled call.
 
 ### Verification boundaries
 
@@ -131,20 +136,76 @@ it without separate owner approval.
 - The observed approximately £0.08 AI Studio usage was for that test session only; it is not a guaranteed cost per game. Current project quotas and charges remain account-specific.
 - The rehearsal confirms the listed PAP2 and Home Assistant LAN setup, not arbitrary adapters, deployments, or future repository changes. Use Linphone for initial private playtests and keep the surprise telephone disconnected.
 
-## 2. Add the Asterisk dialplan
+## 2. Assignment 18 ordinary-delivery deployment
 
-The TECH7Fox Asterisk add-on uses the shared media folder and host networking. The dialplan therefore sends requests to `127.0.0.1:8765` and plays the prepared WAV from `/media/asterisk`.
+This is a manual, coordinated migration; the repository does not update live
+Home Assistant or Asterisk configuration when the add-on is upgraded. Do not
+start a live test or place a telephone call as part of these deployment steps.
+The full architecture and state definitions are in
+[`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md).
 
-1. Open the Asterisk add-on's configuration files. Its custom files are under `/addon_configs/<your-asterisk-addon-id>/asterisk/custom/`; the add-on's **Documentation** tab shows the exact folder for your installation.
-2. Back up your existing `extensions.conf`. If you do not already have a custom one, copy the default `extensions.conf` from the Asterisk add-on's `default` folder into its `custom` folder first.
-3. Merge the contexts in this repository's `extensions.conf` into that custom file. Keep all existing settings and dialplan entries. If it already has a `[globals]` context, add the `MYSTERY_PHONE_TOKEN` line there instead of creating a second `[globals]` section.
-4. Replace the example value for `MYSTERY_PHONE_TOKEN` with the exact request token from the mystery-phone add-on.
-5. Make sure the PAP2 phone's Asterisk endpoint uses the `mystery-dial` context. Keep the existing endpoint and registration details; only change its context if it is safe for this phone.
-6. Make sure the TECH7Fox Asterisk integration is installed and connected to the Asterisk add-on. In HACS, add `https://github.com/TECH7Fox/Asterisk-integration` as an **Integration** custom repository, install it, and restart Home Assistant. Then go to **Settings → Devices & Services → Add Integration → Asterisk** and connect with host `localhost`, port `5038`, username `admin`, and the AMI password configured in the Asterisk add-on. This integration is required for the return-call script's `asterisk.send_action` service; installing the Asterisk add-on alone does not provide that service.
-7. In `mystery_phone_automation.yaml`, replace `REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID` with the exact Webhook ID from the add-on configuration. Add this automation and the `ring_mystery_phone.yaml` script in Home Assistant using their YAML editors. Do not replace unrelated scripts or automations.
-8. Restart the Asterisk add-on so it loads the new dialplan.
+1. Back up the add-on options, Home Assistant `configuration.yaml`,
+   `secrets.yaml`, ordinary webhook automation and ring script, and the complete
+   Asterisk custom dialplan. Keep the existing `request_token`,
+   `mystery_phone_authorization` secret, Asterisk `MYSTERY_PHONE_TOKEN`, and
+   separate webhook ID. Do not put their values in repository files. Disable
+   the ordinary ready-webhook automation while changing configuration and
+   ensure no call is in progress.
+2. In Home Assistant's existing `rest_command:` section, merge
+   `mystery_phone_delivery_claim` and `mystery_phone_delivery_event` from
+   `configuration_snippet.yaml`. Use the current HA LAN address and
+   `!secret mystery_phone_authorization`; do not replace unrelated commands or
+   Christmas entries. The existing dial REST command accepts an
+   `origin_channel_id`; callers must provide the real Asterisk channel unique
+   ID. An empty value is rejected by the add-on.
+3. Update the ordinary `mystery_phone_automation.yaml` and
+   `ring_mystery_phone.yaml` in Home Assistant's YAML editors. Keep the
+   configured webhook ID and `local_only: true`. The ordinary automation must
+   pass `job_id`, `attempt_id`, and `transition_id`; the script must receive a
+   successful authenticated claim before recording `origination_requested`
+   and calling `asterisk.send_action`.
+4. Open the Asterisk custom files under
+   `/addon_configs/<your-asterisk-addon-id>/asterisk/custom/` (the add-on
+   Documentation tab identifies the actual directory). Merge the
+   `[mystery-dial]`, `[mystery-callback]`, `[mystery-callback-play]`, and
+   `[mystery-callback-hangup]` contexts from this repository's
+   `extensions.conf`. Preserve every unrelated and Christmas context. Keep one
+   `[globals]` section and retain the existing request token as
+   `MYSTERY_PHONE_TOKEN`. Set the intended phone endpoint's context to
+   `mystery-dial`; the callback targets the existing `PJSIP/8000`.
+5. Confirm the TECH7Fox Asterisk integration and `asterisk.send_action` service
+   are installed and connected; do not invoke the service during verification.
+   The integration is required for Originate. No additional HA automation,
+   Asterisk AMI account, or external service is introduced by this change.
+6. Run Home Assistant's configuration check. Reload or restart Home Assistant
+   as required for `rest_command:` changes and reload the edited scripts and
+   automation. Reload or restart Asterisk so the custom dialplan is active.
+   Then update the add-on to `0.1.7`, preserving its data, `init: false`, Gemini
+   key, request token, webhook ID, and Home Assistant URL. Add
+   `handset_safety_delay_seconds: 5` (the default; allowed range 5–120) if the
+   option is not already present, and restart the add-on.
+7. Check `/health` with a read-only GET and confirm the add-on log reports port
+   `8765`. Verify configuration and automation state without submitting
+   `/dial`, clicking an Originate action, or making a call. Re-enable the
+   ordinary webhook automation only after the add-on, Home Assistant, and
+   Asterisk updates are all in place. Keep both Christmas schedules disabled.
 
-The return-call script targets `PJSIP/8000`, matching the original project. If your PAP2 extension is not `8000`, change the `Channel` value in `ring_mystery_phone.yaml` to the extension registered by your adapter.
+The ordinary caller remains connected while audio is prepared. End the SIP call
+from the handset or Linphone application; the return call becomes eligible
+after audio is ready and at least five seconds have elapsed after the correlated
+disconnect. The callback delay is configurable in add-on options. This signal
+confirms a SIP disconnect, not physical handset hook state.
+
+### Rollback
+
+Disable the ordinary ready-webhook automation first and wait for any active
+call to end. Restore the backed-up Asterisk dialplan and endpoint context,
+Home Assistant REST commands/scripts/automation, and previously approved
+add-on version as a coordinated set, then reload/restart the affected services.
+Preserve the add-on data directory and `/media/asterisk` recordings; do not
+uninstall the add-on or delete game saves. Keep Christmas schedules disabled.
+The old add-on and old Asterisk/HA configuration must be restored together
+because the webhook payload and originating-call tracking requirements differ.
 
 ## 3. Physical test record and private playtests
 
@@ -158,8 +219,10 @@ and known problems.
 Do not repeat a physical test on the current STP1960/PAP2; that hardware
 remains disconnected to preserve the Christmas surprise. For future private
 playtests, use Linphone as the initial endpoint on the existing SIP
-infrastructure. Confirm the playtest endpoint and return-call route before
-any separately approved call; do not copy credentials into documentation.
+infrastructure. Register only one device as extension `8000` at a time; the
+switching steps are in [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md).
+Confirm the playtest endpoint and return-call route before any separately
+approved call; do not copy credentials into documentation.
 
 ## 4. Start and play a mystery
 
@@ -173,7 +236,7 @@ Theme generation and speech require internet access and a working Gemini API key
 
 ## 5. Prepare and rehearse the Christmas Eve surprise
 
-These are instructions for the owner's stated Home Assistant OS `18.4`, Core `2026.11.3`, Supervisor `2026.11.0`, Frontend `20261028.8`, and current add-on `0.1.2`. The PR raises the repository add-on version to `0.1.6`; it has not been installed or validated on the owner's Supervisor. Do this only after the owner reviews and approves the PR. No automation in this repository is enabled automatically.
+These are instructions for the owner's stated Home Assistant OS `18.4`, Core `2026.11.3`, Supervisor `2026.11.0`, Frontend `20261028.8`, and add-on `0.1.7`. It has not been installed or validated on the owner's Supervisor. Do this only after the owner reviews and approves the PR. No automation in this repository is enabled automatically.
 
 Assignment 16 did not update or modify live Home Assistant, Asterisk, model,
 or Christmas configuration; it did not prepare the Christmas case, initiate
@@ -181,7 +244,7 @@ calls, or arm automations. Keep the existing Christmas safeguards and
 disabled-by-default settings. Any future private call rehearsal should
 initially use Linphone while the STP1960/PAP2 remain disconnected.
 
-1. Update the add-on to `0.1.6` after merge. Keep its existing Gemini key, request token, webhook ID, and other configuration. Keep the matching Asterisk `MYSTERY_PHONE_TOKEN`; do not rotate credentials for this change.
+1. Update the add-on to `0.1.7` after merge using the coordinated Assignment 18 procedure above. Keep its existing Gemini key, request token, webhook ID, and other configuration. Keep the matching Asterisk `MYSTERY_PHONE_TOKEN`; do not rotate credentials for this change.
 2. Merge the `rest_command` and `rest` sections from `configuration_snippet.yaml` into `configuration.yaml`. Replace `<HOME_ASSISTANT_LAN_IP>` with the existing Home Assistant LAN IP, and merge rather than replace any existing `rest_command:` or `rest:` configuration. The single REST sensor is `sensor.mystery_phone_christmas_status`; its status and diagnostic attributes contain no case, answer, personal profile, or credentials.
 3. Keep the `mystery_phone_authorization` secret already used for dialling. The sensor and the new add-on endpoints, including the one-time per-originate claim, reuse that bearer token; Asterisk's callback uses the existing matching request token. Keep the webhook ID already configured in `mystery_phone_automation.yaml`.
 4. Merge the added Christmas-only lines from `extensions.conf` into the existing Asterisk custom dialplan. Do not replace contexts, credentials, or unrelated settings. The callback uses Asterisk's existing `CURL()` dialplan function. Restarting Asterisk applies the edited dialplan; do not make this change until the rehearsal is planned.

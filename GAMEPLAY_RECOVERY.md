@@ -105,17 +105,34 @@ job IDs are ignored, identical updates are no-ops, and `webhook_accepted` cannot
 be regressed by a later failure for the same job. A later successful webhook
 result may resolve an earlier failed result for the same current job.
 
-Assignment 18 can correlate its handset-aware delivery lifecycle using the
-persisted `transition_id`, `notification_job_id` / job ID, `phase`, and
-`notification_status`. It should add a separate delivery/acknowledgement state
-keyed by both transition and job, treat duplicate and out-of-order callbacks
-idempotently, and bound callback retries. It must not reinterpret webhook
-acceptance as an answer acknowledgement. These foundations do not implement AMI
-event coordination, handset timing, callback acknowledgement, or automatic call
-retries. Explicit replay/current-stage jobs that do not change game state are
-not part of the current committed-transition callback record; Assignment 18
-should capture each delivery attempt separately and link it to its source
-transition and recording.
+Assignment 18 adds a separate persisted delivery-attempt journal in
+`/data/delivery_attempts.json`, keyed by job ID and random attempt ID and linked
+to the source `transition_id` when the recording is gameplay-related. It records
+audio preparation, Home Assistant webhook acceptance, one-time origination
+claim/request, and observable Asterisk answer and playback outcomes. Explicit
+`0202`, `0505`, and technical-notification deliveries receive their own attempt
+records even when they do not create a gameplay transition. Duplicate events
+are idempotent, event order is checked, and an event can update gameplay state
+only while its job and transition remain current.
+
+The webhook remains only a notification boundary. Asterisk playback completion
+is reported only when `PLAYBACKSTATUS=SUCCESS`; it proves that Asterisk finished
+the file, not that a person listened attentively or understood it. The regular
+call stays open while audio is prepared; a channel-correlated disconnect and a
+configurable minimum five-second delay are required before the callback is
+eligible. The physical receiver hook state is unavailable through the PAP2-NA
+or SIP/Linphone interface, so this is a conservative caller-disconnect signal,
+not physical handset confirmation.
+
+No automatic ordinary telephone retries are added. Failed or missed delivery
+retains the recording and recovery controls, while duplicate ready webhooks
+cannot claim a second Originate. Explicit replay and current-stage recovery
+create new attempts for retained audio. A new transition or case invalidates
+stale callback work. On restart, unresolved delivery is cancelled or expired
+without recreating timers or initiating calls. Deployment, authentication,
+bounded waits, legacy fail-closed behavior, and rollback are documented in
+[`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md) and
+[`INSTALLATION.md`](INSTALLATION.md).
 
 ## Christmas and operational boundaries
 
