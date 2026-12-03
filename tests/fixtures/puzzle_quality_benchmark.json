@@ -1,0 +1,264 @@
+{
+  "version": 1,
+  "puzzles": [
+    {
+      "id": "adult-level-1-single-inference",
+      "difficulty": 1,
+      "expected": "accepted",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "logical_elimination",
+        "answer": "3816",
+        "solvability_proof": "The seal and key log eliminate the iron key. Only the brass key fits; its four-digit register number is 3816.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Operator",
+            "text": "The archive seal is intact, so nobody entered through the corridor. The porter says the brass key was the only key carried across the room. The key register lists brass as 3816 and iron as 6248."
+          }
+        ],
+        "recap": "Only the key carried across the sealed room could have opened the archive.",
+        "hints": [
+          "Focus on the seal and what the porter carried.",
+          "Which key could reach the archive without breaking the seal?",
+          "Eliminate the iron key, then use the register number for the brass key."
+        ]
+      }
+    },
+    {
+      "id": "adult-level-2-two-connected-deductions",
+      "difficulty": 2,
+      "expected": "accepted",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "alibi_timeline",
+        "answer": "6248",
+        "solvability_proof": "The call came between the second and third chimes. Only the east route remained open then; the route ledger gives east as 6248.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Clerk",
+            "text": "The call arrived after the second bell but before the third. The west passage was locked after the second bell, while the east passage remained open until the third. Our route ledger lists west as 3816 and east as 6248."
+          }
+        ],
+        "recap": "The call's place in the bell sequence identifies which route was still open.",
+        "hints": [
+          "Place the call between the two chimes first.",
+          "Compare that interval with the two passage records.",
+          "The west route was already locked, so follow the east route's ledger entry."
+        ]
+      }
+    },
+    {
+      "id": "adult-level-3-combined-evidence",
+      "difficulty": 3,
+      "expected": "accepted",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "witness_contradiction",
+        "answer": "9157",
+        "solvability_proof": "The clock places the event before the blackout, so the witness at the west stair is excluded. The remaining witness is assigned file 9157.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Detective",
+            "text": "The blackout began at nine fifteen. The station clock was checked against the noon signal. One witness claims to have seen the caller at the west stair after the blackout; the porter confirms the caller's coat was already dry before the lights failed. The register gives the dry-coat witness file 9157 and the other file 3816."
+          }
+        ],
+        "recap": "Use the checked clock and the coat's condition to test the two accounts.",
+        "hints": [
+          "The clock check makes the sequence of events reliable.",
+          "Compare when the coat was dry with when the blackout began.",
+          "The dry coat rules out the later sighting; follow that witness's file."
+        ]
+      }
+    },
+    {
+      "id": "adult-level-4-linked-timeline-and-elimination",
+      "difficulty": 4,
+      "expected": "accepted",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "logical_elimination",
+        "answer": "4728",
+        "solvability_proof": "The spoken timeline excludes the west and cellar circuits, leaving the east circuit. The verified exchange ledger records east as 4728.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Engineer",
+            "text": "The exchange test happened before the storm. The west line was disconnected by then. The cellar line was flooded before the test began. Only the east circuit remained live, and the verified ledger assigns it 4728."
+          }
+        ],
+        "recap": "The test's timing eliminates two routes; use the remaining circuit record.",
+        "hints": [
+          "Place the test in the storm timeline.",
+          "Use that timing to check each circuit against the current account.",
+          "West and cellar are ruled out by the sequence; the remaining live circuit is east."
+        ]
+      }
+    },
+    {
+      "id": "adult-level-5-interconnected-evidence",
+      "difficulty": 5,
+      "expected": "accepted",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "logical_elimination",
+        "answer": "8364",
+        "solvability_proof": "The current testimony eliminates the west route. Current timing excludes the cellar route, and the sound identifies the east exchange. The cross-checked ledger number is 8364.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Investigator",
+            "text": "The first witness excludes the west route. The current clock log excludes the cellar route, and the three short pulses match the east exchange pattern. The only route consistent with all three records is east; its independently checked register entry is 8364."
+          }
+        ],
+        "recap": "Three independent records converge on one route; each removes a different alternative.",
+        "hints": [
+          "Keep the witness, clock, and pulse records in view.",
+          "Test each route against the clock log as well as the other two records.",
+          "West fails the testimony, cellar fails the clock, and the pulse pattern supports east."
+        ]
+      }
+    },
+    {
+      "id": "direct-answer-leak",
+      "difficulty": 1,
+      "expected": "stage_answer_revealed",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "telephone_message",
+        "answer": "4826",
+        "solvability_proof": "The answer is 4826.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Caller",
+            "text": "The answer is 4826. Dial 4826 now."
+          }
+        ],
+        "hints": ["Listen closely.", "Use the clue.", "Enter the code."]
+      }
+    },
+    {
+      "id": "simplistic-arithmetic-needs-review-rejection",
+      "difficulty": 1,
+      "expected": "accepted",
+      "review_failure": "puzzle_review_difficulty_appropriate_failed",
+      "review_overrides": {
+        "difficulty_appropriate": false,
+        "too_easy_for_level": true
+      },
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "number_conversion",
+        "answer": "0030",
+        "solvability_proof": "Add 15 and 15 to obtain 0030.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Caller",
+            "text": "There are fifteen candles on each table. Add the two totals and find the result."
+          }
+        ],
+        "hints": [
+          "Notice the two stated totals.",
+          "Combine the totals using addition.",
+          "Add fifteen and fifteen, then preserve the two leading zeroes."
+        ]
+      }
+    },
+    {
+      "id": "visually-dependent-clue",
+      "difficulty": 2,
+      "expected": "stage_audio_suitability_failed",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "investigative_discovery",
+        "answer": "4826",
+        "solvability_proof": "The marked square identifies the listed drawer 4826.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Witness",
+            "text": "Look at the red circle on the map; it marks the drawer."
+          }
+        ],
+        "hints": ["Check the image.", "Follow the red mark.", "Use the marked drawer."]
+      }
+    },
+    {
+      "id": "invalid-answer-width",
+      "difficulty": 1,
+      "expected": "stage_answer_format_invalid",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "logical_elimination",
+        "answer": "482",
+        "solvability_proof": "The three-digit result is 482.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Witness",
+            "text": "The clue narrows the register to one entry."
+          }
+        ],
+        "hints": ["Check the register.", "Eliminate the sealed entries.", "Use the remaining entry."]
+      }
+    },
+    {
+      "id": "reserved-answer",
+      "difficulty": 1,
+      "expected": "stage_answer_reserved",
+      "stage": {
+        "stage": 1,
+        "puzzle_style": "logical_elimination",
+        "answer": "0202",
+        "solvability_proof": "The register entry is 0202.",
+        "earlier_clue_dependencies": [],
+        "dialogue_turns": [
+          {
+            "speaker": "Witness",
+            "text": "Only one register entry fits the clues."
+          }
+        ],
+        "hints": ["Check the register.", "Eliminate the sealed entries.", "Use the remaining entry."]
+      }
+    }
+  ],
+  "review_cases": [
+    {
+      "id": "wrong-independently-derived-solution",
+      "puzzle_id": "adult-level-1-single-inference",
+      "expected": "puzzle_review_answer_mismatch",
+      "overrides": {
+        "answer": "3817"
+      }
+    },
+    {
+      "id": "plausible-alternative-answer",
+      "puzzle_id": "adult-level-2-two-connected-deductions",
+      "expected": "puzzle_review_unique_solution_failed",
+      "overrides": {
+        "unique_solution": false,
+        "alternative_answers": ["3816"]
+      }
+    },
+    {
+      "id": "missing-clue-information",
+      "puzzle_id": "adult-level-3-combined-evidence",
+      "expected": "puzzle_review_sufficient_information_failed",
+      "overrides": {
+        "sufficient_information": false
+      }
+    },
+    {
+      "id": "non-progressive-hints",
+      "puzzle_id": "adult-level-4-linked-timeline-and-elimination",
+      "expected": "puzzle_review_hints_progressive_failed",
+      "overrides": {
+        "hints_progressive": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,233 @@
+import copy
+import json
+import unittest
+from pathlib import Path
+
+from mystery_phone import engine, puzzle_quality
+
+
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "puzzle_quality_benchmark.json"
+BENCHMARK = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+def passing_assessment(stage, difficulty):
+    return {
+        "stage": stage["stage"],
+        "answer": stage["answer"],
+        "independent_reasoning": "The stated evidence supports this conclusion.",
+        "alternative_answers": [],
+        "reviewed_difficulty": difficulty,
+        "answer_follows": True,
+        "sufficient_information": True,
+        "unique_solution": True,
+        "explanation_matches": True,
+        "internally_consistent": True,
+        "spoken_only": True,
+        "fair_reasoning": True,
+        "difficulty_appropriate": True,
+        "too_easy_for_level": False,
+        "solution_revealed": False,
+        "hints_progressive": True,
+        "hints_consistent": True,
+        "hints_no_future_information": True,
+        "hints_audio_clear": True,
+        "audio_clear": True,
+        "declared_dependencies_supported": True,
+        "climax_appropriate": True,
+        "issues": [],
+    }
+
+
+class PuzzleQualityBenchmarkTests(unittest.TestCase):
+    def test_benchmark_deterministic_cases(self):
+        for fixture in BENCHMARK["puzzles"]:
+            with self.subTest(puzzle=fixture["id"]):
+                diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+                    {"stages": [copy.deepcopy(fixture["stage"])]},
+                    difficulty=fixture["difficulty"],
+                    reserved_codes=engine.RESERVED_CODES,
+                    check_variety=False,
+                )
+                if fixture["expected"] == "accepted":
+                    self.assertEqual(diagnostics, [])
+                else:
+                    self.assertEqual(diagnostics[0], fixture["expected"])
+
+    def test_one_acceptable_benchmark_puzzle_passes_at_each_level(self):
+        accepted = [
+            fixture
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["id"].startswith("adult-level-")
+        ]
+        self.assertEqual({fixture["difficulty"] for fixture in accepted}, {1, 2, 3, 4, 5})
+        self.assertEqual(set(puzzle_quality.DIFFICULTY_STANDARDS), {1, 2, 3, 4, 5})
+        for fixture in accepted:
+            stage = fixture["stage"]
+            assessment = passing_assessment(stage, fixture["difficulty"])
+            with self.subTest(difficulty=fixture["difficulty"]):
+                self.assertEqual(
+                    puzzle_quality.review_diagnostics(
+                        {"stages": [assessment]},
+                        {"stages": [stage]},
+                        difficulty=fixture["difficulty"],
+                    ),
+                    [],
+                )
+
+    def test_benchmark_reviewer_rejections(self):
+        by_id = {fixture["id"]: fixture for fixture in BENCHMARK["puzzles"]}
+        for fixture in BENCHMARK["review_cases"]:
+            base = by_id[fixture["puzzle_id"]]
+            stage = copy.deepcopy(base["stage"])
+            assessment = passing_assessment(stage, base["difficulty"])
+            assessment.update(fixture["overrides"])
+            with self.subTest(review=fixture["id"]):
+                diagnostics = puzzle_quality.review_diagnostics(
+                    {"stages": [assessment]},
+                    {"stages": [stage]},
+                    difficulty=base["difficulty"],
+                )
+                self.assertEqual(diagnostics[0], fixture["expected"])
+
+        arithmetic = by_id["simplistic-arithmetic-needs-review-rejection"]
+        assessment = passing_assessment(
+            arithmetic["stage"], arithmetic["difficulty"]
+        )
+        assessment.update(arithmetic["review_overrides"])
+        diagnostics = puzzle_quality.review_diagnostics(
+            {"stages": [assessment]},
+            {"stages": [arithmetic["stage"]]},
+            difficulty=arithmetic["difficulty"],
+        )
+        self.assertEqual(diagnostics[0], arithmetic["review_failure"])
+
+    def test_mechanism_variety_allows_two_reuses_but_rejects_repetition(self):
+        accepted = [
+            fixture["stage"]
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["id"].startswith("adult-level-")
+        ]
+        varied_twice = [copy.deepcopy(stage) for stage in accepted[:5]]
+        varied_twice[4]["puzzle_style"] = "coded_telegram"
+        self.assertNotIn(
+            "case_mechanism_repeated",
+            puzzle_quality.deterministic_quality_diagnostics(
+                {"stages": varied_twice},
+                difficulty=3,
+                reserved_codes=engine.RESERVED_CODES,
+            ),
+        )
+
+        for stage in accepted[:5]:
+            stage["puzzle_style"] = "number_conversion"
+        diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+            {"stages": accepted[:5]},
+            difficulty=3,
+            reserved_codes=engine.RESERVED_CODES,
+        )
+        self.assertIn("case_mechanism_repeated", diagnostics)
+        self.assertIn("case_mechanism_variety_insufficient", diagnostics)
+
+    def test_proof_formats_keep_order_and_leading_zeroes(self):
+        self.assertTrue(puzzle_quality.proof_contains_answer_digits(
+            "The digits are zero, zero, one, and two.", "0012"
+        ))
+        self.assertTrue(puzzle_quality.proof_contains_answer_digits(
+            "The digits are 0; 0; 1; and 2.", "0012"
+        ))
+        for proof in (
+            "The digits are zero, one, zero, and two.",
+            "The digits are 0, 0, 1.",
+            "The number 10012 contains those digits.",
+        ):
+            with self.subTest(proof=proof):
+                self.assertFalse(puzzle_quality.proof_contains_answer_digits(
+                    proof, "0012"
+                ))
+
+    def test_answer_leak_checks_need_a_complete_reveal_not_individual_digits(self):
+        self.assertTrue(puzzle_quality.answer_sequence_in_text(
+            "The answer is 4831. Dial 4831 now.", "4831"
+        ))
+        self.assertFalse(puzzle_quality.answer_sequence_in_text(
+            "There are 4 doors, 8 lamps, 3 portraits, and 1 key.", "4831"
+        ))
+        self.assertFalse(puzzle_quality.answer_sequence_in_text(
+            "The witness gave 4, then 8; the second report mentions 3 and 1.", "4831"
+        ))
+
+    def test_cross_stage_dependencies_and_christmas_difficulty_cap(self):
+        stages = []
+        for index, fixture in enumerate(
+            [
+                next(item for item in BENCHMARK["puzzles"] if item["difficulty"] == level)
+                for level in range(1, 6)
+            ],
+            start=1,
+        ):
+            stage = copy.deepcopy(fixture["stage"])
+            stage["stage"] = index
+            stage["earlier_clue_dependencies"] = []
+            if index == 5:
+                stage["puzzle_style"] = "cross_stage_deduction"
+                stage["earlier_clue_dependencies"] = [1, 2]
+            stages.append(stage)
+
+        self.assertEqual(
+            puzzle_quality.deterministic_quality_diagnostics(
+                {"stages": stages},
+                difficulty=1,
+                reserved_codes=engine.RESERVED_CODES,
+                christmas=True,
+                require_dependencies=True,
+            ),
+            [],
+        )
+        assessments = [passing_assessment(stage, 1) for stage in stages]
+        assessments[-1]["reviewed_difficulty"] = 2
+        self.assertEqual(
+            puzzle_quality.review_diagnostics(
+                {"stages": assessments},
+                {"stages": stages},
+                difficulty=1,
+                christmas=True,
+            ),
+            [],
+        )
+        assessments[-1]["reviewed_difficulty"] = 3
+        self.assertIn(
+            "puzzle_review_difficulty_appropriate_failed",
+            puzzle_quality.review_diagnostics(
+                {"stages": assessments},
+                {"stages": stages},
+                difficulty=1,
+                christmas=True,
+            ),
+        )
+        assessments[-1]["reviewed_difficulty"] = 2
+        assessments[-1]["climax_appropriate"] = False
+        self.assertIn(
+            "puzzle_review_christmas_climax_failed",
+            puzzle_quality.review_diagnostics(
+                {"stages": assessments},
+                {"stages": stages},
+                difficulty=1,
+                christmas=True,
+            ),
+        )
+
+    def test_rotary_phone_mapping_is_explicit_and_standard(self):
+        self.assertEqual(puzzle_quality.TELEPHONE_LETTER_MAPPING, {
+            "2": "ABC",
+            "3": "DEF",
+            "4": "GHI",
+            "5": "JKL",
+            "6": "MNO",
+            "7": "PQRS",
+            "8": "TUV",
+            "9": "WXYZ",
+        })
+
+
+if __name__ == "__main__":
+    unittest.main()

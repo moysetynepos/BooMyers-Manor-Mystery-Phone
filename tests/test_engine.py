@@ -24,11 +24,15 @@ def valid_case(answers=None, stage_count=5):
     for index, answer in enumerate(answers, start=1):
         first_turn = " ".join(["The clue reveals a number."] * 8)
         second_turn = " ".join(["I have checked the details."] * 8)
+        style = engine.PUZZLE_STYLES[(index - 1) % len(engine.PUZZLE_STYLES)]
         stages.append({
             "stage": index,
-            "puzzle_style": engine.PUZZLE_STYLES[(index - 1) % len(engine.PUZZLE_STYLES)],
+            "puzzle_style": style,
             "answer": answer,
             "solvability_proof": f"The spoken clue derives the four digits {answer}.",
+            "earlier_clue_dependencies": (
+                [1] if style == "cross_stage_deduction" and index > 1 else []
+            ),
             "dialogue_turns": [
                 {"speaker": "William Murdoch", "text": first_turn},
                 {"speaker": "Julia Ogden", "text": second_turn},
@@ -60,13 +64,26 @@ def valid_review(case):
             {
                 "stage": stage["stage"],
                 "answer": stage["answer"],
+                "independent_reasoning": "The stated clues support this four-digit conclusion.",
+                "alternative_answers": [],
+                "reviewed_difficulty": 1,
                 "answer_follows": True,
                 "sufficient_information": True,
                 "unique_solution": True,
                 "explanation_matches": True,
                 "internally_consistent": True,
                 "spoken_only": True,
+                "fair_reasoning": True,
                 "difficulty_appropriate": True,
+                "too_easy_for_level": False,
+                "solution_revealed": False,
+                "hints_progressive": True,
+                "hints_consistent": True,
+                "hints_no_future_information": True,
+                "hints_audio_clear": True,
+                "audio_clear": True,
+                "declared_dependencies_supported": True,
+                "climax_appropriate": True,
                 "issues": [],
             }
             for stage in case["stages"]
@@ -161,6 +178,26 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertEqual(len(engine.THEMES), 16)
         self.assertEqual(len(engine.EASTER_EGGS), 6)
         self.assertEqual(len(engine.DIFFICULTY_PROFILES), 5)
+        self.assertEqual(
+            [engine.DIFFICULTY_PROFILES[level]["name"] for level in range(1, 6)],
+            [
+                "Level 1 — Easy",
+                "Level 2 — Casual",
+                "Level 3 — Moderate",
+                "Level 4 — Hard",
+                "Level 5 — Expert",
+            ],
+        )
+        self.assertEqual(
+            [engine.DIFFICULTY_PROFILES[level]["solving_time"] for level in range(1, 6)],
+            [
+                "about 30 seconds to 2 minutes",
+                "about 1 to 3 minutes",
+                "about 2 to 5 minutes",
+                "about 3 to 8 minutes",
+                "about 5 to 12 minutes",
+            ],
+        )
         self.assertEqual(set(engine.THEMES), {
             "11", "12", "13", "21", "22", "23", "24", "25",
             "31", "32", "33", "34", "41", "42", "43", "44",
@@ -267,9 +304,20 @@ class MysteryEngineTests(unittest.TestCase):
 
         prompt = generator.call_args_list[0].args[0]
         self.assertIn("must contain 50 to 80 spoken words", prompt)
+        self.assertIn("Every stage must meet the adult Level 1", prompt)
+        self.assertIn("final puzzle may reach Level 2", prompt)
+        self.assertIn("no puzzle may exceed Level 2", prompt)
         self.assertNotIn("aim for 70 to 130 spoken words", prompt)
         self.assertEqual(validator.call_args.kwargs["min_dialogue_words"], 50)
         self.assertEqual(validator.call_args.kwargs["max_dialogue_words"], 80)
+        self.assertEqual(validator.call_args.kwargs["difficulty"], 1)
+        self.assertTrue(validator.call_args.kwargs["christmas"])
+        self.assertTrue(validator.call_args.kwargs["require_puzzle_metadata"])
+        review_prompt = generator.call_args_list[1].args[0]
+        self.assertIn("fair challenge appropriate to the climax", review_prompt)
+        for stage in case["stages"]:
+            self.assertNotIn(stage["answer"], review_prompt)
+            self.assertNotIn(stage["solvability_proof"], review_prompt)
 
     def test_complete_case_and_puzzle_review_share_gemini_38_medium_config(self):
         case = valid_case()
@@ -346,9 +394,15 @@ class MysteryEngineTests(unittest.TestCase):
             "application/json",
         )
         self.assertIn(
-            "Act as an independent puzzle editor",
+            "independent adult-puzzle editor",
             requests[1][1]["contents"][0]["parts"][0]["text"],
         )
+        review_prompt = requests[1][1]["contents"][0]["parts"][0]["text"]
+        for stage in case["stages"]:
+            self.assertNotIn(stage["answer"], review_prompt)
+            self.assertNotIn(stage["solvability_proof"], review_prompt)
+        self.assertIn("previously_available_clues", review_prompt)
+        self.assertIn("traditional dial-letter mapping", review_prompt)
         self.assertIn("purpose=story_generation", "\n".join(request_logs.output))
         self.assertIn("purpose=puzzle_review", "\n".join(request_logs.output))
         self.assertIn("token_usage=", "\n".join(request_logs.output))
@@ -895,7 +949,7 @@ class MysteryEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between five and ten"):
             engine.validate_case_data({**valid_case(), "stages": []}, max_lives=5)
 
-    def test_puzzle_validator_keeps_correctness_checks_without_forcing_style_distribution(self):
+    def test_puzzle_validator_keeps_correctness_checks_and_requires_mechanism_variety(self):
         case = valid_case()
         case["stages"][0]["solvability_proof"] = "The clue gives a different result."
         with self.assertRaisesRegex(ValueError, "exact derived answer"):
@@ -904,8 +958,10 @@ class MysteryEngineTests(unittest.TestCase):
         case = valid_case()
         for stage in case["stages"]:
             stage["puzzle_style"] = "number_conversion"
-        self.assertIs(engine.validate_case_data(case, max_lives=5), case)
+        with self.assertRaisesRegex(ValueError, "case_mechanism_repeated"):
+            engine.validate_case_data(case, max_lives=5)
 
+        case = valid_case()
         case["stages"][0]["puzzle_style"] = "unknown_style"
         with self.assertRaisesRegex(ValueError, "unsupported puzzle style"):
             engine.validate_case_data(case, max_lives=5)
@@ -927,6 +983,19 @@ class MysteryEngineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, failed_check):
                     engine.validate_puzzle_review(review, case)
 
+    def test_puzzle_validator_rejects_repeated_mechanisms(self):
+        case = valid_case()
+        for stage in case["stages"]:
+            stage["puzzle_style"] = "number_conversion"
+        with self.assertRaisesRegex(ValueError, "case_mechanism_repeated"):
+            engine.validate_case_data(case, max_lives=5)
+
+    def test_puzzle_validator_rejects_boolean_stage_numbers(self):
+        case = valid_case()
+        case["stages"][0]["stage"] = True
+        with self.assertRaisesRegex(ValueError, "stage 1 is missing or out of order"):
+            engine.validate_case_data(case, max_lives=5)
+
     def test_proof_digit_format_normalization_keeps_exact_order_and_boundaries(self):
         accepted_proofs = (
             "The four answer digits are 1234.",
@@ -934,14 +1003,17 @@ class MysteryEngineTests(unittest.TestCase):
             "The four answer digits are 1, 2, 3, 4.",
             "The four answer digits are 1, 2, 3, and 4.",
             "The four answer digits are 1 and 2 and 3 and 4.",
+            "The four answer digits are 0; 0; 1; and 2.",
+            "The answer is zero, zero, one, and two.",
         )
         for proof in accepted_proofs:
             with self.subTest(proof=proof):
                 case = valid_case()
-                case["stages"][0]["answer"] = "1234"
+                answer = "0012" if proof.endswith(("2.", "two.")) else "1234"
+                case["stages"][0]["answer"] = answer
                 case["stages"][0]["solvability_proof"] = proof
                 engine.validate_case_data(case, max_lives=5)
-                self.assertIn("1234", case["stages"][0]["solvability_proof"])
+                self.assertIn(answer, case["stages"][0]["solvability_proof"])
 
         rejected_proofs = (
             "The digits are 1 3 2 4.",
@@ -2741,6 +2813,10 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(loaded_state["current_stage"], 0)
                 self.assertEqual(archived["outcome"], "in_progress")
                 self.assertEqual(archived["stage_count"], 5)
+                self.assertEqual(
+                    archived["puzzle_styles"],
+                    [stage["puzzle_style"] for stage in state["case"]["stages"]],
+                )
                 self.assertEqual(archived["supporting_characters"], ["William Murdoch", "Julia Ogden"])
                 self.assertIsNone(archived["principal_antagonist"])
                 self.assertIsNotNone(archived["started_at"])

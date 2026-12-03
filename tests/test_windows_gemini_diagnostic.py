@@ -43,7 +43,13 @@ def story_response():
 
 def valid_full_mystery():
     stages = []
-    styles = (diagnostic.PUZZLE_STYLES[0],) * 5
+    styles = (
+        diagnostic.PUZZLE_STYLES[0],
+        diagnostic.PUZZLE_STYLES[1],
+        diagnostic.PUZZLE_STYLES[2],
+        diagnostic.PUZZLE_STYLES[3],
+        diagnostic.PUZZLE_STYLES[0],
+    )
     operator_text = "The line is clear. Listen closely, and I shall connect the next witness."
     witness_text = " ".join(f"clue{index}" for index in range(70))
     for index, (answer, style) in enumerate(
@@ -1199,7 +1205,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
             transition_text = generated_case["stages"][0]["success_transition"][0]["text"]
             self.assertEqual(
                 len({stage["puzzle_style"] for stage in generated_case["stages"]}),
-                1,
+                4,
             )
             production_engine.validate_case_data(
                 generated_case,
@@ -1274,7 +1280,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         self.assertEqual(report["human_review"], "required")
         self.assertTrue(report_path_exists)
 
-    def test_full_mystery_accepts_repeated_styles_but_rejects_unknown_style(self):
+    def test_full_mystery_requires_mechanism_variety_and_rejects_unknown_style(self):
         self.assertEqual(diagnostic.PUZZLE_STYLES, production_engine.PUZZLE_STYLES)
         self.assertTrue(diagnostic.RESERVED_CODES <= production_engine.RESERVED_CODES)
         self.assertTrue(all(
@@ -1286,9 +1292,34 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
         case = valid_full_mystery()
         self.assertEqual(
             {stage["puzzle_style"] for stage in case["stages"]},
-            {diagnostic.PUZZLE_STYLES[0]},
+            set(diagnostic.PUZZLE_STYLES[:4]),
         )
         self.assertIs(diagnostic.validate_full_mystery(case), case)
+
+        case = valid_full_mystery()
+        for stage in case["stages"]:
+            stage["puzzle_style"] = diagnostic.PUZZLE_STYLES[0]
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(raised.exception.category, "case_mechanism_repeated")
+
+        case = valid_full_mystery()
+        for stage, style in zip(
+            case["stages"],
+            (
+                diagnostic.PUZZLE_STYLES[0],
+                diagnostic.PUZZLE_STYLES[1],
+                diagnostic.PUZZLE_STYLES[0],
+                diagnostic.PUZZLE_STYLES[1],
+                diagnostic.PUZZLE_STYLES[2],
+            ),
+        ):
+            stage["puzzle_style"] = style
+        with self.assertRaises(diagnostic.MysteryStructureError) as raised:
+            diagnostic.validate_full_mystery(case)
+        self.assertEqual(
+            raised.exception.category, "case_mechanism_variety_insufficient"
+        )
 
         case = valid_full_mystery()
         case["stages"][0]["puzzle_style"] = "made_up_style"

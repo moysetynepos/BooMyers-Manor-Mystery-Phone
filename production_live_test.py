@@ -5,6 +5,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -107,6 +108,8 @@ def _validation_category(error):
     for phrase, category in rules:
         if phrase in message:
             return category
+    if re.fullmatch(r"(?:stage|case|puzzle_review)_[a-z0-9_]+", message):
+        return message
 
     required_fields = {
         "case_title",

@@ -25,6 +25,25 @@ def model_response(value, tokens):
 
 
 class ProductionLiveTestControls(unittest.TestCase):
+    def test_quality_diagnostics_are_reported_as_safe_categories(self):
+        for category in (
+            "case_mechanism_repeated",
+            "stage_solvability_proof_invalid",
+            "puzzle_review_answer_mismatch",
+        ):
+            with self.subTest(category=category):
+                self.assertEqual(
+                    production_live_test._validation_category(ValueError(category)),
+                    category,
+                )
+
+        self.assertEqual(
+            production_live_test._validation_category(
+                ValueError("puzzle_review_answer_mismatch: private answer 4831")
+            ),
+            "validation_rule_failed",
+        )
+
     def test_programmatic_live_run_requires_explicit_confirmation(self):
         with patch.object(
             production_live_test.engine, "api_post"
