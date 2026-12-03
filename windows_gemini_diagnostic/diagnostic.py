@@ -816,8 +816,9 @@ fair, uniquely solvable from spoken clues, use a four-digit answer, and require
 genuine deduction. Do not use obscure trivia, confusing wording, or missing
 information. Do not rely on visual information or unstated conventions other
 than standard telephone dial letters. Supported puzzle labels are
-{', '.join(PUZZLE_STYLES)}; use any label that fits, repeat styles when useful,
-and do not target a fixed style sequence or distribution.
+{', '.join(PUZZLE_STYLES)}. Use at least four distinct styles in this adventure,
+and no style more than twice; choose styles to fit the puzzles rather than a
+fixed stage sequence.
 
 Every stage's investigation dialogue must contain 75 to 115 spoken words in
 one to six speaker-tagged turns, with The Operator in at least three stages.
@@ -1050,6 +1051,7 @@ def validate_full_mystery(
         raise MysteryStructureError("stage_count")
 
     answers = set()
+    styles = []
     operator_stages = 0
     supporting_speakers = set()
     consequences = set()
@@ -1072,6 +1074,7 @@ def validate_full_mystery(
         style = stage.get("puzzle_style")
         if style not in PUZZLE_STYLES:
             raise MysteryStructureError("invalid_puzzle_style")
+        styles.append(style)
 
         proof = stage.get("solvability_proof")
         if not _required_string(proof) or not _proof_contains_answer_digits(proof, answer):
@@ -1127,6 +1130,11 @@ def validate_full_mystery(
             raise MysteryStructureError("invalid_wrong_reactions")
         if not _required_string(stage.get("recap")):
             raise MysteryStructureError("missing_recap")
+
+    if max((styles.count(style) for style in set(styles)), default=0) > 2:
+        raise MysteryStructureError("case_mechanism_repeated")
+    if len(set(styles)) < 4:
+        raise MysteryStructureError("case_mechanism_variety_insufficient")
 
     if operator_stages < 3 or (
         require_each_supporting_speaker

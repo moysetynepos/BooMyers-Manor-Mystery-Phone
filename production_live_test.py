@@ -5,6 +5,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -20,6 +21,22 @@ REVIEW_CHECKS = {
     "answer_follows",
     "sufficient_information",
     "unique_solution",
+    "explanation_matches",
+    "internally_consistent",
+    "spoken_only",
+    "fair_reasoning",
+    "method_discoverable",
+    "wording_unambiguous",
+    "difficulty_appropriate",
+    "hints_progressive",
+    "hints_consistent",
+    "hints_no_future_information",
+    "hints_audio_clear",
+    "audio_clear",
+    "declared_dependencies_supported",
+    "earlier_clues_recoverable",
+    "reasoning_pattern_accurate",
+    "mechanism_variety_appropriate",
     "explanation_matches",
     "internally_consistent",
     "spoken_only",
@@ -107,6 +124,8 @@ def _validation_category(error):
     for phrase, category in rules:
         if phrase in message:
             return category
+    if re.fullmatch(r"(?:stage|case|puzzle_review)_[a-z0-9_]+", message):
+        return message
 
     required_fields = {
         "case_title",
@@ -263,6 +282,8 @@ def _validate_saved_response(response_path):
             require_speaker_dialogue=True,
             min_dialogue_words=engine.PRODUCTION_DIALOGUE_MIN_WORDS,
             max_dialogue_words=engine.PRODUCTION_DIALOGUE_MAX_WORDS,
+            difficulty=1,
+            require_puzzle_metadata=True,
         )
     except (OSError, UnicodeError):
         report["error_category"] = "saved_response_unreadable"

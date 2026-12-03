@@ -18,8 +18,10 @@ def christmas_case():
         stages.append({
             "stage": index,
             "puzzle_style": engine.PUZZLE_STYLES[index - 1],
+            "reasoning_pattern": engine.PUZZLE_REASONING_PATTERNS[index - 1],
             "answer": answer,
             "solvability_proof": f"The spoken clues derive the exact answer {answer}.",
+            "earlier_clue_dependencies": [],
             "dialogue_turns": [
                 {"speaker": "Santa", "text": " ".join(["The clue yields four digits."] * 8)},
                 {"speaker": "Elf", "text": " ".join(["Follow each clue and listen."] * 8)},

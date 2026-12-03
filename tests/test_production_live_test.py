@@ -25,6 +25,42 @@ def model_response(value, tokens):
 
 
 class ProductionLiveTestControls(unittest.TestCase):
+    def test_quality_diagnostics_are_reported_as_safe_categories(self):
+        for category in (
+            "case_mechanism_repeated",
+            "stage_solvability_proof_invalid",
+            "puzzle_review_answer_mismatch",
+        ):
+            with self.subTest(category=category):
+                self.assertEqual(
+                    production_live_test._validation_category(ValueError(category)),
+                    category,
+                )
+
+        for check in (
+            "fair_reasoning",
+            "method_discoverable",
+            "wording_unambiguous",
+            "hints_progressive",
+            "earlier_clues_recoverable",
+        ):
+            with self.subTest(check=check):
+                self.assertEqual(
+                    production_live_test._validation_category(
+                        ValueError(
+                            f"independent puzzle review rejected stage 1 ({check})"
+                        )
+                    ),
+                    f"puzzle_review_{check}_failed",
+                )
+
+        self.assertEqual(
+            production_live_test._validation_category(
+                ValueError("puzzle_review_answer_mismatch: private answer 4831")
+            ),
+            "validation_rule_failed",
+        )
+
     def test_programmatic_live_run_requires_explicit_confirmation(self):
         with patch.object(
             production_live_test.engine, "api_post"
@@ -311,6 +347,22 @@ class ProductionLiveTestControls(unittest.TestCase):
                         report["error_category"], "stage_dialogue_word_count"
                     )
                 post.assert_not_called()
+
+    def test_saved_response_validator_requires_production_puzzle_metadata(self):
+        case = valid_case()
+        case["stages"][0].pop("reasoning_pattern")
+        with tempfile.TemporaryDirectory() as directory:
+            response_path = Path(directory) / "model-response-01.txt"
+            response_path.write_text(json.dumps(case), encoding="utf-8")
+            report = production_live_test._validate_saved_response(response_path)
+
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(
+            report["error_category"], "stage_reasoning_pattern_missing"
+        )
+        self.assertEqual(
+            report["validation_failures"], ["stage_reasoning_pattern_missing"]
+        )
 
     def test_failure_categories_cover_independent_production_rules(self):
         cases = (
