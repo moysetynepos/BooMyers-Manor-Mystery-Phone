@@ -24,6 +24,8 @@ def passing_assessment(stage, difficulty):
         "internally_consistent": True,
         "spoken_only": True,
         "fair_reasoning": True,
+        "method_discoverable": True,
+        "wording_unambiguous": True,
         "difficulty_appropriate": True,
         "too_easy_for_level": False,
         "solution_revealed": False,
@@ -33,6 +35,9 @@ def passing_assessment(stage, difficulty):
         "hints_audio_clear": True,
         "audio_clear": True,
         "declared_dependencies_supported": True,
+        "earlier_clues_recoverable": True,
+        "reasoning_pattern_accurate": True,
+        "mechanism_variety_appropriate": True,
         "climax_appropriate": True,
         "issues": [],
     }
@@ -128,6 +133,64 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
         self.assertIn("case_mechanism_repeated", diagnostics)
         self.assertIn("case_mechanism_variety_insufficient", diagnostics)
 
+    def test_reasoning_pattern_variety_is_tracked_separately_from_mechanism(self):
+        stages = [
+            copy.deepcopy(fixture["stage"])
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["id"].startswith("adult-level-")
+        ]
+        patterns = list(puzzle_quality.REASONING_PATTERN_TAXONOMY)
+        for stage, pattern in zip(stages, patterns):
+            stage["reasoning_pattern"] = pattern
+        self.assertNotIn(
+            "case_reasoning_pattern_repeated",
+            puzzle_quality.deterministic_quality_diagnostics(
+                {"stages": stages},
+                difficulty=3,
+                reserved_codes=engine.RESERVED_CODES,
+                require_reasoning_patterns=True,
+            ),
+        )
+
+        for stage in stages:
+            stage["reasoning_pattern"] = patterns[0]
+        diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+            {"stages": stages},
+            difficulty=3,
+            reserved_codes=engine.RESERVED_CODES,
+            require_reasoning_patterns=True,
+        )
+        self.assertIn("case_reasoning_pattern_repeated", diagnostics)
+        self.assertIn("case_reasoning_pattern_variety_insufficient", diagnostics)
+
+        stages[0].pop("reasoning_pattern")
+        self.assertIn(
+            "stage_reasoning_pattern_missing",
+            puzzle_quality.deterministic_quality_diagnostics(
+                {"stages": stages},
+                difficulty=3,
+                reserved_codes=engine.RESERVED_CODES,
+                require_reasoning_patterns=True,
+            ),
+        )
+
+    def test_review_rejects_unrecoverable_prior_facts_and_undiscoverable_methods(self):
+        fixture = next(
+            item for item in BENCHMARK["puzzles"]
+            if item["id"].startswith("adult-level-3")
+        )
+        stage = copy.deepcopy(fixture["stage"])
+        assessment = passing_assessment(stage, 3)
+        assessment["earlier_clues_recoverable"] = False
+        assessment["method_discoverable"] = False
+        diagnostics = puzzle_quality.review_diagnostics(
+            {"stages": [assessment]},
+            {"stages": [stage]},
+            difficulty=3,
+        )
+        self.assertIn("puzzle_review_earlier_clues_recoverable_failed", diagnostics)
+        self.assertIn("puzzle_review_method_discoverable_failed", diagnostics)
+
     def test_proof_formats_keep_order_and_leading_zeroes(self):
         self.assertTrue(puzzle_quality.proof_contains_answer_digits(
             "The digits are zero, zero, one, and two.", "0012"
@@ -167,6 +230,9 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
         ):
             stage = copy.deepcopy(fixture["stage"])
             stage["stage"] = index
+            stage["reasoning_pattern"] = list(
+                puzzle_quality.REASONING_PATTERN_TAXONOMY
+            )[index - 1]
             stage["earlier_clue_dependencies"] = []
             if index == 5:
                 stage["puzzle_style"] = "cross_stage_deduction"

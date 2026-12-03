@@ -30,6 +30,59 @@ approve rather than entertaining to solve. The revised prompt requires a
 meaningful adult inference at every level, and the answer-blind review assesses
 whether the chosen level is too easy or otherwise inappropriate.
 
+## Difficulty calibration and owner feedback
+
+`mystery_phone/puzzle_calibration.py` keeps a separate synthetic bank of 15
+positive references: three for each level. Each contains spoken dialogue, a
+four-digit solution, complete reasoning, mechanism and reasoning-pattern
+labels, level rationale, three progressive hints, and recoverable earlier facts
+where needed. Twelve negative contrasts illustrate direct answer leakage,
+over-explicit instructions, simplistic arithmetic, ambiguity, missing or
+contradictory information, visual-only dependencies, undisclosed keypad
+conventions, homophones, and superficial repetition.
+
+Offline solvers enumerate candidate filters, permutations, assignments,
+truth-table cases, and all 10,000 four-digit strings for equation examples.
+Every positive model currently returns exactly its declared answer, and the
+test suite checks uniqueness, answer-free review selection, and the earlier-fact
+recap invariant. These solvers
+verify the authored formal model, not the semantic equivalence of natural
+dialogue and model; that correspondence is editorially checked and remains a
+quality limit, not a mathematical guarantee about prose.
+
+Production generation receives one shuffled example from each level plus a
+second example at the selected level. Christmas preparation receives only Level
+1 and Level 2 examples, consistent with its separate cap. Review receives the
+same kind of small subset with calibration answers, proofs, and solver models
+removed; references whose visible text could disclose a candidate answer are
+excluded. The full bank is not copied into every request and is not playable
+content.
+
+Preliminary owner feedback informs the prompts but is not comprehensive
+playtesting: Level 1 animal-leg counting was accessible but repetitive; the
+Level 2 badge-ordering concept felt appropriate when the final answer-building
+step was indirect in the clue and clearer in a later hint; the Level 3 shelf
+deduction worked after clarifying that comparisons concerned printed labels,
+not physical height. The owner successfully solved an illustrative Level 4
+interconnected-number puzzle and was happy with its difficulty and solving
+experience. For Level 5, the owner thought a multi-variable character, room, and
+arrival-time deduction could be enjoyable if correctly constructed; however,
+the reviewed illustration contained contradictory constraints and was not
+successfully solved. This is positive feedback on the format, not approval of
+that puzzle or evidence of Level 5's actual difficulty, which remains unverified
+through successful human solving. Every constraint and unique solution must be
+independently verified; complexity must never come at the expense of correctness.
+These observations remain preliminary and do not guarantee intended solving
+times or enjoyment.
+
+Difficulty should rise through meaningful reasoning steps, relationships,
+evidence integration, deduction, and fair method discovery—not larger numbers,
+long calculations, obscure knowledge, or difficult wording. The same mechanism
+can suit different levels when clue subtlety, available assistance, and the
+number of deductions differ. A future adventure may pace puzzles below its
+selected level before building to it; this is an Assignment 20 consideration,
+not a change to ordinary difficulty caps.
+
 ## Audio-compatible mechanism taxonomy
 
 The production schema retains its existing `puzzle_style` identifiers so
@@ -56,12 +109,20 @@ relationships, and multi-stage reasoning. A style label describes the primary
 mechanism; it is not evidence that the puzzle is fair or correctly labelled.
 
 Generated adventures must use at least four distinct styles and no style more
-than twice. The validator applies a minimum of four distinct styles, increasing
-to 60% of the stage count for longer cases. The existing `case_history.json`
-archive now stores only the recent style identifiers alongside its other
-non-solution metadata, allowing the prompt to discourage immediate repetition
-without a new database or puzzle library. Historical entries without styles
-remain valid.
+than twice. A separate controlled `reasoning_pattern` taxonomy distinguishes
+reasoning structures from broad mechanisms; generated cases must use at least
+four distinct patterns and no pattern more than twice. Both labels are checked
+for supported values and within-adventure variety, then the independent review
+checks whether the labels fit the actual puzzle. Pattern accuracy is subjective.
+
+The existing `case_history.json` archive stores recent style and reasoning
+pattern identifiers alongside non-solution metadata. The generation prompt
+uses the most recent eight cases to discourage immediate repetition where
+possible, without a new database or substantial history subsystem. Older
+history remains valid without pattern fields, and the history is neither
+complete for all older cases nor a hard ban on reuse. It records only broad
+labels, not full puzzle structures, so superficial and deeper cross-adventure
+repetition can still escape detection.
 
 ## Provider-independent puzzle contract
 
@@ -71,28 +132,36 @@ future parameterised template, or a prepared offline adventure. The puzzle
 quality module does not call or inspect a Gemini client.
 
 Each stage uses a four-character numeric answer string, a private
-`solvability_proof`, one supported `puzzle_style`, speaker-tagged spoken clues,
-a recap, exactly three hints, wrong-guess reactions, and
+`solvability_proof`, one supported `puzzle_style` and `reasoning_pattern`,
+speaker-tagged spoken clues, a recap, exactly three hints, wrong-guess reactions, and
 `earlier_clue_dependencies` containing only earlier stage numbers. The proof
 and answer are private validation data, never player-facing clues. The
 case-level difficulty and Christmas mode are supplied separately to validation.
 Existing cases can omit dependency metadata when read for backwards
 compatibility; newly generated cases must provide it, and
-`cross_stage_deduction` must identify at least one earlier clue.
+`cross_stage_deduction` must identify at least one earlier clue. New cases also
+repeat every necessary earlier fact in the current stage's player-visible clue
+or recap. Dial `0303` plays that current-stage recap; `0202` replays the latest
+recording, and `0505` replays the current stage, not the entire adventure.
+Neither replay command provides arbitrary navigation to every earlier scene.
+Until Assignment 20 provides a broader recap/replay model, the current clue,
+recap, or hint must make a required earlier fact recoverable.
 
 The independent-review contract is also provider-neutral: an assessment
 contains the reviewer's independently derived four-digit `answer`, a concise
 `independent_reasoning`, any `alternative_answers`, its assessed difficulty,
-and explicit fairness, sufficiency, uniqueness, consistency, audio, reveal,
-dependency, and hint checks. A provider adapter only needs to map its response
-to this contract.
+and explicit fairness, sufficiency, uniqueness, method discoverability,
+wording clarity, consistency, audio, reveal, dependency recovery, mechanism
+and pattern accuracy, and hint checks. A provider adapter only needs to map its
+response to this contract.
 
 ## Deterministic validation and diagnostics
 
 Machine-verifiable checks reject malformed four-digit strings, duplicate or
 reserved codes, invalid stage order/count, malformed clue and hint structure,
-unsupported styles, repeated mechanisms, invalid earlier-clue references,
-answer-revealing clue/hint sequences, and obvious visual-only instructions.
+unsupported styles or patterns, repeated mechanisms or reasoning patterns,
+invalid earlier-clue references, answer-revealing clue/hint sequences, and
+obvious visual-only instructions.
 Leading zeroes remain strings through proof checks, review comparison, and the
 telephone interface. The standard telephone letter mapping is `2=ABC`,
 `3=DEF`, `4=GHI`, `5=JKL`, `6=MNO`, `7=PQRS`, `8=TUV`, and `9=WXYZ`.
@@ -133,7 +202,7 @@ solution remain editorial questions.
 
 Failures are reported as safe categories such as
 `stage_answer_revealed`, `case_mechanism_repeated`,
-`stage_dependency_invalid`, or
+`case_reasoning_pattern_repeated`, `stage_dependency_invalid`, or
 `puzzle_review_hints_progressive_failed`. Operational reports do not include
 answers, proofs, generated dialogue, hint text, or reviewer issue text.
 
@@ -141,35 +210,53 @@ answers, proofs, generated dialogue, hint text, or reviewer issue text.
 
 The previous review prompt included each intended answer and proof, so the
 model could confirm the supplied solution instead of independently deriving
-it. The revised request includes the player-visible current and earlier spoken
-clues (including recaps), target difficulty, available telephone conventions,
-mechanism label, declared earlier-clue dependencies, and hints. It deliberately
-omits the intended answer and proof. The reviewer derives its own four-digit
-answer first, records its reasoning and plausible alternatives, and only then
-assesses the hints and quality checks. Local validation compares the returned
-answer with the private intended answer after the review response arrives.
+it. The revised request first presents player-visible current and earlier
+spoken clues (including recaps), target difficulty, and available telephone
+conventions. Mechanism/pattern labels, declared dependencies, and hints are
+separately labelled as post-solve audit material. Candidate answers, proofs,
+success dialogue, and ending summaries are omitted. The reviewer is instructed
+to derive its own four-digit answer and list plausible alternatives before
+assessing the audit material; local validation compares the returned answer
+with the private intended answer after the response arrives.
 
 The reviewer checks answer agreement, uniqueness/alternatives, sufficient
-information, logical consistency and fairness, adult difficulty fit and
-excessive simplicity, direct answer leakage, spoken-only suitability, whether
-dependencies are supported, and progressive, consistent, non-spoiling,
-audio-clear hints. The three hint roles are: subtle attention cue; relationship
-or mechanism; more direct reasoning breakdown without stating the answer.
-Deterministic checks also reject duplicate hints and complete answer sequences
-inside hints.
+information, logical consistency and fairness, discoverability of the intended
+method, unambiguous wording, adult difficulty fit and excessive simplicity,
+direct answer leakage, spoken-only suitability, whether dependencies are
+supported and recoverable from the current clue/recap, whether reasoning and
+mechanism labels are accurate and varied, and progressive, consistent,
+non-spoiling, audio-clear hints. The three hint roles are: subtle attention
+cue; relationship or mechanism; more direct reasoning breakdown without
+stating the answer. Deterministic checks also reject duplicate hints and
+complete answer sequences inside hints.
+
+This is answer-blind by prompt structure and instruction, not hard isolation:
+the candidate hints and metadata are present in the same bounded request and
+could influence the initial solve. Calibration references are separately
+identified and have their answer/proof/solver fields removed; visible
+references that match any candidate answer sequence are filtered out. This
+reduces accidental leakage but cannot prove the model followed the requested
+order. There is still one review call, not a separate solve call followed by
+another hint-review call.
 
 This remains a bounded two-request generation flow: one case-generation
-request and one answer-blind review request, with no automatic generation,
-review, or repair retries. The Gemini model, thinking level, text/TTS models,
-and transaction/recovery semantics are unchanged. The review now includes
-earlier clues and hints and returns more assessment fields, so request count
-does not increase but prompt/completion tokens and per-case cost may increase.
-The exact cost depends on generated content and the owner's billing tier; no
-paid Gemini requests were made for this work.
+request and one review request, with no automatic generation, review, or repair
+retries. Calibration blocks averaged 11,104 characters for generation
+(range 10,349–11,989) and 10,174 characters for review (range 9,558–10,929)
+across 100 deterministic offline selections balanced across all five
+difficulties. Review measurements excluded five sample candidate answer
+sequences. These are additions to each request, not total prompt sizes; a rough
+characters/4 estimate is about 2,800 and 2,500 tokens respectively, but the
+model tokenizer and actual prompt contents vary. The request count, Gemini
+model, thinking level, text/TTS models, and transaction/recovery semantics are
+unchanged. Input/output tokens and cost per case may increase; actual charges
+depend on generated content and billing tier. No paid Gemini requests were
+made for this work.
 
-“Independent” here means the reviewer receives a separate, answer-blind
-request; it is still the same configured Gemini model and is not an
-independent provider or human reviewer.
+“Independent” here means a separate review request omits the candidate answer
+and proof and instructs the same configured Gemini model to solve before
+auditing hints. It is not a second model, provider, or human reviewer, and its
+within-request answer-blind ordering is not technically isolated.
 
 AI review is fallible and is not a mathematical proof or a guarantee of
 enjoyment. It can overlook ambiguity, agree with a weak derivation, or
@@ -198,10 +285,13 @@ workflow, life accounting, and recovery behavior are unchanged.
 `tests/fixtures/puzzle_quality_benchmark.json` contains synthetic,
 non-production examples for each level and cases for direct leakage,
 over-simple arithmetic, wrong/ambiguous answers, missing evidence, malformed
-and reserved answers, visual-only clues, and weak hints. The tests also cover
-mechanism repetition, proof formatting, leading zeroes, reviewer contracts,
-cross-stage dependencies, and the Christmas level cap. The fixture is separate
-from production adventures and does not contain generated Christmas material.
+and reserved answers, visual-only clues, and weak hints. The separate
+`tests/test_puzzle_calibration.py` exhaustively checks the 15 curated reference
+models and answer-blind calibration subset. Tests also cover mechanism and
+reasoning-pattern repetition, proof formatting, leading zeroes, reviewer
+contracts, cross-stage dependencies, and the Christmas level cap. These
+fixtures are separate from production adventures and contain no generated
+Christmas material.
 
 The existing metadata supports lightweight repetition tracking, but style tags
 are broad and depend on accurate generation/review classification. No
@@ -220,7 +310,11 @@ record solve-time ranges, hint use, fairness, enjoyment, and perceived
 difficulty without publishing answers or dialogue. Participation, budget, and
 any subsequent iteration remain owner-controlled.
 
-Assignment 20 can handle rendered-speech listening and audio production.
-Comparative pipeline integration, broader human playtesting, and any decision
-to replace production generation remain future work; an AI pass alone is not a
-release-quality gate.
+Assignment 20 should define how modular story/content sources satisfy this
+provider-independent contract, preserve recappable prior facts across stages,
+and decide whether a fuller cross-adventure mechanism-history design is needed.
+Current replay controls do not navigate every earlier scene, so dependent facts
+must remain in the current-stage recap/clue/hints until that architecture exists.
+rendered-speech listening, audio production, a comparative live test, successful
+human difficulty assessment for Level 5, and any decision to replace production
+generation remain future work; an AI pass alone is not a release-quality gate.

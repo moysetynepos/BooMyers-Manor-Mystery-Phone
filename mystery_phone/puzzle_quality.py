@@ -80,6 +80,24 @@ PUZZLE_MECHANISM_TAXONOMY = {
     ),
 }
 
+REASONING_PATTERN_TAXONOMY = {
+    "unique_evidence_match": "Select the sole candidate matching one decisive fact.",
+    "audio_pattern_recognition": "Recognize a spoken sound or rhythm and match its record.",
+    "object_relation_match": "Connect an object's stated condition or relationship to a record.",
+    "chronological_ordering": "Derive a sequence by ordering events in time.",
+    "two_constraint_elimination": "Combine two independent facts to eliminate alternatives.",
+    "cross_character_corroboration": "Combine compatible evidence supplied by different characters.",
+    "spatial_assignment": "Assign objects to explicitly numbered positions from several constraints.",
+    "testimony_consistency": "Test competing statements against a shared set of facts.",
+    "cross_stage_recall": "Combine an earlier fact with current evidence, with the fact repeated for recovery.",
+    "linked_numeric_relations": "Solve a short chain of connected numerical relationships.",
+    "timeline_constraint_chain": "Combine temporal order with multiple access or alibi constraints.",
+    "conditional_truth_grid": "Resolve linked conditions across a small set of alternatives.",
+    "multi_property_grid": "Combine several independent relationships to place multiple items.",
+    "cross_scene_synthesis": "Synthesize facts from earlier and current scenes to eliminate alternatives.",
+    "fair_lateral_reframing": "Recognize a clearly signalled change in how a familiar clue should be interpreted.",
+}
+
 TELEPHONE_LETTER_MAPPING = {
     "2": "ABC",
     "3": "DEF",
@@ -190,6 +208,7 @@ def deterministic_quality_diagnostics(
     minimum_distinct_styles=0,
     christmas=False,
     require_dependencies=False,
+    require_reasoning_patterns=False,
     check_variety=True,
 ):
     """Return answer-free diagnostic categories for canonical puzzle-case data."""
@@ -206,6 +225,7 @@ def deterministic_quality_diagnostics(
 
     answers = set()
     styles = []
+    reasoning_patterns = []
     for index, stage in enumerate(stages, start=1):
         if not isinstance(stage, dict):
             diagnostics.append("stage_structure_invalid")
@@ -239,6 +259,15 @@ def deterministic_quality_diagnostics(
             diagnostics.append("stage_mechanism_invalid")
         else:
             styles.append(style)
+
+        reasoning_pattern = stage.get("reasoning_pattern")
+        if reasoning_pattern is not None:
+            if reasoning_pattern not in REASONING_PATTERN_TAXONOMY:
+                diagnostics.append("stage_reasoning_pattern_invalid")
+            else:
+                reasoning_patterns.append(reasoning_pattern)
+        elif require_reasoning_patterns:
+            diagnostics.append("stage_reasoning_pattern_missing")
 
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
@@ -294,6 +323,17 @@ def deterministic_quality_diagnostics(
         if len(set(styles)) < minimum:
             diagnostics.append("case_mechanism_variety_insufficient")
 
+    if check_variety and stages and reasoning_patterns:
+        counts = Counter(reasoning_patterns)
+        if max(counts.values()) > 2:
+            diagnostics.append("case_reasoning_pattern_repeated")
+        minimum = min(
+            len(REASONING_PATTERN_TAXONOMY),
+            max(4, math.ceil(len(stages) * 0.6)),
+        )
+        if len(set(reasoning_patterns)) < minimum:
+            diagnostics.append("case_reasoning_pattern_variety_insufficient")
+
     return list(dict.fromkeys(diagnostics))
 
 
@@ -314,6 +354,8 @@ def review_diagnostics(review, case_data, difficulty=1, christmas=False):
         "internally_consistent",
         "spoken_only",
         "fair_reasoning",
+        "method_discoverable",
+        "wording_unambiguous",
         "difficulty_appropriate",
         "hints_progressive",
         "hints_consistent",
@@ -321,6 +363,9 @@ def review_diagnostics(review, case_data, difficulty=1, christmas=False):
         "hints_audio_clear",
         "audio_clear",
         "declared_dependencies_supported",
+        "earlier_clues_recoverable",
+        "reasoning_pattern_accurate",
+        "mechanism_variety_appropriate",
     )
     diagnostics = []
     for index, (assessment, stage) in enumerate(

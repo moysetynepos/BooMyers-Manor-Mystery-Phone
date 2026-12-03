@@ -18,6 +18,7 @@ def christmas_case():
         stages.append({
             "stage": index,
             "puzzle_style": engine.PUZZLE_STYLES[index - 1],
+            "reasoning_pattern": engine.PUZZLE_REASONING_PATTERNS[index - 1],
             "answer": answer,
             "solvability_proof": f"The spoken clues derive the exact answer {answer}.",
             "earlier_clue_dependencies": [],

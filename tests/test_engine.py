@@ -25,9 +25,13 @@ def valid_case(answers=None, stage_count=5):
         first_turn = " ".join(["The clue reveals a number."] * 8)
         second_turn = " ".join(["I have checked the details."] * 8)
         style = engine.PUZZLE_STYLES[(index - 1) % len(engine.PUZZLE_STYLES)]
+        reasoning_pattern = engine.PUZZLE_REASONING_PATTERNS[
+            (index - 1) % len(engine.PUZZLE_REASONING_PATTERNS)
+        ]
         stages.append({
             "stage": index,
             "puzzle_style": style,
+            "reasoning_pattern": reasoning_pattern,
             "answer": answer,
             "solvability_proof": f"The spoken clue derives the four digits {answer}.",
             "earlier_clue_dependencies": (
@@ -74,6 +78,8 @@ def valid_review(case):
                 "internally_consistent": True,
                 "spoken_only": True,
                 "fair_reasoning": True,
+                "method_discoverable": True,
+                "wording_unambiguous": True,
                 "difficulty_appropriate": True,
                 "too_easy_for_level": False,
                 "solution_revealed": False,
@@ -83,6 +89,9 @@ def valid_review(case):
                 "hints_audio_clear": True,
                 "audio_clear": True,
                 "declared_dependencies_supported": True,
+                "earlier_clues_recoverable": True,
+                "reasoning_pattern_accurate": True,
+                "mechanism_variety_appropriate": True,
                 "climax_appropriate": True,
                 "issues": [],
             }
@@ -249,6 +258,15 @@ class MysteryEngineTests(unittest.TestCase):
                     patch.object(engine, "BASE_DIR", directory),
                     patch.object(engine, "STATE_FILE", str(Path(directory) / "case_state.json")),
                     patch.object(engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")),
+                    patch.object(
+                        engine,
+                        "_recent_case_history",
+                        return_value=[{
+                            "case_id": "previous-case",
+                            "theme_name": "A prior test",
+                            "reasoning_patterns": ["linked_numeric_relations"],
+                        }],
+                    ),
                 ):
                     engine.generate_full_case(theme_code, 1, "test-key", stage_count=5)
 
@@ -264,7 +282,18 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertIn("Do not pad scenes", prompt)
                 self.assertIn("Every stage MUST use a different answer", prompt)
                 self.assertIn("numbered 1 through 5 in order", prompt)
-                self.assertIn("three distinct, varied\nfailure_endings", prompt)
+                self.assertIn("three distinct, varied failure_endings", prompt)
+                self.assertIn("VALIDATED DIFFICULTY CALIBRATION REFERENCES", prompt)
+                self.assertIn("Reasoning-pattern definitions", prompt)
+                self.assertIn("reasoning_pattern", prompt)
+                self.assertIn("Level 5 actual difficulty", prompt)
+                self.assertIn("contradictory constraints", prompt)
+                self.assertIn("complexity must never come at the expense of correctness", prompt)
+                self.assertIn("current stage's player-visible clue or recap", prompt)
+                self.assertIn("recent_reasoning_patterns", prompt)
+                self.assertIn("linked_numeric_relations", prompt)
+                for level in range(1, 6):
+                    self.assertIn(f"[{level} —", prompt)
                 self.assertNotIn("Fictional Resident One", prompt)
                 self.assertNotIn("Placeholder House", prompt)
 
@@ -307,6 +336,9 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertIn("Every stage must meet the adult Level 1", prompt)
         self.assertIn("final puzzle may reach Level 2", prompt)
         self.assertIn("no puzzle may exceed Level 2", prompt)
+        self.assertIn("[1 —", prompt)
+        self.assertIn("[2 —", prompt)
+        self.assertNotIn("[5 —", prompt)
         self.assertNotIn("aim for 70 to 130 spoken words", prompt)
         self.assertEqual(validator.call_args.kwargs["min_dialogue_words"], 50)
         self.assertEqual(validator.call_args.kwargs["max_dialogue_words"], 80)
@@ -401,8 +433,27 @@ class MysteryEngineTests(unittest.TestCase):
         for stage in case["stages"]:
             self.assertNotIn(stage["answer"], review_prompt)
             self.assertNotIn(stage["solvability_proof"], review_prompt)
+        for spoiler in (
+            case["case_title"],
+            case["case_summary"],
+            case["victory_operator"],
+            case["victory_caller"],
+            case["bad_ending_villain"],
+            *case["failure_endings"],
+        ):
+            self.assertNotIn(spoiler, review_prompt)
         self.assertIn("previously_available_clues", review_prompt)
         self.assertIn("traditional dial-letter mapping", review_prompt)
+        self.assertIn("answer-blind workflow by instruction and ordering", review_prompt)
+        self.assertLess(
+            review_prompt.index("Independent-solving input"),
+            review_prompt.index("Post-solve audit"),
+        )
+        solve_input = review_prompt.split(
+            "Post-solve audit", maxsplit=1
+        )[0].split("Independent-solving input", maxsplit=1)[1]
+        self.assertNotIn(case["stages"][0]["hints"][0], solve_input)
+        self.assertNotIn(case["stages"][0]["reasoning_pattern"], solve_input)
         self.assertIn("purpose=story_generation", "\n".join(request_logs.output))
         self.assertIn("purpose=puzzle_review", "\n".join(request_logs.output))
         self.assertIn("token_usage=", "\n".join(request_logs.output))
@@ -989,6 +1040,31 @@ class MysteryEngineTests(unittest.TestCase):
             stage["puzzle_style"] = "number_conversion"
         with self.assertRaisesRegex(ValueError, "case_mechanism_repeated"):
             engine.validate_case_data(case, max_lives=5)
+
+    def test_production_validation_requires_reasoning_patterns(self):
+        case = valid_case()
+        case["stages"][0].pop("reasoning_pattern")
+        with self.assertRaisesRegex(
+            ValueError, "stage_reasoning_pattern_missing"
+        ):
+            engine.validate_case_data(
+                case,
+                max_lives=5,
+                difficulty=1,
+                require_puzzle_metadata=True,
+            )
+
+    def test_recent_case_context_tracks_reasoning_patterns_with_legacy_fallback(self):
+        current = engine._history_context([
+            {
+                "theme_name": "A test theme",
+                "title": "The Quiet Exchange",
+                "reasoning_patterns": ["cross_character_corroboration"],
+            },
+            {"case_id": "legacy-case"},
+        ])
+        self.assertIn('"recent_reasoning_patterns": ["cross_character_corroboration"]', current)
+        self.assertIn('"recent_reasoning_patterns": []', current)
 
     def test_puzzle_validator_rejects_boolean_stage_numbers(self):
         case = valid_case()
@@ -2816,6 +2892,13 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertEqual(
                     archived["puzzle_styles"],
                     [stage["puzzle_style"] for stage in state["case"]["stages"]],
+                )
+                self.assertEqual(
+                    archived["reasoning_patterns"],
+                    [
+                        stage["reasoning_pattern"]
+                        for stage in state["case"]["stages"]
+                    ],
                 )
                 self.assertEqual(archived["supporting_characters"], ["William Murdoch", "Julia Ogden"])
                 self.assertIsNone(archived["principal_antagonist"])

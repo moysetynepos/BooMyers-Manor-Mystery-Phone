@@ -31,8 +31,9 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import puzzle_quality
+    from . import puzzle_calibration, puzzle_quality
 else:
+    import puzzle_calibration
     import puzzle_quality
 
 # =============================================================================
@@ -137,6 +138,18 @@ STAGE_COUNT_WEIGHTS = {
 }
 
 PUZZLE_STYLES = tuple(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY)
+PUZZLE_REASONING_PATTERNS = tuple(puzzle_quality.REASONING_PATTERN_TAXONOMY)
+
+
+def _case_reasoning_patterns(case_data):
+    if not isinstance(case_data, dict):
+        return []
+    return [
+        stage.get("reasoning_pattern")
+        for stage in case_data.get("stages", [])
+        if isinstance(stage, dict)
+        and stage.get("reasoning_pattern") in PUZZLE_REASONING_PATTERNS
+    ]
 
 OPERATOR_VOICE = "Kore"
 OPERATOR_STYLE = (
@@ -2321,6 +2334,7 @@ def record_case_history(state, status, completed_at=None):
             if isinstance(stage, dict)
             and stage.get("puzzle_style") in PUZZLE_STYLES
         ][:10],
+        "reasoning_patterns": _case_reasoning_patterns(case)[:10],
         "principal_antagonist": antagonist if terminal else None,
         "supporting_characters": [
             redact_archive_text(item.strip()) for item in supporting_characters
@@ -3624,6 +3638,7 @@ def validate_case_data(
         minimum_distinct_styles=minimum_distinct_styles,
         christmas=christmas,
         require_dependencies=require_puzzle_metadata,
+        require_reasoning_patterns=require_puzzle_metadata,
     )
     if diagnostics:
         raise ValueError(diagnostics[0])
@@ -3638,26 +3653,28 @@ def validate_puzzle_review(review, case_data, difficulty=1, christmas=False):
         raise ValueError(diagnostics[0])
 
 
-def _case_review_prompt(case_data, difficulty, christmas=False):
-    puzzle_payload = [
-        {
+def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
+    rng = rng or random
+    solve_inputs = []
+    post_solve_audits = []
+    for index, stage in enumerate(case_data["stages"], start=1):
+        target_levels = (
+            (1, 2)
+            if christmas and index == len(case_data["stages"])
+            else (1,)
+            if christmas
+            else (difficulty,)
+        )
+        solve_inputs.append({
             "stage": stage["stage"],
-            "spoken_clues": _stage_puzzle_clues(stage),
+            "player_visible_clues": _stage_puzzle_clues(stage),
             "previously_available_clues": [
                 {
                     "stage": earlier["stage"],
-                    "spoken_clues": _stage_puzzle_clues(earlier),
+                    "player_visible_clues": _stage_puzzle_clues(earlier),
                 }
                 for earlier in case_data["stages"][: index - 1]
             ],
-            "primary_mechanism": stage["puzzle_style"],
-            "mechanism_description": puzzle_quality.PUZZLE_MECHANISM_TAXONOMY[
-                stage["puzzle_style"]
-            ],
-            "declared_earlier_clue_dependencies": stage.get(
-                "earlier_clue_dependencies", []
-            ),
-            "hints": stage["hints"],
             "target_difficulty": (
                 "Level 1 or Level 2 at most"
                 if christmas and index == len(case_data["stages"])
@@ -3667,39 +3684,64 @@ def _case_review_prompt(case_data, difficulty, christmas=False):
             ),
             "target_difficulty_standards": [
                 puzzle_quality.DIFFICULTY_STANDARDS[level]
-                for level in (
-                    (1, 2)
-                    if christmas and index == len(case_data["stages"])
-                    else (1,)
-                    if christmas
-                    else (difficulty,)
-                )
+                for level in target_levels
             ],
+        })
+        post_solve_audits.append({
+            "stage": stage["stage"],
+            "primary_mechanism": stage["puzzle_style"],
+            "mechanism_description": puzzle_quality.PUZZLE_MECHANISM_TAXONOMY[
+                stage["puzzle_style"]
+            ],
+            "reasoning_pattern": stage["reasoning_pattern"],
+            "declared_earlier_clue_dependencies": stage.get(
+                "earlier_clue_dependencies", []
+            ),
+            "hints": stage["hints"],
             "final_climax_requirement": (
                 "Assess whether this is a satisfying, fair final challenge for the story's climax."
                 if christmas and index == len(case_data["stages"])
                 else None
             ),
-        }
-        for index, stage in enumerate(case_data["stages"], start=1)
-    ]
+        })
+    calibration_levels = (1, 2) if christmas else range(1, 6)
+    calibration = puzzle_calibration.prompt_calibration_block(
+        difficulty,
+        rng,
+        excluded_answers=[
+            stage["answer"] for stage in case_data["stages"]
+        ],
+        for_review=True,
+        allowed_levels=calibration_levels,
+    )
     return f"""
 You are an independent adult-puzzle editor. The intended answers and generated
-solvability proofs are deliberately withheld. For each stage, first solve it
-independently using only its spoken_clues, previously_available_clues, and the
-telephone conventions below. Preserve leading zeroes and return exactly four
-digits. Explain your derivation briefly and list any plausible alternative
-answers; do not treat the mechanism label as evidence. Speaker tags identify
-which voice performs a dialogue turn; do not assume a tag is spoken aloud.
+solvability proofs, success dialogue, ending summaries, and candidate answer
+metadata are deliberately withheld. The independent-solving input below contains
+only player-visible clues, recoverable earlier information, target difficulty, and
+telephone conventions. First derive each answer using only that input. Preserve
+leading zeroes and return exactly four digits. Explain your derivation briefly and
+list plausible alternatives. Speaker tags identify a voice; do not assume the tag
+is spoken aloud.
 
-After deriving the answer, assess whether the clues fairly support one answer,
-whether the answer is directly revealed, whether reasoning is genuinely
-appropriate for the target difficulty, and whether the hints are progressive,
-consistent, audio-clear, and free of future information. Reject mere copying,
-instruction-following without thought, unsupported assumptions, obscure
-knowledge, visual-only information, ambiguous names or pronunciation, and
-punctuation-dependent meaning. Spoken numbers and any leading zero must be
-unambiguous. A text-level check cannot establish rendered-speech intelligibility.
+Only after recording the independently derived answers, inspect the separate
+post-solve audit. Assess whether the intended method is discoverable without
+being explicitly handed over, whether wording and spoken delivery are clear,
+whether the stated earlier-clue dependencies are recoverable from the current
+stage recap or clue, whether the mechanism and reasoning pattern metadata match
+the actual puzzle, whether the adventure varies its reasoning, and whether hints
+become genuinely more helpful without contradiction or future information. Reject
+mere copying, instruction-following without thought, unsupported assumptions,
+obscure knowledge, visual-only information, ambiguous names or pronunciation,
+and punctuation-dependent meaning. A text-level check cannot establish rendered
+speech intelligibility.
+
+This bounded architecture uses one review request: these sections provide an
+answer-blind workflow by instruction and ordering, not hard information isolation.
+The hints and audit metadata are present in the same request and could influence
+the independent solve despite the instruction to solve first. Do not claim a
+technical blindfold. Calibration examples are separate and have their answer and
+proof fields removed; never use them as evidence about a candidate's answer.
 For the Christmas final stage, also assess whether the puzzle is a satisfying,
 fair challenge appropriate to the climax.
 
@@ -3721,15 +3763,24 @@ Do not assume any other keypad, spelling, or cipher convention.
 Return ONLY JSON in this shape, with one assessment for every stage:
 {{"stages":[{{"stage":1,"answer":"four-digit-string","independent_reasoning":"Brief derivation.",
 "alternative_answers":[],"reviewed_difficulty":1,"answer_follows":true,
-"sufficient_information":true,"unique_solution":true,"internally_consistent":true,
-"spoken_only":true,"fair_reasoning":true,"difficulty_appropriate":true,
+"sufficient_information":true,"unique_solution":true,"explanation_matches":true,
+"internally_consistent":true,
+"spoken_only":true,"fair_reasoning":true,"method_discoverable":true,
+"wording_unambiguous":true,"difficulty_appropriate":true,
 "too_easy_for_level":false,"solution_revealed":false,"hints_progressive":true,
 "hints_consistent":true,"hints_no_future_information":true,"hints_audio_clear":true,
-"audio_clear":true,"declared_dependencies_supported":true,"climax_appropriate":true,
+"audio_clear":true,"declared_dependencies_supported":true,
+"earlier_clues_recoverable":true,"reasoning_pattern_accurate":true,
+"mechanism_variety_appropriate":true,"climax_appropriate":true,
 "issues":[]}}]}}
 
-Puzzles (no intended answer or proof is included):
-{json.dumps(puzzle_payload, ensure_ascii=False)}
+Independent-solving input (no candidate answers, proofs, hints, or solution metadata):
+{json.dumps(solve_inputs, ensure_ascii=False)}
+
+Post-solve audit (do not consult until after deriving answers):
+{json.dumps(post_solve_audits, ensure_ascii=False)}
+
+{calibration}
 """
 
 
@@ -3750,6 +3801,8 @@ def _case_validation_failure_category(error):
         "stage_hint_answer_revealed",
         "stage_numbering_invalid",
         "stage_mechanism_invalid",
+        "stage_reasoning_pattern_invalid",
+        "stage_reasoning_pattern_missing",
         "stage_hints_invalid",
         "stage_hints_not_progressive",
         "stage_wrong_reactions_insufficient",
@@ -3759,6 +3812,8 @@ def _case_validation_failure_category(error):
         "stage_cross_stage_dependency_missing",
         "case_mechanism_repeated",
         "case_mechanism_variety_insufficient",
+        "case_reasoning_pattern_repeated",
+        "case_reasoning_pattern_variety_insufficient",
         "puzzle_review_schema_invalid",
         "puzzle_review_incomplete",
         "puzzle_review_stage_missing",
@@ -3801,7 +3856,12 @@ def _case_validation_failure_category(error):
             "explanation_matches",
             "internally_consistent",
             "spoken_only",
+            "method_discoverable",
+            "wording_unambiguous",
             "difficulty_appropriate",
+            "earlier_clues_recoverable",
+            "reasoning_pattern_accurate",
+            "mechanism_variety_appropriate",
         }
         if len(checks) == 1 and checks[0] in known_checks:
             return f"puzzle_review_{checks[0]}_failed"
@@ -3823,6 +3883,9 @@ def _history_context(history=None):
                     "supporting_characters": entry.get("supporting_characters", []),
                     "summary": entry.get("summary"),
                     "recent_puzzle_styles": entry.get("puzzle_styles", []),
+                    "recent_reasoning_patterns": entry.get(
+                        "reasoning_patterns", []
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -3861,6 +3924,9 @@ def generate_full_case(
                     if isinstance(stage, dict)
                     and stage.get("puzzle_style") in PUZZLE_STYLES
                 ],
+                "reasoning_patterns": _case_reasoning_patterns(
+                    previous_state.get("case", {})
+                ),
                 "voice_profiles": previous_state.get("case", {}).get(
                     "voice_profiles", {}
                 ),
@@ -3871,6 +3937,10 @@ def generate_full_case(
     villain = choose_villain(theme, theme_code, recent_history)
     max_lives = diff["lives"]
     style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
+    calibration_levels = (1, 2) if christmas else range(1, 6)
+    calibration_prompt = puzzle_calibration.prompt_calibration_block(
+        difficulty, random, allowed_levels=calibration_levels
+    )
     private_profile = load_private_profile()
     private_context = _profile_prompt_context(private_profile, theme_code)
 
@@ -3977,15 +4047,26 @@ must not state the solution.
  information, second the relationship or mechanism, third a more direct reasoning breakdown.
  No hint may state the complete answer, reveal future story information, or contradict the clues.
 12. Use varied audio-compatible mechanisms suited to the theme and intended level. The primary
- style must accurately describe the actual reasoning. Use at least four distinct styles in this
- adventure and no style more than twice. Do not use a fixed stage-to-style sequence.
- Styles: {', '.join(PUZZLE_STYLES)}. Mechanism definitions: {json.dumps(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY, ensure_ascii=False)}
+ style must accurately describe the actual reasoning. Use at least four distinct styles and four
+ distinct reasoning patterns in this adventure; neither a style nor a reasoning pattern may appear
+ more than twice. Do not use a fixed stage-to-style sequence. Avoid reasoning patterns listed in
+ recent case history where practical; history may be incomplete for older cases. Styles:
+ {', '.join(PUZZLE_STYLES)}. Mechanism definitions:
+ {json.dumps(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY, ensure_ascii=False)}
+ Reasoning-pattern definitions:
+ {json.dumps(puzzle_quality.REASONING_PATTERN_TAXONOMY, ensure_ascii=False)}
  Optional style inspirations for this case: {style_inspiration}.
 13. State every necessary earlier clue in "earlier_clue_dependencies" by its stage number. Include
  every earlier scene the player must remember, and no future/current stage references. Use an
  empty list when no earlier clue is required. "cross_stage_deduction" requires at least one.
+ Since players cannot replay the entire adventure, repeat every necessary earlier fact naturally in
+ the current stage's player-visible clue or recap, available via the existing recap dial code.
 14. Each solvability_proof must contain the exact four-digit result and explain why the spoken and
  any required earlier clues uniquely support it. This internal proof is not player-visible.
+15. Treat the validated calibration references below as examples of depth, fair reasoning, and
+ progressive hints only. Do not copy their wording, answer-construction sequence, characters,
+ objects, or values; select a genuinely different reasoning approach where possible. The owner's
+ feedback is preliminary calibration evidence, not comprehensive playtesting or approval.
 
 Return ONLY valid JSON matching this schema:
 {{
@@ -3997,6 +4078,7 @@ Return ONLY valid JSON matching this schema:
     {{
       "stage": 1,
       "puzzle_style": "one value from: {', '.join(PUZZLE_STYLES)}",
+      "reasoning_pattern": "one value from: {', '.join(PUZZLE_REASONING_PATTERNS)}",
       "answer": "4-digit string",
       "solvability_proof": "Internal derivation with exact answer digits and why clues uniquely support them",
       "earlier_clue_dependencies": [],
@@ -4014,9 +4096,11 @@ Return ONLY valid JSON matching this schema:
   "failure_endings": ["At least three distinct theme- and plot-appropriate failure finales"]
 }}
 Return exactly {stage_count} stages numbered 1 through {stage_count} in order. Include at least four
-distinct puzzle styles and never use one more than twice. Include at least three distinct, varied
-failure_endings. The victory ending resolves the mystery; each failure ending is dramatic and faithful
-to the theme.
+distinct puzzle styles and four distinct reasoning patterns; never use either more than twice.
+Include at least three distinct, varied failure_endings. The victory ending resolves the mystery;
+each failure ending is dramatic and faithful to the theme.
+
+{calibration_prompt}
 """
 
     try:
