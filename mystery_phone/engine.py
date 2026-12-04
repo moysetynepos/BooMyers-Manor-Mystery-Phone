@@ -804,6 +804,18 @@ ADDITIONAL_VILLAINS = {
             "escalation": "Pew's staff taps along the stones, punctuated by the rasp of paper as he announces that the black spot has been issued.",
             "bad_ending": "Pew delivers the black spot to the wrong cabin and the crew descends on the innocent map-holder. The real conspirator escapes with the chart while the pirates tear the cove apart.",
         },
+        {
+            "name": "The Privateer's Quartermaster",
+            "motivation": "A historically grounded privateer's officer is concealing a disputed cargo ledger to protect the crew from an unjust seizure.",
+            "escalation": "A ship's bell sounds over the line as the quartermaster changes the order of cargo marks in a weather-stained ledger.",
+            "bad_ending": "The ledger is surrendered to the wrong authority, the crew is divided, and the privateer sails without the evidence that could clear its name.",
+        },
+        {
+            "name": "The Keeper of the Cursed Compass",
+            "motivation": "An original attraction-inspired keeper wants to hide a compass that points toward a dangerous passage through a fictional pirate harbor.",
+            "escalation": "The compass case clicks open as the keeper describes the bearing changing whenever the crew repeats a familiar harbor song.",
+            "bad_ending": "The false bearing sends the crew into a dead-end channel, and the compass is sealed away before its warning can be understood.",
+        },
     ],
     "22": [
         {
@@ -837,6 +849,48 @@ ADDITIONAL_VILLAINS = {
             "motivation": "A voice from the sealed quarry imitates missing townspeople to persuade rescuers to open a dangerous shaft.",
             "escalation": "A familiar voice calls from beneath the floorboards, repeating private details before the quarry chain begins to clink.",
             "bad_ending": "The imitation leads the search party to the unstable shaft. The warning bell gives way to a collapse, sealing the caller below and leaving the genuine missing person undiscovered.",
+        },
+        {
+            "name": "The Rose Red Surveyor",
+            "motivation": "An original investigator wants to suppress a set of measurements that could force the unfinished house to be abandoned.",
+            "escalation": "A survey chain taps across the floor as the investigator gives room dimensions that no longer match the plans.",
+            "bad_ending": "The final measurements are hidden and the house remains open to new visitors, with its unexplained rooms left unaccounted for.",
+        },
+        {
+            "name": "The Ballot Keeper",
+            "motivation": "An original school official is hiding the order of events around a fictional town's cruel vote and the harm that followed.",
+            "escalation": "A stack of ballots rustles over the line while the keeper quietly changes which names were recorded first.",
+            "bad_ending": "The altered count is accepted and the truth is dismissed as gossip, leaving the town to repeat the same cruelty without understanding its cause.",
+        },
+        {
+            "name": "The Bell Tower Caretaker",
+            "motivation": "An original caretaker is withholding a warning about a fictional town's growing supernatural danger to keep its residents from fleeing.",
+            "escalation": "A tower bell sounds at an impossible hour as the caretaker gives a different account of who last entered the church.",
+            "bad_ending": "The warning is withheld until the town is isolated, and the caretaker's carefully kept register becomes the only account left behind.",
+        },
+        {
+            "name": "The Boundary Keeper",
+            "motivation": "An original groundskeeper is concealing changes to a dangerous burial-ground boundary after a family ignored the warning signs.",
+            "escalation": "A fence latch clicks in the darkness while the keeper recites measurements that disagree with the old survey.",
+            "bad_ending": "The boundary is crossed before the warning can be understood, and the family is left to face the consequences of its decision.",
+        },
+        {
+            "name": "The Quarantine Broadcaster",
+            "motivation": "An original radio officer is withholding a reliable evacuation signal to keep a fictional shelter from breaking apart.",
+            "escalation": "A shortwave carrier rises and falls as the officer repeats a changing list of safe locations.",
+            "bad_ending": "The shelter follows the wrong transmission, splitting its remaining supplies and leaving the group without a trustworthy route.",
+        },
+        {
+            "name": "The Salvage-Yard Parts Clerk",
+            "motivation": "An original clerk is hiding the provenance of a dangerous vintage car part to protect the yard from an investigation.",
+            "escalation": "A parts drawer rattles as the clerk gives incompatible dates for the same component.",
+            "bad_ending": "The component is returned to circulation before its history is established, and the clerk's falsified ledger survives the inquiry.",
+        },
+        {
+            "name": "The Store's Panic Broker",
+            "motivation": "An original opportunist is manipulating frightened shoppers into turning against a neighbor to secure control of the store's supplies.",
+            "escalation": "A tin can rolls across the floor as the broker repeats a rumor with one important detail changed each time.",
+            "bad_ending": "The rumor becomes the store's accepted account, the remaining supplies are divided unfairly, and the frightened group loses its chance to cooperate.",
         },
     ],
     "24": [
@@ -1565,19 +1619,59 @@ def _recurring_character_identity(speaker):
     return None
 
 
+def _creative_voice_history_key(character, creative_context):
+    if not isinstance(character, dict) or not isinstance(creative_context, dict):
+        return None
+    identity_id = character.get("identity_id")
+    interpretation_id = creative_context.get("interpretation_id")
+    continuity_id = creative_context.get("continuity_id")
+    if not all(
+        isinstance(value, str) and value
+        for value in (identity_id, interpretation_id, continuity_id)
+    ):
+        return None
+    return "|".join((identity_id, interpretation_id, continuity_id))
+
+
 def voice_profile_for_character(speaker, creative_context=None, private_profile=None):
     """Return a stable prebuilt voice and descriptive style for a speaker."""
     normalized = " ".join(str(speaker).casefold().split())
     if normalized == OPERATOR_NAME.casefold():
         return _operator_voice_profile()
-    character_name = _recurring_character_identity(speaker)
-    if character_name:
-        return dict(RECURRING_CHARACTER_VOICES[character_name])
+    cat = _private_profile_cat_for_speaker(
+        speaker, private_profile, creative_context
+    )
+    if cat:
+        assignment = cat.get("voice_assignment", {})
+        if (
+            isinstance(assignment, dict)
+            and assignment.get("status") == "owner_approved_permanent"
+            and assignment.get("voice")
+        ):
+            style = (
+                assignment.get("style")
+                or cat.get("voice_direction")
+                or "Use the owner's private character-specific performance direction."
+            )
+            return {"voice": assignment["voice"], "style": style}
+
     profile = creative_resources.character_profile_for_speaker(
-        speaker, creative_context
+        speaker, creative_context, include_incompatible=True
     )
     if profile:
+        if (
+            isinstance(creative_context, dict)
+            and creative_context.get("interpretation_id")
+            and creative_context["interpretation_id"]
+            not in profile["eligible_interpretations"]
+            and "*" not in profile["eligible_interpretations"]
+        ):
+            raise ValueError(
+                "A character profile conflicts with the selected interpretation."
+            )
         casting = profile["voice_casting"]
+        if casting.get("non_speaking"):
+            raise ValueError("A non-speaking character cannot receive a voice.")
         if casting.get("voice") and casting.get("status") in {
             "provisional_candidate",
             "owner_approved_permanent",
@@ -1586,16 +1680,15 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
                 "voice": casting["voice"],
                 "style": casting["performance_direction"],
             }
-    cat = _private_profile_cat_for_speaker(
-        speaker, private_profile, creative_context
-    )
+
+    character_name = _recurring_character_identity(speaker)
+    if character_name:
+        return dict(RECURRING_CHARACTER_VOICES[character_name])
     if cat:
         assignment = cat.get("voice_assignment", {})
         if (
             isinstance(assignment, dict)
-            and assignment.get("status") in {
-                "provisional_candidate", "owner_approved_permanent"
-            }
+            and assignment.get("status") == "provisional_candidate"
             and assignment.get("voice")
         ):
             style = (
@@ -1706,7 +1799,7 @@ def _case_voice_profiles(
         for turn in turns:
             if isinstance(turn, dict) and isinstance(turn.get("speaker"), str):
                 spoken_speakers.add(
-                    " ".join(turn["speaker"].casefold().split())
+                    creative_resources._normalize_name(turn["speaker"])
                 )
 
     for stage in case_data.get("stages", []):
@@ -1723,7 +1816,9 @@ def _case_voice_profiles(
             speaker = entry.get("speaker")
             direction = entry.get("direction")
             if isinstance(speaker, str) and isinstance(direction, str):
-                voice_directions[" ".join(speaker.casefold().split())] = direction
+                voice_directions[
+                    creative_resources._normalize_name(speaker)
+                ] = direction
     foundation = case_data.get("story_foundation")
     if isinstance(foundation, dict):
         for character in foundation.get("characters", []):
@@ -1732,15 +1827,23 @@ def _case_voice_profiles(
                 direction = character.get("speaking_style")
                 if isinstance(speaker, str) and isinstance(direction, str):
                     voice_directions.setdefault(
-                        " ".join(speaker.casefold().split()), direction
+                        creative_resources._normalize_name(speaker), direction
                     )
     established_profiles = {}
+    stable_established_profiles = {}
     for entry in recent_history or []:
         profiles = entry.get("voice_profiles", {})
         if isinstance(profiles, dict):
             established_profiles.update({
                 speaker: profile for speaker, profile in profiles.items()
                 if isinstance(speaker, str) and isinstance(profile, dict)
+            })
+        stable_registry = entry.get("creative_voice_profiles", {})
+        if isinstance(stable_registry, dict):
+            stable_established_profiles.update({
+                key: profile
+                for key, profile in stable_registry.items()
+                if isinstance(key, str) and isinstance(profile, dict)
             })
         registry = entry.get("character_voice_profiles", {})
         if isinstance(registry, dict):
@@ -1764,7 +1867,7 @@ def _case_voice_profiles(
             for offset in range(len(VOICE_PROFILE_POOL)):
                 candidate = VOICE_PROFILE_POOL[(start + offset) % len(VOICE_PROFILE_POOL)]
                 if candidate["voice"] not in used_voices:
-                    profile = dict(candidate)
+                    profile["voice"] = candidate["voice"]
                     voice = profile["voice"]
                     break
         profiles[speaker] = profile
@@ -1772,37 +1875,38 @@ def _case_voice_profiles(
 
     for speaker in speakers:
         character_name = _recurring_character_identity(speaker)
-        normalized_speaker = " ".join(speaker.casefold().split())
+        normalized_speaker = creative_resources._normalize_name(speaker)
+        if creative_resources.is_explicitly_excluded_character_name(
+            speaker, creative_context
+        ):
+            raise ValueError(
+                "A character explicitly excluded by the selected theme was used."
+            )
         is_operator = normalized_speaker == OPERATOR_NAME.casefold()
         if is_operator:
             assign(speaker, _operator_voice_profile(), fixed=True)
             continue
-        if character_name:
-            assign(speaker, dict(RECURRING_CHARACTER_VOICES[character_name]), fixed=True)
-            continue
         character = creative_resources.character_profile_for_speaker(
-            speaker, creative_context
+            speaker,
+            creative_context,
+            include_incompatible=True,
         )
         casting = character["voice_casting"] if character else {}
+        if character and (
+            creative_context.get("interpretation_id")
+            and creative_context["interpretation_id"]
+            not in character["eligible_interpretations"]
+            and "*" not in character["eligible_interpretations"]
+        ):
+            raise ValueError(
+                "A character conflicts with the selected interpretation."
+            )
         if casting.get("non_speaking"):
             non_speaking_speakers.add(speaker)
             if normalized_speaker in spoken_speakers:
                 raise ValueError(
                     "A non-speaking character cannot be a dialogue speaker."
                 )
-            continue
-        if (
-            casting.get("voice")
-            and casting["status"] == "owner_approved_permanent"
-        ):
-            assign(
-                speaker,
-                {
-                    "voice": casting["voice"],
-                    "style": casting["performance_direction"],
-                },
-                fixed=True,
-            )
             continue
         cat = _private_profile_cat_for_speaker(
             speaker, private_profile, creative_context
@@ -1823,7 +1927,27 @@ def _case_voice_profiles(
                 fixed=True,
             )
             continue
-        if speaker in established_profiles:
+        if (
+            casting.get("voice")
+            and casting["status"] == "owner_approved_permanent"
+        ):
+            assign(
+                speaker,
+                {
+                    "voice": casting["voice"],
+                    "style": casting["performance_direction"],
+                },
+                fixed=True,
+            )
+            continue
+        if character_name:
+            assign(speaker, dict(RECURRING_CHARACTER_VOICES[character_name]), fixed=True)
+            continue
+        history_key = _creative_voice_history_key(character, creative_context)
+        if history_key and history_key in stable_established_profiles:
+            assign(speaker, stable_established_profiles[history_key])
+            continue
+        if not character and speaker in established_profiles:
             assign(speaker, established_profiles[speaker])
             continue
         if (
@@ -2857,6 +2981,7 @@ def record_case_history(state, status, completed_at=None):
     if not isinstance(supporting_characters, list):
         supporting_characters = []
     voice_profile_registry = {}
+    creative_voice_profile_registry = {}
     case_voice_profiles = case.get("voice_profiles", {})
     if isinstance(case_voice_profiles, dict):
         for speaker, profile in case_voice_profiles.items():
@@ -2867,6 +2992,34 @@ def record_case_history(state, status, completed_at=None):
                 and _profile_string(profile.get("style"), 240)
             ):
                 voice_profile_registry[_speaker_key(speaker)] = {
+                    "voice": profile["voice"],
+                    "style": profile["style"],
+                }
+    selection = case.get("creative_selection")
+    if isinstance(selection, dict) and isinstance(case_voice_profiles, dict):
+        selection_context = {
+            "theme_id": selection.get("theme_id"),
+            "interpretation_id": selection.get("interpretation_id"),
+            "continuity_id": selection.get("continuity_id"),
+            "character_ids": selection.get("character_ids", []),
+        }
+        for speaker, profile in case_voice_profiles.items():
+            if not isinstance(speaker, str) or not isinstance(profile, dict):
+                continue
+            character = creative_resources.character_profile_for_speaker(
+                speaker,
+                selection_context,
+                include_incompatible=True,
+            )
+            history_key = _creative_voice_history_key(
+                character, selection_context
+            )
+            if (
+                history_key
+                and _profile_string(profile.get("voice"), 40)
+                and _profile_string(profile.get("style"), 240)
+            ):
+                creative_voice_profile_registry[history_key] = {
                     "voice": profile["voice"],
                     "style": profile["style"],
                 }
@@ -2891,6 +3044,7 @@ def record_case_history(state, status, completed_at=None):
             if isinstance(item, str) and item.strip()
         ][:8],
         "character_voice_profiles": voice_profile_registry,
+        "creative_voice_profiles": creative_voice_profile_registry,
         "started_at": state["started_at"],
         "completed_at": completed_at,
         "outcome": status,
@@ -2971,6 +3125,22 @@ def _is_new_game_code(code):
         match
         and (match.group(1) in THEMES or match.group(1) == "50")
     )
+
+
+def _is_active_case_answer(state, code):
+    if not isinstance(state, dict) or not state.get("active"):
+        return False
+    case = state.get("case")
+    stages = case.get("stages") if isinstance(case, dict) else None
+    stage_index = state.get("current_stage")
+    if (
+        not isinstance(stages, list)
+        or type(stage_index) is not int
+        or not 0 <= stage_index < len(stages)
+        or not isinstance(stages[stage_index], dict)
+    ):
+        return False
+    return stages[stage_index].get("answer") == code
 
 
 def _notification_is_unresolved(metadata):
@@ -4088,7 +4258,9 @@ def _recent_case_history(limit=8):
         return []
 
 
-def choose_villain(theme, theme_code, recent_history=None):
+def choose_villain(
+    theme, theme_code, recent_history=None, interpretation_id=None
+):
     recent_history = recent_history if recent_history is not None else _recent_case_history()
     recent_names = [
         item.get("principal_antagonist")
@@ -4096,11 +4268,79 @@ def choose_villain(theme, theme_code, recent_history=None):
         if item.get("theme_code") == theme_code
     ]
     villains = theme["villains"]
+    profile = creative_resources.get_theme_profile(theme_code)
+    if interpretation_id is not None:
+        if interpretation_id not in {
+            variant["interpretation_id"] for variant in profile["variants"]
+        }:
+            raise ValueError("The selected theme interpretation is unknown.")
+        preferred_variants = creative_resources.VILLAIN_VARIANT_PREFERENCES.get(
+            profile["theme_id"], {}
+        )
+        candidates = []
+        preferences = []
+        for villain in villains:
+            villain_variant = villain.get("interpretation_id")
+            preferred_variant = preferred_variants.get(villain["name"])
+            if (
+                villain_variant is not None
+                and preferred_variant is not None
+                and villain_variant != preferred_variant
+            ):
+                raise ValueError(
+                    "A theme antagonist has conflicting interpretation assignments."
+                )
+            assigned_variant = villain_variant or preferred_variant
+            if assigned_variant and assigned_variant != interpretation_id:
+                continue
+            character_id = villain.get("character_id")
+            character = (
+                creative_resources.CHARACTER_PROFILES.get(character_id)
+                if character_id
+                else creative_resources.character_profile_for_speaker(
+                    villain["name"],
+                    {
+                        "theme_id": profile["theme_id"],
+                        "character_ids": [],
+                        "interpretation_id": interpretation_id,
+                    },
+                    include_incompatible=True,
+                )
+            )
+            if character:
+                if (
+                    character_id
+                    and character_id not in profile["character_ids"]
+                ):
+                    raise ValueError(
+                        "A theme antagonist references a character outside its theme."
+                    )
+                if (
+                    interpretation_id
+                    not in character["eligible_interpretations"]
+                    and "*" not in character["eligible_interpretations"]
+                ):
+                    continue
+                preference = character["selection_weight"]
+            else:
+                preference = 1
+            candidates.append(villain)
+            preferences.append(preference)
+        if not candidates:
+            raise ValueError(
+                "The selected interpretation has no compatible antagonist or opposing force."
+            )
+        weights = [
+            preference
+            / (1 + recent_names.count(villain["name"]) * 3)
+            for villain, preference in zip(candidates, preferences)
+        ]
+        return random.choices(candidates, weights=weights, k=1)[0]
+
     variant_ids = [villain.get("interpretation_id") for villain in villains]
     if any(variant_id is not None for variant_id in variant_ids):
         if not all(isinstance(variant_id, str) and variant_id for variant_id in variant_ids):
             raise ValueError("Theme antagonists must all declare a compatible interpretation.")
-        profile = creative_resources.get_theme_profile(theme_code)
         variant_weights = {
             variant["interpretation_id"]: variant["weight"]
             for variant in profile["variants"]
@@ -4786,12 +5026,18 @@ def generate_full_case(
             }
         )
         recent_history = recent_history[-8:]
-    villain = choose_villain(theme, theme_code, recent_history)
+    selected_variant = creative_resources.select_theme_variant(theme_code)
+    villain = choose_villain(
+        theme,
+        theme_code,
+        recent_history,
+        interpretation_id=selected_variant["interpretation_id"],
+    )
     private_profile = load_private_profile()
     creative_context = creative_resources.select_theme_context(
         theme_code,
         villain_name=villain["name"],
-        interpretation_id=villain.get("interpretation_id"),
+        interpretation_id=selected_variant["interpretation_id"],
         available_private_character_ids=_private_profile_character_ids(
             private_profile
         ),
@@ -5688,6 +5934,7 @@ def _handle_dial(raw_code, output_wav=None):
         not christmas_game
         and m_start
         and (m_start.group(1) in THEMES or m_start.group(1) == "50")
+        and not _is_active_case_answer(state, code)
     ):
         t_code = m_start.group(1)
         diff_lvl = int(m_start.group(2))

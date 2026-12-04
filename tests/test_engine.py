@@ -256,10 +256,23 @@ class MysteryEngineTests(unittest.TestCase):
         for stage_review in review["stages"]:
             stage_review["reviewed_difficulty"] = 3
         selected_villain = engine.THEMES["29"]["villains"][0]
+        selected_variant = next(
+            variant
+            for variant in engine.creative_resources.THEME_PROFILES[
+                "resident_evil"
+            ]["variants"]
+            if variant["interpretation_id"]
+            == selected_villain["interpretation_id"]
+        )
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.object(engine.random, "choice", return_value="29") as selector,
                 patch.object(engine.random, "choices", return_value=[selected_villain]),
+                patch.object(
+                    engine.creative_resources,
+                    "select_theme_variant",
+                    return_value=selected_variant,
+                ),
                 patch.object(
                     engine, "gemini_text_json",
                     side_effect=[case, review],
@@ -281,11 +294,37 @@ class MysteryEngineTests(unittest.TestCase):
             with self.subTest(theme_code=theme_code), tempfile.TemporaryDirectory() as directory:
                 case = valid_case()
                 villain_index = 1 if theme_code == "23" else 0
+                selected_villain = engine.THEMES[theme_code]["villains"][villain_index]
+                theme_id = engine.creative_resources.THEME_ID_BY_DIAL_CODE[
+                    theme_code
+                ]
+                preferred_variant = engine.creative_resources.VILLAIN_VARIANT_PREFERENCES.get(
+                    theme_id, {}
+                ).get(selected_villain["name"])
+                variant_id = (
+                    selected_villain.get("interpretation_id")
+                    or preferred_variant
+                    or engine.creative_resources.THEME_PROFILES[theme_id][
+                        "variants"
+                    ][0]["interpretation_id"]
+                )
+                selected_variant = next(
+                    variant
+                    for variant in engine.creative_resources.THEME_PROFILES[
+                        theme_id
+                    ]["variants"]
+                    if variant["interpretation_id"] == variant_id
+                )
                 with (
+                    patch.object(
+                        engine.creative_resources,
+                        "select_theme_variant",
+                        return_value=selected_variant,
+                    ),
                     patch.object(
                         engine.random,
                         "choices",
-                        return_value=[engine.THEMES[theme_code]["villains"][villain_index]],
+                        return_value=[selected_villain],
                     ),
                     patch.object(
                         engine,
@@ -1654,7 +1693,7 @@ class MysteryEngineTests(unittest.TestCase):
                     villain_name=name,
                     interpretation_id=interpretation_id,
                 )
-                self.assertEqual(context["character_ids"][0], character_id)
+                self.assertIn(character_id, context["character_ids"])
 
     def test_demo_audio_is_playable_without_gemini_and_replay_uses_last_audio(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2664,6 +2703,38 @@ class MysteryEngineTests(unittest.TestCase):
                     for entry in new_case["recovery_archive"]
                 )
             )
+
+    def test_legacy_answer_that_is_now_a_theme_code_completes_active_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "case_state.json"
+            history_path = Path(directory) / "case_history.json"
+            state = active_state(valid_case())
+            state["case_id"] = "legacy-case-with-2801-answer"
+            state["case"]["stages"][0]["answer"] = "2801"
+            with (
+                patch.object(engine, "STATE_FILE", str(state_path)),
+                patch.object(engine, "HISTORY_FILE", str(history_path)),
+                patch.object(engine, "get_api_key", return_value="offline-test-key"),
+                patch.object(
+                    engine, "render_call", side_effect=self.write_synthetic_audio
+                ),
+                patch.object(
+                    engine,
+                    "generate_full_case",
+                    side_effect=AssertionError(
+                        "a saved answer must not start a new case"
+                    ),
+                ) as generate,
+            ):
+                engine.save_state(state)
+                engine.handle_dial("2801")
+                completed_stage = engine.load_state()
+
+            generate.assert_not_called()
+            self.assertEqual(completed_stage["case_id"], state["case_id"])
+            self.assertEqual(completed_stage["theme_code"], "11")
+            self.assertEqual(completed_stage["current_stage"], 1)
+            self.assertEqual(completed_stage["lives_left"], completed_stage["max_lives"])
 
     def test_new_case_after_unresolved_delivery_preserves_old_recording_archive(self):
         with tempfile.TemporaryDirectory() as directory:

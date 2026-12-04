@@ -548,7 +548,9 @@ def _writer_puzzle_cards(puzzle_blueprint):
     ]
 
 
-def radio_drama_writer_prompt(foundation, puzzle_blueprint, max_lives):
+def radio_drama_writer_prompt(
+    foundation, puzzle_blueprint, max_lives, creative_context=None
+):
     return f"""
 You are the Radio Drama Writer. Turn the approved foundation and puzzle
 designs into an audio-first interactive radio drama, not narration followed
@@ -559,6 +561,14 @@ The answer keys and proofs are deliberately withheld from you. Do not invent
 or alter evidence, solutions, world facts, relationships, or motivations.
 The final case will receive validated answer/proof data through a separate
 local merge; your output must not contain answer or proof fields.
+
+SELECTED AUTHORITATIVE THEME AND CHARACTER CONTEXT:
+{_prompt_json(creative_context or {})}
+Use only this selected theme, interpretation, timeline, fictional universe,
+and character-profile context. Preserve established personalities, accents,
+relationships, and character-specific restrictions. Keep non-speaking
+characters silent and respect every theme exclusion. This bounded selection
+is not the full creative catalogue.
 
 Write genuine character-to-character conversations: questions and replies,
 disagreement, natural interruptions where appropriate, reactions, subtext,
@@ -1587,11 +1597,12 @@ def _validate_player_text(case):
             _reject("player_facing_answer_leakage")
 
 
-def _story_editor_prompt(case):
+def _story_editor_prompt(case, creative_context=None):
     answer_free_case = {
         "creative_contract_version": case["creative_contract_version"],
         "case_title": case["case_title"],
         "case_summary": case["case_summary"],
+        "selected_creative_context": creative_context or {},
         "story_foundation": case["story_foundation"],
         "character_profiles": case["character_profiles"],
         "puzzle_design": case["puzzle_design"],
@@ -1649,6 +1660,11 @@ Production directions and atmospheric notes are non-spoken and must remain
 separate from dialogue. Do not request protected recordings, and never rely on
 sound cues to convey essential clues or obscure spoken information.
 Use the theme's natural complexity; do not force a genre formula.
+Use the selected authoritative theme and character profiles in the case to
+check character fidelity, accent and personality, interpretation and timeline
+compatibility, fictional-universe consistency, theme-specific exclusions,
+and non-speaking-character restrictions. Assess only those selected profiles;
+do not infer facts from an unprovided catalogue.
 
 {creative_calibration_block("story_editor")}
 
@@ -1895,7 +1911,10 @@ def generate_modular_case(
         script = _validate_script(
             request(
                 radio_drama_writer_prompt(
-                    foundation, puzzle_blueprint, max_lives
+                    foundation,
+                    puzzle_blueprint,
+                    max_lives,
+                    creative_context=creative_context,
                 ),
                 REQUEST_SEQUENCE[2],
             ),
@@ -1955,7 +1974,7 @@ def generate_modular_case(
         raise ModularGenerationError("puzzle_review_rejected")
 
     editor_review = request(
-        _story_editor_prompt(case),
+        _story_editor_prompt(case, creative_context=creative_context),
         REQUEST_SEQUENCE[4],
     )
     editor_diagnostics = _validate_story_editor_review(editor_review)

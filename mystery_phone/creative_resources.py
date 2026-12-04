@@ -9,6 +9,7 @@ CREATIVE_BIBLE_VERSION = "1.0.0"
 CREATIVE_BIBLE_SCHEMA_VERSION = 1
 RANDOM_SURPRISE_ID = "random_surprise"
 RANDOM_SURPRISE_DIAL_CODE = "50"
+AMBIGUOUS_CHARACTER_ALIASES = {"edward", "it"}
 
 GLOBAL_CREATIVE_RULES = {
     "dialogue_language": "English",
@@ -63,13 +64,21 @@ SOURCE_REFERENCES = {
 }
 
 
-def _variant(interpretation_id, label, weight, continuity_id, source_reference):
+def _variant(
+    interpretation_id,
+    label,
+    weight,
+    continuity_id,
+    source_reference,
+    required_character_ids=(),
+):
     return {
         "interpretation_id": interpretation_id,
         "label": label,
         "weight": weight,
         "continuity_id": continuity_id,
         "source_reference": source_reference,
+        "required_character_ids": list(required_character_ids),
     }
 
 
@@ -152,9 +161,11 @@ THEME_PROFILES = {
         places=("The magical North Pole; use private home details only when specifically relevant",),
         variants=(
             _variant("santa_american", "American Santa interpretation", 70,
-                     "save_santa", "Traditional American Santa Claus"),
+                     "save_santa", "Traditional American Santa Claus",
+                     ("santa_american",)),
             _variant("father_christmas_british", "British Father Christmas interpretation", 30,
-                     "save_santa", "Traditional British Father Christmas"),
+                     "save_santa", "Traditional British Father Christmas",
+                     ("father_christmas_british",)),
         ),
         characters=("santa_american", "father_christmas_british", "mrs_claus",
                     "north_pole_elf", "dasher", "dancer", "prancer", "vixen",
@@ -227,7 +238,8 @@ THEME_PROFILES = {
         places=("Caribbean", "Atlantic", "Historically plausible ports and sea routes"),
         variants=(
             _variant("treasure_island", "Treasure Island continuity", 3,
-                     "treasure_island", "Robert Louis Stevenson's Treasure Island"),
+                     "treasure_island", "Robert Louis Stevenson's Treasure Island",
+                     ("long_john_silver",)),
             _variant("historical_golden_age", "Historical Golden Age piracy", 2,
                      "historical_piracy", "Historically informed pirate accounts"),
             _variant("pirates_attraction", "Disney attraction influence", 1,
@@ -351,7 +363,8 @@ THEME_PROFILES = {
         periods=("Attraction continuity; optional coherent historical variants",),
         places=("United States only",),
         variants=(_variant("haunted_mansion_attraction", "Haunted Mansion attraction", 1,
-                           "haunted_mansion_attraction", "Disney's Haunted Mansion attraction"),),
+                           "haunted_mansion_attraction", "Disney's Haunted Mansion attraction",
+                           ("ghost_host",)),),
         characters=("ghost_host", "madame_leota", "constance_hatchaway",
                     "hatbox_ghost", "gus_hitchhiking_ghost", "ezra_hitchhiking_ghost",
                     "phineas_hitchhiking_ghost"),
@@ -375,9 +388,11 @@ THEME_PROFILES = {
         places=("Victorian Britain, especially London",),
         variants=(
             _variant("holmes_jeremy_brett", "Jeremy Brett interpretation", 3,
-                     "conan_doyle_victorian", SOURCE_REFERENCES["holmes"]),
+                     "conan_doyle_victorian", SOURCE_REFERENCES["holmes"],
+                     ("sherlock_holmes_brett",)),
             _variant("holmes_peter_cushing", "Peter Cushing interpretation", 1,
-                     "conan_doyle_victorian", SOURCE_REFERENCES["holmes"]),
+                     "conan_doyle_victorian", SOURCE_REFERENCES["holmes"],
+                     ("sherlock_holmes_cushing",)),
         ),
         characters=("sherlock_holmes_brett", "sherlock_holmes_cushing", "dr_watson",
                     "mrs_hudson", "inspector_lestrade", "mycroft_holmes",
@@ -400,9 +415,12 @@ THEME_PROFILES = {
         periods=("Late nineteenth to early twentieth century Toronto; one selected series era",),
         places=("Toronto, Canada",),
         variants=(
-            _variant("murdoch_early", "Early series era", 3, "murdoch_early", SOURCE_REFERENCES["murdoch"]),
-            _variant("murdoch_middle", "Middle series era", 3, "murdoch_middle", SOURCE_REFERENCES["murdoch"]),
-            _variant("murdoch_later", "Later series era", 2, "murdoch_later", SOURCE_REFERENCES["murdoch"]),
+            _variant("murdoch_early", "Early series era", 3, "murdoch_early", SOURCE_REFERENCES["murdoch"],
+                     ("william_murdoch",)),
+            _variant("murdoch_middle", "Middle series era", 3, "murdoch_middle", SOURCE_REFERENCES["murdoch"],
+                     ("william_murdoch",)),
+            _variant("murdoch_later", "Later series era", 2, "murdoch_later", SOURCE_REFERENCES["murdoch"],
+                     ("william_murdoch",)),
         ),
         characters=("william_murdoch", "julia_ogden", "george_crabtree",
                     "thomas_brackenreid", "henry_higgins", "llewellyn_watts",
@@ -428,7 +446,8 @@ THEME_PROFILES = {
         places=("English villages", "Country houses", "Hotels", "Other coherent whodunnit settings"),
         variants=(
             _variant("miss_marple", "Miss Marple continuity", 4,
-                     "miss_marple", SOURCE_REFERENCES["christie"]),
+                     "miss_marple", SOURCE_REFERENCES["christie"],
+                     ("miss_marple",)),
             _variant("christie_standalone", "Standalone original mystery", 2,
                      "christie_standalone", SOURCE_REFERENCES["christie"]),
         ),
@@ -655,10 +674,14 @@ THEME_PROFILES = {
         periods=("Only the selected game continuity",),
         places=("Silent Hill and locations established by the selected game",),
         variants=(
-            _variant("silent_hill_1_game", "Original game continuity", 2, "silent_hill_1_game", "Original Silent Hill video game"),
-            _variant("silent_hill_2_game", "Silent Hill 2 original game", 2, "silent_hill_2_game", "Silent Hill 2 video game"),
-            _variant("silent_hill_2_remake", "Silent Hill 2 remake", 2, "silent_hill_2_remake", "Silent Hill 2 remake"),
-            _variant("silent_hill_3_game", "Silent Hill 3 game", 1, "silent_hill_3_game", "Silent Hill 3 video game"),
+            _variant("silent_hill_1_game", "Original game continuity", 2, "silent_hill_1_game", "Original Silent Hill video game",
+                     ("harry_mason_game",)),
+            _variant("silent_hill_2_game", "Silent Hill 2 original game", 2, "silent_hill_2_game", "Silent Hill 2 video game",
+                     ("james_sunderland_game",)),
+            _variant("silent_hill_2_remake", "Silent Hill 2 remake", 2, "silent_hill_2_remake", "Silent Hill 2 remake",
+                     ("james_sunderland_remake",)),
+            _variant("silent_hill_3_game", "Silent Hill 3 game", 1, "silent_hill_3_game", "Silent Hill 3 video game",
+                     ("heather_mason_game",)),
         ),
         characters=("harry_mason_game", "james_sunderland_game", "james_sunderland_remake",
                     "maria_game", "maria_remake", "angela_orosco_game",
@@ -684,11 +707,16 @@ THEME_PROFILES = {
         periods=("Only the selected game continuity",),
         places=("Facilities and locations established by the selected game continuity",),
         variants=(
-            _variant("resident_evil_1", "Resident Evil 1 continuity", 2, "resident_evil_1", "Resident Evil video games"),
-            _variant("resident_evil_2", "Resident Evil 2 continuity", 3, "resident_evil_2", "Resident Evil 2 video games"),
-            _variant("resident_evil_3", "Resident Evil 3 continuity", 2, "resident_evil_3", "Resident Evil 3 video games"),
-            _variant("resident_evil_4", "Resident Evil 4 continuity", 3, "resident_evil_4", "Resident Evil 4 video games"),
-            _variant("resident_evil_other_game", "Other compatible game continuity", 1, "resident_evil_other_game", "Resident Evil video games"),
+            _variant("resident_evil_1", "Resident Evil 1 continuity", 2, "resident_evil_1", "Resident Evil video games",
+                     ("jill_valentine_game",)),
+            _variant("resident_evil_2", "Resident Evil 2 continuity", 3, "resident_evil_2", "Resident Evil 2 video games",
+                     ("leon_kennedy_game",)),
+            _variant("resident_evil_3", "Resident Evil 3 continuity", 2, "resident_evil_3", "Resident Evil 3 video games",
+                     ("jill_valentine_game",)),
+            _variant("resident_evil_4", "Resident Evil 4 continuity", 3, "resident_evil_4", "Resident Evil video games",
+                     ("leon_kennedy_game",)),
+            _variant("resident_evil_other_game", "Other compatible game continuity", 1, "resident_evil_other_game", "Resident Evil video games",
+                     ("chris_redfield_game",)),
         ),
         characters=("leon_kennedy_game", "jill_valentine_game", "chris_redfield_game",
                     "claire_redfield_game", "albert_wesker_game", "ada_wong_game",
@@ -2422,7 +2450,9 @@ CHARACTER_PROFILES = {
         restrictions=("Use only in compatible game continuity; do not invent dialogue.",),
         voice=None, voice_direction="Non-speaking threat; use sound metadata, not invented speech.",
         selection_weight=5, interpretation_id="resident_evil_2",
-        eligible_interpretations=("resident_evil_2",), non_speaking=True,
+        eligible_interpretations=("resident_evil_2",),
+        aliases=("The Tyrant", "T-00"),
+        non_speaking=True,
     ),
 }
 
@@ -2434,6 +2464,13 @@ VILLAIN_VARIANT_PREFERENCES = {
         "The Voice in the Storm Drain": "it_1990",
         "The Obsessed Neighbour Upstairs": "misery",
         "The Quarry Caller": "king_pre_cell_original",
+        "The Rose Red Surveyor": "rose_red",
+        "The Ballot Keeper": "carrie",
+        "The Bell Tower Caretaker": "salems_lot",
+        "The Boundary Keeper": "pet_sematary",
+        "The Quarantine Broadcaster": "the_stand",
+        "The Salvage-Yard Parts Clerk": "christine",
+        "The Store's Panic Broker": "the_mist",
     },
     "league_of_gentlemen_psychoville": {
         "Papa Lazarou": "league_of_gentlemen",
@@ -2454,10 +2491,16 @@ VILLAIN_VARIANT_PREFERENCES = {
         "Black Dog": "treasure_island",
         "Israel Hands": "treasure_island",
         "Blind Pew": "treasure_island",
+        "The Privateer's Quartermaster": "historical_golden_age",
+        "The Keeper of the Cursed Compass": "pirates_attraction",
     },
     "ghost_ship_pirates_the_fog": {
         "Captain Blake's Drowned Crew": "the_fog_1980",
     },
+}
+
+EXPLICIT_CHARACTER_NAME_EXCLUSIONS = {
+    "agatha_christie_whodunnit": {"hercule poirot", "poirot"},
 }
 
 
@@ -2471,6 +2514,15 @@ THEME_ID_BY_DIAL_CODE[RANDOM_SURPRISE_DIAL_CODE] = RANDOM_SURPRISE_ID
 
 def _normalize_name(value):
     return " ".join(str(value).casefold().replace(".", "").split())
+
+
+def is_explicitly_excluded_character_name(speaker, context=None):
+    if not isinstance(context, dict):
+        return False
+    exclusions = EXPLICIT_CHARACTER_NAME_EXCLUSIONS.get(
+        context.get("theme_id"), set()
+    )
+    return _normalize_name(speaker) in exclusions
 
 
 def resolve_theme_id(theme_id_or_code):
@@ -2512,21 +2564,87 @@ def _profile_matches_name(profile, name):
     }
 
 
-def character_profile_for_speaker(speaker, context=None):
-    selected_ids = (
-        context.get("character_ids", [])
-        if isinstance(context, dict)
-        else []
-    )
+def character_profile_for_speaker(
+    speaker, context=None, *, include_incompatible=False
+):
+    if not isinstance(context, dict):
+        return None
+    selected_ids = context.get("character_ids", [])
+    theme_id = context.get("theme_id")
+    theme = THEME_PROFILES.get(theme_id)
+    if not isinstance(selected_ids, list):
+        return None
+
+    profile_ids = list(dict.fromkeys(
+        selected_ids + (theme["character_ids"] if theme else [])
+    ))
     profiles = [
         CHARACTER_PROFILES[character_id]
-        for character_id in selected_ids
+        for character_id in profile_ids
         if character_id in CHARACTER_PROFILES
+        and (
+            character_id in selected_ids
+            or not CHARACTER_PROFILES[character_id]["voice_casting"][
+                "private_profile_required"
+            ]
+        )
     ]
-    matches = [profile for profile in profiles if _profile_matches_name(profile, speaker)]
-    if len(matches) == 1:
-        return copy.deepcopy(matches[0])
+    target = _normalize_name(speaker)
+    exact_matches = [
+        profile for profile in profiles
+        if target == _normalize_name(profile["display_name"])
+    ]
+    selected_variant = context.get("interpretation_id")
+
+    def compatible(profile):
+        return (
+            selected_variant is None
+            or "*" in profile["eligible_interpretations"]
+            or selected_variant in profile["eligible_interpretations"]
+        )
+
+    exact_compatible = [
+        profile for profile in exact_matches if compatible(profile)
+    ]
+    if len(exact_compatible) == 1:
+        return copy.deepcopy(exact_compatible[0])
+    if exact_compatible:
+        return None
+    if include_incompatible and len(exact_matches) == 1:
+        return copy.deepcopy(exact_matches[0])
+    if exact_matches:
+        return None
+
+    alias_matches = [
+        profile for profile in profiles
+        if target in {_normalize_name(alias) for alias in profile["aliases"]}
+        and target not in AMBIGUOUS_CHARACTER_ALIASES
+        and (
+            profile["character_id"] in selected_ids
+            or len(target.split()) >= 2
+        )
+    ]
+    alias_compatible = [
+        profile for profile in alias_matches if compatible(profile)
+    ]
+    if len(alias_compatible) == 1:
+        return copy.deepcopy(alias_compatible[0])
+    if alias_compatible:
+        return None
+    if include_incompatible and len(alias_matches) == 1:
+        return copy.deepcopy(alias_matches[0])
     return None
+
+
+def select_theme_variant(theme_id_or_code, rng=None):
+    """Select one weighted interpretation before choosing compatible opposition."""
+    theme_id = resolve_theme_id(theme_id_or_code)
+    if theme_id is None or theme_id == RANDOM_SURPRISE_ID:
+        raise ValueError("Select an eligible theme before selecting its interpretation.")
+    chooser = rng or random.SystemRandom()
+    return copy.deepcopy(_weighted_choice(
+        THEME_PROFILES[theme_id]["variants"], chooser
+    ))
 
 
 def select_theme_context(
@@ -2565,15 +2683,13 @@ def select_theme_context(
         raise ValueError("The antagonist conflicts with the selected interpretation.")
     forced_variant_id = interpretation_id or preferred_variant_id
     if forced_variant_id:
-        matching = [
-            item for item in variants
-            if item["interpretation_id"] == forced_variant_id
-        ]
+        matching = [item for item in variants
+                    if item["interpretation_id"] == forced_variant_id]
         if len(matching) != 1:
             raise ValueError("The antagonist has no compatible theme interpretation.")
-        selected_variant = matching[0]
+        selected_variant = copy.deepcopy(matching[0])
     else:
-        selected_variant = _weighted_choice(variants, chooser)
+        selected_variant = select_theme_variant(theme_id, chooser)
 
     eligible = [
         CHARACTER_PROFILES[character_id]
@@ -2591,12 +2707,27 @@ def select_theme_context(
             in CHARACTER_PROFILES[character_id]["eligible_interpretations"]
         )
     ]
-    selected = []
+    selected = [
+        CHARACTER_PROFILES[character_id]
+        for character_id in selected_variant["required_character_ids"]
+        if character_id in {item["character_id"] for item in eligible}
+    ]
+    required_ids = {
+        character["character_id"] for character in selected
+    }
+    if len(required_ids) != len(selected_variant["required_character_ids"]):
+        raise ValueError(
+            "A required principal character is not available in this context."
+        )
     if villain_name:
         villain_matches = [
             item for item in eligible if _profile_matches_name(item, villain_name)
         ]
-        if villain_matches:
+        if villain_matches and villain_matches[0]["character_id"] not in required_ids:
+            if len(selected) >= max_characters:
+                raise ValueError(
+                    "The selected principal cast leaves no room for its antagonist."
+                )
             selected.append(villain_matches[0])
     while eligible and len(selected) < max_characters:
         remaining = [
@@ -2796,10 +2927,32 @@ def validate_creative_resources():
                         "source_reference",
                     )
                 )
+                or not valid_string_list(
+                    variant.get("required_character_ids")
+                )
                 or type(variant.get("weight")) is not int
                 or variant["weight"] < 1
             ):
                 raise ValueError("Theme interpretation schema is invalid.")
+            if (
+                len(variant["required_character_ids"])
+                != len(set(variant["required_character_ids"]))
+                or any(
+                    character_id not in profile["character_ids"]
+                    or character_id not in CHARACTER_PROFILES
+                    or variant["interpretation_id"]
+                    not in CHARACTER_PROFILES[character_id][
+                        "eligible_interpretations"
+                    ]
+                    and "*" not in CHARACTER_PROFILES[character_id][
+                        "eligible_interpretations"
+                    ]
+                    for character_id in variant["required_character_ids"]
+                )
+            ):
+                raise ValueError(
+                    "Required principal characters must be eligible for their interpretation."
+                )
             variant_ids.append(variant["interpretation_id"])
         if len(variant_ids) != len(set(variant_ids)):
             raise ValueError("Theme interpretation identifiers must be unique.")

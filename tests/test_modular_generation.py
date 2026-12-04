@@ -512,9 +512,12 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertEqual(purposes, list(modular_generation.REQUEST_SEQUENCE))
         self.assertIn('"theme_id": "synthetic_theme"', prompts[0])
         self.assertIn("Fictional Resident", prompts[0])
+        self.assertIn('"theme_id": "synthetic_theme"', prompts[2])
+        self.assertIn('"theme_id": "synthetic_theme"', prompts[4])
         self.assertNotIn("synthetic_theme", prompts[3])
         self.assertNotIn("Fictional Resident", prompts[3])
         self.assertNotIn("solvability_proof", prompts[3])
+        self.assertNotIn("synthetic_theme", prompts[1])
         self.assertEqual(len(case["stages"]), 5)
 
     def test_modular_puzzle_blueprint_rejects_all_theme_dial_codes_as_answers(self):

@@ -4,6 +4,7 @@ import random
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mystery_phone import creative_resources, engine
 
@@ -132,6 +133,112 @@ class CreativeResourceTests(unittest.TestCase):
             for theme_code in creative_resources.THEME_ID_BY_DIAL_CODE
         ))
 
+    def test_every_approved_interpretation_is_reachable_in_both_generation_paths(self):
+        class SelectInterpretation:
+            def __init__(self, interpretation_id):
+                self.interpretation_id = interpretation_id
+
+            def choices(self, population, weights, k):
+                if population and "required_character_ids" in population[0]:
+                    return [next(
+                        item for item in population
+                        if item["interpretation_id"] == self.interpretation_id
+                    )]
+                return [population[0]]
+
+        interpretation_count = 0
+        for theme_id, profile in creative_resources.THEME_PROFILES.items():
+            theme_code = profile["dial_code"]
+            theme = engine.THEMES[theme_code]
+            for variant in profile["variants"]:
+                interpretation_id = variant["interpretation_id"]
+                with self.subTest(theme=theme_id, interpretation=interpretation_id):
+                    interpretation_count += 1
+                    modular_context = creative_resources.select_theme_context(
+                        theme_id,
+                        rng=SelectInterpretation(interpretation_id),
+                    )
+                    self.assertEqual(
+                        modular_context["interpretation_id"], interpretation_id
+                    )
+                    self.assertTrue(set(variant["required_character_ids"]).issubset(
+                        modular_context["character_ids"]
+                    ))
+
+                    with patch.object(
+                        engine.random,
+                        "choices",
+                        side_effect=lambda population, weights, k: [population[0]],
+                    ):
+                        antagonist = engine.choose_villain(
+                            theme,
+                            theme_code,
+                            [],
+                            interpretation_id=interpretation_id,
+                        )
+                    assigned_interpretation = (
+                        antagonist.get("interpretation_id")
+                        or creative_resources.VILLAIN_VARIANT_PREFERENCES.get(
+                            theme_id, {}
+                        ).get(antagonist["name"])
+                    )
+                    self.assertIn(
+                        assigned_interpretation,
+                        (None, interpretation_id),
+                    )
+                    production_context = creative_resources.select_theme_context(
+                        theme_id,
+                        villain_name=antagonist["name"],
+                        interpretation_id=interpretation_id,
+                        rng=random.Random(2101),
+                    )
+                    self.assertEqual(
+                        production_context["interpretation_id"],
+                        interpretation_id,
+                    )
+                    self.assertTrue(set(variant["required_character_ids"]).issubset(
+                        production_context["character_ids"]
+                    ))
+        self.assertEqual(interpretation_count, sum(
+            len(profile["variants"])
+            for profile in creative_resources.THEME_PROFILES.values()
+        ))
+
+    def test_defining_principals_are_required_but_standalone_mysteries_remain_open(self):
+        required = (
+            ("11", "santa_american", "santa_american"),
+            ("11", "father_christmas_british", "father_christmas_british"),
+            ("31", "holmes_jeremy_brett", "sherlock_holmes_brett"),
+            ("31", "holmes_peter_cushing", "sherlock_holmes_cushing"),
+            ("32", "murdoch_early", "william_murdoch"),
+            ("32", "murdoch_middle", "william_murdoch"),
+            ("32", "murdoch_later", "william_murdoch"),
+            ("33", "miss_marple", "miss_marple"),
+            ("28", "silent_hill_1_game", "harry_mason_game"),
+            ("28", "silent_hill_2_game", "james_sunderland_game"),
+            ("28", "silent_hill_2_remake", "james_sunderland_remake"),
+            ("28", "silent_hill_3_game", "heather_mason_game"),
+            ("29", "resident_evil_1", "jill_valentine_game"),
+            ("29", "resident_evil_2", "leon_kennedy_game"),
+            ("29", "resident_evil_3", "jill_valentine_game"),
+            ("29", "resident_evil_4", "leon_kennedy_game"),
+            ("29", "resident_evil_other_game", "chris_redfield_game"),
+        )
+        for theme_code, interpretation_id, character_id in required:
+            with self.subTest(theme=theme_code, interpretation=interpretation_id):
+                context = creative_resources.select_theme_context(
+                    theme_code,
+                    interpretation_id=interpretation_id,
+                    rng=random.Random(2102),
+                )
+                self.assertEqual(context["character_ids"][0], character_id)
+        standalone = creative_resources.select_theme_context(
+            "33",
+            interpretation_id="christie_standalone",
+            rng=random.Random(2103),
+        )
+        self.assertNotIn("miss_marple", standalone["character_ids"])
+
     def test_resource_profiles_have_stable_identifiers_and_valid_schemas(self):
         self.assertTrue(creative_resources.validate_creative_resources())
         for theme_id, profile in creative_resources.THEME_PROFILES.items():
@@ -209,13 +316,15 @@ class CreativeResourceTests(unittest.TestCase):
 
         chooser = CaptureChoices()
         context = creative_resources.select_theme_context(
-            "21", rng=chooser, max_characters=1
+            "21", rng=chooser, max_characters=2
         )
         self.assertEqual(context["interpretation_id"], "treasure_island")
-        self.assertEqual(context["character_ids"], ["long_john_silver"])
+        self.assertEqual(
+            context["character_ids"], ["long_john_silver", "captain_flint"]
+        )
         self.assertEqual(
             chooser.character_weights,
-            {"long_john_silver": 8, "captain_flint": 7},
+            {"captain_flint": 7},
         )
         for character in context["characters"]:
             self.assertIn(
@@ -438,6 +547,121 @@ class CreativeResourceTests(unittest.TestCase):
                 creative_context=selected_silent_hill,
             )
 
+        for theme_code, interpretation_id, name, alias, alias_error in (
+            (
+                "28", "silent_hill_1_game", "Pyramid Head",
+                "Red Pyramid Thing", "conflicts",
+            ),
+            (
+                "29", "resident_evil_2", "Nemesis",
+                "The Tyrant", "non-speaking character",
+            ),
+        ):
+            context = creative_resources.select_theme_context(
+                theme_code,
+                interpretation_id=interpretation_id,
+                rng=random.Random(2104),
+            )
+            for speaker, error_pattern in (
+                (name, "conflicts"),
+                (alias, alias_error),
+            ):
+                with self.subTest(speaker=speaker, interpretation=interpretation_id):
+                    dialogue_case = {
+                        "supporting_characters": [],
+                        "stages": [{
+                            "dialogue_turns": [{
+                                "speaker": speaker,
+                                "text": "An invalid invented line.",
+                            }]
+                        }],
+                    }
+                    with self.assertRaisesRegex(ValueError, error_pattern):
+                        engine._case_voice_profiles(
+                            dialogue_case,
+                            "A compatible original caller",
+                            creative_context=context,
+                        )
+
+        resident_evil_2 = creative_resources.select_theme_context(
+            "29",
+            interpretation_id="resident_evil_2",
+            rng=random.Random(2105),
+        )
+        silent_mr_x = engine._case_voice_profiles(
+            {"supporting_characters": ["Mr X"], "stages": []},
+            "The Unlisted Dispatcher",
+            creative_context=resident_evil_2,
+        )
+        self.assertNotIn("Mr X", silent_mr_x)
+        with self.assertRaisesRegex(ValueError, "cannot be a dialogue speaker"):
+            engine._case_voice_profiles(
+                {
+                    "supporting_characters": [],
+                    "stages": [{
+                        "dialogue_turns": [{
+                            "speaker": "The Tyrant",
+                            "text": "An invalid invented line.",
+                        }]
+                    }],
+                },
+                "The Unlisted Dispatcher",
+                creative_context=resident_evil_2,
+            )
+
+        psychoville = creative_resources.select_theme_context(
+            "24",
+            interpretation_id="psychoville",
+            rng=random.Random(2106),
+        )
+        self.assertIsNone(
+            creative_resources.character_profile_for_speaker(
+                "Edward", psychoville, include_incompatible=True
+            )
+        )
+        original_edward = engine._case_voice_profiles(
+            {
+                "supporting_characters": ["Edward"],
+                "stages": [{
+                    "dialogue_turns": [{
+                        "speaker": "Edward",
+                        "text": "I am an original local, not the shopkeeper.",
+                    }]
+                }],
+            },
+            "The Local Registrar",
+            creative_context=psychoville,
+        )
+        self.assertIn("Edward", original_edward)
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            engine._case_voice_profiles(
+                {
+                    "supporting_characters": ["Papa Lazarou"],
+                    "stages": [{
+                        "dialogue_turns": [{
+                            "speaker": "Papa Lazarou",
+                            "text": "An incompatible universe character.",
+                        }]
+                    }],
+                },
+                "The Local Registrar",
+                creative_context=psychoville,
+            )
+        miss_marple = creative_resources.select_theme_context(
+            "33",
+            interpretation_id="christie_standalone",
+            rng=random.Random(2107),
+        )
+        with self.assertRaisesRegex(ValueError, "explicitly excluded"):
+            engine._case_voice_profiles(
+                {
+                    "supporting_characters": ["Hercule Poirot"],
+                    "stages": [],
+                },
+                "The Family Solicitor",
+                creative_context=miss_marple,
+            )
+
     def test_prominent_silent_hill_and_resident_evil_characters_drive_cast_weights(self):
         class CaptureChoices:
             def __init__(self):
@@ -455,7 +679,6 @@ class CreativeResourceTests(unittest.TestCase):
                 "28",
                 "silent_hill_3_game",
                 {
-                    "heather_mason_game": 10,
                     "douglas_cartland_game": 5,
                     "claudia_wolf_game": 8,
                 },
@@ -464,7 +687,6 @@ class CreativeResourceTests(unittest.TestCase):
                 "29",
                 "resident_evil_1",
                 {
-                    "jill_valentine_game": 9,
                     "chris_redfield_game": 9,
                     "albert_wesker_game": 8,
                     "rebecca_chambers_game": 5,
@@ -478,7 +700,7 @@ class CreativeResourceTests(unittest.TestCase):
                     theme_code,
                     interpretation_id=interpretation_id,
                     rng=chooser,
-                    max_characters=1,
+                    max_characters=2,
                 )
                 self.assertEqual(chooser.character_weights, expected)
 
@@ -590,10 +812,116 @@ class CreativeResourceTests(unittest.TestCase):
         approved_voices = engine._case_voice_profiles(
             cat_case,
             "Fictional Cat One",
+            recent_history=[{
+                "voice_profiles": {
+                    "Fictional Cat One": {
+                        "voice": "LegacyHistoryVoice",
+                        "style": "An old generic historical assignment.",
+                    }
+                },
+                "character_voice_profiles": {
+                    engine._speaker_key("Fictional Cat One"): {
+                        "voice": "LegacyHistoryVoice",
+                        "style": "An old name-keyed assignment.",
+                    }
+                },
+            }],
             creative_context=context,
             private_profile=approved_profile,
         )
         self.assertEqual(approved_voices["Fictional Cat One"]["voice"], "Leda")
+        self.assertEqual(
+            approved_voices["Fictional Cat One"]["style"],
+            "An owner-approved fictional audition result.",
+        )
+
+    def test_voice_collision_remapping_preserves_character_specific_directions(self):
+        case = {
+            "supporting_characters": ["Witness Amber", "Witness Blue"],
+            "character_voice_directions": [
+                {
+                    "speaker": "Witness Amber",
+                    "direction": "Dry, lower-pitched English; measured and skeptical.",
+                },
+                {
+                    "speaker": "Witness Blue",
+                    "direction": "Bright, quick English; nervous but precise.",
+                },
+            ],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Witness Amber", "text": "The clock stopped."},
+                    {"speaker": "Witness Blue", "text": "I heard the bell."},
+                ]
+            }],
+        }
+        with patch.object(
+            engine,
+            "voice_profile_for_character",
+            return_value={"voice": "Zephyr", "style": "Generic provisional style."},
+        ):
+            profiles = engine._case_voice_profiles(case, "The Caller")
+
+        self.assertEqual(
+            profiles["Witness Amber"]["style"],
+            "Dry, lower-pitched English; measured and skeptical.",
+        )
+        self.assertEqual(
+            profiles["Witness Blue"]["style"],
+            "Bright, quick English; nervous but precise.",
+        )
+        self.assertNotEqual(
+            profiles["Witness Amber"]["voice"],
+            profiles["Witness Blue"]["voice"],
+        )
+
+    def test_creative_voice_history_is_scoped_to_identity_and_interpretation(self):
+        brett_context = creative_resources.select_theme_context(
+            "31",
+            interpretation_id="holmes_jeremy_brett",
+            rng=random.Random(2108),
+        )
+        cushing_context = creative_resources.select_theme_context(
+            "31",
+            interpretation_id="holmes_peter_cushing",
+            rng=random.Random(2109),
+        )
+        mycroft = creative_resources.character_profile_for_speaker(
+            "Mycroft Holmes",
+            brett_context,
+            include_incompatible=True,
+        )
+        self.assertIsNotNone(mycroft)
+        brett_key = engine._creative_voice_history_key(mycroft, brett_context)
+        cushing_key = engine._creative_voice_history_key(mycroft, cushing_context)
+        self.assertNotEqual(brett_key, cushing_key)
+
+        case = {
+            "supporting_characters": ["Mycroft Holmes"],
+            "stages": [{
+                "dialogue_turns": [{
+                    "speaker": "Mycroft Holmes",
+                    "text": "The accounts do not balance.",
+                }]
+            }],
+        }
+        obsolete_profile = {
+            "voice": "LegacyInterpretationVoice",
+            "style": "A voice from a different Holmes interpretation.",
+        }
+        profiles = engine._case_voice_profiles(
+            case,
+            "The Case Caller",
+            recent_history=[{
+                "voice_profiles": {"Mycroft Holmes": obsolete_profile},
+                "creative_voice_profiles": {brett_key: obsolete_profile},
+            }],
+            creative_context=cushing_context,
+        )
+        self.assertNotEqual(
+            profiles["Mycroft Holmes"]["voice"],
+            obsolete_profile["voice"],
+        )
 
 
 if __name__ == "__main__":
