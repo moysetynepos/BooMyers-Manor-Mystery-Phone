@@ -1,0 +1,904 @@
+import hashlib
+import io
+import json
+import math
+import struct
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from mystery_phone.audio_library import (
+    AudioLibrary,
+    AudioLibraryConflict,
+    AudioLibraryError,
+    AudioStorageLow,
+    reusable_speech_text_sha256,
+    validate_cue_specification,
+)
+from mystery_phone import engine
+from mystery_phone.audio_management import create_server
+from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
+from mystery_phone.audio_mixer import (
+    AudioMixError,
+    _validate_final_wav,
+    mix_cache_key,
+    mix_telephone_wav,
+)
+from mystery_phone.audio_puzzles import (
+    answer_blind_sequence_summary,
+    build_count_sequence,
+    prepare_required_sound_puzzle,
+    validate_sound_puzzle,
+)
+
+
+def make_wav(rate=24000, seconds=0.2, amplitude=6000, frequency=440):
+    samples = [
+        int(amplitude * math.sin(2 * math.pi * frequency * index / rate))
+        for index in range(round(rate * seconds))
+    ]
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return output.getvalue()
+
+
+def make_asset(library, asset_id, wav=None, **metadata):
+    default_metadata = {
+        "display_name": asset_id.replace(".", " ").title(),
+        "category": "ambience",
+        "themes": [],
+        "characters": [],
+        "description": "A soft rain sound.",
+        "intended_use": "Quiet rain beneath a scene.",
+    }
+    default_metadata.update(metadata)
+    return library.add_recording(
+        asset_id,
+        wav or make_wav(),
+        f"{asset_id}.wav",
+        default_metadata,
+    )
+
+
+class BufferedResponse(io.BytesIO):
+    def __init__(self, status, content):
+        super().__init__(content)
+        self.code = status
+
+
+class AudioLibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary_directory.name) / "library"
+        self.library = AudioLibrary(
+            self.root, seed=False, low_space_min_bytes=0
+        )
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    def test_persistence_stable_id_and_content_revisions(self):
+        original_wav = make_wav()
+        asset = make_asset(
+            self.library,
+            "shared.rain.soft",
+            original_wav,
+            themes=["save_santa"],
+        )
+        self.assertEqual(asset["id"], "shared.rain.soft")
+        self.assertEqual(asset["revision"], 1)
+        self.assertEqual(asset["technical_metadata"]["sample_rate_hz"], 24000)
+        self.assertEqual(asset["technical_metadata"]["channels"], 1)
+
+        updated = self.library.replace_recording(
+            asset["id"], make_wav(frequency=660), "new-name.wav",
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        self.assertEqual(updated["revision"], 2)
+        self.assertEqual(updated["metadata_revision"], 2)
+        self.assertEqual(
+            self.library.read_audio(asset["id"], "master", revision=1),
+            original_wav,
+        )
+
+        reopened = AudioLibrary(self.root, seed=False, low_space_min_bytes=0)
+        loaded = reopened.get_asset(asset["id"])
+        self.assertEqual(loaded["revision"], 2)
+        self.assertEqual(len(loaded["revisions"]), 2)
+
+    def test_validation_and_failed_replacement_preserve_previous_revision(self):
+        asset = make_asset(self.library, "shared.door.creak")
+        with self.assertRaises(AudioLibraryError):
+            self.library.add_recording(
+                "../outside.wav", make_wav(), "outside.wav", asset
+            )
+        with self.assertRaises(AudioLibraryError):
+            self.library.replace_recording(
+                asset["id"], b"not decoded audio", "bad.wav",
+                expected_metadata_revision=asset["metadata_revision"],
+            )
+        current = self.library.get_asset(asset["id"])
+        self.assertEqual(current["revision"], 1)
+        self.assertEqual(current["content_sha256"], hashlib.sha256(make_wav()).hexdigest())
+
+    def test_metadata_edits_use_optimistic_revision_guard(self):
+        asset = make_asset(self.library, "shared.radio.static")
+        saved = self.library.update_metadata(
+            asset["id"],
+            {"description": "A quiet carrier crackle."},
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        self.assertEqual(saved["metadata_revision"], 2)
+        with self.assertRaises(AudioLibraryConflict):
+            self.library.update_metadata(
+                asset["id"],
+                {"description": "A stale edit."},
+                expected_metadata_revision=asset["metadata_revision"],
+            )
+
+    def test_local_selection_respects_theme_character_interpretation_and_enabled(self):
+        make_asset(
+            self.library,
+            "shared.rain.soft",
+            themes=[],
+            category="weather",
+            description="Soft rain falling.",
+        )
+        make_asset(
+            self.library,
+            "save_santa.rain.window",
+            themes=["save_santa"],
+            category="weather",
+            description="Warm soft rain on a window.",
+            characters=["santa_american"],
+            interpretations=["santa_american"],
+        )
+        shared = self.library.select_cue_by_tags(
+            "rain", "quiet rain", "save_santa", deterministic_key="case-1"
+        )
+        specific = self.library.select_cue_by_tags(
+            "rain",
+            "quiet rain",
+            "save_santa",
+            character_ids=["santa_american"],
+            interpretation_id="santa_american",
+            deterministic_key="case-1",
+        )
+        self.assertEqual(shared["asset_id"], "shared.rain.soft")
+        self.assertEqual(specific["asset_id"], "save_santa.rain.window")
+        self.assertEqual(
+            specific,
+            self.library.select_cue_by_tags(
+                "rain",
+                "quiet rain",
+                "save_santa",
+                character_ids=["santa_american"],
+                interpretation_id="santa_american",
+                deterministic_key="case-1",
+            ),
+        )
+        mismatch = self.library.select_cue_by_tags(
+            "rain",
+            "quiet rain",
+            "save_santa",
+            character_ids=["santa_american"],
+            interpretation_id="father_christmas_british",
+            deterministic_key="case-1",
+        )
+        self.assertEqual(mismatch["asset_id"], "shared.rain.soft")
+        self.library.disable_asset("shared.rain.soft")
+        self.assertIsNone(self.library.select_cue_by_tags(
+            "rain", "quiet rain", "save_santa", deterministic_key="shared"
+        ))
+
+    def test_soft_allocation_is_advisory_and_low_space_reserve_blocks_uploads(self):
+        library = AudioLibrary(
+            Path(self.temporary_directory.name) / "full",
+            seed=False,
+            low_space_min_bytes=0,
+            soft_limit_bytes=1,
+        )
+        asset = make_asset(library, "shared.knock")
+        self.assertTrue(library.storage_usage()["soft_limit_exceeded"])
+
+        blocked = AudioLibrary(
+            Path(self.temporary_directory.name) / "blocked",
+            seed=False,
+            low_space_min_bytes=10**30,
+        )
+        with self.assertRaises(AudioStorageLow):
+            make_asset(blocked, "shared.blocked")
+
+    def test_reusable_speech_requires_exact_wording_and_kore(self):
+        phrase = "The line is clear. Please continue."
+        asset = make_asset(
+            self.library,
+            "operator.progress-saved",
+            category="reusable_speech",
+            speech_key="progress_saved",
+            speech_text=phrase,
+            speech_text_sha256=reusable_speech_text_sha256(phrase),
+            speech_voice="Kore",
+        )
+        self.assertEqual(
+            self.library.find_reusable_speech("The line is clear.  Please\ncontinue.")["id"],
+            asset["id"],
+        )
+        self.assertIsNone(self.library.find_reusable_speech("The line is not clear."))
+        self.assertIsNone(self.library.find_reusable_speech(phrase, voice="Gacrux"))
+        with self.assertRaises(AudioLibraryError):
+            make_asset(
+                self.library,
+                "operator.invalid-speech",
+                category="reusable_speech",
+                speech_key="progress_saved",
+                speech_text=phrase,
+                speech_text_sha256="0" * 64,
+                speech_voice="Kore",
+            )
+
+    def test_catalogue_rejects_inconsistent_revision_history(self):
+        asset = make_asset(self.library, "shared.history")
+        catalog = json.loads(self.library.catalog_path.read_text(encoding="utf-8"))
+        catalog["assets"][0]["revision"] = 2
+        self.library.catalog_path.write_text(
+            json.dumps(catalog), encoding="utf-8"
+        )
+        with self.assertRaises(AudioLibraryError):
+            AudioLibrary(self.root, seed=False, low_space_min_bytes=0)
+
+    def test_authored_cue_contract_is_bounded_and_resolves_revision(self):
+        asset = make_asset(
+            self.library,
+            "save_santa.music.signature",
+            category="music",
+            themes=["save_santa"],
+        )
+        specification = {
+            "cue_id": "santa-arrival",
+            "asset_id": asset["id"],
+            "placement": "character_arrival",
+            "segment_index": 1,
+            "gain_db": -12,
+            "duration_limit_seconds": 4,
+        }
+        validated = validate_cue_specification(specification)
+        self.assertEqual(validated["segment_index"], 1)
+        cue = self.library.resolve_cue(
+            specification,
+            "save_santa",
+            deterministic_key="case-1-stage-1",
+        )
+        self.assertEqual(cue["asset_id"], asset["id"])
+        self.assertEqual(cue["revision"], 1)
+        self.assertIsNone(
+            self.library.resolve_cue(
+                {**specification, "segment_index": 2}, "save_santa"
+            )
+        )
+
+    def test_story_cue_snapshot_stays_on_original_asset_revision(self):
+        asset = make_asset(
+            self.library,
+            "save_santa.doors.knock",
+            category="doors",
+            themes=["save_santa"],
+        )
+        state = {
+            "case_id": "case-1",
+            "case": {
+                "creative_selection": {"theme_id": "save_santa"},
+            },
+        }
+        stage = {
+            "audio_cues": [
+                {
+                    "cue_id": "arrival-knock",
+                    "asset_id": asset["id"],
+                    "placement": "character_arrival",
+                    "segment_index": 1,
+                }
+            ]
+        }
+        with (
+            patch.object(engine, "AUDIO_LIBRARY", self.library),
+            patch.object(engine, "AUDIO_PRODUCTION_ENABLED", True),
+            patch.object(
+                engine,
+                "_local_audio_selection_context",
+                return_value=("save_santa", (), None, []),
+            ),
+        ):
+            original_snapshot = engine._snapshot_stage_audio_cues(
+                state, stage, 0, "transition-1"
+            )[0]
+            self.library.replace_recording(
+                asset["id"],
+                make_wav(frequency=660),
+                "replacement.wav",
+                expected_metadata_revision=asset["metadata_revision"],
+            )
+            updated_snapshot = engine._snapshot_stage_audio_cues(
+                state, stage, 0, "transition-2"
+            )[0]
+        self.assertEqual(original_snapshot["revision"], 1)
+        self.assertEqual(updated_snapshot["revision"], 2)
+        self.assertEqual(
+            self.library.read_snapshot(original_snapshot),
+            self.library.read_audio(asset["id"], "telephone", revision=1),
+        )
+
+    def test_operator_exact_match_avoids_tts_request(self):
+        phrase = "Your progress has been saved."
+        make_asset(
+            self.library,
+            "operator.progress-saved",
+            make_wav(),
+            category="reusable_speech",
+            speech_key="progress_saved",
+            speech_text=phrase,
+            speech_text_sha256=reusable_speech_text_sha256(phrase),
+            speech_voice="Kore",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "prepared.wav"
+
+            def write_telephone_wav(segments, sfx_tag=None, output_wav=output):
+                Path(output_wav).write_bytes(make_wav(rate=8000))
+
+            with (
+                patch.object(engine, "AUDIO_LIBRARY", self.library),
+                patch.object(engine, "MEDIA_DIR", directory),
+                patch.object(engine, "build_final_call_wav", write_telephone_wav),
+                patch.object(
+                    engine,
+                    "gemini_tts_pcm24k",
+                    side_effect=AssertionError("matching speech must not synthesize"),
+                ) as synthesize,
+            ):
+                engine.render_call(
+                    "unused",
+                    op_text=phrase,
+                    output_wav=str(output),
+                    update_latest=False,
+                    write_fallback=False,
+                )
+            self.assertTrue(output.exists())
+            synthesize.assert_not_called()
+
+    def test_pending_mix_settings_are_pinned_to_transition(self):
+        initial_settings = {
+            "music_enabled": True,
+            "ambience_enabled": False,
+            "sound_effects_enabled": True,
+            "speech_only": False,
+            "overall_background_gain_db": -3.0,
+        }
+        state = {
+            "current_stage": 0,
+            "case": {
+                "stages": [{}],
+                "creative_selection": {"theme_id": "save_santa"},
+            },
+        }
+        with (
+            patch.object(engine, "AUDIO_MIX_SETTINGS", initial_settings),
+            patch.object(engine, "AUDIO_LIBRARY", None),
+            patch.object(engine, "save_state"),
+            patch.object(
+                engine,
+                "_finish_pending_gameplay_transition",
+                side_effect=lambda pending, output_wav=None: pending,
+            ),
+        ):
+            pending = engine._begin_gameplay_transition(
+                state,
+                "hint",
+                "0101",
+                {},
+                {"kind": "stage", "operator_text": "A hint."},
+                "recording.wav",
+            )["pending_transition"]
+        initial_settings["music_enabled"] = False
+        self.assertTrue(pending["audio"]["mix_settings"]["music_enabled"])
+        self.assertEqual(
+            pending["audio"]["mix_settings"]["overall_background_gain_db"], -3.0
+        )
+
+
+class AudioMixerAndPuzzleTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.library = AudioLibrary(
+            Path(self.temporary_directory.name) / "library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        self.asset = make_asset(
+            self.library,
+            "shared.puzzle.knock",
+            category="puzzle_sound",
+            description="One clear wooden knock.",
+            speech_overlap_behavior="never_overlap_dialogue",
+            suggested_duration_limits={"minimum_seconds": 0.0, "maximum_seconds": 5.0},
+        )
+        self.telephone = self.library.read_audio(
+            self.asset["id"], kind="telephone"
+        )
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    def test_mix_produces_telephone_wav_and_limits_peaks(self):
+        speech = make_wav(rate=8000, seconds=0.6, amplitude=30000)
+        output = mix_telephone_wav(
+            speech,
+            [],
+            self.library,
+            essential_sequence_pcm=None,
+        )
+        metadata = _validate_final_wav(output)
+        self.assertEqual(metadata["sample_rate_hz"], 8000)
+        self.assertEqual(metadata["channels"], 1)
+        self.assertLessEqual(
+            metadata["peak_sample"], metadata["peak_ceiling_sample"] + 1
+        )
+
+    def test_speech_ducking_and_disabled_music_keep_dialogue_first(self):
+        speech = make_wav(rate=8000, seconds=0.5, amplitude=8000, frequency=440)
+        cue_asset = make_asset(
+            self.library,
+            "shared.rain.overlay",
+            make_wav(rate=8000, seconds=0.5, amplitude=30000, frequency=440),
+            category="ambience",
+            speech_overlap_behavior="duck_under_dialogue",
+            loop_suitable=True,
+        )
+        cue = {
+            "asset_id": cue_asset["id"],
+            "revision": cue_asset["revision"],
+            "content_sha256": cue_asset["content_sha256"],
+            "file_reference": cue_asset["telephone_file_reference"],
+            "placement": "under_dialogue",
+            "category": "ambience",
+            "gain_db": -6,
+            "speech_overlap_behavior": "duck_under_dialogue",
+        }
+        ducked = _validate_final_wav(
+            mix_telephone_wav(speech, [cue], self.library)
+        )
+        unducked_cue = {
+            **cue,
+            "speech_overlap_behavior": "allow_overlap",
+        }
+        unducked = _validate_final_wav(
+            mix_telephone_wav(speech, [unducked_cue], self.library)
+        )
+        self.assertLess(ducked["peak_sample"], unducked["peak_sample"])
+        music_asset = make_asset(
+            self.library, "shared.music.test", category="music"
+        )
+        music_cue = {
+            "asset_id": music_asset["id"],
+            "revision": music_asset["revision"],
+            "content_sha256": music_asset["content_sha256"],
+            "file_reference": music_asset["telephone_file_reference"],
+            "placement": "scene_opening",
+            "category": "musical_transition",
+        }
+        music_off = mix_telephone_wav(
+            speech,
+            [music_cue],
+            self.library,
+            settings={"music_enabled": False},
+        )
+        self.assertEqual(music_off, speech)
+
+    def test_mix_cache_key_tracks_content_voice_directions_cues_and_settings(self):
+        spoken = {"operator": "Continue.", "dialogue": [{"speaker": "M", "text": "Now."}]}
+        profiles = {"M": {"voice": "Gacrux", "style": "calm"}}
+        directions = [{"speaker": "M", "direction": "quietly"}]
+        cues = [{"asset_id": "shared.rain", "revision": 1, "content_sha256": "a" * 64}]
+        settings = {"speech_only": False, "music_enabled": True}
+        baseline = mix_cache_key(spoken, profiles, directions, cues, settings)
+        self.assertEqual(
+            baseline, mix_cache_key(spoken, profiles, directions, cues, settings)
+        )
+        variants = [
+            mix_cache_key({**spoken, "operator": "Different."}, profiles, directions, cues, settings),
+            mix_cache_key(spoken, {"M": {"voice": "Kore", "style": "calm"}}, directions, cues, settings),
+            mix_cache_key(spoken, profiles, [{"speaker": "M", "direction": "angrily"}], cues, settings),
+            mix_cache_key(spoken, profiles, directions, [{**cues[0], "revision": 2}], settings),
+            mix_cache_key(spoken, profiles, directions, cues, {"speech_only": True}),
+        ]
+        self.assertTrue(all(key != baseline for key in variants))
+
+    def test_missing_optional_cue_recovers_but_missing_essential_cue_fails(self):
+        speech = make_wav(rate=8000, seconds=0.5, amplitude=2000)
+        cue = {
+            "asset_id": "missing.asset",
+            "revision": 1,
+            "content_sha256": "0" * 64,
+            "file_reference": "telephone/missing.wav",
+            "placement": "after_dialogue",
+            "category": "doors",
+            "essential": False,
+        }
+        recovered = mix_telephone_wav(speech, [cue], self.library)
+        self.assertEqual(_validate_final_wav(recovered)["duration_seconds"], 0.5)
+        cue["essential"] = True
+        with self.assertRaises(AudioMixError):
+            mix_telephone_wav(speech, [cue], self.library)
+
+    def test_between_segment_effect_uses_bounded_gap_and_preserves_output_duration(self):
+        speech = make_wav(rate=8000, seconds=0.8, amplitude=1500)
+        cue = {
+            "asset_id": self.asset["id"],
+            "revision": self.asset["revision"],
+            "content_sha256": self.asset["content_sha256"],
+            "file_reference": self.asset["telephone_file_reference"],
+            "placement": "between_segments",
+            "segment_index": 0,
+            "category": "doors",
+            "gain_db": -6,
+        }
+        output = mix_telephone_wav(
+            speech, [cue], self.library, segment_gaps=[(2500, 3000)]
+        )
+        self.assertEqual(_validate_final_wav(output)["duration_seconds"], 0.8)
+
+    def test_count_puzzle_has_exact_separated_events_and_blind_review_shape(self):
+        sequence = build_count_sequence(self.telephone, [2, 1, 3, 4])
+        self.assertEqual(sequence["pcm_s16le_mono_8khz"],
+                         build_count_sequence(self.telephone, [2, 1, 3, 4])["pcm_s16le_mono_8khz"])
+        self.assertEqual(len(sequence["events"]), 10)
+        self.assertEqual(
+            [sum(event["group"] == group for event in sequence["events"])
+             for group in range(1, 5)],
+            [2, 1, 3, 4],
+        )
+        self.assertGreater(sequence["events"][2]["start_frame"],
+                           sequence["events"][1]["start_frame"])
+        summary = answer_blind_sequence_summary(sequence)
+        serialized = json.dumps(summary)
+        self.assertNotIn("2134", serialized)
+        self.assertNotIn('"groups"', serialized)
+        self.assertNotIn('"answer"', serialized)
+        self.assertEqual(summary["audible_group_counts"], [2, 1, 3, 4])
+        self.assertEqual(
+            validate_sound_puzzle(
+                {
+                    "asset_id": self.asset["id"],
+                    "groups": [2, 1, 3, 4],
+                    "spoken_recovery": "I will describe the sound groups aloud.",
+                },
+                "2134",
+            )["groups"],
+            [2, 1, 3, 4],
+        )
+        with self.assertRaises(ValueError):
+            validate_sound_puzzle(
+                {
+                    "asset_id": self.asset["id"],
+                    "groups": [2, 1, 3, 4],
+                    "spoken_recovery": "Recovery.",
+                },
+                "2134",
+                used_answers=["2134"],
+            )
+        with self.assertRaises(ValueError):
+            validate_sound_puzzle(
+                {
+                    "asset_id": self.asset["id"],
+                    "groups": [2, 1, 3, 4],
+                    "spoken_recovery": "Recovery.",
+                },
+                "2134",
+                reserved_codes=["2134"],
+            )
+
+    def test_required_puzzle_snapshot_survives_replacement(self):
+        prepared = prepare_required_sound_puzzle(
+            {
+                "asset_id": self.asset["id"],
+                "groups": [1, 2, 1, 3],
+                "spoken_recovery": "The spoken fallback gives the same clue.",
+            },
+            "1213",
+            self.library,
+            "save_santa",
+        )
+        original_pcm = prepared["pcm_s16le_mono_8khz"]
+        self.library.replace_recording(
+            self.asset["id"],
+            make_wav(frequency=600),
+            "replacement.wav",
+        )
+        recovered = prepare_required_sound_puzzle(
+            prepared["specification"],
+            "1213",
+            self.library,
+            "save_santa",
+            pinned_snapshot=prepared["asset_snapshot"],
+        )
+        self.assertEqual(recovered["pcm_s16le_mono_8khz"], original_pcm)
+
+    def test_essential_puzzle_mix_failure_adds_spoken_recovery(self):
+        specification = {
+            "asset_id": self.asset["id"],
+            "groups": [1, 2, 1, 3],
+            "spoken_recovery": "There is one knock, then two, then one, then three.",
+        }
+        prepared = prepare_required_sound_puzzle(
+            specification,
+            "1213",
+            self.library,
+            "save_santa",
+        )
+        recipe = {
+            "specification": prepared["specification"],
+            "asset_snapshot": prepared["asset_snapshot"],
+            "spoken_recovery": specification["spoken_recovery"],
+            "asset_snapshot_pinned": True,
+        }
+        stage = {
+            "stage": 1,
+            "answer": "1213",
+            "sound_puzzle": specification,
+            "dialogue_turns": [{"speaker": "Guard", "text": "The hallway is empty."}],
+        }
+        state = {
+            "case_id": "case-1",
+            "current_stage": 0,
+            "case": {
+                "stages": [stage],
+                "creative_selection": {"theme_id": "save_santa"},
+            },
+        }
+        calls = []
+
+        def fail_first_mix(api_key, **arguments):
+            calls.append(arguments)
+            if arguments["essential_sequence_pcm"] is not None:
+                raise AudioMixError("fixture mixer failure")
+            return "spoken-recovery-mix"
+
+        with (
+            patch.object(engine, "AUDIO_LIBRARY", self.library),
+            patch.object(engine, "AUDIO_PRODUCTION_ENABLED", True),
+            patch.object(engine, "render_call", side_effect=fail_first_mix),
+        ):
+            result = engine._render_case_stage(
+                state,
+                "unused",
+                "The sound clue is ready.",
+                engine.THEMES["11"],
+                output_wav="not-written.wav",
+                update_latest=False,
+                write_fallback=False,
+                audio_cues=[],
+                sound_puzzle_recipe=recipe,
+            )
+        self.assertEqual(result, "spoken-recovery-mix")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(calls[0]["essential_sequence_pcm"])
+        self.assertIsNone(calls[1]["essential_sequence_pcm"])
+        self.assertIn(specification["spoken_recovery"], calls[1]["op_text"])
+
+
+class AudioManagementTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.library = AudioLibrary(
+            Path(self.temporary_directory.name) / "library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        self.engine = type("EngineStub", (), {})()
+        options = {
+            "audio_library_management_enabled": True,
+            "audio_library_soft_limit_mb": 10240,
+        }
+        self.server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            self.engine,
+            options,
+            trusted_proxy_ip="127.0.0.1",
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.temporary_directory.cleanup()
+
+    def request(self, path, method="GET", body=None, headers=None):
+        headers = dict(headers or {})
+        request = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                return BufferedResponse(response.code, response.read())
+        except urllib.error.HTTPError as error:
+            try:
+                return BufferedResponse(error.code, error.read())
+            finally:
+                error.close()
+
+    def ingress_headers(self, extra=None):
+        headers = {"X-Ingress-Path": self.ingress}
+        headers.update(extra or {})
+        return headers
+
+    @staticmethod
+    def multipart(fields, filename=None, file_content=None):
+        boundary = "AudioLibraryBoundaryTest"
+        parts = []
+        for name, value in fields.items():
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n".encode("utf-8")
+            )
+        if filename is not None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="audio"; filename="{filename}"\r\n'
+                "Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+                + file_content
+                + b"\r\n"
+            )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def test_ingress_boundary_and_owner_metadata_options(self):
+        denied = self.request("/api/options")
+        self.assertEqual(denied.code, 403)
+        allowed = self.request(
+            "/api/options", headers=self.ingress_headers()
+        )
+        self.assertEqual(allowed.code, 200)
+        data = json.loads(allowed.read())
+        self.assertIn("save_santa", {item["id"] for item in data["themes"]})
+        self.assertIn("santa_american", {item["id"] for item in data["characters"]})
+        self.assertFalse(
+            self.server.verify_request(None, ("192.0.2.1", 12345))
+        )
+        self.assertEqual(self.server.trusted_proxy_ip, "127.0.0.1")
+        self.assertEqual(SUPERVISOR_INGRESS_IP, "172.30.32.2")
+
+    def test_upload_search_metadata_edit_preview_and_safe_replace(self):
+        body, content_type = self.multipart(
+            {
+                "display_name": "Soft rain",
+                "category": "weather",
+                "themes": '["save_santa"]',
+                "characters": "[]",
+                "description": "Soft rain on the manor window.",
+                "intended_use": "Quiet weather beneath dialogue.",
+                "source": "Owner supplied",
+                "attribution": "",
+                "licence": "Owner supplied",
+                "owner_supplied": "on",
+                "speech_overlap_behavior": "duck_under_dialogue",
+            },
+            filename="../../rain.wav",
+            file_content=make_wav(),
+        )
+        uploaded = self.request(
+            "/api/assets",
+            method="POST",
+            body=body,
+            headers=self.ingress_headers({"Content-Type": content_type}),
+        )
+        self.assertEqual(uploaded.code, 201)
+        asset = json.loads(uploaded.read())
+        self.assertEqual(asset["id"], "save_santa.weather.soft-rain")
+        self.assertTrue(asset["owner_supplied"])
+
+        searched = self.request(
+            "/api/assets?q=manor%20window&theme=save_santa",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(json.loads(searched.read())[0]["id"], asset["id"])
+
+        metadata = {
+            "description": "Soft rain on glass.",
+            "expected_metadata_revision": asset["metadata_revision"],
+        }
+        patched = self.request(
+            f"/api/assets/{asset['id']}",
+            method="PATCH",
+            body=json.dumps(metadata).encode(),
+            headers=self.ingress_headers({"Content-Type": "application/json"}),
+        )
+        self.assertEqual(patched.code, 200)
+        updated = json.loads(patched.read())
+        self.assertEqual(updated["description"], "Soft rain on glass.")
+
+        stale = self.request(
+            f"/api/assets/{asset['id']}",
+            method="PATCH",
+            body=json.dumps(metadata).encode(),
+            headers=self.ingress_headers({"Content-Type": "application/json"}),
+        )
+        self.assertEqual(stale.code, 409)
+
+        preview = self.request(
+            f"/api/assets/{asset['id']}/telephone?revision=1",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(preview.code, 200)
+        self.assertEqual(_validate_final_wav(preview.read())["sample_rate_hz"], 8000)
+
+        invalid_body, invalid_type = self.multipart(
+            {}, filename="invalid.wav", file_content=b"not a wav"
+        )
+        failed_replace = self.request(
+            f"/api/assets/{asset['id']}/recording",
+            method="PUT",
+            body=invalid_body,
+            headers=self.ingress_headers({
+                "Content-Type": invalid_type,
+                "If-Match": str(updated["metadata_revision"]),
+            }),
+        )
+        self.assertEqual(failed_replace.code, 400)
+        self.assertEqual(self.library.get_asset(asset["id"])["revision"], 1)
+
+        valid_body, valid_type = self.multipart(
+            {}, filename="replacement.wav", file_content=make_wav(frequency=550)
+        )
+        replaced = self.request(
+            f"/api/assets/{asset['id']}/recording",
+            method="PUT",
+            body=valid_body,
+            headers=self.ingress_headers({
+                "Content-Type": valid_type,
+                "If-Match": str(updated["metadata_revision"]),
+            }),
+        )
+        self.assertEqual(replaced.code, 200)
+        self.assertEqual(json.loads(replaced.read())["revision"], 2)
+
+    def test_invalid_upload_and_path_traversal_are_rejected(self):
+        body, content_type = self.multipart(
+            {"display_name": "Outside", "category": "ambience"},
+            filename="../outside.wav",
+            file_content=b"not decoded audio",
+        )
+        response = self.request(
+            "/api/assets",
+            method="POST",
+            body=body,
+            headers=self.ingress_headers({"Content-Type": content_type}),
+        )
+        self.assertEqual(response.code, 400)
+        traversal = self.request(
+            "/api/assets/%2e%2e%2fprivate",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(traversal.code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

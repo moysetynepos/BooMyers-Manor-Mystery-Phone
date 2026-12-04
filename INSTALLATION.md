@@ -47,6 +47,14 @@ routine playtests.
 
 The add-on stores game progress in its private persistent data directory and shares audio through Home Assistant's `/media/asterisk` folder. Its local request port is protected by the token you just created.
 
+The Assignment 22 audio library architecture and owner-manager instructions are
+in [`AUDIO_PRODUCTION.md`](AUDIO_PRODUCTION.md). The manager is delivered as an
+admin-only Home Assistant ingress panel on internal port `8766`; that port must
+not be added to the published `ports` mapping. The Assignment 22 branch is not
+deployed automatically, so do not expect the panel on an existing installation
+until the reviewed change is merged and the owner performs a coordinated
+update.
+
 ### Optional private story profile
 
 To personalize new stories, create `/data/private_profile.json` in the add-on's persistent data directory. This add-on's configured slug is `boomyers_mystery_phone`, so on the Home Assistant host the matching add-on data directory is `/addon_configs/boomyers_mystery_phone/`; use your existing file-management method to write the file there so the add-on sees it at `/data/private_profile.json`. Copy the structure of [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json), replacing only the fictional placeholders with details you choose to share. Do not edit the public source code or commit the real file.

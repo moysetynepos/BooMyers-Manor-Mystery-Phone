@@ -1,0 +1,1790 @@
+"""Persistent, provider-independent audio asset catalogue."""
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+
+if __package__:
+    from . import creative_resources
+else:
+    import creative_resources
+
+
+CATALOG_SCHEMA_VERSION = 1
+TELEPHONE_FORMAT = {
+    "sample_rate_hz": 8000,
+    "channels": 1,
+    "sample_width_bytes": 2,
+    "container": "wav",
+}
+SUPPORTED_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
+ASSET_ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+CATEGORY_PATTERN = re.compile(r"[a-z0-9][a-z0-9 _.-]{0,47}\Z")
+SPEECH_OVERLAP_BEHAVIORS = {
+    "duck_under_dialogue",
+    "between_dialogue_only",
+    "never_overlap_dialogue",
+    "allow_overlap",
+}
+ASSET_CUE_PLACEMENTS = {
+    "scene_opening",
+    "before_dialogue",
+    "after_dialogue",
+    "between_segments",
+    "under_dialogue",
+    "scene_transition",
+    "character_arrival",
+    "dramatic_interruption",
+    "scene_ending",
+    "gradual_approach",
+}
+REUSABLE_SPEECH_KEYS = {
+    "technical_failure",
+    "switchboard_greeting",
+    "connection_failure",
+    "no_active_adventure",
+    "progress_saved",
+    "hint_introduction",
+    "replay_introduction",
+    "recovery_message",
+    "invalid_number",
+    "maintenance_message",
+}
+MAX_PROMPT_ASSETS = 20
+MAX_ASSET_COUNT = 5000
+MAX_CUES_PER_SCENE = 12
+MAX_CUE_DURATION_SECONDS = 120
+MAX_ASSET_DURATION_SECONDS = 600
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_ASSET_DESCRIPTION = 500
+MAX_ASSET_TEXT = 300
+
+
+class AudioLibraryError(ValueError):
+    """A safe audio library validation or persistence error."""
+
+
+class AudioStorageLow(AudioLibraryError):
+    """The configured free-space safeguard prevents writing an asset."""
+
+
+class AudioLibraryConflict(AudioLibraryError):
+    """A concurrent catalogue edit made the requested update stale."""
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def reusable_speech_text_sha256(text):
+    normalized = re.sub(r"[*_`#~\[\]]", "", str(text or ""))
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return _sha256(normalized.encode("utf-8"))
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _bounded_text(value, field, maximum, required=False):
+    if not isinstance(value, str):
+        raise AudioLibraryError(f"{field} must be text.")
+    value = value.strip()
+    if required and not value:
+        raise AudioLibraryError(f"{field} is required.")
+    if len(value) > maximum or any(ord(char) < 32 and char not in "\t\n\r" for char in value):
+        raise AudioLibraryError(f"{field} is too long or contains control characters.")
+    return value
+
+
+def _bounded_string_list(value, field, maximum_items=20, maximum_length=MAX_ASSET_TEXT):
+    if not isinstance(value, list) or len(value) > maximum_items:
+        raise AudioLibraryError(f"{field} must be a short list of text values.")
+    result = []
+    for item in value:
+        text = _bounded_text(item, field, maximum_length, required=True)
+        if text not in result:
+            result.append(text)
+    return result
+
+
+def _finite_number(value, field, minimum, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AudioLibraryError(f"{field} must be a number.")
+    value = float(value)
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise AudioLibraryError(f"{field} is outside its supported range.")
+    return value
+
+
+def validate_cue_specification(cue):
+    fields = {
+        "cue_id",
+        "asset_id",
+        "placement",
+        "segment_index",
+        "offset_seconds",
+        "gain_db",
+        "loop",
+        "duration_limit_seconds",
+    }
+    if not isinstance(cue, dict) or set(cue) - fields:
+        raise AudioLibraryError("The audio cue has unsupported fields.")
+    cue_id = cue.get("cue_id")
+    asset_id = cue.get("asset_id")
+    placement = cue.get("placement")
+    if (
+        not isinstance(cue_id, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", cue_id)
+        or not isinstance(asset_id, str)
+        or not ASSET_ID_PATTERN.fullmatch(asset_id)
+        or not isinstance(placement, str)
+        or placement not in ASSET_CUE_PLACEMENTS
+    ):
+        raise AudioLibraryError("The audio cue identifier, asset, or placement is invalid.")
+    gain_db = cue.get("gain_db")
+    if gain_db is not None:
+        gain_db = _finite_number(gain_db, "Cue gain", -36.0, 6.0)
+    loop = cue.get("loop", False)
+    if type(loop) is not bool:
+        raise AudioLibraryError("The audio cue loop setting is invalid.")
+    duration_limit = cue.get("duration_limit_seconds")
+    if duration_limit is not None:
+        duration_limit = _finite_number(
+            duration_limit, "Cue duration", 0.1, MAX_CUE_DURATION_SECONDS
+        )
+    segment_index = cue.get("segment_index")
+    if segment_index is not None and (
+        type(segment_index) is not int or not 0 <= segment_index <= 1
+    ):
+        raise AudioLibraryError("The audio cue segment index is invalid.")
+    if placement == "between_segments" and segment_index not in (None, 0):
+        raise AudioLibraryError("Between-segment cues support only the available dialogue gap.")
+    offset_seconds = _finite_number(
+        cue.get("offset_seconds", 0.0),
+        "Cue offset",
+        0.0,
+        MAX_CUE_DURATION_SECONDS,
+    )
+    return {
+        "cue_id": cue_id,
+        "asset_id": asset_id,
+        "placement": placement,
+        "segment_index": segment_index,
+        "offset_seconds": offset_seconds,
+        "gain_db": gain_db,
+        "loop": loop,
+        "duration_limit_seconds": duration_limit,
+    }
+
+
+def _pcm_wav_bytes(samples, sample_rate=24000):
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    with tempfile.SpooledTemporaryFile(max_size=1_000_000) as stream:
+        with wave.open(stream, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm)
+        stream.seek(0)
+        return stream.read()
+
+
+def _procedural_samples(asset_id):
+    """Return small deterministic original sound effects, not commercial recordings."""
+    sample_rate = 24000
+
+    def hit(frequency, duration, amplitude, decay=7.0, overtone=0.0, seed=1):
+        count = int(sample_rate * duration)
+        output = []
+        for index in range(count):
+            seconds = index / sample_rate
+            envelope = min(1.0, index / 48, (count - index) / 160)
+            envelope *= math.exp(-decay * seconds)
+            tone = math.sin(2 * math.pi * frequency * seconds)
+            if overtone:
+                tone += overtone * math.sin(2 * math.pi * frequency * 1.73 * seconds)
+            noise = (((index * 1103515245 + seed * 12345) & 0x7FFFFFFF) / 0x7FFFFFFF) * 2 - 1
+            value = amplitude * envelope * (tone + 0.025 * noise)
+            output.append(max(-32768, min(32767, int(value * 32767))))
+        return output
+
+    def silence(duration):
+        return [0] * int(sample_rate * duration)
+
+    def tone_mix(tones, duration, amplitude=0.18, decay=2.2):
+        count = int(sample_rate * duration)
+        output = []
+        for index in range(count):
+            seconds = index / sample_rate
+            envelope = min(1.0, index / 240, (count - index) / 1200)
+            envelope *= math.exp(-decay * seconds)
+            value = sum(
+                math.sin(2 * math.pi * frequency * seconds) * weight
+                for frequency, weight in tones
+            )
+            output.append(max(-32768, min(32767, int(value * amplitude * envelope * 32767))))
+        return output
+
+    if asset_id == "shared.knocks":
+        return hit(150, 0.16, 0.52, seed=2)
+    if asset_id == "shared.bell.clear":
+        return tone_mix(((784, 1.0), (1176, 0.48), (1568, 0.18)), 1.1, 0.2, 2.4)
+    if asset_id == "shared.clock.chime":
+        return tone_mix(((659, 0.8), (988, 0.4), (1318, 0.2)), 1.25, 0.18, 1.9)
+    if asset_id == "shared.footsteps.heavy":
+        return (
+            hit(72, 0.32, 0.55, seed=4)
+            + silence(0.18)
+            + hit(66, 0.34, 0.58, seed=5)
+            + silence(0.3)
+            + hit(72, 0.32, 0.55, seed=6)
+        )
+    if asset_id == "shared.door.creak":
+        return tone_mix(((180, 0.7), (270, 0.35)), 1.3, 0.15, 0.8)
+    if asset_id in {"shared.rain.soft", "haunted_hotel_1930s.elevator.storm"}:
+        duration = 4.0 if asset_id == "shared.rain.soft" else 3.5
+        count = int(sample_rate * duration)
+        result = []
+        for index in range(count):
+            noise = (((index * 1664525 + 1013904223) & 0xFFFFFFFF) / 0xFFFFFFFF) * 2 - 1
+            seconds = index / sample_rate
+            rumble = math.sin(2 * math.pi * (36 + 20 * math.sin(seconds * 0.7)) * seconds)
+            envelope = min(1.0, index / 1200, (count - index) / 2400)
+            value = envelope * (noise * (0.16 if "storm" not in asset_id else 0.11) + rumble * 0.16)
+            result.append(max(-32768, min(32767, int(value * 32767))))
+        return result
+    if asset_id in {"shared.wind.thunder", "christmas_ghost_story.winter_wind"}:
+        count = int(sample_rate * 3.0)
+        result = []
+        for index in range(count):
+            seconds = index / sample_rate
+            noise = (((index * 22695477 + 1) & 0xFFFFFFFF) / 0xFFFFFFFF) * 2 - 1
+            rumble = math.sin(2 * math.pi * (42 + 14 * math.sin(seconds * 0.8)) * seconds)
+            envelope = min(1.0, index / 2000, (count - index) / 3000)
+            result.append(int(max(-1, min(1, envelope * (0.16 * noise + 0.2 * rumble))) * 32767))
+        return result
+    if asset_id in {
+        "shared.radio.static",
+        "shared.telephone.interference",
+        "silent_hill.radio.static",
+    }:
+        count = int(sample_rate * (2.6 if asset_id != "silent_hill.radio.static" else 3.5))
+        result = []
+        for index in range(count):
+            noise = (((index * 1103515245 + 12345) & 0x7FFFFFFF) / 0x7FFFFFFF) * 2 - 1
+            carrier = math.sin(2 * math.pi * (720 + 80 * math.sin(index / 13000)) * index / sample_rate)
+            envelope = min(1.0, index / 900, (count - index) / 1800)
+            result.append(int(max(-1, min(1, envelope * (noise * 0.16 + carrier * 0.09))) * 32767))
+        return result
+    if asset_id == "save_santa.sleigh_bells":
+        return (
+            tone_mix(((1318, 0.8), (1976, 0.4), (2637, 0.2)), 0.5, 0.17, 7.0)
+            + silence(0.08)
+            + tone_mix(((1568, 0.7), (2349, 0.4), (3136, 0.2)), 0.65, 0.16, 6.0)
+        )
+    if asset_id == "gothic_haunted_mansion.organ.sting":
+        return tone_mix(((196, 0.8), (247, 0.55), (294, 0.4), (392, 0.25)), 2.0, 0.16, 0.3)
+    if asset_id == "shared.music.suspense_sting":
+        return tone_mix(((147, 0.7), (175, 0.55), (220, 0.4)), 1.8, 0.13, 0.4)
+    if asset_id == "shared.music.closing_resolution":
+        return tone_mix(
+            ((262, 0.6), (330, 0.5), (392, 0.45), (523, 0.25)),
+            5.2,
+            0.1,
+            0.24,
+        )
+    if asset_id == "save_santa.opening_signature":
+        bells = _procedural_samples("save_santa.sleigh_bells")
+        chord = tone_mix(
+            ((262, 0.55), (330, 0.45), (392, 0.4), (523, 0.25)),
+            3.4,
+            0.11,
+            0.18,
+        )
+        return bells + silence(0.08) + chord
+    if asset_id == "resident_evil.mrx.footsteps":
+        return (
+            hit(58, 0.4, 0.65, seed=11)
+            + silence(0.25)
+            + hit(58, 0.4, 0.68, seed=12)
+            + silence(0.15)
+            + hit(62, 0.4, 0.72, seed=13)
+        )
+    if asset_id == "murdoch_mysteries.telegraph":
+        return hit(950, 0.1, 0.25, seed=21) + silence(0.09) + hit(950, 0.08, 0.24, seed=22)
+    if asset_id == "wartime_coastal_wireless_1940s.shortwave":
+        return tone_mix(((440, 0.55), (880, 0.3)), 1.6, 0.1, 0.2) + silence(0.12) + hit(1100, 0.08, 0.12, seed=30)
+    if asset_id == "ghost_ship_pirates_the_fog.foghorn":
+        return tone_mix(((110, 0.8), (165, 0.35)), 2.8, 0.2, 0.15)
+    raise AudioLibraryError("No procedural starter is registered for this asset.")
+
+
+_STARTER_ASSETS = (
+    {
+        "id": "shared.knocks",
+        "display_name": "Clear single knock",
+        "category": "puzzle_sound",
+        "description": "One clear, evenly struck wooden knock.",
+        "intended_use": "Countable knocks or an isolated door cue; keep repetitions clearly separated.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "never_overlap_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.bell.clear",
+        "display_name": "Clear bell",
+        "category": "puzzle_sound",
+        "description": "A short, clean bell strike with a gentle decay.",
+        "intended_use": "Clearly separated bell counts, a doorbell, or a brief signal.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "never_overlap_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.clock.chime",
+        "display_name": "Clock chime",
+        "category": "puzzle_sound",
+        "description": "A short, simple two-tone clock chime.",
+        "intended_use": "Clock or bell atmosphere, or countable chimes when played as separated events.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "never_overlap_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.footsteps.heavy",
+        "display_name": "Heavy approaching footsteps",
+        "category": "footsteps",
+        "description": "A few slow, heavy, deliberate boots approaching.",
+        "intended_use": "A generic approaching presence; not a recording of a named commercial character.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.door.creak",
+        "display_name": "Low door creak",
+        "category": "doors",
+        "description": "A brief low wooden creak.",
+        "intended_use": "A door opening or a quiet transition in an old interior.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.rain.soft",
+        "display_name": "Soft rain",
+        "category": "weather",
+        "description": "Steady, soft rain with no distinct thunder or voices.",
+        "intended_use": "Subtle outdoor or window ambience beneath speech.",
+        "themes": [],
+        "loop_suitable": True,
+        "speech_overlap_behavior": "duck_under_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.wind.thunder",
+        "display_name": "Wind and distant thunder",
+        "category": "weather",
+        "description": "A short gust of wind with a soft distant low rumble.",
+        "intended_use": "Weather transitions or a restrained storm cue; do not imply a specific franchise.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "duck_under_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.radio.static",
+        "display_name": "Radio static burst",
+        "category": "radio_telephone",
+        "description": "A brief, soft burst of original broadband radio static.",
+        "intended_use": "A short radio interruption or transmission transition.",
+        "themes": [],
+        "loop_suitable": True,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.telephone.interference",
+        "display_name": "Telephone line interference",
+        "category": "radio_telephone",
+        "description": "A short low-level telephone-line crackle and carrier tone.",
+        "intended_use": "A restrained telephone connection or interference cue.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "save_santa.sleigh_bells",
+        "display_name": "Original sleigh-bell flourish",
+        "category": "character_motif",
+        "description": "A brief, bright, original synthetic cluster of sleigh-bell-like tones.",
+        "intended_use": "An occasional magical Christmas arrival or transition; not a commercial recording.",
+        "themes": ["save_santa"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "christmas_ghost_story.winter_wind",
+        "display_name": "Winter wind",
+        "category": "weather",
+        "description": "A soft original gust with a distant low winter rumble.",
+        "intended_use": "A restrained Christmas ghost-story transition.",
+        "themes": ["christmas_ghost_story"],
+        "loop_suitable": True,
+        "speech_overlap_behavior": "duck_under_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "ghost_ship_pirates_the_fog.foghorn",
+        "display_name": "Distant foghorn",
+        "category": "vehicles",
+        "description": "A short, low original foghorn-like call.",
+        "intended_use": "A distant maritime signal or foggy sea transition.",
+        "themes": ["ghost_ship_pirates_the_fog"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "wartime_coastal_wireless_1940s.shortwave",
+        "display_name": "Shortwave carrier",
+        "category": "radio_telephone",
+        "description": "A short original carrier tone and two soft telegraph-like clicks.",
+        "intended_use": "A period-radio transition; not Morse code or a message.",
+        "themes": ["wartime_coastal_wireless_1940s"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "gothic_haunted_mansion.organ.sting",
+        "display_name": "Gothic organ sting",
+        "category": "music",
+        "description": "A short original sustained Gothic organ-like chord.",
+        "intended_use": "A brief Haunted Mansion-style theatrical sting or transition.",
+        "themes": ["gothic_haunted_mansion"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.music.suspense_sting",
+        "display_name": "Original suspense sting",
+        "category": "music",
+        "description": "A brief original low three-note suspense chord.",
+        "intended_use": "A selective transition or revelation sting; do not loop beneath the whole adventure.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "shared.music.closing_resolution",
+        "display_name": "Original closing resolution",
+        "category": "music",
+        "description": "A short, gentle original resolving chord with a soft decay.",
+        "intended_use": "A brief successful or reflective ending where the story supports it.",
+        "themes": [],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "save_santa.opening_signature",
+        "display_name": "Save Santa opening signature",
+        "category": "music",
+        "description": "A short original Christmas opening with synthetic sleigh-bell-like tones and a warm chord.",
+        "intended_use": "Establish a Save Santa adventure once at its opening; not a commercial theme recording.",
+        "themes": ["save_santa"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "haunted_hotel_1930s.elevator.storm",
+        "display_name": "Elevator and distant storm",
+        "category": "machinery",
+        "description": "A brief original low storm rumble suitable beneath a period elevator scene.",
+        "intended_use": "Haunted Hotel electrical-storm atmosphere; not a Tower of Terror recording.",
+        "themes": ["haunted_hotel_1930s"],
+        "loop_suitable": True,
+        "speech_overlap_behavior": "duck_under_dialogue",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "silent_hill.radio.static",
+        "display_name": "Industrial radio static",
+        "category": "character_motif",
+        "description": "A short original rough static burst with a faint low carrier.",
+        "intended_use": "Silent Hill radio interference; original procedural sound, not game audio.",
+        "themes": ["silent_hill"],
+        "loop_suitable": True,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "resident_evil.mrx.footsteps",
+        "display_name": "Heavy pursuit footsteps",
+        "category": "footsteps",
+        "description": "Three deliberate heavy impacts with a slightly faster final step.",
+        "intended_use": "A generic Resident Evil pursuit cue; not an authentic game recording.",
+        "themes": ["resident_evil"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+    {
+        "id": "murdoch_mysteries.telegraph",
+        "display_name": "Early telegraph clicks",
+        "category": "machinery",
+        "description": "Two crisp original telegraph-like clicks.",
+        "intended_use": "A short period laboratory, station-house, or telegraph-room cue.",
+        "themes": ["murdoch_mysteries"],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "selection_weight": 1.0,
+    },
+)
+
+
+class AudioLibrary:
+    """Atomic catalogue and content-addressed persistent audio storage."""
+
+    def __init__(
+        self,
+        root,
+        soft_limit_bytes=10 * 1024**3,
+        low_space_min_bytes=1024**3,
+        max_upload_bytes=MAX_UPLOAD_BYTES,
+        max_duration_seconds=MAX_ASSET_DURATION_SECONDS,
+        ffmpeg_path=None,
+        ffprobe_path=None,
+        seed=True,
+    ):
+        self.root = Path(root).resolve()
+        self.catalog_path = self.root / "catalog.v1.json"
+        self.soft_limit_bytes = int(soft_limit_bytes)
+        self.low_space_min_bytes = int(low_space_min_bytes)
+        self.max_upload_bytes = int(max_upload_bytes)
+        self.max_duration_seconds = int(max_duration_seconds)
+        self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
+        self.ffprobe_path = ffprobe_path or shutil.which("ffprobe")
+        self._lock = threading.RLock()
+        self._ensure_directories()
+        if self.catalog_path.exists():
+            self._read_catalog()
+        else:
+            self._write_catalog({"schema_version": CATALOG_SCHEMA_VERSION, "assets": []})
+            if seed:
+                self._seed_starters()
+
+    def _ensure_directories(self):
+        for directory in ("masters", "telephone", "temporary", "reusable_speech"):
+            (self.root / directory).mkdir(parents=True, exist_ok=True)
+
+    def _read_catalog(self):
+        try:
+            with self.catalog_path.open("r", encoding="utf-8") as catalog_file:
+                catalog = json.load(catalog_file)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise AudioLibraryError("The audio catalogue cannot be read.") from error
+        if (
+            not isinstance(catalog, dict)
+            or catalog.get("schema_version") != CATALOG_SCHEMA_VERSION
+            or not isinstance(catalog.get("assets"), list)
+        ):
+            raise AudioLibraryError("The audio catalogue has an unsupported schema.")
+        ids = []
+        for asset in catalog["assets"]:
+            asset.setdefault("metadata_revision", 1)
+            self._validate_catalog_asset(asset)
+            ids.append(asset["id"])
+        if len(ids) != len(set(ids)):
+            raise AudioLibraryError("The audio catalogue contains duplicate asset IDs.")
+        return catalog
+
+    def _write_catalog(self, catalog):
+        self.root.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".catalog-", suffix=".tmp", dir=self.root
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as catalog_file:
+                json.dump(catalog, catalog_file, ensure_ascii=False, indent=2, sort_keys=True)
+                catalog_file.write("\n")
+                catalog_file.flush()
+                os.fsync(catalog_file.fileno())
+            os.replace(temporary_name, self.catalog_path)
+            directory_fd = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            try:
+                os.remove(temporary_name)
+            except FileNotFoundError:
+                pass
+
+    def _validate_catalog_asset(self, asset):
+        if not isinstance(asset, dict) or not ASSET_ID_PATTERN.fullmatch(
+            str(asset.get("id", ""))
+        ):
+            raise AudioLibraryError("The audio catalogue has an invalid asset ID.")
+        if type(asset.get("revision")) is not int or asset["revision"] < 1:
+            raise AudioLibraryError("The audio catalogue has an invalid asset revision.")
+        if (
+            type(asset.get("metadata_revision")) is not int
+            or asset["metadata_revision"] < 1
+        ):
+            raise AudioLibraryError("The audio catalogue has an invalid metadata revision.")
+        if not re.fullmatch(r"[a-f0-9]{64}", str(asset.get("content_sha256", ""))):
+            raise AudioLibraryError("The audio catalogue has an invalid content hash.")
+        for field in ("file_reference", "telephone_file_reference"):
+            self._safe_path(asset.get(field))
+        revisions = asset.get("revisions")
+        if not isinstance(revisions, list) or not revisions:
+            raise AudioLibraryError("The audio catalogue has no asset revisions.")
+        for revision in revisions:
+            if (
+                not isinstance(revision, dict)
+                or type(revision.get("revision")) is not int
+                or revision["revision"] < 1
+                or not re.fullmatch(
+                    r"[a-f0-9]{64}", str(revision.get("content_sha256", ""))
+                )
+            ):
+                raise AudioLibraryError("The audio catalogue has an invalid revision.")
+            self._safe_path(revision.get("file_reference"))
+            self._safe_path(revision.get("telephone_file_reference"))
+        revision_numbers = [item["revision"] for item in revisions]
+        if (
+            revision_numbers != list(range(1, asset["revision"] + 1))
+            or revisions[-1]["content_sha256"] != asset["content_sha256"]
+            or revisions[-1]["file_reference"] != asset["file_reference"]
+            or revisions[-1]["telephone_file_reference"]
+            != asset["telephone_file_reference"]
+        ):
+            raise AudioLibraryError("The audio catalogue has inconsistent asset revisions.")
+        if not isinstance(asset.get("enabled"), bool):
+            raise AudioLibraryError("The audio catalogue has an invalid enabled state.")
+        self._validate_editable_metadata(asset, asset)
+
+    def _safe_path(self, reference):
+        if (
+            not isinstance(reference, str)
+            or not reference
+            or "\\" in reference
+            or Path(reference).is_absolute()
+            or any(part in {"", ".", ".."} for part in reference.split("/"))
+        ):
+            raise AudioLibraryError("The audio catalogue contains an unsafe file reference.")
+        candidate = (self.root / reference).resolve()
+        if not candidate.is_relative_to(self.root):
+            raise AudioLibraryError("The audio catalogue contains an unsafe file reference.")
+        return candidate
+
+    def _check_storage(self, additional_bytes=0):
+        usage = self.storage_usage()
+        if usage["free_bytes"] - additional_bytes < self.low_space_min_bytes:
+            raise AudioStorageLow("Free storage is below the configured safety reserve.")
+        return usage
+
+    def storage_usage(self):
+        permanent_bytes = 0
+        temporary_bytes = 0
+        if self.root.exists():
+            for path in self.root.rglob("*"):
+                try:
+                    if not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                if "temporary" in path.relative_to(self.root).parts:
+                    temporary_bytes += size
+                else:
+                    permanent_bytes += size
+        try:
+            free_bytes = shutil.disk_usage(self.root).free
+        except OSError:
+            free_bytes = 0
+        return {
+            "permanent_bytes": permanent_bytes,
+            "temporary_bytes": temporary_bytes,
+            "free_bytes": free_bytes,
+            "soft_limit_bytes": self.soft_limit_bytes,
+            "soft_limit_exceeded": permanent_bytes > self.soft_limit_bytes,
+            "low_space": free_bytes < self.low_space_min_bytes,
+        }
+
+    def cleanup_temporary(self, retention_days=7):
+        if (
+            isinstance(retention_days, bool)
+            or not isinstance(retention_days, int)
+            or not 1 <= retention_days <= 90
+        ):
+            raise AudioLibraryError("Temporary retention must be 1 to 90 days.")
+        directory = self.root / "temporary"
+        cutoff = time.time() - retention_days * 86400
+        removed = 0
+        for path in directory.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except FileNotFoundError:
+                continue
+        return removed
+
+    def _probe_audio(self, path, original_size):
+        if self.ffprobe_path:
+            command = [
+                self.ffprobe_path,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries",
+                "stream=codec_name,sample_rate,channels:format=format_name,duration",
+                "-of", "json",
+                os.fspath(path),
+            ]
+            try:
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise AudioLibraryError(
+                    "The uploaded audio could not be analysed within the time limit."
+                ) from error
+            if result.returncode != 0:
+                raise AudioLibraryError("The uploaded file is not decodable audio.")
+            try:
+                data = json.loads(result.stdout.decode("utf-8"))
+                stream = data["streams"][0]
+                duration = float(data["format"]["duration"])
+                sample_rate = int(stream["sample_rate"])
+                channels = int(stream["channels"])
+                audio_format = str(stream.get("codec_name", "unknown"))
+                container_format = str(data["format"].get("format_name", "unknown"))
+            except (KeyError, IndexError, TypeError, ValueError, UnicodeDecodeError):
+                raise AudioLibraryError("The uploaded audio metadata is invalid.") from None
+        else:
+            try:
+                with wave.open(os.fspath(path), "rb") as wav_file:
+                    if wav_file.getcomptype() != "NONE":
+                        raise AudioLibraryError("Compressed WAV is not supported without FFmpeg.")
+                    frames = wav_file.getnframes()
+                    sample_rate = wav_file.getframerate()
+                    channels = wav_file.getnchannels()
+                    duration = frames / float(sample_rate)
+                    audio_format = "pcm_s16le" if wav_file.getsampwidth() == 2 else "pcm"
+                    container_format = "wav"
+            except (OSError, wave.Error) as error:
+                raise AudioLibraryError(
+                    "This format needs the bundled FFmpeg decoder."
+                ) from error
+        if (
+            not math.isfinite(duration)
+            or duration <= 0
+            or duration > self.max_duration_seconds
+            or sample_rate < 4000
+            or sample_rate > 192000
+            or channels < 1
+            or channels > 8
+        ):
+            raise AudioLibraryError("The audio duration or technical format is outside supported limits.")
+        return {
+            "duration_seconds": round(duration, 3),
+            "file_format": audio_format,
+            "container_format": container_format,
+            "sample_rate_hz": sample_rate,
+            "channels": channels,
+            "file_size_bytes": original_size,
+            "validation_status": "valid",
+            "telephone_conversion_status": "valid",
+        }
+
+    @staticmethod
+    def _wav_to_telephone(source, destination):
+        with wave.open(os.fspath(source), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            rate = wav_file.getframerate()
+            frame_count = wav_file.getnframes()
+            if wav_file.getcomptype() != "NONE" or sample_width not in {1, 2, 3, 4}:
+                raise AudioLibraryError("This WAV requires FFmpeg for conversion.")
+            output_count = max(
+                1,
+                round(frame_count * TELEPHONE_FORMAT["sample_rate_hz"] / rate),
+            )
+            bytes_per_frame = channels * sample_width
+            previous = None
+            source_index = -1
+            output_index = 0
+            with wave.open(os.fspath(destination), "wb") as output_file:
+                output_file.setnchannels(1)
+                output_file.setsampwidth(2)
+                output_file.setframerate(TELEPHONE_FORMAT["sample_rate_hz"])
+                while True:
+                    raw = wav_file.readframes(4096)
+                    if not raw:
+                        break
+                    converted = []
+                    for frame_offset in range(0, len(raw), bytes_per_frame):
+                        total = 0
+                        for channel in range(channels):
+                            offset = frame_offset + channel * sample_width
+                            sample_bytes = raw[offset:offset + sample_width]
+                            if sample_width == 1:
+                                sample = (sample_bytes[0] - 128) << 8
+                            elif sample_width == 2:
+                                sample = struct.unpack("<h", sample_bytes)[0]
+                            elif sample_width == 3:
+                                value = int.from_bytes(sample_bytes, "little", signed=False)
+                                sample = (
+                                    value - (1 << 24) if value & (1 << 23) else value
+                                ) >> 8
+                            else:
+                                sample = struct.unpack("<i", sample_bytes)[0] >> 16
+                            total += sample
+                        current = int(total / channels)
+                        source_index += 1
+                        while output_index < output_count:
+                            position = (
+                                output_index
+                                * rate
+                                / TELEPHONE_FORMAT["sample_rate_hz"]
+                            )
+                            if position > source_index:
+                                break
+                            left_index = int(position)
+                            fraction = position - left_index
+                            if left_index == source_index or previous is None:
+                                value = current
+                            else:
+                                value = previous * (1 - fraction) + current * fraction
+                            converted.append(max(-32768, min(32767, int(value))))
+                            output_index += 1
+                        previous = current
+                    if converted:
+                        output_file.writeframes(
+                            struct.pack(f"<{len(converted)}h", *converted)
+                        )
+                if output_index < output_count and previous is not None:
+                    tail = [previous] * (output_count - output_index)
+                    output_file.writeframes(struct.pack(f"<{len(tail)}h", *tail))
+
+    def _convert_telephone(self, source, destination):
+        if self.ffmpeg_path:
+            command = [
+                self.ffmpeg_path,
+                "-v", "error",
+                "-nostdin",
+                "-y",
+                "-i", os.fspath(source),
+                "-t", str(self.max_duration_seconds),
+                "-map", "0:a:0",
+                "-vn",
+                "-ac", "1",
+                "-ar", str(TELEPHONE_FORMAT["sample_rate_hz"]),
+                "-af", "highpass=f=280,lowpass=f=3400",
+                "-c:a", "pcm_s16le",
+                os.fspath(destination),
+            ]
+            try:
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise AudioLibraryError(
+                    "FFmpeg could not convert the recording within the time limit."
+                ) from error
+            if result.returncode != 0:
+                raise AudioLibraryError("FFmpeg could not create the telephone derivative.")
+        else:
+            self._wav_to_telephone(source, destination)
+        with wave.open(os.fspath(destination), "rb") as telephone_file:
+            if (
+                telephone_file.getnchannels() != 1
+                or telephone_file.getsampwidth() != 2
+                or telephone_file.getframerate() != 8000
+                or telephone_file.getnframes() == 0
+            ):
+                raise AudioLibraryError("The telephone derivative failed WAV validation.")
+
+    def _store_upload(self, content, filename):
+        if not isinstance(content, bytes) or not content:
+            raise AudioLibraryError("An audio file is required.")
+        if len(content) > self.max_upload_bytes:
+            raise AudioLibraryError("The audio file exceeds the configured upload limit.")
+        extension = Path(str(filename)).suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise AudioLibraryError("Use a WAV, MP3, OGG, FLAC, or M4A audio file.")
+        estimated_telephone_bytes = (
+            self.max_duration_seconds
+            * TELEPHONE_FORMAT["sample_rate_hz"]
+            * TELEPHONE_FORMAT["sample_width_bytes"]
+        )
+        self._check_storage(len(content) + estimated_telephone_bytes)
+        content_hash = _sha256(content)
+        master_relative = f"masters/{content_hash[:2]}/{content_hash}{extension}"
+        telephone_hash = _sha256((content_hash + ":telephone-v1").encode("ascii"))
+        telephone_relative = f"telephone/{telephone_hash[:2]}/{telephone_hash}.wav"
+        master_path = self._safe_path(master_relative)
+        telephone_path = self._safe_path(telephone_relative)
+        master_path.parent.mkdir(parents=True, exist_ok=True)
+        telephone_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_master = None
+        temp_telephone = None
+        try:
+            if not master_path.exists():
+                descriptor, temp_master = tempfile.mkstemp(
+                    prefix=".master-", dir=master_path.parent
+                )
+                with os.fdopen(descriptor, "wb") as audio_file:
+                    audio_file.write(content)
+                    audio_file.flush()
+                    os.fsync(audio_file.fileno())
+            else:
+                temp_master = os.fspath(master_path)
+            technical = self._probe_audio(temp_master, len(content))
+            if not telephone_path.exists():
+                descriptor, temp_telephone = tempfile.mkstemp(
+                    prefix=".telephone-", suffix=".wav", dir=telephone_path.parent
+                )
+                os.close(descriptor)
+                self._convert_telephone(temp_master, temp_telephone)
+                with open(temp_telephone, "rb") as telephone_file:
+                    os.fsync(telephone_file.fileno())
+                os.replace(temp_telephone, telephone_path)
+                temp_telephone = None
+            if not master_path.exists():
+                os.replace(temp_master, master_path)
+                temp_master = None
+            technical["telephone_file_size_bytes"] = telephone_path.stat().st_size
+            return content_hash, master_relative, telephone_relative, technical
+        finally:
+            for temporary in (temp_master, temp_telephone):
+                if temporary and temporary not in {
+                    os.fspath(master_path),
+                    os.fspath(telephone_path),
+                }:
+                    try:
+                        os.remove(temporary)
+                    except FileNotFoundError:
+                        pass
+
+    def _validate_editable_metadata(self, metadata, previous=None):
+        previous = previous or {}
+        if not isinstance(metadata, dict):
+            raise AudioLibraryError("Asset metadata must be an object.")
+        display_name = _bounded_text(
+            metadata.get("display_name", previous.get("display_name", "")),
+            "Display name",
+            120,
+            required=True,
+        )
+        category = _bounded_text(
+            metadata.get("category", previous.get("category", "")),
+            "Category",
+            48,
+            required=True,
+        ).lower()
+        if not CATEGORY_PATTERN.fullmatch(category):
+            raise AudioLibraryError("Category may contain letters, numbers, spaces, dots, and hyphens.")
+        themes = metadata.get("themes", previous.get("themes", []))
+        if not isinstance(themes, list) or len(themes) > 25:
+            raise AudioLibraryError("Choose zero to 25 theme associations.")
+        known_themes = set(creative_resources.THEME_PROFILES)
+        if any(not isinstance(theme, str) or theme not in known_themes for theme in themes):
+            raise AudioLibraryError("An asset is associated with an unknown theme.")
+        themes = list(dict.fromkeys(themes))
+        characters = _bounded_string_list(
+            metadata.get("characters", previous.get("characters", [])),
+            "Character associations",
+            maximum_items=20,
+            maximum_length=80,
+        )
+        if any(not ASSET_ID_PATTERN.fullmatch(character) for character in characters):
+            raise AudioLibraryError("Character associations must use stable character identifiers.")
+        interpretations = _bounded_string_list(
+            metadata.get(
+                "interpretations", previous.get("interpretations", [])
+            ),
+            "Interpretation restrictions",
+            maximum_items=20,
+            maximum_length=100,
+        )
+        if any(not ASSET_ID_PATTERN.fullmatch(item) for item in interpretations):
+            raise AudioLibraryError("Interpretation restrictions must use stable identifiers.")
+        prohibited_uses = _bounded_string_list(
+            metadata.get("prohibited_uses", previous.get("prohibited_uses", [])),
+            "Prohibited uses",
+            maximum_items=10,
+            maximum_length=160,
+        )
+        override_asset_ids = _bounded_string_list(
+            metadata.get("overrides", previous.get("overrides", [])),
+            "Theme-specific overrides",
+            maximum_items=20,
+            maximum_length=100,
+        )
+        if any(not ASSET_ID_PATTERN.fullmatch(item) for item in override_asset_ids):
+            raise AudioLibraryError("Theme-specific overrides must use stable asset identifiers.")
+        speech_behavior = metadata.get(
+            "speech_overlap_behavior",
+            previous.get("speech_overlap_behavior", "duck_under_dialogue"),
+        )
+        if (
+            not isinstance(speech_behavior, str)
+            or speech_behavior not in SPEECH_OVERLAP_BEHAVIORS
+        ):
+            raise AudioLibraryError("Choose a supported speech-overlap behaviour.")
+        loop_suitable = metadata.get(
+            "loop_suitable", previous.get("loop_suitable", False)
+        )
+        enabled = metadata.get("enabled", previous.get("enabled", True))
+        owner_supplied = metadata.get(
+            "owner_supplied", previous.get("owner_supplied", True)
+        )
+        if type(loop_suitable) is not bool:
+            raise AudioLibraryError("Loop suitability must be enabled or disabled.")
+        if type(enabled) is not bool:
+            raise AudioLibraryError("Enabled state must be enabled or disabled.")
+        if type(owner_supplied) is not bool:
+            raise AudioLibraryError("Source ownership must be selected.")
+        fades = metadata.get(
+            "fade_preferences", previous.get("fade_preferences", {})
+        )
+        if not isinstance(fades, dict) or set(fades) - {"in_seconds", "out_seconds"}:
+            raise AudioLibraryError("Fade preferences are invalid.")
+        fade_preferences = {
+            "in_seconds": _finite_number(
+                fades.get("in_seconds", 0.0), "Fade-in", 0.0, 30.0
+            ),
+            "out_seconds": _finite_number(
+                fades.get("out_seconds", 0.0), "Fade-out", 0.0, 30.0
+            ),
+        }
+        duration_limits = metadata.get(
+            "suggested_duration_limits",
+            previous.get("suggested_duration_limits", {}),
+        )
+        if (
+            not isinstance(duration_limits, dict)
+            or set(duration_limits) - {"minimum_seconds", "maximum_seconds"}
+        ):
+            raise AudioLibraryError("Suggested duration limits are invalid.")
+        minimum_duration = _finite_number(
+            duration_limits.get("minimum_seconds", 0.0),
+            "Minimum duration",
+            0.0,
+            MAX_ASSET_DURATION_SECONDS,
+        )
+        maximum_duration = _finite_number(
+            duration_limits.get("maximum_seconds", MAX_ASSET_DURATION_SECONDS),
+            "Maximum duration",
+            0.1,
+            MAX_ASSET_DURATION_SECONDS,
+        )
+        if maximum_duration < minimum_duration:
+            raise AudioLibraryError("Maximum duration must not be shorter than minimum duration.")
+        speech_key = _bounded_text(
+            metadata.get("speech_key", previous.get("speech_key", "")),
+            "Reusable speech key",
+            80,
+        )
+        speech_text_sha256 = _bounded_text(
+            metadata.get(
+                "speech_text_sha256", previous.get("speech_text_sha256", "")
+            ),
+            "Reusable speech text hash",
+            64,
+        )
+        speech_text = _bounded_text(
+            metadata.get("speech_text", previous.get("speech_text", "")),
+            "Reusable speech wording",
+            800,
+        )
+        speech_voice = _bounded_text(
+            metadata.get("speech_voice", previous.get("speech_voice", "")),
+            "Reusable speech voice",
+            40,
+        )
+        if category == "reusable_speech":
+            expected_speech_hash = reusable_speech_text_sha256(speech_text)
+            if (
+                not isinstance(speech_key, str)
+                or speech_key not in REUSABLE_SPEECH_KEYS
+                or not speech_text
+                or speech_text_sha256 != expected_speech_hash
+                or speech_voice != "Kore"
+            ):
+                raise AudioLibraryError(
+                    "Reusable speech needs its exact wording, a supported message key, and Kore voice."
+                )
+        else:
+            speech_key = ""
+            speech_text_sha256 = ""
+            speech_text = ""
+            speech_voice = ""
+        return {
+            "display_name": display_name,
+            "category": category,
+            "themes": themes,
+            "characters": characters,
+            "interpretations": interpretations,
+            "description": _bounded_text(
+                metadata.get("description", previous.get("description", "")),
+                "Audible description",
+                MAX_ASSET_DESCRIPTION,
+            ),
+            "intended_use": _bounded_text(
+                metadata.get("intended_use", previous.get("intended_use", "")),
+                "Intended use",
+                MAX_ASSET_DESCRIPTION,
+            ),
+            "prohibited_uses": prohibited_uses,
+            "default_gain_db": _finite_number(
+                metadata.get("default_gain_db", previous.get("default_gain_db", -18.0)),
+                "Default gain",
+                -36.0,
+                6.0,
+            ),
+            "loop_suitable": loop_suitable,
+            "fade_preferences": fade_preferences,
+            "speech_overlap_behavior": speech_behavior,
+            "suggested_duration_limits": {
+                "minimum_seconds": minimum_duration,
+                "maximum_seconds": maximum_duration,
+            },
+            "alternative_group": _bounded_text(
+                metadata.get(
+                    "alternative_group", previous.get("alternative_group", "")
+                ),
+                "Alternative group",
+                100,
+            ),
+            "selection_weight": _finite_number(
+                metadata.get("selection_weight", previous.get("selection_weight", 1.0)),
+                "Selection weight",
+                0.1,
+                10.0,
+            ),
+            "enabled": enabled,
+            "source": _bounded_text(
+                metadata.get("source", previous.get("source", "Owner supplied")),
+                "Source",
+                200,
+            ),
+            "attribution": _bounded_text(
+                metadata.get("attribution", previous.get("attribution", "")),
+                "Attribution",
+                300,
+            ),
+            "licence": _bounded_text(
+                metadata.get("licence", previous.get("licence", "Owner supplied")),
+                "Licence",
+                200,
+            ),
+            "owner_supplied": owner_supplied,
+            "overrides": override_asset_ids,
+            "speech_key": speech_key,
+            "speech_text_sha256": speech_text_sha256,
+            "speech_text": speech_text,
+            "speech_voice": speech_voice,
+        }
+
+    def _seed_starters(self):
+        for seed in _STARTER_ASSETS:
+            asset_id = seed["id"]
+            if asset_id not in {asset["id"] for asset in self._read_catalog()["assets"]}:
+                content = _pcm_wav_bytes(_procedural_samples(asset_id))
+                metadata = {
+                    **seed,
+                    "source": "Bundled original procedural recording",
+                    "attribution": "Generated by BooMyers Mystery Phone's original procedural starter renderer.",
+                    "licence": "Original procedural sound; no third-party recording or composition.",
+                    "owner_supplied": False,
+                    "default_gain_db": (
+                        -6.0 if seed["category"] == "puzzle_sound"
+                        else -24.0 if seed["category"] == "music"
+                        else -18.0
+                    ),
+                    "fade_preferences": {"in_seconds": 0.05, "out_seconds": 0.1},
+                    "suggested_duration_limits": {
+                        "minimum_seconds": 0.0,
+                        "maximum_seconds": min(8.0, MAX_ASSET_DURATION_SECONDS),
+                    },
+                }
+                self.add_recording(asset_id, content, f"{asset_id}.wav", metadata)
+
+    def _catalog(self):
+        return self._read_catalog()
+
+    def list_assets(self, include_disabled=True):
+        with self._lock:
+            assets = self._catalog()["assets"]
+            return [
+                json.loads(json.dumps(asset))
+                for asset in assets
+                if include_disabled or asset["enabled"]
+            ]
+
+    def get_asset(self, asset_id):
+        with self._lock:
+            for asset in self._catalog()["assets"]:
+                if asset["id"] == asset_id:
+                    return json.loads(json.dumps(asset))
+        return None
+
+    def _next_revision(self, asset, content_hash, master_ref, telephone_ref, technical):
+        revision_number = asset["revision"] + 1
+        revision = {
+            "revision": revision_number,
+            "content_sha256": content_hash,
+            "file_reference": master_ref,
+            "telephone_file_reference": telephone_ref,
+            "technical_metadata": technical,
+            "created_at": _now(),
+        }
+        updated = dict(asset)
+        updated.update({
+            "revision": revision_number,
+            "metadata_revision": asset.get("metadata_revision", 1) + 1,
+            "content_sha256": content_hash,
+            "file_reference": master_ref,
+            "telephone_file_reference": telephone_ref,
+            "technical_metadata": technical,
+            "updated_at": _now(),
+            "revisions": [*asset["revisions"], revision],
+        })
+        return updated
+
+    def add_recording(self, asset_id, content, filename, metadata):
+        if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
+            raise AudioLibraryError("Asset ID must use lowercase letters, numbers, dots, underscores, or hyphens.")
+        with self._lock:
+            catalog = self._catalog()
+            if any(asset["id"] == asset_id for asset in catalog["assets"]):
+                raise AudioLibraryError("That stable asset ID is already in use.")
+            if len(catalog["assets"]) >= MAX_ASSET_COUNT:
+                raise AudioLibraryError("The audio catalogue has reached its asset limit.")
+            content_hash, master_ref, telephone_ref, technical = self._store_upload(
+                content, filename
+            )
+            editable = self._validate_editable_metadata(metadata)
+            if editable["suggested_duration_limits"]["maximum_seconds"] < technical["duration_seconds"]:
+                raise AudioLibraryError("The recording exceeds its suggested duration limit.")
+            revision = {
+                "revision": 1,
+                "content_sha256": content_hash,
+                "file_reference": master_ref,
+                "telephone_file_reference": telephone_ref,
+                "technical_metadata": technical,
+                "created_at": _now(),
+            }
+            asset = {
+                "id": asset_id,
+                "metadata_revision": 1,
+                **editable,
+                "revision": 1,
+                "content_sha256": content_hash,
+                "file_reference": master_ref,
+                "telephone_file_reference": telephone_ref,
+                "technical_metadata": technical,
+                "created_at": _now(),
+                "updated_at": _now(),
+                "revisions": [revision],
+            }
+            catalog["assets"].append(asset)
+            self._write_catalog(catalog)
+            return json.loads(json.dumps(asset))
+
+    def replace_recording(
+        self, asset_id, content, filename, expected_metadata_revision=None
+    ):
+        with self._lock:
+            catalog = self._catalog()
+            index = next(
+                (i for i, asset in enumerate(catalog["assets"]) if asset["id"] == asset_id),
+                None,
+            )
+            if index is None:
+                raise AudioLibraryError("The requested asset does not exist.")
+            old_asset = catalog["assets"][index]
+            if (
+                expected_metadata_revision is not None
+                and expected_metadata_revision != old_asset["metadata_revision"]
+            ):
+                raise AudioLibraryConflict(
+                    "This recording changed in another session. Reload it before replacing."
+                )
+            content_hash, master_ref, telephone_ref, technical = self._store_upload(
+                content, filename
+            )
+            if (
+                old_asset["suggested_duration_limits"]["maximum_seconds"]
+                < technical["duration_seconds"]
+            ):
+                raise AudioLibraryError("The replacement exceeds the asset's duration limit.")
+            updated = self._next_revision(
+                old_asset, content_hash, master_ref, telephone_ref, technical
+            )
+            self._validate_catalog_asset(updated)
+            catalog["assets"][index] = updated
+            self._write_catalog(catalog)
+            return json.loads(json.dumps(updated))
+
+    def update_metadata(
+        self, asset_id, metadata, expected_metadata_revision=None
+    ):
+        with self._lock:
+            catalog = self._catalog()
+            index = next(
+                (i for i, asset in enumerate(catalog["assets"]) if asset["id"] == asset_id),
+                None,
+            )
+            if index is None:
+                raise AudioLibraryError("The requested asset does not exist.")
+            old_asset = catalog["assets"][index]
+            if (
+                expected_metadata_revision is not None
+                and expected_metadata_revision != old_asset["metadata_revision"]
+            ):
+                raise AudioLibraryConflict(
+                    "This recording changed in another session. Reload it before editing."
+                )
+            updated = dict(old_asset)
+            updated.update(self._validate_editable_metadata(metadata, old_asset))
+            updated["metadata_revision"] = old_asset["metadata_revision"] + 1
+            if (
+                updated["suggested_duration_limits"]["maximum_seconds"]
+                < updated["technical_metadata"]["duration_seconds"]
+            ):
+                raise AudioLibraryError(
+                    "Maximum duration cannot be shorter than the current recording."
+                )
+            updated["updated_at"] = _now()
+            self._validate_catalog_asset(updated)
+            catalog["assets"][index] = updated
+            self._write_catalog(catalog)
+            return json.loads(json.dumps(updated))
+
+    def disable_asset(self, asset_id, expected_metadata_revision=None):
+        return self.update_metadata(
+            asset_id,
+            {"enabled": False},
+            expected_metadata_revision=expected_metadata_revision,
+        )
+
+    def read_audio(self, asset_id, kind="telephone", revision=None):
+        asset = self.get_asset(asset_id)
+        if not asset:
+            raise AudioLibraryError("The requested asset does not exist.")
+        selected = asset
+        if revision is not None and revision != asset["revision"]:
+            selected = next(
+                (item for item in asset["revisions"] if item["revision"] == revision),
+                None,
+            )
+            if not selected:
+                raise AudioLibraryError("The requested asset revision does not exist.")
+        field = "file_reference" if kind == "master" else "telephone_file_reference"
+        path = self._safe_path(selected.get(field))
+        try:
+            return path.read_bytes()
+        except OSError as error:
+            raise AudioLibraryError("The recording is unavailable.") from error
+
+    def _revision_for(self, asset, revision):
+        if revision is None or revision == asset["revision"]:
+            return {
+                "revision": asset["revision"],
+                "content_sha256": asset["content_sha256"],
+                "file_reference": asset["file_reference"],
+                "telephone_file_reference": asset["telephone_file_reference"],
+                "technical_metadata": asset["technical_metadata"],
+            }
+        for item in asset["revisions"]:
+            if item["revision"] == revision:
+                return item
+        return None
+
+    def find_reusable_speech(self, text, voice="Kore"):
+        digest = reusable_speech_text_sha256(text)
+        matches = [
+            asset for asset in self.list_assets(include_disabled=False)
+            if asset.get("category") == "reusable_speech"
+            and asset.get("speech_text_sha256") == digest
+            and asset.get("speech_voice") == voice
+        ]
+        return matches[0] if matches else None
+
+    def find_reusable_speech_by_key(self, speech_key, voice="Kore"):
+        matches = [
+            asset for asset in self.list_assets(include_disabled=False)
+            if asset.get("category") == "reusable_speech"
+            and asset.get("speech_key") == speech_key
+            and asset.get("speech_voice") == voice
+        ]
+        if not matches:
+            return None
+        return sorted(
+            matches,
+            key=lambda item: (-item["selection_weight"], item["id"]),
+        )[0]
+
+    def _eligible(self, asset, theme_id, character_ids, interpretation_id):
+        if not asset["enabled"]:
+            return False
+        if asset["themes"] and theme_id not in asset["themes"]:
+            return False
+        if asset["characters"] and not set(asset["characters"]).intersection(character_ids):
+            return False
+        if asset["interpretations"] and interpretation_id not in asset["interpretations"]:
+            return False
+        return True
+
+    def prompt_catalog(
+        self,
+        theme_id,
+        character_ids=(),
+        interpretation_id=None,
+        theme_tags=(),
+        max_assets=MAX_PROMPT_ASSETS,
+    ):
+        if theme_id not in creative_resources.THEME_PROFILES:
+            return []
+        max_assets = max(1, min(int(max_assets), MAX_PROMPT_ASSETS))
+        character_ids = set(character_ids or ())
+        tag_words = {
+            word.casefold()
+            for tag in theme_tags or ()
+            for word in re.findall(r"[a-z0-9]+", str(tag))
+            if len(word) > 2
+        }
+        candidates = [
+            asset for asset in self.list_assets(include_disabled=False)
+            if self._eligible(asset, theme_id, character_ids, interpretation_id)
+        ]
+
+        def rank(asset):
+            text = " ".join(
+                [asset["category"], asset["display_name"], asset["description"], asset["intended_use"]]
+            ).casefold()
+            matches = sum(word in text for word in tag_words)
+            theme_specificity = 0 if theme_id in asset["themes"] else 1
+            return (-matches, theme_specificity, asset["category"], asset["id"])
+
+        selected = sorted(candidates, key=rank)[:max_assets]
+        return [
+            {
+                "id": asset["id"],
+                "name": asset["display_name"],
+                "category": asset["category"],
+                "sound": asset["description"][:180],
+                "use": asset["intended_use"][:180],
+                "themes": asset["themes"],
+                "characters": asset["characters"],
+                "interpretations": asset["interpretations"],
+                "prohibited_uses": asset["prohibited_uses"][:4],
+            }
+            for asset in selected
+        ]
+
+    def resolve_cue(
+        self,
+        cue,
+        theme_id,
+        character_ids=(),
+        interpretation_id=None,
+        deterministic_key="",
+        pinned_revision=None,
+    ):
+        try:
+            cue = validate_cue_specification(cue)
+        except AudioLibraryError:
+            return None
+        cue_id = cue["cue_id"]
+        asset_id = cue["asset_id"]
+        placement = cue["placement"]
+        gain_db = cue["gain_db"]
+        loop = cue["loop"]
+        duration_limit = cue["duration_limit_seconds"]
+        segment_index = cue["segment_index"]
+        offset_seconds = cue["offset_seconds"]
+
+        asset = self.get_asset(asset_id)
+        if not asset or not self._eligible(
+            asset, theme_id, set(character_ids or ()), interpretation_id
+        ):
+            return None
+        if asset["technical_metadata"].get("validation_status") != "valid":
+            return None
+        if pinned_revision:
+            selected = self.get_asset(pinned_revision.get("asset_id"))
+            if not selected:
+                return None
+            revision = self._revision_for(selected, pinned_revision.get("revision"))
+            if (
+                not revision
+                or revision["content_sha256"] != pinned_revision.get("content_sha256")
+            ):
+                return None
+        else:
+            choices = [asset]
+            if asset["alternative_group"]:
+                choices = [
+                    item for item in self.list_assets(include_disabled=False)
+                    if item["alternative_group"] == asset["alternative_group"]
+                    and self._eligible(
+                        item, theme_id, set(character_ids or ()), interpretation_id
+                    )
+                ] or [asset]
+            overrides = [
+                item for item in self.list_assets(include_disabled=False)
+                if asset_id in item["overrides"]
+                and self._eligible(
+                    item, theme_id, set(character_ids or ()), interpretation_id
+                )
+            ]
+            choices.extend(overrides)
+            best_specificity = min(
+                0 if item["themes"] and theme_id in item["themes"] else 1
+                for item in choices
+            )
+            choices = [
+                item for item in choices
+                if (0 if item["themes"] and theme_id in item["themes"] else 1)
+                == best_specificity
+            ]
+            seed = hashlib.sha256(
+                f"{deterministic_key}:{cue_id}:{theme_id}".encode("utf-8")
+            ).digest()
+            selected = random.Random(int.from_bytes(seed[:8], "big")).choices(
+                choices,
+                weights=[item["selection_weight"] for item in choices],
+                k=1,
+            )[0]
+            revision = self._revision_for(selected, None)
+        if not revision:
+            return None
+        try:
+            self._safe_path(revision["telephone_file_reference"])
+        except AudioLibraryError:
+            return None
+        return {
+            "cue_id": cue_id,
+            "asset_id": selected["id"],
+            "revision": revision["revision"],
+            "content_sha256": revision["content_sha256"],
+            "file_reference": revision["telephone_file_reference"],
+            "placement": placement,
+            "segment_index": segment_index,
+            "offset_seconds": offset_seconds,
+            "gain_db": gain_db if gain_db is not None else selected["default_gain_db"],
+            "loop": loop and selected["loop_suitable"],
+            "duration_limit_seconds": min(
+                duration_limit or MAX_CUE_DURATION_SECONDS,
+                selected["suggested_duration_limits"]["maximum_seconds"],
+                MAX_CUE_DURATION_SECONDS,
+            ),
+            "fade_preferences": selected["fade_preferences"],
+            "speech_overlap_behavior": selected["speech_overlap_behavior"],
+            "category": selected["category"],
+            "essential": False,
+        }
+
+    def select_cue_by_tags(
+        self,
+        cue_id,
+        tags,
+        theme_id,
+        character_ids=(),
+        interpretation_id=None,
+        placement="scene_transition",
+        deterministic_key="",
+        category=None,
+        max_results=1,
+    ):
+        """Select a matching local asset deterministically without calling a provider."""
+        if not isinstance(tags, str) or len(tags) > 500:
+            return None
+        if category is not None and not CATEGORY_PATTERN.fullmatch(str(category)):
+            return None
+        tag_words = {
+            word for word in re.findall(r"[a-z0-9]+", tags.casefold())
+            if len(word) > 2
+        }
+        candidates = [
+            asset for asset in self.list_assets(include_disabled=False)
+            if (category is None or asset["category"] == category)
+            and asset["category"] not in {"puzzle_sound", "reusable_speech"}
+            and self._eligible(
+                asset,
+                theme_id,
+                set(character_ids or ()),
+                interpretation_id,
+            )
+        ]
+        if not candidates:
+            return None
+
+        def rank(asset):
+            searchable = " ".join(
+                (
+                    asset["id"],
+                    asset["display_name"],
+                    asset["category"],
+                    asset["description"],
+                    asset["intended_use"],
+                )
+            ).casefold()
+            matches = sum(word in searchable for word in tag_words)
+            specificity = 0 if theme_id in asset["themes"] else 1
+            return (-matches, specificity, asset["id"])
+
+        ranked = sorted(candidates, key=rank)
+        best_matches = -rank(ranked[0])[0]
+        if tag_words and best_matches == 0:
+            return None
+        best_specificity = min(
+            0 if theme_id in item["themes"] else 1
+            for item in ranked
+            if -rank(item)[0] == best_matches
+        )
+        ranked = [
+            item for item in ranked
+            if -rank(item)[0] == best_matches
+            and (0 if theme_id in item["themes"] else 1) == best_specificity
+        ][:max(1, min(int(max_results), 20))]
+        if not ranked:
+            return None
+        seed = hashlib.sha256(
+            f"{deterministic_key}:{cue_id}:{theme_id}:{tags}".encode("utf-8")
+        ).digest()
+        selected = random.Random(int.from_bytes(seed[:8], "big")).choices(
+            ranked,
+            weights=[asset["selection_weight"] for asset in ranked],
+            k=1,
+        )[0]
+        return self.resolve_cue(
+            {
+                "cue_id": cue_id,
+                "asset_id": selected["id"],
+                "placement": placement,
+                "loop": (
+                    placement == "under_dialogue"
+                    and selected["loop_suitable"]
+                ),
+                "duration_limit_seconds": min(
+                    MAX_CUE_DURATION_SECONDS,
+                    selected["suggested_duration_limits"]["maximum_seconds"],
+                ),
+            },
+            theme_id,
+            character_ids=character_ids,
+            interpretation_id=interpretation_id,
+            deterministic_key=deterministic_key,
+        )
+
+    def snapshot_asset(
+        self,
+        asset_id,
+        theme_id,
+        character_ids=(),
+        interpretation_id=None,
+        require_enabled=True,
+    ):
+        asset = self.get_asset(asset_id)
+        if not asset:
+            return None
+        if require_enabled and not self._eligible(
+            asset, theme_id, set(character_ids or ()), interpretation_id
+        ):
+            return None
+        revision = self._revision_for(asset, None)
+        if not revision:
+            return None
+        return {
+            "asset_id": asset["id"],
+            "revision": revision["revision"],
+            "content_sha256": revision["content_sha256"],
+            "file_reference": revision["telephone_file_reference"],
+            "gain_db": asset["default_gain_db"],
+            "fade_preferences": asset["fade_preferences"],
+            "technical_metadata": revision["technical_metadata"],
+        }
+
+    def read_snapshot(self, snapshot):
+        if not isinstance(snapshot, dict):
+            raise AudioLibraryError("An audio asset snapshot is invalid.")
+        asset = self.get_asset(snapshot.get("asset_id"))
+        if not asset:
+            raise AudioLibraryError("A retained audio asset revision is missing.")
+        revision = self._revision_for(asset, snapshot.get("revision"))
+        if (
+            not revision
+            or revision["content_sha256"] != snapshot.get("content_sha256")
+            or revision["telephone_file_reference"] != snapshot.get("file_reference")
+        ):
+            raise AudioLibraryError("A retained audio asset revision does not match its snapshot.")
+        return self._safe_path(snapshot["file_reference"]).read_bytes()
+
+    def available_themes(self):
+        return [
+            {
+                "id": theme_id,
+                "name": profile.get("display_name", theme_id.replace("_", " ").title()),
+            }
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+        ]
+
+
+__all__ = [
+    "ASSET_ID_PATTERN",
+    "AudioLibrary",
+    "AudioLibraryConflict",
+    "AudioLibraryError",
+    "AudioStorageLow",
+    "CATALOG_SCHEMA_VERSION",
+    "MAX_CUES_PER_SCENE",
+    "MAX_PROMPT_ASSETS",
+    "MAX_ASSET_COUNT",
+    "MAX_UPLOAD_BYTES",
+    "REUSABLE_SPEECH_KEYS",
+    "reusable_speech_text_sha256",
+    "SUPPORTED_EXTENSIONS",
+    "TELEPHONE_FORMAT",
+    "validate_cue_specification",
+]

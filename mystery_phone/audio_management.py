@@ -1,0 +1,742 @@
+"""Home Assistant ingress-only audio library browser and management API."""
+
+import email.policy
+from email.parser import BytesParser
+import errno
+import json
+import logging
+import mimetypes
+from pathlib import Path
+import re
+import threading
+import urllib.parse
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+if __package__:
+    from . import creative_resources
+    from .audio_library import (
+        ASSET_ID_PATTERN,
+        AudioLibraryConflict,
+        AudioLibraryError,
+        AudioStorageLow,
+        MAX_ASSET_COUNT,
+        MAX_UPLOAD_BYTES,
+        REUSABLE_SPEECH_KEYS,
+        reusable_speech_text_sha256,
+    )
+else:
+    import creative_resources
+    from audio_library import (
+        ASSET_ID_PATTERN,
+        AudioLibraryConflict,
+        AudioLibraryError,
+        AudioStorageLow,
+        MAX_ASSET_COUNT,
+        MAX_UPLOAD_BYTES,
+        REUSABLE_SPEECH_KEYS,
+        reusable_speech_text_sha256,
+    )
+
+
+LOG = logging.getLogger("boomyers_audio_library")
+INGRESS_PATH_PATTERN = re.compile(
+    r"/api/hassio_ingress/[A-Za-z0-9_-]{16,128}/?\Z"
+)
+MAX_FORM_BYTES_OVERHEAD = 64 * 1024
+MAX_JSON_BYTES = 64 * 1024
+MAX_SEARCH_LENGTH = 120
+MAX_CONCURRENT_MANAGEMENT_REQUESTS = 4
+MANAGEMENT_SOCKET_TIMEOUT_SECONDS = 30
+SUPERVISOR_INGRESS_IP = "172.30.32.2"
+EDITABLE_FIELDS = {
+    "display_name",
+    "category",
+    "themes",
+    "characters",
+    "interpretations",
+    "description",
+    "intended_use",
+    "prohibited_uses",
+    "default_gain_db",
+    "loop_suitable",
+    "fade_preferences",
+    "speech_overlap_behavior",
+    "suggested_duration_limits",
+    "alternative_group",
+    "selection_weight",
+    "enabled",
+    "source",
+    "attribution",
+    "licence",
+    "owner_supplied",
+    "overrides",
+    "speech_key",
+}
+
+
+def _jsonable_asset(asset):
+    result = {
+        key: value
+        for key, value in asset.items()
+        if key not in {"file_reference", "telephone_file_reference", "speech_text_sha256"}
+    }
+    result["revisions"] = [
+        {
+            key: value
+            for key, value in revision.items()
+            if key not in {"file_reference", "telephone_file_reference"}
+        }
+        for revision in asset.get("revisions", [])
+    ]
+    return result
+
+
+def _read_multipart(handler, maximum_bytes):
+    content_type = handler.headers.get("Content-Type", "")
+    if (
+        len(content_type) > 500
+        or "\r" in content_type
+        or "\n" in content_type
+        or not content_type.lower().startswith("multipart/form-data;")
+    ):
+        raise ValueError("Use a multipart audio upload.")
+    try:
+        content_length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        raise ValueError("Upload size is invalid.") from None
+    if content_length <= 0 or content_length > maximum_bytes + MAX_FORM_BYTES_OVERHEAD:
+        raise ValueError("The upload exceeds the configured size limit.")
+    body = handler.rfile.read(content_length)
+    if len(body) != content_length:
+        raise ValueError("The upload ended before its declared length.")
+    try:
+        headers = (
+            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii")
+            + body
+        )
+        message = BytesParser(policy=email.policy.default).parsebytes(headers)
+    except (UnicodeEncodeError, ValueError):
+        raise ValueError("The multipart upload headers are invalid.") from None
+    if not message.is_multipart():
+        raise ValueError("The upload is not a valid multipart form.")
+    fields = {}
+    audio = None
+    for part in message.iter_parts():
+        if part.is_multipart():
+            raise ValueError("Nested multipart forms are not supported.")
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str) or name in fields and name != "audio":
+            raise ValueError("The upload contains duplicate or invalid fields.")
+        payload = part.get_payload(decode=True) or b""
+        filename = part.get_filename()
+        if name == "audio":
+            if audio is not None or not filename:
+                raise ValueError("Provide exactly one audio file.")
+            if len(payload) > maximum_bytes:
+                raise ValueError("The audio file exceeds the configured size limit.")
+            audio = (filename, payload)
+        else:
+            if len(payload) > 8000:
+                raise ValueError("A metadata field is too long.")
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                fields[name] = payload.decode(charset)
+            except (LookupError, UnicodeDecodeError):
+                raise ValueError("A metadata field is not valid text.") from None
+    if audio is None:
+        raise ValueError("An audio file is required.")
+    return fields, audio
+
+
+def _json_form_list(fields, name):
+    value = fields.get(name, "[]")
+    try:
+        decoded = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError(f"{name} must be a list.") from None
+    if not isinstance(decoded, list):
+        raise ValueError(f"{name} must be a list.")
+    return decoded
+
+
+def _asset_identifier(library, display_name, category, themes):
+    normalized = re.sub(r"[^a-z0-9]+", "-", display_name.casefold()).strip("-")
+    normalized = normalized[:48].strip("-") or "recording"
+    prefix = themes[0] if len(themes) == 1 else "shared"
+    category_slug = re.sub(r"[^a-z0-9]+", "_", category.casefold()).strip("_")[:24]
+    base = f"{prefix}.{category_slug}.{normalized}"
+    base = base[:100].rstrip("._-")
+    existing = {asset["id"] for asset in library.list_assets()}
+    candidate = base
+    suffix = 2
+    while candidate in existing:
+        candidate = f"{base[:90].rstrip('._-')}-{suffix}"
+        suffix += 1
+    if not ASSET_ID_PATTERN.fullmatch(candidate):
+        raise ValueError("A stable asset identifier could not be created.")
+    return candidate
+
+
+def _technical_failure_audio(library, engine):
+    asset = library.find_reusable_speech_by_key("technical_failure", voice="Kore")
+    if not asset:
+        return engine.UNAVAILABLE_AUDIO, False
+    try:
+        content = library.read_audio(asset["id"], kind="telephone")
+        with wave.open(__import__("io").BytesIO(content), "rb") as wav_file:
+            if (
+                wav_file.getnchannels() != 1
+                or wav_file.getsampwidth() != 2
+                or wav_file.getframerate() != 8000
+                or wav_file.getnframes() <= 0
+            ):
+                return engine.UNAVAILABLE_AUDIO, False
+        return content, True
+    except (AudioLibraryError, OSError, wave.Error):
+        LOG.warning("Validated Kore technical fallback could not be loaded.")
+        return engine.UNAVAILABLE_AUDIO, False
+
+
+def _library_io_error(handler, error):
+    LOG.warning("Audio library storage operation failed (%s).", type(error).__name__)
+    status = 507 if error.errno in {errno.ENOSPC, errno.EDQUOT} else 500
+    handler._send_error(
+        status, "The audio library could not safely complete that operation."
+    )
+
+
+class AudioLibraryManagementServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        address,
+        handler_class,
+        library,
+        engine,
+        options,
+        max_upload_bytes=MAX_UPLOAD_BYTES,
+        trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
+    ):
+        super().__init__(address, handler_class)
+        self.library = library
+        self.engine = engine
+        self.options = options
+        self.max_upload_bytes = max_upload_bytes
+        self.trusted_proxy_ip = trusted_proxy_ip
+        self.enabled = options.get("audio_library_management_enabled", True)
+        self._request_slots = threading.BoundedSemaphore(
+            MAX_CONCURRENT_MANAGEMENT_REQUESTS
+        )
+
+    def verify_request(self, request, client_address):
+        if client_address[0] != self.trusted_proxy_ip:
+            LOG.warning(
+                "Rejected audio library connection outside Supervisor ingress."
+            )
+            return False
+        return super().verify_request(request, client_address)
+
+    def process_request(self, request, client_address):
+        if not self._request_slots.acquire(blocking=False):
+            request.close()
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+
+class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
+    server_version = "BooMyersAudioLibrary/1"
+
+    def setup(self):
+        self.request.settimeout(MANAGEMENT_SOCKET_TIMEOUT_SECONDS)
+        super().setup()
+
+    def log_message(self, format_string, *args):
+        LOG.info("Audio library ingress method=%s", self.command)
+
+    def _ingress_request_path(self):
+        ingress_path = self.headers.get("X-Ingress-Path", "").rstrip("/")
+        if not INGRESS_PATH_PATTERN.fullmatch(ingress_path + "/"):
+            return None
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith(ingress_path):
+            path = path[len(ingress_path):] or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        return path
+
+    def _headers(self, content_type, length):
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+            "frame-ancestors 'self'",
+        )
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+
+    def _send_bytes(self, status, content, content_type):
+        self.send_response(status)
+        self._headers(content_type, len(content))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _send_json(self, status, value):
+        content = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, content, "application/json; charset=utf-8")
+
+    def _send_error(self, status, message):
+        self._send_json(status, {"error": message})
+
+    def _authorize(self):
+        if len(self.path) > 2048:
+            self._send_error(414, "Request path is too long.")
+            return False
+        if self._ingress_request_path() is None:
+            self._send_error(403, "Use the authenticated Home Assistant ingress panel.")
+            return False
+        if not self.server.enabled:
+            self._send_error(403, "Audio library management is disabled.")
+            return False
+        if self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+            self._send_error(403, "Cross-site management requests are not allowed.")
+            return False
+        return True
+
+    def _path(self):
+        return self._ingress_request_path() or "/"
+
+    def _json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Request size is invalid.") from None
+        if length <= 0 or length > MAX_JSON_BYTES:
+            raise ValueError("Request body is empty or too large.")
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Request body ended before its declared length.")
+            value = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("Request body is not valid JSON.") from None
+        if not isinstance(value, dict):
+            raise ValueError("Request body must be an object.")
+        return value
+
+    def _expected_metadata_revision(self, value=None):
+        if value is None:
+            value = self.headers.get("If-Match", "").strip().strip('"')
+        if type(value) is int and 1 <= value <= 1_000_000_000:
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9]\d{0,9}", value):
+            raise ValueError("Reload the recording before saving concurrent edits.")
+        return int(value)
+
+    def _query(self):
+        return urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query, keep_blank_values=True
+        )
+
+    def _filtered_assets(self):
+        query = self._query()
+        search = (query.get("q", [""])[0] or "").strip().casefold()
+        if len(search) > MAX_SEARCH_LENGTH:
+            raise ValueError("Search text is too long.")
+        category = query.get("category", [""])[0]
+        theme = query.get("theme", [""])[0]
+        character = query.get("character", [""])[0]
+        enabled_filter = query.get("enabled", [""])[0]
+        if enabled_filter not in {"", "true", "false"}:
+            raise ValueError("Enabled-state filter is invalid.")
+        valid_themes = {
+            item["id"] for item in self.server.library.available_themes()
+        }
+        if theme and theme not in valid_themes:
+            raise ValueError("Theme filter is invalid.")
+        results = []
+        for asset in self.server.library.list_assets():
+            if enabled_filter and asset["enabled"] is not (enabled_filter == "true"):
+                continue
+            if category and asset["category"] != category:
+                continue
+            if theme and theme not in asset["themes"]:
+                continue
+            if character and character not in asset["characters"]:
+                continue
+            searchable = " ".join(
+                [
+                    asset["id"],
+                    asset["display_name"],
+                    asset["category"],
+                    " ".join(asset["themes"]),
+                    " ".join(asset["characters"]),
+                    asset["description"],
+                    asset["intended_use"],
+                    " ".join(asset["prohibited_uses"]),
+                ]
+            ).casefold()
+            if search and search not in searchable:
+                continue
+            results.append(_jsonable_asset(asset))
+            if len(results) >= MAX_ASSET_COUNT:
+                break
+        return results
+
+    def _options(self):
+        library = self.server.library
+        categories = sorted({asset["category"] for asset in library.list_assets()})
+        character_ids = sorted({
+            character
+            for profile in creative_resources.THEME_PROFILES.values()
+            for character in profile.get("character_ids", [])
+        })
+        return {
+            "themes": library.available_themes(),
+            "characters": [
+                {
+                    "id": identifier,
+                    "name": creative_resources.CHARACTER_PROFILES.get(
+                        identifier, {}
+                    ).get("display_name", identifier.replace("_", " ").title()),
+                }
+                for identifier in character_ids
+            ],
+            "categories": categories,
+        }
+
+    def _speech_metadata(self, body):
+        text = self.server.engine.clean_spoken(body.get("text", ""))
+        if not text or len(text) > 800:
+            raise ValueError("Enter reusable Operator wording of up to 800 characters.")
+        speech_key = body.get("speech_key")
+        if speech_key not in REUSABLE_SPEECH_KEYS:
+            raise ValueError("Choose a supported reusable Operator message.")
+        display_name = str(body.get("display_name", "")).strip()
+        if not display_name or len(display_name) > 120:
+            raise ValueError("A display name of up to 120 characters is required.")
+        if body.get("confirm_paid_synthesis") is not True:
+            raise ValueError("Explicit confirmation is required before paid TTS preparation.")
+        existing = self.server.library.find_reusable_speech(
+            text, voice=self.server.engine.OPERATOR_VOICE
+        )
+        if existing:
+            return existing
+        api_key = self.server.engine.get_api_key()
+        pcm = self.server.engine.gemini_tts_pcm24k(
+            text,
+            self.server.engine.OPERATOR_VOICE,
+            self.server.engine.OPERATOR_STYLE,
+            api_key,
+            max_attempts=4,
+        )
+        if not pcm or len(pcm) % 2:
+            raise AudioLibraryError("The Operator voice did not produce valid speech audio.")
+        audio_stream = __import__("io").BytesIO()
+        with wave.open(audio_stream, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(24000)
+            wav_file.writeframes(pcm)
+        content = audio_stream.getvalue()
+        metadata = {
+            "display_name": display_name,
+            "category": "reusable_speech",
+            "themes": [],
+            "characters": [],
+            "description": "Reusable spoken message in The Operator's exclusive Kore voice.",
+            "intended_use": f"Use only for the {speech_key.replace('_', ' ')} message when wording matches.",
+            "speech_overlap_behavior": "never_overlap_dialogue",
+            "default_gain_db": -3.0,
+            "loop_suitable": False,
+            "source": "Gemini TTS, prepared only by an explicit owner action",
+            "attribution": "Generated using the configured Gemini TTS model.",
+            "licence": "Owner-managed generated recording; review applicable provider terms.",
+            "owner_supplied": False,
+            "speech_key": speech_key,
+            "speech_text_sha256": reusable_speech_text_sha256(text),
+            "speech_text": text,
+            "speech_voice": self.server.engine.OPERATOR_VOICE,
+        }
+        asset_id = _asset_identifier(
+            self.server.library, display_name, "operator_speech", []
+        )
+        return self.server.library.add_recording(
+            asset_id, content, f"{asset_id}.wav", metadata
+        )
+
+    def do_GET(self):
+        if not self._authorize():
+            return
+        path = self._path()
+        if path in {"/", "/index.html"}:
+            asset_path = Path(__file__).with_name("audio_library.html")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/html; charset=utf-8"
+            )
+        if path == "/audio_library.js":
+            asset_path = Path(__file__).with_name("audio_library.js")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/javascript; charset=utf-8"
+            )
+        if path == "/api/options":
+            return self._send_json(200, self._options())
+        if path == "/api/diagnostics":
+            return self._send_json(200, self.server.library.storage_usage())
+        if path == "/api/assets":
+            try:
+                return self._send_json(200, self._filtered_assets())
+            except ValueError as error:
+                return self._send_error(400, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+        match = re.fullmatch(
+            r"/api/assets/([a-z0-9._-]{1,100})(?:/(master|telephone))?",
+            path,
+        )
+        if match:
+            asset_id, audio_kind = match.groups()
+            asset = self.server.library.get_asset(asset_id)
+            if not asset:
+                return self._send_error(404, "Recording not found.")
+            if not audio_kind:
+                return self._send_json(200, _jsonable_asset(asset))
+            revision_text = self._query().get("revision", [str(asset["revision"])])[0]
+            if not revision_text.isdigit():
+                return self._send_error(400, "Asset revision is invalid.")
+            try:
+                content = self.server.library.read_audio(
+                    asset_id, kind="master" if audio_kind == "master" else "telephone",
+                    revision=int(revision_text),
+                )
+            except AudioLibraryError as error:
+                return self._send_error(404, str(error))
+            except OSError as error:
+                LOG.warning("Stored audio preview is unavailable (%s).", type(error).__name__)
+                return self._send_error(503, "The stored recording is unavailable.")
+            if audio_kind == "telephone":
+                content_type = "audio/wav"
+            else:
+                reference = asset["file_reference"]
+                content_type = mimetypes.guess_type(reference)[0] or "application/octet-stream"
+            self.send_response(200)
+            self._headers(content_type, len(content))
+            self.send_header(
+                "Content-Disposition",
+                f'inline; filename="{asset_id}.{ "wav" if audio_kind == "telephone" else Path(asset["file_reference"]).suffix.lstrip(".") }"',
+            )
+            self.end_headers()
+            self.wfile.write(content)
+            return
+        return self._send_error(404, "Not found.")
+
+    def do_POST(self):
+        if not self._authorize():
+            return
+        path = self._path()
+        if path == "/api/speech/prepare":
+            try:
+                asset = self._speech_metadata(self._json_body())
+            except AudioStorageLow as error:
+                return self._send_error(507, str(error))
+            except (ValueError, AudioLibraryError) as error:
+                return self._send_error(400, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+            except RuntimeError as error:
+                LOG.warning("Operator speech preparation failed (%s).", type(error).__name__)
+                return self._send_error(502, "Operator speech could not be prepared.")
+            return self._send_json(200, _jsonable_asset(asset))
+        disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)
+        if disable_match:
+            try:
+                expected_revision = self._expected_metadata_revision()
+            except ValueError as error:
+                return self._send_error(428, str(error))
+            try:
+                asset = self.server.library.disable_asset(
+                    disable_match.group(1),
+                    expected_metadata_revision=expected_revision,
+                )
+            except AudioLibraryConflict as error:
+                return self._send_error(409, str(error))
+            except AudioLibraryError as error:
+                return self._send_error(404, str(error))
+            return self._send_json(200, _jsonable_asset(asset))
+        if path == "/api/assets":
+            try:
+                fields, (filename, content) = _read_multipart(
+                    self, self.server.max_upload_bytes
+                )
+                metadata = {
+                    "display_name": fields.get("display_name", ""),
+                    "category": fields.get("category", ""),
+                    "themes": _json_form_list(fields, "themes"),
+                    "characters": _json_form_list(fields, "characters"),
+                    "description": fields.get("description", ""),
+                    "intended_use": fields.get("intended_use", ""),
+                    "source": fields.get("source", "Owner supplied"),
+                    "attribution": fields.get("attribution", ""),
+                    "licence": fields.get("licence", "Owner supplied"),
+                    "owner_supplied": fields.get(
+                        "owner_supplied", "false"
+                    ).lower() in {"true", "on", "1"},
+                    "speech_overlap_behavior": fields.get(
+                        "speech_overlap_behavior", "duck_under_dialogue"
+                    ),
+                }
+                if metadata["category"] == "reusable_speech":
+                    text = self.server.engine.clean_spoken(fields.get("speech_text", ""))
+                    if not text or fields.get("speech_voice", "Kore") != "Kore":
+                        raise ValueError(
+                            "Reusable speech requires its exact wording and The Operator's Kore voice."
+                        )
+                    speech_key = fields.get("speech_key", "")
+                    if speech_key not in REUSABLE_SPEECH_KEYS:
+                        raise ValueError("Choose a supported reusable Operator message.")
+                    metadata.update({
+                        "speech_key": speech_key,
+                        "speech_text_sha256": reusable_speech_text_sha256(text),
+                        "speech_text": text,
+                        "speech_voice": "Kore",
+                    })
+                asset_id = _asset_identifier(
+                    self.server.library,
+                    metadata["display_name"],
+                    metadata["category"],
+                    metadata["themes"],
+                )
+                asset = self.server.library.add_recording(
+                    asset_id, content, filename, metadata
+                )
+            except AudioStorageLow as error:
+                return self._send_error(507, str(error))
+            except (ValueError, AudioLibraryError) as error:
+                return self._send_error(400, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+            return self._send_json(201, _jsonable_asset(asset))
+        return self._send_error(404, "Not found.")
+
+    def do_PATCH(self):
+        if not self._authorize():
+            return
+        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})", self._path())
+        if not match:
+            return self._send_error(404, "Not found.")
+        try:
+            metadata = self._json_body()
+            expected_revision = self._expected_metadata_revision(
+                metadata.pop("expected_metadata_revision", None)
+            )
+        except ValueError as error:
+            return self._send_error(428, str(error))
+        try:
+            unknown = set(metadata) - EDITABLE_FIELDS - {"speech_text"}
+            if unknown:
+                raise ValueError("Unknown metadata fields were supplied.")
+            speech_text = metadata.pop("speech_text", None)
+            if speech_text is not None:
+                text = self.server.engine.clean_spoken(speech_text)
+                existing = self.server.library.get_asset(match.group(1))
+                category = metadata.get(
+                    "category", existing.get("category") if existing else None
+                )
+                if category == "reusable_speech":
+                    if not text:
+                        raise ValueError("Reusable speech wording is required.")
+                    metadata["speech_text_sha256"] = reusable_speech_text_sha256(text)
+                    metadata["speech_text"] = text
+                else:
+                    metadata["speech_text"] = ""
+                    metadata["speech_voice"] = "Kore"
+            asset = self.server.library.update_metadata(
+                match.group(1),
+                metadata,
+                expected_metadata_revision=expected_revision,
+            )
+        except AudioLibraryConflict as error:
+            return self._send_error(409, str(error))
+        except AudioLibraryError as error:
+            return self._send_error(400, str(error))
+        except ValueError as error:
+            return self._send_error(400, str(error))
+        except OSError as error:
+            return _library_io_error(self, error)
+        return self._send_json(200, _jsonable_asset(asset))
+
+    def do_PUT(self):
+        if not self._authorize():
+            return
+        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/recording", self._path())
+        if not match:
+            return self._send_error(404, "Not found.")
+        try:
+            expected_revision = self._expected_metadata_revision()
+        except ValueError as error:
+            return self._send_error(428, str(error))
+        try:
+            fields, (filename, content) = _read_multipart(
+                self, self.server.max_upload_bytes
+            )
+            if set(fields) - {"audio"}:
+                raise ValueError("Recording replacement accepts only an audio file.")
+            asset = self.server.library.replace_recording(
+                match.group(1),
+                content,
+                filename,
+                expected_metadata_revision=expected_revision,
+            )
+        except AudioLibraryConflict as error:
+            return self._send_error(409, str(error))
+        except ValueError as error:
+            return self._send_error(400, str(error))
+        except AudioStorageLow as error:
+            return self._send_error(507, str(error))
+        except AudioLibraryError as error:
+            return self._send_error(400, str(error))
+        except OSError as error:
+            return _library_io_error(self, error)
+        return self._send_json(200, _jsonable_asset(asset))
+
+
+def create_server(
+    address,
+    library,
+    engine,
+    options,
+    max_upload_bytes=MAX_UPLOAD_BYTES,
+    trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
+):
+    return AudioLibraryManagementServer(
+        address,
+        AudioLibraryManagementHandler,
+        library=library,
+        engine=engine,
+        options=options,
+        max_upload_bytes=max_upload_bytes,
+        trusted_proxy_ip=trusted_proxy_ip,
+    )
+
+
+__all__ = [
+    "AudioLibraryManagementHandler",
+    "AudioLibraryManagementServer",
+    "create_server",
+]

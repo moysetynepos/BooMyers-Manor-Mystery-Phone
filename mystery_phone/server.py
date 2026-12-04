@@ -5,6 +5,7 @@ import hmac
 import importlib
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -40,6 +41,7 @@ else:
 OPTIONS_PATH = "/data/options.json"
 QUEUE_SIZE = 20
 PORT = 8765
+AUDIO_LIBRARY_INGRESS_PORT = 8766
 DEFAULT_HANDSET_SAFETY_DELAY_SECONDS = 5
 CHRISTMAS_READY_GRACE_SECONDS = 1
 ORIGINATION_CLAIM_TIMEOUT_SECONDS = 30
@@ -79,6 +81,37 @@ def load_options(options_path=OPTIONS_PATH):
             "Handset safety delay must be an integer from 5 to 120 seconds "
             "(at least five seconds)."
         )
+    for name, default in (
+        ("audio_production_enabled", True),
+        ("audio_music_enabled", True),
+        ("audio_ambience_enabled", True),
+        ("audio_sound_effects_enabled", True),
+        ("audio_library_management_enabled", True),
+    ):
+        options.setdefault(name, default)
+        if type(options[name]) is not bool:
+            raise RuntimeError(f"{name} must be enabled or disabled.")
+    for name, default, minimum, maximum in (
+        ("audio_library_soft_limit_mb", 10240, 256, 102400),
+        ("audio_low_space_reserve_mb", 1024, 64, 16384),
+        ("audio_temporary_retention_days", 7, 1, 90),
+        ("audio_library_max_upload_mb", 25, 1, 25),
+    ):
+        options.setdefault(name, default)
+        value = options[name]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise RuntimeError(
+                f"{name} must be an integer from {minimum} to {maximum}."
+            )
+    options.setdefault("audio_background_gain_db", 0.0)
+    background_gain = options["audio_background_gain_db"]
+    if (
+        isinstance(background_gain, bool)
+        or not isinstance(background_gain, (int, float))
+        or not math.isfinite(background_gain)
+        or not -24 <= background_gain <= 6
+    ):
+        raise RuntimeError("Audio background gain must be from -24 to 6 dB.")
     os.environ["GEMINI_API_KEY"] = str(options.get("gemini_api_key", "")).strip()
     os.environ["MYSTERY_GENERATION_PIPELINE"] = generation_pipeline
     os.environ["MYSTERY_BASE_DIR"] = "/data"
@@ -98,6 +131,8 @@ job_ids_lock = threading.Lock()
 christmas_call_lock = threading.Lock()
 DELIVERY_JOURNAL = None
 DELIVERY_COORDINATOR = None
+AUDIO_LIBRARY = None
+AUDIO_MANAGEMENT_SERVER = None
 
 
 def configure(options_path=OPTIONS_PATH):
@@ -137,6 +172,61 @@ def configure(options_path=OPTIONS_PATH):
         engine.GEMINI_TEXT_CONFIG.thinking_level,
         engine.GEMINI_TEXT_CONFIG.request_timeout_seconds,
     )
+
+
+def start_audio_services():
+    """Start local audio storage and the unexposed Home Assistant ingress listener."""
+    global AUDIO_LIBRARY, AUDIO_MANAGEMENT_SERVER
+    audio_library_module = importlib.import_module("audio_library")
+    audio_management_module = importlib.import_module("audio_management")
+    try:
+        AUDIO_LIBRARY = audio_library_module.AudioLibrary(
+            os.path.join(engine.BASE_DIR, "audio_library"),
+            soft_limit_bytes=OPTIONS["audio_library_soft_limit_mb"] * 1024**2,
+            low_space_min_bytes=OPTIONS["audio_low_space_reserve_mb"] * 1024**2,
+            max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
+        )
+        AUDIO_LIBRARY.cleanup_temporary(
+            OPTIONS["audio_temporary_retention_days"]
+        )
+    except (audio_library_module.AudioLibraryError, OSError) as error:
+        AUDIO_LIBRARY = None
+        engine.configure_local_audio(None, OPTIONS)
+        LOG.error(
+            "Audio catalogue unavailable; telephone production remains on its "
+            "existing speech path (%s).",
+            type(error).__name__,
+        )
+        return False
+
+    engine.configure_local_audio(AUDIO_LIBRARY, OPTIONS)
+    try:
+        AUDIO_MANAGEMENT_SERVER = audio_management_module.create_server(
+            ("0.0.0.0", AUDIO_LIBRARY_INGRESS_PORT),
+            AUDIO_LIBRARY,
+            engine,
+            OPTIONS,
+            max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
+        )
+    except OSError as error:
+        AUDIO_MANAGEMENT_SERVER = None
+        LOG.error(
+            "Audio library is ready but the ingress management listener could "
+            "not bind (%s).",
+            type(error).__name__,
+        )
+        return False
+    threading.Thread(
+        target=AUDIO_MANAGEMENT_SERVER.serve_forever,
+        name="audio-library-ingress",
+        daemon=True,
+    ).start()
+    LOG.info(
+        "Audio library ready at %s; authenticated Home Assistant ingress is %s.",
+        AUDIO_LIBRARY.root,
+        "enabled" if OPTIONS["audio_library_management_enabled"] else "disabled",
+    )
+    return True
 
 
 def recover_interrupted_christmas_work():
@@ -1568,6 +1658,7 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
 
 def main():
     configure()
+    start_audio_services()
     recover_interrupted_christmas_work()
     recover_interrupted_delivery_work()
     engine.recover_pending_gameplay_transition()

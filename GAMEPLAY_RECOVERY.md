@@ -49,6 +49,17 @@ action is handled, so a ready ending or clue is not discarded. New-case
 generation does not replace the previous save until generation succeeds, and
 any unresolved recording archive is carried into the new save.
 
+Assignment 22 extends the pending audio recipe with deterministic local cue
+snapshots and the mix settings in effect when the transition was requested.
+Asset IDs, revisions, content hashes, and telephone derivatives are pinned
+before rendering; prior asset revisions remain available so restart recovery
+does not silently select a replacement. Optional missing cues are skipped and
+the dialogue remains usable. A required count-based sound clue instead uses
+its authored spoken recovery if its asset or mix fails. This layer makes no
+additional text request and leaves the existing dialogue cache and transaction
+ordering intact. See [`AUDIO_PRODUCTION.md`](AUDIO_PRODUCTION.md) for asset
+management, mixing, bounds, and storage.
+
 A repeat of the exact pending action retries the same transition ID and recipe.
 For a pending correct answer, a different numeric guess is deferred without a
 life deduction; it cannot turn that already accepted answer into a wrong guess.

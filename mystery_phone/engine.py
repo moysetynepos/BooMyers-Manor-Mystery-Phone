@@ -31,8 +31,17 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import creative_resources, modular_generation, puzzle_calibration, puzzle_quality
+    from . import (
+        audio_library,
+        audio_puzzles,
+        creative_resources,
+        modular_generation,
+        puzzle_calibration,
+        puzzle_quality,
+    )
 else:
+    import audio_library
+    import audio_puzzles
     import creative_resources
     import modular_generation
     import puzzle_calibration
@@ -118,6 +127,15 @@ DEFAULT_GEMINI_TEXT_CONFIG = GeminiTextConfig(
     request_timeout_seconds=120,
 )
 GEMINI_TEXT_CONFIG = DEFAULT_GEMINI_TEXT_CONFIG
+AUDIO_LIBRARY = None
+AUDIO_PRODUCTION_ENABLED = True
+AUDIO_MIX_SETTINGS = {
+    "music_enabled": True,
+    "ambience_enabled": True,
+    "sound_effects_enabled": True,
+    "speech_only": False,
+    "overall_background_gain_db": 0.0,
+}
 
 
 def configure_gemini_request_timeout(timeout_seconds):
@@ -129,6 +147,22 @@ def configure_gemini_request_timeout(timeout_seconds):
         max_output_tokens=GEMINI_TEXT_CONFIG.max_output_tokens,
     )
     return GEMINI_TEXT_CONFIG
+
+
+def configure_local_audio(library, options=None):
+    global AUDIO_LIBRARY, AUDIO_PRODUCTION_ENABLED, AUDIO_MIX_SETTINGS
+    options = options or {}
+    AUDIO_LIBRARY = library
+    AUDIO_PRODUCTION_ENABLED = options.get("audio_production_enabled", True)
+    AUDIO_MIX_SETTINGS = {
+        "music_enabled": options.get("audio_music_enabled", True),
+        "ambience_enabled": options.get("audio_ambience_enabled", True),
+        "sound_effects_enabled": options.get("audio_sound_effects_enabled", True),
+        "speech_only": not AUDIO_PRODUCTION_ENABLED,
+        "overall_background_gain_db": options.get(
+            "audio_background_gain_db", 0.0
+        ),
+    }
 
 
 STAGE_COUNT_WEIGHTS = {
@@ -1838,6 +1872,261 @@ def _stage_puzzle_clues(stage):
     }
 
 
+def _local_audio_selection_context(state):
+    case = state.get("case", {}) if isinstance(state, dict) else {}
+    selection = (
+        case.get("creative_selection", {})
+        if isinstance(case, dict)
+        else {}
+    )
+    if not isinstance(selection, dict):
+        selection = {}
+    theme_id = selection.get("theme_id")
+    if theme_id not in creative_resources.THEME_PROFILES:
+        theme_id = creative_resources.THEME_ID_BY_DIAL_CODE.get(
+            str(state.get("theme_code", ""))
+        )
+    if theme_id not in creative_resources.THEME_PROFILES:
+        return None, (), None, []
+    profile = creative_resources.THEME_PROFILES[theme_id]
+    sound_design = profile.get("sound_design", {})
+    theme_tags = (
+        sound_design.get("reference_tags", [])
+        if isinstance(sound_design, dict)
+        else []
+    )
+    character_ids = selection.get("character_ids", [])
+    interpretation_id = selection.get("interpretation_id")
+    return (
+        theme_id,
+        character_ids if isinstance(character_ids, list) else (),
+        interpretation_id if isinstance(interpretation_id, str) else None,
+        [tag for tag in theme_tags if isinstance(tag, str)],
+    )
+
+
+def _snapshot_stage_audio_cues(state, stage, stage_index, transition_id):
+    if (
+        AUDIO_LIBRARY is None
+        or not AUDIO_PRODUCTION_ENABLED
+        or not isinstance(stage, dict)
+    ):
+        return []
+    theme_id, character_ids, interpretation_id, theme_tags = (
+        _local_audio_selection_context(state)
+    )
+    if not theme_id:
+        return []
+    case_id = str(state.get("case_id", "case"))
+    key = f"{case_id}:{stage_index}:{transition_id}"
+    cues = []
+
+    if stage_index == 0:
+        opening = AUDIO_LIBRARY.select_cue_by_tags(
+            "opening-signature",
+            "opening signature",
+            theme_id,
+            character_ids,
+            interpretation_id,
+            placement="scene_opening",
+            deterministic_key=key,
+            category="music",
+        )
+        if opening is None:
+            opening = AUDIO_LIBRARY.select_cue_by_tags(
+                "opening-signature",
+                "opening transition suspense",
+                theme_id,
+                character_ids,
+                interpretation_id,
+                placement="scene_opening",
+                deterministic_key=key,
+                category="music",
+            )
+        if opening:
+            cues.append(opening)
+    elif stage_index in {2, 4}:
+        transition = AUDIO_LIBRARY.select_cue_by_tags(
+            "suspense-transition",
+            "suspense transition revelation",
+            theme_id,
+            character_ids,
+            interpretation_id,
+            placement="scene_transition",
+            deterministic_key=key,
+            category="music",
+        )
+        if transition:
+            cues.append(transition)
+
+    production_directions = stage.get("production_directions", {})
+    if not isinstance(production_directions, dict):
+        production_directions = {}
+    atmosphere = stage.get(
+        "atmosphere",
+        stage.get(
+            "atmospheric_cues", production_directions.get("atmosphere", [])
+        ),
+    )
+    if isinstance(atmosphere, str):
+        atmosphere = [atmosphere]
+    scene_tags = [
+        cue for cue in atmosphere
+        if isinstance(cue, str) and len(cue) <= 300
+    ] if isinstance(atmosphere, list) else []
+    matching_tags = " ".join((*(theme_tags[:8]), *scene_tags[:4]))[:500]
+    environmental = AUDIO_LIBRARY.select_cue_by_tags(
+        "scene-atmosphere",
+        matching_tags,
+        theme_id,
+        character_ids,
+        interpretation_id,
+        placement="under_dialogue",
+        deterministic_key=key,
+    )
+    if environmental and not any(
+        cue["asset_id"] == environmental["asset_id"] for cue in cues
+    ):
+        cues.append(environmental)
+    authored_snapshots = []
+    authored_cues = stage.get("audio_cues", [])
+    if isinstance(authored_cues, list):
+        for cue in authored_cues[:audio_library.MAX_CUES_PER_SCENE]:
+            resolved = AUDIO_LIBRARY.resolve_cue(
+                cue,
+                theme_id,
+                character_ids=character_ids,
+                interpretation_id=interpretation_id,
+                deterministic_key=key,
+            )
+            if resolved:
+                authored_snapshots.append(resolved)
+    automatic_limit = max(
+        0, audio_library.MAX_CUES_PER_SCENE - len(authored_snapshots)
+    )
+    return cues[:automatic_limit] + authored_snapshots
+
+
+def _snapshot_ending_audio_cues(state, outcome, transition_id):
+    if AUDIO_LIBRARY is None or not AUDIO_PRODUCTION_ENABLED or not outcome:
+        return []
+    theme_id, character_ids, interpretation_id, _ = _local_audio_selection_context(
+        state
+    )
+    if not theme_id:
+        return []
+    is_success = outcome == "success"
+    cue = AUDIO_LIBRARY.select_cue_by_tags(
+        "ending-resolution" if is_success else "ending-suspense",
+        "closing resolution ending" if is_success else "suspense ending",
+        theme_id,
+        character_ids,
+        interpretation_id,
+        placement="scene_ending",
+        deterministic_key=f"{state.get('case_id', 'case')}:{transition_id}:{outcome}",
+        category="music",
+    )
+    return [cue] if cue else []
+
+
+def _sound_puzzle_recipe_for_stage(
+    state, stage, transition_id, existing_recipe=None, production_enabled=None
+):
+    specification = stage.get("sound_puzzle") if isinstance(stage, dict) else None
+    if specification is None:
+        return None
+    stage_index = int(stage.get("stage", 1)) - 1
+    case = state.get("case", {}) if isinstance(state, dict) else {}
+    stages = case.get("stages", []) if isinstance(case, dict) else []
+    used_answers = [
+        item.get("answer")
+        for item in stages[:max(0, stage_index)]
+        if isinstance(item, dict) and isinstance(item.get("answer"), str)
+    ]
+    answer = stage.get("answer")
+    try:
+        validated = audio_puzzles.validate_sound_puzzle(
+            specification,
+            answer,
+            reserved_codes=RESERVED_CODES,
+            used_answers=used_answers,
+        )
+    except audio_puzzles.SoundPuzzleError:
+        LOGGER.warning(
+            "Invalid count-based sound puzzle omitted from stage %s.",
+            stage.get("stage", "?"),
+        )
+        return {
+            "specification": specification,
+            "asset_snapshot": None,
+            "spoken_recovery": "",
+            "asset_snapshot_pinned": True,
+        }
+
+    snapshot = (
+        existing_recipe.get("asset_snapshot")
+        if isinstance(existing_recipe, dict)
+        else None
+    )
+    if (
+        isinstance(existing_recipe, dict)
+        and "asset_snapshot" in existing_recipe
+        and snapshot is None
+    ):
+        return copy.deepcopy(existing_recipe)
+    if production_enabled is None:
+        production_enabled = AUDIO_PRODUCTION_ENABLED
+    if not production_enabled or AUDIO_LIBRARY is None:
+        return {
+            "specification": validated,
+            "asset_snapshot": None,
+            "spoken_recovery": validated["spoken_recovery"],
+            "asset_snapshot_pinned": True,
+        }
+    theme_id, character_ids, interpretation_id, _ = _local_audio_selection_context(
+        state
+    )
+    if not theme_id:
+        return {
+            "specification": validated,
+            "asset_snapshot": None,
+            "spoken_recovery": validated["spoken_recovery"],
+            "asset_snapshot_pinned": True,
+        }
+    try:
+        prepared = audio_puzzles.prepare_required_sound_puzzle(
+            validated,
+            answer,
+            AUDIO_LIBRARY,
+            theme_id,
+            character_ids=character_ids,
+            interpretation_id=interpretation_id,
+            reserved_codes=RESERVED_CODES,
+            used_answers=used_answers,
+            pinned_snapshot=snapshot,
+        )
+    except (audio_puzzles.SoundPuzzleError, ValueError, OSError) as error:
+        LOGGER.warning(
+            "Count-based sound puzzle uses spoken recovery for stage %s (%s).",
+            stage.get("stage", "?"),
+            type(error).__name__,
+        )
+        return {
+            "specification": validated,
+            "asset_snapshot": None,
+            "spoken_recovery": validated["spoken_recovery"],
+            "asset_snapshot_pinned": True,
+        }
+    return {
+        "specification": validated,
+        "asset_snapshot": prepared["asset_snapshot"],
+        "sequence_sha256": prepared["sequence_sha256"],
+        "duration_seconds": prepared["duration_seconds"],
+        "spoken_recovery": validated["spoken_recovery"],
+        "asset_snapshot_pinned": True,
+    }
+
+
 def _case_voice_profiles(
     case_data,
     villain_name,
@@ -2613,6 +2902,91 @@ def write_wav_24k(path, pcm_bytes):
         wf.writeframes(pcm_bytes)
 
 
+def _telephone_segment_timing(segments):
+    frame = round(0.45 * 8000)
+    boundaries = []
+    gaps = []
+    for index, (pcm, add_patch) in enumerate(segments):
+        if not pcm:
+            continue
+        if index > 0:
+            gap_start = frame
+            if add_patch:
+                gap_frames = len(synth_switchboard_patch_pcm24k()) // 6
+            else:
+                gap_frames = round(0.35 * 8000)
+            gaps.append((gap_start, gap_frames))
+            frame += gap_frames
+        boundaries.append(frame)
+        frame += len(pcm) // 6
+    return boundaries, gaps
+
+
+def _apply_local_audio_mix(
+    output_wav,
+    audio_cues,
+    settings,
+    essential_sequence_pcm=None,
+    segment_boundaries=(),
+    segment_gaps=(),
+):
+    if not audio_cues and essential_sequence_pcm is None:
+        return False
+    if AUDIO_LIBRARY is None and audio_cues:
+        if any(cue.get("essential") is True for cue in audio_cues):
+            raise RuntimeError("Required sound evidence has no available audio library.")
+        LOGGER.warning("Optional local sound cues were skipped because the library is unavailable.")
+        audio_cues = []
+
+    if __package__:
+        from .audio_mixer import AudioMixError, mix_telephone_wav
+    else:
+        from audio_mixer import AudioMixError, mix_telephone_wav
+
+    try:
+        with open(output_wav, "rb") as speech_file:
+            speech_wav = speech_file.read()
+        mixed_wav = mix_telephone_wav(
+            speech_wav,
+            audio_cues,
+            AUDIO_LIBRARY,
+            settings=settings,
+            essential_sequence_pcm=essential_sequence_pcm,
+            segment_boundaries=segment_boundaries,
+            segment_gaps=segment_gaps,
+        )
+    except AudioMixError as error:
+        if (
+            essential_sequence_pcm is not None
+            or any(cue.get("essential") is True for cue in audio_cues)
+        ):
+            raise
+        LOGGER.warning(
+            "Optional sound cues were skipped; the telephone speech recording is unchanged (%s).",
+            type(error).__name__,
+        )
+        return False
+
+    output_directory = os.path.dirname(os.path.abspath(output_wav))
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".audio-mix-", suffix=".wav", dir=output_directory
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as mixed_file:
+            mixed_file.write(mixed_wav)
+            mixed_file.flush()
+            os.fsync(mixed_file.fileno())
+        os.replace(temporary_path, output_wav)
+    finally:
+        try:
+            os.remove(temporary_path)
+        except FileNotFoundError:
+            pass
+    if not _validate_asterisk_wav(output_wav):
+        raise RuntimeError("Locally mixed telephone audio failed WAV validation.")
+    return True
+
+
 def build_final_call_wav(segments, sfx_tag=None, output_wav=OUTPUT_WAV):
     """
     segments: list of (pcm_24k_bytes, is_patch_before_bool)
@@ -2699,7 +3073,9 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                 caller_style="", sfx_tag=None, output_wav=OUTPUT_WAV,
                 dialogue_turns=None, speaker_profiles=None,
                 dialogue_cache_key=None, operator_cache_key=None,
-                update_latest=True, write_fallback=True):
+                update_latest=True, write_fallback=True, audio_cues=None,
+                performance_directions=None, essential_sequence_pcm=None,
+                reusable_operator_asset=None, mix_settings=None):
     """Synthesize a call with per-turn and single-voice fallbacks."""
     turns = dialogue_turns or []
     profiles = speaker_profiles or {
@@ -2719,6 +3095,17 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
     segments = []
     if op_text:
         def render_operator():
+            operator_asset = reusable_operator_asset or _reusable_operator_asset(op_text)
+            reusable_pcm = _reusable_operator_pcm(
+                op_text, asset=operator_asset
+            )
+            if reusable_pcm and operator_asset:
+                LOGGER.debug(
+                    "Using retained Kore Operator speech asset_id=%s revision=%s.",
+                    operator_asset["id"],
+                    operator_asset["revision"],
+                )
+                return reusable_pcm
             return gemini_tts_pcm24k(
                 op_text, OPERATOR_VOICE, OPERATOR_STYLE, api_key
             )
@@ -2748,7 +3135,52 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
     render_path = output_wav
     if update_latest and output_wav == OUTPUT_WAV:
         render_path = f"{OUTPUT_WAV}.{uuid.uuid4().hex}.tmp"
+    segment_boundaries, segment_gaps = _telephone_segment_timing(segments)
     build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=render_path)
+    audio_mix_key = None
+    if audio_cues is not None or essential_sequence_pcm is not None:
+        if __package__:
+            from . import audio_mixer
+        else:
+            import audio_mixer
+        effective_mix_settings = {
+            **audio_mixer.DEFAULT_MIX_SETTINGS,
+            **(mix_settings if isinstance(mix_settings, dict) else AUDIO_MIX_SETTINGS),
+        }
+        audio_manifest = {
+            "cues": audio_cues or [],
+            "essential_sequence_sha256": (
+                hashlib.sha256(essential_sequence_pcm).hexdigest()
+                if essential_sequence_pcm is not None
+                else None
+            ),
+        }
+        audio_mix_key = audio_mixer.mix_cache_key(
+            {
+                "operator": clean_spoken(op_text or ""),
+                "caller": clean_spoken(caller_text or ""),
+                "dialogue": [
+                    {
+                        "speaker": turn.get("speaker"),
+                        "text": clean_spoken(turn.get("text", "")),
+                    }
+                    for turn in turns
+                ],
+            },
+            profiles,
+            performance_directions or [],
+            audio_manifest,
+            effective_mix_settings,
+        )
+        if not effective_mix_settings["speech_only"] or essential_sequence_pcm is not None:
+            _apply_local_audio_mix(
+                render_path,
+                audio_cues or [],
+                effective_mix_settings,
+                essential_sequence_pcm=essential_sequence_pcm,
+                segment_boundaries=segment_boundaries,
+                segment_gaps=segment_gaps,
+            )
     if update_latest:
         if not _validate_asterisk_wav(render_path):
             try:
@@ -2763,6 +3195,7 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                 os.remove(render_path)
             except FileNotFoundError:
                 pass
+    return audio_mix_key
 
 
 def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_style, api_key):
@@ -2848,9 +3281,119 @@ def _cached_stage_pcm(cache_name, cache_key, render):
     return pcm
 
 
+def _reusable_operator_asset(text):
+    if AUDIO_LIBRARY is None or not text:
+        return None
+    try:
+        return AUDIO_LIBRARY.find_reusable_speech(
+            clean_spoken(text), voice=OPERATOR_VOICE
+        )
+    except (OSError, ValueError):
+        LOGGER.warning("Reusable Operator speech lookup failed; using its existing TTS path.")
+        return None
+
+
+def _operator_audio_cache_key(case_id, stage_index, text, asset=None):
+    if not text:
+        return None
+    descriptor = {
+        "case_id": case_id,
+        "stage": stage_index,
+        "text": text,
+        "voice": OPERATOR_VOICE,
+        "style": OPERATOR_STYLE,
+        "reusable_asset": (
+            {
+                "id": asset["id"],
+                "revision": asset["revision"],
+                "content_sha256": asset["content_sha256"],
+            }
+            if asset
+            else None
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _reusable_operator_pcm(text, asset=None):
+    asset = asset or _reusable_operator_asset(text)
+    if not asset:
+        return None
+    try:
+        content = AUDIO_LIBRARY.read_audio(
+            asset["id"], kind="master", revision=asset["revision"]
+        )
+    except (OSError, ValueError):
+        LOGGER.warning(
+            "Reusable Operator recording %s is unavailable; using its existing TTS path.",
+            asset["id"],
+        )
+        return None
+
+    try:
+        with wave.open(io.BytesIO(content), "rb") as wav_file:
+            if (
+                wav_file.getnchannels() == 1
+                and wav_file.getsampwidth() == 2
+                and wav_file.getframerate() == 24000
+                and 0 < wav_file.getnframes() <= 24000 * 60
+            ):
+                pcm = wav_file.readframes(wav_file.getnframes())
+                if pcm and len(pcm) % 2 == 0:
+                    return pcm
+    except (OSError, EOFError, wave.Error):
+        pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        LOGGER.warning(
+            "Reusable Operator recording %s needs FFmpeg conversion; using TTS.",
+            asset["id"],
+        )
+        return None
+    command = [
+        ffmpeg_bin,
+        "-v", "error",
+        "-nostdin",
+        "-i", "pipe:0",
+        "-t", "60",
+        "-vn",
+        "-ac", "1",
+        "-ar", "24000",
+        "-c:a", "pcm_s16le",
+        "-f", "s16le",
+        "pipe:1",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=content,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        LOGGER.warning(
+            "Reusable Operator conversion failed (%s); using TTS.",
+            type(error).__name__,
+        )
+        return None
+    if result.returncode != 0 or not result.stdout or len(result.stdout) % 2:
+        LOGGER.warning(
+            "Reusable Operator recording %s was not convertible; using TTS.",
+            asset["id"],
+        )
+        return None
+    return result.stdout
+
+
 def _render_case_stage(
     state, api_key, op_text, theme, output_wav=OUTPUT_WAV, update_latest=True,
-    write_fallback=True, opening_turns=None
+    write_fallback=True, opening_turns=None, audio_cues=None,
+    sound_puzzle_recipe=None, mix_settings=None
 ):
     if state.get("game_mode") == "christmas":
         prepared = load_christmas_prepared()
@@ -2900,33 +3443,118 @@ def _render_case_stage(
     dialogue_key = hashlib.sha256(
         json.dumps(dialogue_descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-    operator_key = None
-    if op_text:
-        operator_descriptor = {
-            "case_id": case_id,
-            "stage": stage_index,
-            "text": op_text,
-            "voice": OPERATOR_VOICE,
-            "style": OPERATOR_STYLE,
-        }
-        operator_key = hashlib.sha256(
-            json.dumps(operator_descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()
-
-    render_call(
-        api_key,
-        op_text=op_text,
-        dialogue_turns=turns,
-        speaker_profiles=profiles,
-        caller_voice=theme["voice"],
-        caller_style=theme["voice_style"],
-        sfx_tag=theme["sfx_tag"],
-        output_wav=output_wav,
-        dialogue_cache_key=dialogue_key,
-        operator_cache_key=operator_key,
-        update_latest=update_latest,
-        write_fallback=write_fallback,
+    production_directions = stage.get("production_directions", {})
+    if not isinstance(production_directions, dict):
+        production_directions = {}
+    performance_directions = stage.get(
+        "performance_directions",
+        production_directions.get("performance", stage.get("performance", [])),
     )
+    if not isinstance(performance_directions, list):
+        performance_directions = [performance_directions]
+    selected_audio_cues = (
+        _snapshot_stage_audio_cues(state, stage, stage_index, "recovery")
+        if audio_cues is None
+        else audio_cues
+    )
+    production_enabled = (
+        not mix_settings.get("speech_only", False)
+        if isinstance(mix_settings, dict)
+        else AUDIO_PRODUCTION_ENABLED
+    )
+    selected_sound_puzzle = _sound_puzzle_recipe_for_stage(
+        state,
+        stage,
+        "recovery",
+        existing_recipe=sound_puzzle_recipe,
+        production_enabled=production_enabled,
+    )
+    essential_sequence_pcm = None
+    if selected_sound_puzzle:
+        specification = selected_sound_puzzle.get("specification", {})
+        snapshot = selected_sound_puzzle.get("asset_snapshot")
+        if snapshot and AUDIO_LIBRARY is not None and production_enabled:
+            theme_id, character_ids, interpretation_id, _ = (
+                _local_audio_selection_context(state)
+            )
+            try:
+                prepared = audio_puzzles.prepare_required_sound_puzzle(
+                    specification,
+                    stage.get("answer"),
+                    AUDIO_LIBRARY,
+                    theme_id,
+                    character_ids=character_ids,
+                    interpretation_id=interpretation_id,
+                    reserved_codes=RESERVED_CODES,
+                    pinned_snapshot=snapshot,
+                )
+                essential_sequence_pcm = prepared["pcm_s16le_mono_8khz"]
+            except (
+                audio_puzzles.SoundPuzzleError,
+                ValueError,
+                OSError,
+            ) as error:
+                LOGGER.warning(
+                    "Count-based sound puzzle uses spoken recovery for stage %s (%s).",
+                    stage.get("stage", "?"),
+                    type(error).__name__,
+                )
+        if essential_sequence_pcm is None:
+            spoken_recovery = selected_sound_puzzle.get(
+                "spoken_recovery", ""
+            )
+            if spoken_recovery:
+                op_text = "Accessible version of the sound clue. " + spoken_recovery
+    operator_asset = _reusable_operator_asset(op_text) if op_text else None
+    operator_key = _operator_audio_cache_key(
+        case_id, stage_index, op_text, operator_asset
+    )
+    render_options = {
+        "dialogue_turns": turns,
+        "speaker_profiles": profiles,
+        "caller_voice": theme["voice"],
+        "caller_style": theme["voice_style"],
+        "sfx_tag": theme["sfx_tag"],
+        "output_wav": output_wav,
+        "dialogue_cache_key": dialogue_key,
+        "operator_cache_key": operator_key,
+        "update_latest": update_latest,
+        "write_fallback": write_fallback,
+        "audio_cues": selected_audio_cues,
+        "performance_directions": performance_directions,
+        "essential_sequence_pcm": essential_sequence_pcm,
+        "reusable_operator_asset": operator_asset,
+        "mix_settings": mix_settings,
+    }
+    if __package__:
+        from . import audio_mixer
+    else:
+        import audio_mixer
+    try:
+        return render_call(api_key, op_text=op_text, **render_options)
+    except audio_mixer.AudioMixError:
+        spoken_recovery = (
+            selected_sound_puzzle.get("spoken_recovery", "")
+            if selected_sound_puzzle
+            else ""
+        )
+        if essential_sequence_pcm is None or not spoken_recovery:
+            raise
+        LOGGER.warning(
+            "Count-based sound puzzle uses spoken recovery after a local mixing failure."
+        )
+        fallback_text = "Accessible version of the sound clue. " + spoken_recovery
+        fallback_asset = _reusable_operator_asset(fallback_text)
+        render_options["essential_sequence_pcm"] = None
+        render_options["operator_cache_key"] = _operator_audio_cache_key(
+            case_id, stage_index, fallback_text, fallback_asset
+        )
+        render_options["reusable_operator_asset"] = fallback_asset
+        return render_call(
+            api_key,
+            op_text=fallback_text,
+            **render_options,
+        )
 
 
 # =============================================================================
@@ -3626,7 +4254,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
                 turns = stages[source_stage].get("success_transition", [])
                 if isinstance(turns, list):
                     opening_turns = turns
-        _render_case_stage(
+        audio_mix_key = _render_case_stage(
             target,
             get_api_key(),
             audio.get("operator_text"),
@@ -3635,7 +4263,12 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             update_latest=False,
             write_fallback=False,
             opening_turns=opening_turns,
+            audio_cues=audio.get("cue_snapshots", []),
+            sound_puzzle_recipe=audio.get("sound_puzzle"),
+            mix_settings=audio.get("mix_settings"),
         )
+        if audio_mix_key:
+            audio["mix_key"] = audio_mix_key
         return
     if kind == "call":
         dialogue_options = {}
@@ -3645,7 +4278,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             speaker_profiles = audio.get("speaker_profiles")
             if isinstance(speaker_profiles, dict):
                 dialogue_options["speaker_profiles"] = speaker_profiles
-        render_call(
+        audio_mix_key = render_call(
             get_api_key(),
             op_text=audio.get("operator_text"),
             caller_text=audio.get("caller_text"),
@@ -3655,8 +4288,13 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             output_wav=output_path,
             update_latest=False,
             write_fallback=False,
+            audio_cues=audio.get("cue_snapshots", []),
+            performance_directions=audio.get("performance_directions", []),
+            mix_settings=audio.get("mix_settings"),
             **dialogue_options,
         )
+        if audio_mix_key:
+            audio["mix_key"] = audio_mix_key
         return
     if kind == "operator":
         render_call(
@@ -3912,6 +4550,41 @@ def _begin_gameplay_transition(
             "superseded_by_new_transition",
         )
     transition_id = uuid.uuid4().hex
+    audio_recipe = copy.deepcopy(audio)
+    if audio_recipe.get("kind") in {"stage", "call"}:
+        audio_recipe["mix_settings"] = dict(AUDIO_MIX_SETTINGS)
+    if audio_recipe.get("kind") == "stage":
+        target_state = copy.deepcopy(pending_state)
+        _apply_transition_updates(target_state, updates)
+        target_stage_index = target_state.get("current_stage", 0)
+        stages = target_state.get("case", {}).get("stages", [])
+        if (
+            type(target_stage_index) is int
+            and 0 <= target_stage_index < len(stages)
+            and isinstance(stages[target_stage_index], dict)
+        ):
+            target_stage = stages[target_stage_index]
+            audio_recipe["cue_snapshots"] = _snapshot_stage_audio_cues(
+                target_state,
+                target_stage,
+                target_stage_index,
+                transition_id,
+            )
+            sound_puzzle_recipe = _sound_puzzle_recipe_for_stage(
+                target_state,
+                target_stage,
+                transition_id,
+            )
+            if sound_puzzle_recipe is not None:
+                audio_recipe["sound_puzzle"] = sound_puzzle_recipe
+        else:
+            audio_recipe["cue_snapshots"] = []
+    elif audio_recipe.get("kind") == "call":
+        audio_recipe["cue_snapshots"] = _snapshot_ending_audio_cues(
+            pending_state,
+            updates.get("terminal_outcome"),
+            transition_id,
+        )
     pending_state["pending_transition"] = {
         "transition_id": transition_id,
         "action": action,
@@ -3919,7 +4592,7 @@ def _begin_gameplay_transition(
         "case_id": pending_state["case_id"],
         "source_stage": pending_state.get("current_stage", 0),
         "updates": updates,
-        "audio": audio,
+        "audio": audio_recipe,
         "recording_file": f"transition-{transition_id}.wav",
         "phase": "requested",
         "requested_at": _utc_now(),
@@ -4604,6 +5277,34 @@ def validate_case_data(
             raise ValueError(f"stage {index} answer uses a reserved telephone code")
         if answer in answers:
             raise ValueError(f"stage {index} repeats an earlier answer")
+        if "sound_puzzle" in stage:
+            try:
+                audio_puzzles.validate_sound_puzzle(
+                    stage["sound_puzzle"],
+                    answer,
+                    reserved_codes=RESERVED_CODES,
+                    used_answers=answers,
+                )
+            except audio_puzzles.SoundPuzzleError as error:
+                raise ValueError(
+                    f"stage {index} has an invalid sound puzzle"
+                ) from error
+        audio_cues = stage.get("audio_cues", [])
+        if (
+            not isinstance(audio_cues, list)
+            or len(audio_cues) > audio_library.MAX_CUES_PER_SCENE
+        ):
+            raise ValueError(f"stage {index} has too many or invalid audio cues")
+        cue_ids = []
+        for cue in audio_cues:
+            try:
+                cue_ids.append(
+                    audio_library.validate_cue_specification(cue)["cue_id"]
+                )
+            except audio_library.AudioLibraryError as error:
+                raise ValueError(f"stage {index} has an invalid audio cue") from error
+        if len(cue_ids) != len(set(cue_ids)):
+            raise ValueError(f"stage {index} repeats an audio cue identifier")
         answers.add(answer)
 
         turns = stage.get("dialogue_turns")
@@ -4794,6 +5495,19 @@ def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
     solve_inputs = []
     post_solve_audits = []
     for index, stage in enumerate(case_data["stages"], start=1):
+        player_visible_clues = _stage_puzzle_clues(stage)
+        sound_puzzle = stage.get("sound_puzzle")
+        if isinstance(sound_puzzle, dict):
+            try:
+                player_visible_clues["audio_evidence"] = (
+                    audio_puzzles.answer_blind_sequence_summary(
+                        {"groups": sound_puzzle.get("groups")}
+                    )
+                )
+            except audio_puzzles.SoundPuzzleError:
+                player_visible_clues["audio_evidence"] = {
+                    "audible_evidence": "A countable sound clue is available."
+                }
         target_levels = (
             (1, 2)
             if christmas and index == len(case_data["stages"])
@@ -4803,7 +5517,7 @@ def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
         )
         solve_inputs.append({
             "stage": stage["stage"],
-            "player_visible_clues": _stage_puzzle_clues(stage),
+            "player_visible_clues": player_visible_clues,
             "previously_available_clues": [
                 {
                     "stage": earlier["stage"],
