@@ -413,6 +413,212 @@ class CreativeResourceTests(unittest.TestCase):
         self.assertEqual(first["The Operator"]["voice"], "Kore")
         self.assertNotEqual(first["James Gillies"]["voice"], "Kore")
 
+    def test_refined_character_directions_are_compact_cited_and_ranked(self):
+        self.assertEqual(len(creative_resources.CHARACTER_PROFILES), 113)
+        self.assertEqual(len(creative_resources.GEMINI_PREBUILT_VOICE_TRAITS), 30)
+        self.assertEqual(
+            set(creative_resources.GEMINI_PREBUILT_VOICE_TRAITS),
+            set(creative_resources.VOICE_ALTERNATIVE_RANKING),
+        )
+        self.assertEqual(len(creative_resources.CHARACTER_PROFILE_REFINEMENTS), 47)
+        self.assertEqual(
+            sum(
+                bool(profile["voice_casting"]["alternative_voices"])
+                for profile in creative_resources.CHARACTER_PROFILES.values()
+            ),
+            50,
+        )
+        for character_id in creative_resources.CHARACTER_PROFILE_REFINEMENTS:
+            profile = creative_resources.CHARACTER_PROFILES[character_id]
+            with self.subTest(character_id=character_id):
+                direction = profile["voice_casting"]["performance_direction"]
+                self.assertGreaterEqual(len(direction), 150)
+                self.assertLessEqual(len(direction), 240)
+                self.assertTrue(profile["voice_casting"]["alternative_voices"])
+                self.assertNotIn("Kore", profile["voice_casting"]["alternative_voices"])
+
+        brackenreid = creative_resources.CHARACTER_PROFILES["thomas_brackenreid"]
+        self.assertIn("Yorkshire/South Yorkshire", brackenreid["accent"])
+        self.assertNotIn("Scottish", brackenreid["accent"])
+        self.assertIn(
+            "actor's Sheffield birthplace",
+            brackenreid["voice_research"]["uncertainty"],
+        )
+        wesker = creative_resources.CHARACTER_PROFILES["albert_wesker_game"]
+        self.assertIn("intellectual superiority", wesker["voice_casting"]["performance_direction"])
+        self.assertIn("Gacrux", wesker["voice_casting"]["alternative_voices"])
+        self.assertEqual(
+            creative_resources.THEME_PROFILES["haunted_hotel_1930s"][
+                "voice_research"
+            ]["reference"],
+            "tower_of_terror_portrayal",
+        )
+        context = creative_resources.select_theme_context(
+            "31",
+            interpretation_id="holmes_jeremy_brett",
+            rng=random.Random(21022),
+        )
+        prompt_characters = creative_resources.generation_prompt_context(
+            context
+        )["selected_characters"]
+        holmes_prompt = next(
+            character for character in prompt_characters
+            if character["character_id"] == "sherlock_holmes_brett"
+        )
+        self.assertIn("performance_direction", holmes_prompt)
+        self.assertNotIn("voice_research", holmes_prompt)
+        self.assertNotIn("alternative_voices", holmes_prompt)
+
+    def test_established_voice_collision_uses_ranked_alternative_and_current_direction(self):
+        context = creative_resources.select_theme_context(
+            "31",
+            interpretation_id="holmes_jeremy_brett",
+            rng=random.Random(21021),
+        )
+        case = {
+            "supporting_characters": ["Sherlock Holmes", "Professor Moriarty"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Sherlock Holmes", "text": "Observe the evidence."},
+                    {"speaker": "Professor Moriarty", "text": "I have."},
+                ]
+            }],
+        }
+        profiles = engine._case_voice_profiles(
+            case, "Sherlock Holmes", creative_context=context
+        )
+        holmes = creative_resources.CHARACTER_PROFILES["sherlock_holmes_brett"]
+        moriarty = creative_resources.CHARACTER_PROFILES["professor_moriarty"]
+        self.assertEqual(
+            profiles["Sherlock Holmes"]["style"],
+            holmes["voice_casting"]["performance_direction"],
+        )
+        self.assertIn(
+            profiles["Sherlock Holmes"]["voice"],
+            holmes["voice_casting"]["alternative_voices"],
+        )
+        self.assertEqual(
+            profiles["Professor Moriarty"]["style"],
+            moriarty["voice_casting"]["performance_direction"],
+        )
+        self.assertNotEqual(
+            profiles["Sherlock Holmes"]["voice"],
+            profiles["Professor Moriarty"]["voice"],
+        )
+
+    def test_authoritative_direction_replaces_stale_history_but_keeps_compatible_voice(self):
+        context = creative_resources.select_theme_context(
+            "32", interpretation_id="murdoch_early"
+        )
+        character = creative_resources.character_profile_for_speaker(
+            "William Murdoch", context
+        )
+        history_key = engine._creative_voice_history_key(character, context)
+        case = {
+            "supporting_characters": ["William Murdoch"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "William Murdoch", "text": "The evidence is clear."}
+                ]
+            }],
+        }
+        stale_profile = {"voice": "Sadachbia", "style": "Old generic direction."}
+        profiles = engine._case_voice_profiles(
+            case,
+            "The Caller",
+            recent_history=[{"creative_voice_profiles": {history_key: stale_profile}}],
+            creative_context=context,
+        )
+        self.assertEqual(profiles["William Murdoch"]["voice"], "Sadachbia")
+        self.assertEqual(
+            profiles["William Murdoch"]["style"],
+            character["voice_casting"]["performance_direction"],
+        )
+
+    def test_owner_approved_established_voice_precedes_provisional_history(self):
+        context = creative_resources.select_theme_context(
+            "33", interpretation_id="miss_marple"
+        )
+        approved = copy.deepcopy(
+            creative_resources.CHARACTER_PROFILES["miss_marple"]
+        )
+        approved["voice_casting"].update({
+            "status": "owner_approved_permanent",
+            "voice": "Erinome",
+            "performance_direction": "Owner-approved English voice, calm and precise.",
+            "owner_approved": True,
+        })
+        case = {
+            "supporting_characters": ["Miss Jane Marple"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Miss Jane Marple", "text": "I have noticed a pattern."}
+                ]
+            }],
+        }
+        with patch.dict(
+            creative_resources.CHARACTER_PROFILES,
+            {"miss_marple": approved},
+        ):
+            profiles = engine._case_voice_profiles(
+                case,
+                "The Caller",
+                recent_history=[{
+                    "voice_profiles": {
+                        "Miss Jane Marple": {
+                            "voice": "Gacrux",
+                            "style": "Stale provisional direction.",
+                        }
+                    }
+                }],
+                creative_context=context,
+            )
+        self.assertEqual(profiles["Miss Jane Marple"]["voice"], "Erinome")
+        self.assertEqual(
+            profiles["Miss Jane Marple"]["style"],
+            "Owner-approved English voice, calm and precise.",
+        )
+
+    def test_original_character_voice_casting_uses_direction_traits(self):
+        direction = (
+            "Adult Norwegian woman, mature, gravelly low register, deliberate "
+            "cadence and precise diction."
+        )
+        case = {
+            "supporting_characters": ["Marta Lind"],
+            "character_voice_directions": [
+                {"speaker": "Marta Lind", "direction": direction}
+            ],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Marta Lind", "text": "The signal came from the north."}
+                ]
+            }],
+        }
+        profiles = engine._case_voice_profiles(case, "The Caller")
+        selected = profiles["Marta Lind"]
+        self.assertIn(
+            creative_resources.GEMINI_PREBUILT_VOICE_TRAITS[selected["voice"]],
+            {"Gravelly", "Mature", "Firm"},
+        )
+        self.assertEqual(selected["style"], direction)
+        self.assertNotEqual(selected["voice"], "Kore")
+
+        historical = engine._case_voice_profiles(
+            case,
+            "The Caller",
+            recent_history=[{
+                "voice_profiles": {
+                    "Marta Lind": {
+                        "voice": "Sulafat",
+                        "style": "Stale generic English direction.",
+                    }
+                }
+            }],
+        )
+        self.assertEqual(historical["Marta Lind"]["voice"], "Sulafat")
+        self.assertEqual(historical["Marta Lind"]["style"], direction)
+
     def test_new_theme_casts_keep_interpretations_and_provisional_voices_compatible(self):
         for theme_code, interpretation_id in (
             ("28", "silent_hill_1_game"),

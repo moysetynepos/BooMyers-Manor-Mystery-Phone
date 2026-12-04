@@ -145,7 +145,7 @@ be original, appropriately licensed, or otherwise suitable for use.
 
 ## Character profiles and references
 
-The registry currently contains 112 stable character-profile records. Each
+The registry currently contains 113 stable character-profile records. Each
 record models identity, display name/aliases, universe, source/interpretation,
 timeline, personality, nationality/geography, accent, speaking style,
 relationships, motivations, restrictions, voice characteristics, casting
@@ -218,9 +218,49 @@ owner-approved yet. Candidate voice identifiers and directions are stored
 beside each assigned profile in `creative_resources.py`; the private example
 contains an invented candidate only. These suggestions are
 untested and do not claim to reproduce an actor or a source character's exact
-voice. Where two provisional candidates collide in one cast, the engine uses a
-distinct fallback voice when possible and saves the resulting case assignment.
-Previously saved cases retain their stored assignments.
+voice. Where two provisional candidates collide in one cast, the engine uses
+the character's ranked alternatives, then descriptor-compatible alternatives,
+preserving the character-specific performance direction. The case assignment
+is saved, and previously saved cases retain their stored voice assignments and
+recordings.
+
+### Assignment 21D performance refinement
+
+The offline review refined 47 prominent established-character profiles and
+added ranked alternatives to 50 profiles. Directions for the refined set are
+163–208 characters, within the 150–240-character target; other existing
+profiles retain shorter directions where appropriate. Six provisional primary
+voice candidates were changed: Julia Ogden, Dracula, James Sunderland (original
+game), Heather Mason, Albert Wesker, and the Ghost Host. Updated profiles
+distinguish character behaviour,
+continuity, accent and vocal delivery; selected references and unresolved
+accent/adaptation questions are stored locally in `voice_research` metadata
+and are not sent as dialogue prompts.
+
+The local Gemini preset catalogue records Google's short voice descriptors
+(for example, *Gravelly*, *Mature*, *Youthful*, and *Even*) and a small ranked
+alternative list. Those descriptors do not establish accent, gender, precise
+age, or reliable phonetic qualities. Candidate assignments therefore remain
+provisional; style directions do not claim to transform an incompatible base
+voice. Original characters use their generated performance directions to rank
+compatible available descriptors before casting; this cannot verify an accent
+or gender match without listening. No voice was auditioned or heard for this
+refinement. In particular,
+Thomas Craig's Sheffield birthplace and his reported Yorkshire screen accent
+are distinguished from claims about Thomas Brackenreid's exact birthplace.
+Murdoch's profile uses the Toronto series setting without inventing a narrower
+regional accent. Selected game and screen interpretations are kept separate;
+their sources guide original performances, never actor imitation.
+
+The TTS models, retry policy and synthesis request budget are unchanged.
+Character directions travel as `speechMetadata.style` in single- and
+two-speaker synthesis and as per-turn metadata for larger casts, separate from
+the spoken dialogue text. Existing retries that omit style metadata may lose
+delivery nuance if that attempt succeeds; the final established single-voice
+fallback also uses the caller/theme style rather than each character's complete
+direction. No extra generation or voice-selection requests were added. There
+were no auditions, paid API requests, latency measurements, or claims of
+audibly verified improvement for Assignment 21D.
 
 To approve a permanent assignment later:
 
@@ -237,9 +277,9 @@ To approve a permanent assignment later:
 
 ### Later controlled audition plan
 
-No audition or paid TTS request was made for Assignment 21. When the owner
-chooses to test voices, use a small, isolated, owner-confirmed run; do not
-generate or preview a future adventure. Read the same neutral original lines
+No audition or paid TTS request was made for the Assignment 21D refinement.
+When the owner chooses to test voices, use a small, isolated, owner-confirmed
+run; do not generate or preview a future adventure. Read the same neutral lines
 with each candidate:
 
 > “Good morning. It is a pleasure to meet you.”

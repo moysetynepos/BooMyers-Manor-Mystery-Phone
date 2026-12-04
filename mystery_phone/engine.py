@@ -164,39 +164,6 @@ OPERATOR_STYLE = (
 )
 OPERATOR_NAME = "The Operator"
 
-RECURRING_CHARACTER_VOICES = {
-    "william murdoch": {
-        "voice": "Iapetus",
-        "style": "Measured Canadian English, clear mid-range pitch, precise consonants, "
-        "careful pacing and quietly analytical manner. Original characterization only.",
-    },
-    "george crabtree": {
-        "voice": "Achird",
-        "style": "Friendly Canadian English, lighter pitch, eager forward pacing, "
-        "warm enthusiasm and an occasional breathless turn of phrase.",
-    },
-    "thomas brackenreid": {
-        "voice": "Algenib",
-        "style": "Low, gravelly Scottish-Canadian English, clipped deliberate pacing, "
-        "commanding authority and dry impatience.",
-    },
-    "julia ogden": {
-        "voice": "Leda",
-        "style": "Educated Canadian English, clear feminine mid-range pitch, composed "
-        "measured pace and precise, reassuring delivery.",
-    },
-    "henry higgins": {
-        "voice": "Rasalgethi",
-        "style": "Warm Canadian English, bright mid-range pitch, quick lively pacing, "
-        "earnest curiosity and a touch of comic fluster.",
-    },
-    "llewellyn watts": {
-        "voice": "Zubenelgenubi",
-        "style": "Soft Canadian English, lower relaxed pitch, reflective pacing, "
-        "thoughtful pauses and understated dry wit.",
-    },
-}
-
 RECURRING_CHARACTER_ALIASES = {
     "william murdoch": ("william murdoch", "murdoch"),
     "george crabtree": ("george crabtree", "crabtree"),
@@ -206,53 +173,22 @@ RECURRING_CHARACTER_ALIASES = {
     "llewellyn watts": ("llewellyn watts", "george watts", "watts"),
 }
 
-VOICE_PROFILE_POOL = (
-    {"voice": "Zephyr", "style": "Bright English diction, light mid-range pitch, "
-     "quick pacing and a curious, open delivery."},
-    {"voice": "Puck", "style": "Upbeat English diction, animated pitch, brisk pacing "
-     "and a playful, theatrical manner."},
-    {"voice": "Charon", "style": "Authoritative English diction, low steady pitch, "
-     "measured pace and formal, deliberate delivery."},
-    {"voice": "Schedar", "style": "Even British English, balanced mid-range pitch, "
-     "measured pacing and composed, exact delivery."},
-    {"voice": "Aoede", "style": "Breezy English diction, light pitch, flowing pace "
-     "and an easy, imaginative manner."},
-    {"voice": "Autonoe", "style": "Bright English diction, clear upper-mid pitch, "
-     "crisp pacing and lively, alert delivery."},
-    {"voice": "Enceladus", "style": "Soft English diction, breathy low-mid pitch, "
-     "slow pacing and an intimate, uncanny manner."},
-    {"voice": "Umbriel", "style": "Easy-going English diction, relaxed pitch, gentle "
-     "pacing and understated delivery."},
-    {"voice": "Algieba", "style": "Smooth English diction, rounded mid-low pitch, "
-     "controlled pacing and polished delivery."},
-    {"voice": "Erinome", "style": "Clear English diction, medium pitch, precise "
-     "pacing and an observant, practical manner."},
-    {"voice": "Achernar", "style": "Soft English diction, light pitch, gentle pacing "
-     "and a careful, reassuring manner."},
-    {"voice": "Alnilam", "style": "Firm English diction, lower pitch, clipped pacing "
-     "and confident, direct delivery."},
-    {"voice": "Pulcherrima", "style": "Forward English diction, expressive mid-range "
-     "pitch, assertive pacing and candid delivery."},
-    {"voice": "Callirrhoe", "style": "Easy-going British English, warm mid-range pitch, "
-     "unhurried pacing and a conversational manner."},
-    {"voice": "Despina", "style": "Smooth British English, clear mid-range pitch, "
-     "controlled pacing and quietly confident delivery."},
-    {"voice": "Orus", "style": "Firm British English, lower mid-range pitch, clipped "
-     "pacing and direct, purposeful delivery."},
-    {"voice": "Vindemiatrix", "style": "Gentle British English, light mid-range pitch, "
-     "careful pacing and a thoughtful, reassuring manner."},
-    {"voice": "Fenrir", "style": "Excitable British English, energetic pitch, brisk "
-     "pacing and expressive, impulsive delivery."},
-    {"voice": "Gacrux", "style": "Mature British English, lower pitch, deliberate "
-     "pacing and a resonant, steady manner."},
-    {"voice": "Laomedeia", "style": "Bright British English, lively mid-range pitch, "
-     "quick pacing and upbeat, animated delivery."},
-    {"voice": "Sadachbia", "style": "Lively English diction, energetic pitch, quick "
-     "pacing and an eager, good-humoured manner."},
-    {"voice": "Sadaltager", "style": "Knowledgeable English diction, lower mid-range "
-     "pitch, deliberate pacing and a thoughtful, precise manner."},
-    {"voice": "Sulafat", "style": "Warm English diction, gentle mid-range pitch, "
-     "unhurried pacing and kindly, expressive delivery."},
+RECURRING_CHARACTER_PROFILE_IDS = {
+    "william murdoch": "william_murdoch",
+    "george crabtree": "george_crabtree",
+    "thomas brackenreid": "thomas_brackenreid",
+    "julia ogden": "julia_ogden",
+    "henry higgins": "henry_higgins",
+    "llewellyn watts": "llewellyn_watts",
+}
+
+VOICE_PROFILE_POOL = tuple(
+    {
+        "voice": voice,
+        "style": "Clear, intelligible English with a distinct, natural conversational delivery.",
+    }
+    for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+    if voice != OPERATOR_VOICE
 )
 
 PRIVATE_PROFILE_SCHEMA_VERSION = 2
@@ -1633,6 +1569,54 @@ def _creative_voice_history_key(character, creative_context):
     return "|".join((identity_id, interpretation_id, continuity_id))
 
 
+def _ranked_voice_alternatives(base_voice, style, character=None):
+    ranked = []
+    if isinstance(character, dict):
+        ranked.extend(
+            character.get("voice_casting", {}).get("alternative_voices", [])
+        )
+
+    direction = str(style or "").casefold()
+    descriptor_groups = (
+        (("gravel", "raspy", "rough"), ("Gravelly", "Mature", "Firm")),
+        (("mature", "elderly", "older"), ("Mature", "Warm", "Knowledgeable")),
+        (("youthful", "teenage", "young"), ("Youthful", "Bright", "Gentle")),
+        (("soft", "gentle", "quiet"), ("Soft", "Gentle", "Warm")),
+        (("deep", "low", "resonant"), ("Mature", "Gravelly", "Firm")),
+        (("polished", "smooth", "cultivated"), ("Smooth", "Informative", "Even")),
+        (("bright", "lively", "energetic"), ("Bright", "Upbeat", "Excitable")),
+        (("warm", "kindly", "reassuring"), ("Warm", "Friendly", "Easy-going")),
+        (("firm", "authoritative", "forceful"), ("Firm", "Knowledgeable", "Informative")),
+        (("clear", "precise", "measured"), ("Clear", "Even", "Informative")),
+        (("breathy", "intimate", "hollow"), ("Breathy", "Soft", "Gentle")),
+        (("upbeat", "playful", "cheerful"), ("Upbeat", "Lively", "Breezy")),
+    )
+    for words, preferred_traits in descriptor_groups:
+        if any(word in direction for word in words):
+            ranked.extend(
+                voice for voice, trait
+                in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS.items()
+                if trait in preferred_traits
+            )
+    ranked.extend(
+        creative_resources.VOICE_ALTERNATIVE_RANKING.get(base_voice, ())
+    )
+    ranked.extend(
+        voice for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+        if voice != OPERATOR_VOICE
+    )
+    unique = []
+    for voice in ranked:
+        if (
+            voice != base_voice
+            and voice != OPERATOR_VOICE
+            and voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+            and voice not in unique
+        ):
+            unique.append(voice)
+    return unique
+
+
 def voice_profile_for_character(speaker, creative_context=None, private_profile=None):
     """Return a stable prebuilt voice and descriptive style for a speaker."""
     normalized = " ".join(str(speaker).casefold().split())
@@ -1658,6 +1642,19 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
     profile = creative_resources.character_profile_for_speaker(
         speaker, creative_context, include_incompatible=True
     )
+    character_name = _recurring_character_identity(speaker)
+    if profile is None and character_name:
+        recurring_profile = creative_resources.CHARACTER_PROFILES[
+            RECURRING_CHARACTER_PROFILE_IDS[character_name]
+        ]
+        if (
+            not isinstance(creative_context, dict)
+            or not creative_context.get("interpretation_id")
+            or creative_context["interpretation_id"]
+            in recurring_profile["eligible_interpretations"]
+            or "*" in recurring_profile["eligible_interpretations"]
+        ):
+            profile = recurring_profile
     if profile:
         if (
             isinstance(creative_context, dict)
@@ -1681,9 +1678,6 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
                 "style": casting["performance_direction"],
             }
 
-    character_name = _recurring_character_identity(speaker)
-    if character_name:
-        return dict(RECURRING_CHARACTER_VOICES[character_name])
     if cat:
         assignment = cat.get("voice_assignment", {})
         if (
@@ -1856,19 +1850,18 @@ def _case_voice_profiles(
     used_voices = set()
     non_speaking_speakers = set()
 
-    def assign(speaker, profile, fixed=False):
+    def assign(speaker, profile, fixed=False, character_profile=None):
         profile = dict(profile)
         voice = profile.get("voice")
         if speaker != OPERATOR_NAME and voice == OPERATOR_VOICE:
             fixed = False
         if not fixed and (voice == OPERATOR_VOICE or voice in used_voices):
-            digest = hashlib.sha256(speaker.casefold().encode("utf-8")).digest()
-            start = digest[0] % len(VOICE_PROFILE_POOL)
-            for offset in range(len(VOICE_PROFILE_POOL)):
-                candidate = VOICE_PROFILE_POOL[(start + offset) % len(VOICE_PROFILE_POOL)]
-                if candidate["voice"] not in used_voices:
-                    profile["voice"] = candidate["voice"]
-                    voice = profile["voice"]
+            for candidate in _ranked_voice_alternatives(
+                voice, profile.get("style"), character_profile
+            ):
+                if candidate not in used_voices:
+                    profile["voice"] = candidate
+                    voice = candidate
                     break
         profiles[speaker] = profile
         used_voices.add(voice)
@@ -1891,9 +1884,22 @@ def _case_voice_profiles(
             creative_context,
             include_incompatible=True,
         )
+        if character is None and character_name:
+            recurring_profile = creative_resources.CHARACTER_PROFILES[
+                RECURRING_CHARACTER_PROFILE_IDS[character_name]
+            ]
+            if (
+                not isinstance(creative_context, dict)
+                or not creative_context.get("interpretation_id")
+                or creative_context["interpretation_id"]
+                in recurring_profile["eligible_interpretations"]
+                or "*" in recurring_profile["eligible_interpretations"]
+            ):
+                character = recurring_profile
         casting = character["voice_casting"] if character else {}
         if character and (
-            creative_context.get("interpretation_id")
+            isinstance(creative_context, dict)
+            and creative_context.get("interpretation_id")
             and creative_context["interpretation_id"]
             not in character["eligible_interpretations"]
             and "*" not in character["eligible_interpretations"]
@@ -1940,27 +1946,37 @@ def _case_voice_profiles(
                 fixed=True,
             )
             continue
-        if character_name:
-            assign(speaker, dict(RECURRING_CHARACTER_VOICES[character_name]), fixed=True)
-            continue
         history_key = _creative_voice_history_key(character, creative_context)
         if history_key and history_key in stable_established_profiles:
-            assign(speaker, stable_established_profiles[history_key])
-            continue
-        if not character and speaker in established_profiles:
-            assign(speaker, established_profiles[speaker])
+            historical_profile = dict(stable_established_profiles[history_key])
+            if casting.get("performance_direction"):
+                historical_profile["style"] = casting["performance_direction"]
+            assign(
+                speaker,
+                historical_profile,
+                character_profile=character,
+            )
             continue
         if (
             casting.get("voice")
             and casting["status"] == "provisional_candidate"
         ):
-            assign(
-                speaker,
-                {
+            historical_profile = established_profiles.get(speaker)
+            if isinstance(historical_profile, dict) and history_key is None:
+                selected_profile = dict(historical_profile)
+                selected_profile["style"] = casting["performance_direction"]
+            else:
+                selected_profile = {
                     "voice": casting["voice"],
                     "style": casting["performance_direction"],
-                },
-            )
+                }
+            assign(speaker, selected_profile, character_profile=character)
+            continue
+        if not character and speaker in established_profiles:
+            historical_profile = dict(established_profiles[speaker])
+            if normalized_speaker in voice_directions:
+                historical_profile["style"] = voice_directions[normalized_speaker]
+            assign(speaker, historical_profile)
             continue
         if cat and (
             private_assignment.get("status") == "provisional_candidate"
@@ -1978,7 +1994,12 @@ def _case_voice_profiles(
                 speaker, creative_context, private_profile
             )
             profile["style"] = voice_directions[normalized_speaker]
-            assign(speaker, profile)
+            preferred_voices = _ranked_voice_alternatives(
+                None, profile["style"], character
+            )
+            if preferred_voices:
+                profile["voice"] = preferred_voices[0]
+            assign(speaker, profile, character_profile=character)
             continue
 
     for speaker in speakers:
@@ -1990,7 +2011,14 @@ def _case_voice_profiles(
                 speaker, creative_context, private_profile
             )
         )
-        assign(speaker, profile)
+        character_name = _recurring_character_identity(speaker)
+        character = (
+            creative_resources.CHARACTER_PROFILES[
+                RECURRING_CHARACTER_PROFILE_IDS[character_name]
+            ]
+            if character_name else None
+        )
+        assign(speaker, profile, character_profile=character)
     return profiles
 
 

@@ -46,6 +46,11 @@ OPERATOR_VOICE_ASSIGNMENT = {
 }
 
 SOURCE_REFERENCES = {
+    "gemini_tts_voice_catalogue": (
+        "Google AI for Developers, Gemini speech generation and prebuilt "
+        "voice catalogue: "
+        "https://ai.google.dev/gemini-api/docs/generate-content/speech-generation"
+    ),
     "league": (
         "The League of Gentlemen television series; British Comedy Guide "
         "character index: "
@@ -57,10 +62,62 @@ SOURCE_REFERENCES = {
     ),
     "murdoch": (
         "Murdoch Mysteries television series; use the selected series-era "
-        "screen continuity as the primary reference."
+        "screen continuity as the primary reference. Character overview: "
+        "https://thecanadianencyclopedia.ca/en/article/murdoch-mysteries"
     ),
     "holmes": "Arthur Conan Doyle's Sherlock Holmes stories and the selected adaptation.",
     "christie": "Agatha Christie's Miss Marple stories; no Hercule Poirot continuity.",
+    "brackenreid_portrayal": (
+        "CBC Media Centre, Thomas Craig bio: "
+        "https://www.cbc.ca/mediacentre/thomas-craig.html ; Beach Metro "
+        "interview describing the Yorkshire accent as authentic: "
+        "https://beachmetro.com/2024/08/22/reel-beach-a-lake-side-chat-with-thomas-craig-of-murdoch-mysteries/ ; "
+        "The Standard interview describes Brackenreid as a Yorkshireman: "
+        "https://www.standard.co.uk/stayingin/murdoch-mysteries-interview-thomas-craig-on-his-return-in-the-canadian-series-a3163281.html"
+    ),
+    "wesker_portrayal": (
+        "D.C. Douglas interview about inheriting and evolving the Resident "
+        "Evil game portrayal: "
+        "https://dcdouglas.com/dc-douglas-interviews/capcom-wesker-resident-evil/"
+    ),
+    "silent_hill_james_portrayal": (
+        "Guy Cihi interview on James Sunderland's pain, anger, kindness, and "
+        "protectiveness: "
+        "https://www.silenthillmemories.net/creators/interviews/2010.10.30_interview_cihi_hell_descent_en.htm"
+    ),
+    "silent_hill_heather_portrayal": (
+        "Heather Morris interview on Heather Mason's fearlessness and strength: "
+        "https://www.silenthillmemories.net/creators/interviews/2012.01.01_morris_tgl_en.htm"
+    ),
+    "miss_marple_portrayal": (
+        "Review of Joan Hickson's BBC portrayal, emphasizing quiet observation "
+        "and measured certainty: "
+        "https://flaneur.me.uk/02/joan-hickson-as-miss-marple-bbc-1984-1992-review/"
+    ),
+    "pennywise_1990_portrayal": (
+        "1990 on-set Tim Curry interview discussing Pennywise as a 'smile gone "
+        "bad': https://earofnewt.com/2023/10/31/pennywise-in-the-flesh-the-full-transcript-of-my-exclusive-1990-interview-with-tim-curry-on-the-set-of-stephen-kings-it/"
+    ),
+    "jack_torrance_1980_portrayal": (
+        "Diane Johnson's description of Jack Torrance's short-block, mordant "
+        "delivery, quoted in: "
+        "https://www.slashfilm.com/1147228/finding-the-right-voice-for-jack-torrance-was-key-to-the-shinings-success/"
+    ),
+    "tower_of_terror_portrayal": (
+        "Syfy interview on Mark Silverman's Tower of Terror narration and "
+        "Carol Serling's approval: "
+        "https://www.syfy.com/syfy-wire/mark-silverman-rod-serling-twilight-zone-impersonator-interview"
+    ),
+    "stevie_wayne_portrayal": (
+        "The Fog (1980), character and late-night radio performance reference. "
+        "A reported DJ influence is secondary-source trivia, not a verified "
+        "regional-accent claim: https://www.imdb.com/title/tt0080749/trivia/"
+    ),
+    "ghost_host_portrayal": (
+        "Haunted Mansion attraction character reference. Accent labels vary "
+        "by attraction recording and secondary reference; no actor imitation "
+        "is intended: https://hauntedmansion.fandom.com/wiki/Ghost_Host"
+    ),
 }
 
 
@@ -800,6 +857,361 @@ RANDOM_SURPRISE_PROFILE = _theme_profile(
 RANDOM_SURPRISE_PROFILE["inherits_selected_theme_profile"] = True
 
 
+GEMINI_PREBUILT_VOICE_TRAITS = {
+    "Achernar": "Soft",
+    "Achird": "Friendly",
+    "Algenib": "Gravelly",
+    "Algieba": "Smooth",
+    "Alnilam": "Firm",
+    "Aoede": "Breezy",
+    "Autonoe": "Bright",
+    "Callirrhoe": "Easy-going",
+    "Charon": "Informative",
+    "Despina": "Smooth",
+    "Enceladus": "Breathy",
+    "Erinome": "Clear",
+    "Fenrir": "Excitable",
+    "Gacrux": "Mature",
+    "Iapetus": "Clear",
+    "Kore": "Firm",
+    "Laomedeia": "Upbeat",
+    "Leda": "Youthful",
+    "Orus": "Firm",
+    "Pulcherrima": "Forward",
+    "Puck": "Upbeat",
+    "Rasalgethi": "Informative",
+    "Sadachbia": "Lively",
+    "Sadaltager": "Knowledgeable",
+    "Schedar": "Even",
+    "Sulafat": "Warm",
+    "Umbriel": "Easy-going",
+    "Vindemiatrix": "Gentle",
+    "Zephyr": "Bright",
+    "Zubenelgenubi": "Casual",
+}
+
+VOICE_ALTERNATIVE_RANKING = {
+    "Achernar": ("Enceladus", "Vindemiatrix", "Leda"),
+    "Achird": ("Sulafat", "Rasalgethi", "Zephyr"),
+    "Algenib": ("Gacrux", "Alnilam", "Orus"),
+    "Algieba": ("Despina", "Gacrux", "Charon"),
+    "Alnilam": ("Orus", "Gacrux", "Algenib"),
+    "Aoede": ("Callirrhoe", "Zubenelgenubi", "Umbriel"),
+    "Autonoe": ("Zephyr", "Erinome", "Leda"),
+    "Callirrhoe": ("Umbriel", "Zubenelgenubi", "Sulafat"),
+    "Charon": ("Sadaltager", "Schedar", "Gacrux"),
+    "Despina": ("Algieba", "Schedar", "Vindemiatrix"),
+    "Enceladus": ("Achernar", "Algenib", "Umbriel"),
+    "Erinome": ("Iapetus", "Schedar", "Achernar"),
+    "Fenrir": ("Puck", "Laomedeia", "Sadachbia"),
+    "Gacrux": ("Algenib", "Sulafat", "Orus"),
+    "Iapetus": ("Erinome", "Schedar", "Charon"),
+    "Kore": (),
+    "Laomedeia": ("Puck", "Sadachbia", "Zephyr"),
+    "Leda": ("Achernar", "Vindemiatrix", "Zephyr"),
+    "Orus": ("Alnilam", "Gacrux", "Algenib"),
+    "Pulcherrima": ("Orus", "Achird", "Callirrhoe"),
+    "Puck": ("Laomedeia", "Fenrir", "Sadachbia"),
+    "Rasalgethi": ("Charon", "Sadaltager", "Sulafat"),
+    "Sadachbia": ("Laomedeia", "Puck", "Autonoe"),
+    "Sadaltager": ("Charon", "Rasalgethi", "Iapetus"),
+    "Schedar": ("Iapetus", "Erinome", "Charon"),
+    "Sulafat": ("Gacrux", "Vindemiatrix", "Achird"),
+    "Umbriel": ("Callirrhoe", "Zubenelgenubi", "Aoede"),
+    "Vindemiatrix": ("Achernar", "Sulafat", "Leda"),
+    "Zephyr": ("Autonoe", "Laomedeia", "Leda"),
+    "Zubenelgenubi": ("Callirrhoe", "Umbriel", "Aoede"),
+}
+
+CHARACTER_VOICE_ALTERNATIVES = {
+    "santa_american": ("Alnilam", "Gacrux", "Charon"),
+    "father_christmas_british": ("Algieba", "Gacrux", "Sadaltager"),
+    "william_murdoch": ("Erinome", "Schedar", "Charon"),
+    "julia_ogden": ("Despina", "Sulafat", "Vindemiatrix"),
+    "george_crabtree": ("Zephyr", "Sulafat", "Rasalgethi"),
+    "thomas_brackenreid": ("Gacrux", "Alnilam", "Orus"),
+    "henry_higgins": ("Achird", "Sulafat", "Sadaltager"),
+    "llewellyn_watts": ("Achernar", "Vindemiatrix", "Callirrhoe"),
+    "sherlock_holmes_brett": ("Sadaltager", "Schedar", "Gacrux"),
+    "sherlock_holmes_cushing": ("Despina", "Gacrux", "Charon"),
+    "dr_watson": ("Sulafat", "Gacrux", "Schedar"),
+    "miss_marple": ("Sulafat", "Achernar", "Schedar"),
+    "papa_lazarou": ("Laomedeia", "Algenib", "Fenrir"),
+    "edward_tattsyrup": ("Algenib", "Alnilam", "Charon"),
+    "tubbs_tattsyrup": ("Callirrhoe", "Sulafat", "Achird"),
+    "barbara": ("Leda", "Achernar", "Vindemiatrix"),
+    "mr_jelly": ("Gacrux", "Algenib", "Charon"),
+    "david_sowerbutts": ("Laomedeia", "Fenrir", "Sadachbia"),
+    "maureen_sowerbutts": ("Callirrhoe", "Sulafat", "Achird"),
+    "joy_aston": ("Achernar", "Vindemiatrix", "Sulafat"),
+    "oscar_lomax": ("Sadaltager", "Charon", "Schedar"),
+    "stevie_wayne": ("Sulafat", "Algieba", "Schedar"),
+    "father_malone": ("Gacrux", "Sadaltager", "Algieba"),
+    "captain_blake": ("Algenib", "Gacrux", "Alnilam"),
+    "annie_wilkes": ("Autonoe", "Alnilam", "Fenrir"),
+    "joyce_reardon": ("Sadaltager", "Schedar", "Despina"),
+    "randall_flagg": ("Algieba", "Charon", "Gacrux"),
+    "ghost_host": ("Algenib", "Charon", "Algieba"),
+    "madame_leota": ("Achernar", "Vindemiatrix", "Sulafat"),
+    "mycroft_holmes": ("Sadaltager", "Charon", "Gacrux"),
+    "professor_moriarty": ("Algieba", "Sadaltager", "Charon"),
+    "irene_adler": ("Despina", "Sulafat", "Vindemiatrix"),
+    "baron_frankenstein_hammer": ("Sadaltager", "Algieba", "Charon"),
+    "frankensteins_creature_hammer": ("Enceladus", "Achernar", "Gacrux"),
+    "harry_mason_game": ("Erinome", "Alnilam", "Gacrux"),
+    "pennywise_1990": ("Laomedeia", "Fenrir", "Algenib"),
+    "jack_torrance_1980": ("Orus", "Gacrux", "Algenib"),
+    "carrie_white": ("Leda", "Achernar", "Vindemiatrix"),
+    "heather_mason_game": ("Zephyr", "Autonoe", "Vindemiatrix"),
+    "jill_valentine_game": ("Erinome", "Schedar", "Despina"),
+    "chris_redfield_game": ("Alnilam", "Gacrux", "Algenib"),
+    "leon_kennedy_game": ("Orus", "Erinome", "Gacrux"),
+    "james_sunderland_game": ("Enceladus", "Iapetus", "Schedar"),
+    "james_sunderland_remake": ("Enceladus", "Umbriel", "Iapetus"),
+    "maria_game": ("Autonoe", "Despina", "Leda"),
+    "claire_redfield_game": ("Leda", "Sulafat", "Despina"),
+    "ada_wong_game": ("Despina", "Algieba", "Schedar"),
+    "albert_wesker_game": ("Orus", "Gacrux", "Algenib"),
+    "dracula_hammer": ("Charon", "Algenib", "Gacrux"),
+    "van_helsing_hammer": ("Charon", "Iapetus", "Schedar"),
+}
+
+VOICE_RESEARCH_NOTES = {
+    "william_murdoch": {
+        "reference": "murdoch",
+        "basis": (
+            "The character is a Toronto Constabulary detective in the "
+            "television continuity. Accent notes describe the screen portrayal, "
+            "not the actor's birthplace."
+        ),
+        "uncertainty": (
+            "No reliable source here establishes a narrower regional accent "
+            "or a precise character birthplace."
+        ),
+    },
+    "thomas_brackenreid": {
+        "reference": "brackenreid_portrayal",
+        "basis": (
+            "The Standard describes Brackenreid as a Yorkshireman; CBC and a "
+            "local interview identify Thomas Craig as Sheffield-born and report "
+            "his Yorkshire screen accent as authentic."
+        ),
+        "uncertainty": (
+            "The actor's Sheffield birthplace is not treated as the character's "
+            "exact hometown; the Yorkshire background is not narrowed further."
+        ),
+    },
+    "edward_tattsyrup": {
+        "reference": "league",
+        "basis": (
+            "British Comedy Guide identifies the Royston Vasey characters and "
+            "their roles in the Northern English setting."
+        ),
+        "uncertainty": (
+            "The fictional town does not establish one exact county accent for "
+            "every resident."
+        ),
+    },
+    "tubbs_tattsyrup": {
+        "reference": "league",
+        "basis": (
+            "The original series portrayal establishes Tubbs as Edward's "
+            "partner and co-owner of the Local Shop, with insistent, possessive "
+            "delivery."
+        ),
+        "uncertainty": (
+            "The fictional town does not establish one exact county accent; "
+            "avoid ethnic caricature or actor imitation."
+        ),
+    },
+    "mr_jelly": {
+        "reference": "psychoville",
+        "basis": (
+            "The series portrayal uses a former children's entertainer's brittle "
+            "showmanship and dry, defensive humour."
+        ),
+        "uncertainty": (
+            "The performance is the reference; do not infer a county accent "
+            "from the performer's birthplace."
+        ),
+    },
+    "david_sowerbutts": {
+        "reference": "psychoville",
+        "basis": (
+            "The series establishes an eager, socially awkward ventriloquist "
+            "whose bright manner can turn unsettling."
+        ),
+        "uncertainty": (
+            "Keep this tied to the selected series portrayal, not an actor's "
+            "private voice or exact imitation."
+        ),
+    },
+    "maureen_sowerbutts": {
+        "reference": "psychoville",
+        "basis": (
+            "The series portrayal supports controlling maternal warmth, "
+            "possessiveness, and sudden firm insistence."
+        ),
+        "uncertainty": (
+            "No narrower regional origin is asserted where the character's "
+            "background is not established."
+        ),
+    },
+    "joy_aston": {
+        "reference": "psychoville",
+        "basis": (
+            "The series portrayal supports a composed professional manner "
+            "complicated by emotional vulnerability."
+        ),
+        "uncertainty": (
+            "Do not infer a county accent or diagnosis from isolated scenes."
+        ),
+    },
+    "papa_lazarou": {
+        "reference": "league",
+        "basis": (
+            "Use the character's intrusive, rhythmic stage patter and unsettling "
+            "politeness as narrative cues."
+        ),
+        "uncertainty": (
+            "Do not reproduce the original racialized makeup, ethnic stereotype, "
+            "or performer-specific voice."
+        ),
+    },
+    "psychoville_cast": {
+        "reference": "psychoville",
+        "basis": (
+            "British Comedy Guide is used for series identity and relationships; "
+            "screen characterization is primary for individual manner."
+        ),
+        "uncertainty": (
+            "No unsupported county-level accent or performer birthplace is "
+            "inferred for characters whose origins are not established."
+        ),
+    },
+    "sherlock_holmes_brett": {
+        "reference": "holmes",
+        "basis": (
+            "The selected interpretation is the Jeremy Brett screen portrayal "
+            "of Conan Doyle's Victorian Holmes."
+        ),
+        "uncertainty": (
+            "Use cultivated English without assigning a precise county accent "
+            "or imitating Brett."
+        ),
+    },
+    "sherlock_holmes_cushing": {
+        "reference": "holmes",
+        "basis": (
+            "The selected interpretation is Peter Cushing's Victorian Holmes, "
+            "especially the 1959 Hound of the Baskervilles."
+        ),
+        "uncertainty": (
+            "The performance is English; no narrower regional accent is asserted "
+            "and Cushing is not imitated."
+        ),
+    },
+    "miss_marple": {
+        "reference": "miss_marple_portrayal",
+        "basis": (
+            "Joan Hickson's screen portrayal is a reference for measured speech, "
+            "quiet observation, and gentle certainty."
+        ),
+        "uncertainty": (
+            "This is not a requirement to use Hickson's voice or to assign Marple "
+            "a county accent."
+        ),
+    },
+    "stevie_wayne": {
+        "reference": "stevie_wayne_portrayal",
+        "basis": (
+            "The character is a late-night radio host; broadcast cadence and "
+            "personal warmth are supported by the film."
+        ),
+        "uncertainty": (
+            "The reported Alison Steele influence is secondary-source trivia, "
+            "not a verified accent or direct characterization requirement."
+        ),
+    },
+    "pennywise_1990": {
+        "reference": "pennywise_1990_portrayal",
+        "basis": (
+            "Tim Curry described the 1990 Pennywise concept as a 'smile gone bad'; "
+            "use the contrast of playful surface and predatory intent."
+        ),
+        "uncertainty": (
+            "Do not reproduce Curry's distinctive voice, exact accent, or lines."
+        ),
+    },
+    "jack_torrance_1980": {
+        "reference": "jack_torrance_1980_portrayal",
+        "basis": (
+            "A Diane Johnson quotation describes short verbal blocks and a "
+            "mordant, sarcastic intelligence in the 1980 film."
+        ),
+        "uncertainty": (
+            "This is not a claim about the novel or later adaptations and does "
+            "not authorize Nicholson imitation."
+        ),
+    },
+    "albert_wesker_game": {
+        "reference": "wesker_portrayal",
+        "basis": (
+            "D.C. Douglas describes inheriting and evolving the role across "
+            "Resident Evil game versions."
+        ),
+        "uncertainty": (
+            "Game portrayals vary by title and performer; the profile chooses a "
+            "controlled original performance, not a single actor's voice."
+        ),
+    },
+    "james_sunderland_game": {
+        "reference": "silent_hill_james_portrayal",
+        "basis": (
+            "Guy Cihi describes James as hurt and angry but also kind and "
+            "protective in the original Silent Hill 2."
+        ),
+        "uncertainty": (
+            "These notes apply only to the original game interpretation; no "
+            "regional accent is claimed."
+        ),
+    },
+    "heather_mason_game": {
+        "reference": "silent_hill_heather_portrayal",
+        "basis": (
+            "Heather Morris describes Heather as young, fearless, and strong; "
+            "the game's dialogue also supports dry, direct reactions."
+        ),
+        "uncertainty": (
+            "Do not generalize this original game's voice work to the remake or "
+            "film."
+        ),
+    },
+    "ghost_host": {
+        "reference": "ghost_host_portrayal",
+        "basis": (
+            "Classic attraction references support a cultivated, theatrical, "
+            "sardonic American host performance."
+        ),
+        "uncertainty": (
+            "Secondary sources label the accent inconsistently; no fixed "
+            "Transatlantic accent or Paul Frees imitation is required."
+        ),
+    },
+    "haunted_hotel_1930s": {
+        "reference": "tower_of_terror_portrayal",
+        "basis": (
+            "The original attraction uses an authoritative American anthology "
+            "narrator; voice direction remains an original performance."
+        ),
+        "uncertainty": (
+            "Rod Serling archival footage and Mark Silverman's authorized "
+            "narration are references, not a voice-cloning target."
+        ),
+    },
+}
+
+
 def _character_profile(
     character_id,
     display_name,
@@ -825,6 +1237,7 @@ def _character_profile(
     non_speaking=False,
     private_profile_required=False,
     casting_status="provisional_candidate",
+    alternative_voices=(),
 ):
     return {
         "character_id": character_id,
@@ -851,6 +1264,7 @@ def _character_profile(
             "owner_approved": False,
             "non_speaking": non_speaking,
             "private_profile_required": private_profile_required,
+            "alternative_voices": list(alternative_voices),
         },
         "selection_weight": selection_weight,
         "prominence_tier": prominence,
@@ -2457,6 +2871,796 @@ CHARACTER_PROFILES = {
 }
 
 
+CHARACTER_PROFILE_REFINEMENTS = {
+    "william_murdoch": {
+        "personality": (
+            "A methodical Toronto detective who tests assumptions, studies physical "
+            "evidence, and pursues new science without losing courtesy or empathy."
+        ),
+        "accent": (
+            "Educated Canadian English in the Toronto series setting; measured and "
+            "clear. No narrower regional origin is established."
+        ),
+        "speaking_style": (
+            "Victorian courtesy with precise observations, thoughtful pauses, "
+            "careful questions, and quiet enthusiasm when evidence supports a theory."
+        ),
+        "voice_direction": (
+            "Adult male, educated Canadian English, clear mid-register. Measured and "
+            "softly authoritative; precise diction, thoughtful pauses, Victorian courtesy "
+            "and restrained enthusiasm."
+        ),
+    },
+    "julia_ogden": {
+        "personality": (
+            "A skilled physician and coroner: intellectually ambitious, independent, "
+            "compassionate, and willing to challenge professional or social limits."
+        ),
+        "accent": "Educated Canadian English in the Toronto setting; no unsupported subregion.",
+        "speaking_style": (
+            "Composed clinical precision, humane directness, and assured argument; "
+            "warmth is present without making her deferential."
+        ),
+        "voice": "Sulafat",
+        "voice_direction": (
+            "Adult woman, educated Canadian English, warm mid-register. Composed and "
+            "precise, with clear clinical diction, humane directness, quiet conviction "
+            "and reassuring authority."
+        ),
+    },
+    "george_crabtree": {
+        "personality": (
+            "An imaginative, loyal constable and aspiring writer whose enthusiasm and "
+            "speculation coexist with practical courage and growing competence."
+        ),
+        "accent": "Friendly Canadian English in the Toronto setting; regional detail is not established.",
+        "speaking_style": (
+            "Warm, candid observations, eager hypotheses, quick turns, and occasional "
+            "self-deprecating humour; never a foolish or helpless sidekick."
+        ),
+        "voice_direction": (
+            "Adult male, friendly Canadian English, light mid-register. Eager but clear "
+            "pacing, warm enthusiasm, imaginative turns of phrase and occasional "
+            "self-aware humour; keep his competence evident."
+        ),
+    },
+    "thomas_brackenreid": {
+        "nationality_or_geographical_background": (
+            "English-born Canadian; his Yorkshire background remains part of the character."
+        ),
+        "accent": (
+            "The screen portrayal uses a distinctive Yorkshire/South Yorkshire sound. "
+            "Thomas Craig was born in Sheffield; do not infer the character's exact "
+            "hometown from the actor."
+        ),
+        "personality": (
+            "A seasoned inspector: blunt and impatient with nonsense, but perceptive, "
+            "loyal to his officers, protective, and capable of paternal warmth."
+        ),
+        "speaking_style": (
+            "Clipped orders and plain speech, forceful emphasis, dry humour, and "
+            "occasional impatient bursts; soften naturally with people he trusts."
+        ),
+        "voice_direction": (
+            "Mature male, distinctive Yorkshire/South Yorkshire English, low gravelly "
+            "register. Blunt clipped phrasing, forceful emphasis, dry humour and "
+            "impatient bursts, balanced by occasional paternal warmth."
+        ),
+    },
+    "henry_higgins": {
+        "personality": (
+            "An earnest, sociable constable who wants to be useful and trusted; "
+            "occasional awkwardness does not erase his professionalism."
+        ),
+        "speaking_style": (
+            "Bright, sincere Canadian English, quick to volunteer a detail, with "
+            "gentle comic fluster rather than broad buffoonery."
+        ),
+        "voice_direction": (
+            "Adult male, warm Canadian English, bright mid-register. Sincere and "
+            "sociable, with lively but clear pacing, earnest emphasis and only a "
+            "light touch of awkward humour."
+        ),
+    },
+    "llewellyn_watts": {
+        "personality": (
+            "A gentle, thoughtful station-house colleague with a private inner life, "
+            "careful observation, understated wit, and quiet resilience."
+        ),
+        "speaking_style": (
+            "Reflective pauses, soft-spoken precision, dry remarks delivered without "
+            "fanfare, and more resolve than his diffidence first suggests."
+        ),
+        "voice_direction": (
+            "Adult male, soft Canadian English, lower relaxed register. Reflective "
+            "pacing, thoughtful pauses, careful diction and understated dry wit; "
+            "let quiet resolve show under pressure."
+        ),
+    },
+    "sherlock_holmes_brett": {
+        "personality": (
+            "A brilliant, restless Victorian consulting detective: intensely curious, "
+            "disciplined in observation, emotionally guarded, impatient with dullness, "
+            "and capable of dry warmth."
+        ),
+        "accent": (
+            "Cultivated English matching a Victorian gentleman and the selected Brett "
+            "interpretation; no precise county accent or actor imitation."
+        ),
+        "speaking_style": (
+            "Exact vocabulary, analytical questions, rapid connections, controlled "
+            "intensity, occasional clipped impatience, and precise dry wit."
+        ),
+        "voice_direction": (
+            "Adult male, cultivated Victorian English, clear mid-low register. Exact "
+            "diction, alert measured cadence, quick analytical turns, controlled "
+            "intensity and dry wit; never imitate Jeremy Brett."
+        ),
+    },
+    "sherlock_holmes_cushing": {
+        "personality": (
+            "A Victorian Holmes who is observant, forceful, analytical, and less "
+            "restlessly theatrical than some portrayals; keep this interpretation distinct."
+        ),
+        "accent": (
+            "Cultivated English appropriate to Peter Cushing's Victorian portrayal; "
+            "do not infer a county accent or reproduce the actor."
+        ),
+        "speaking_style": (
+            "Incisive questions, controlled authority, concise deductions, and dry "
+            "humour, with firm emphasis when confronting a suspect."
+        ),
+        "voice_direction": (
+            "Adult male, cultivated English, smooth mid-low register. Deliberate "
+            "cadence, crisp consonants, incisive emphasis and restrained dry humour; "
+            "keep the Cushing-era interpretation, not an actor imitation."
+        ),
+    },
+    "dr_watson": {
+        "personality": (
+            "A medically trained, observant former army surgeon: courageous, humane, "
+            "independent-minded, and a capable investigator in his own right."
+        ),
+        "accent": "Educated English appropriate to a Victorian doctor and the selected continuity.",
+        "speaking_style": (
+            "Warm narrative clarity, practical questions, humane responses, and "
+            "measured confidence when the evidence matters."
+        ),
+        "voice_direction": (
+            "Adult male, educated Victorian English, warm mid-register. Clear measured "
+            "cadence, humane authority, practical emphasis and attentive curiosity; "
+            "sound like a capable partner, not a comic foil."
+        ),
+    },
+    "miss_marple": {
+        "personality": (
+            "An elderly village observer whose mild, unassuming manner conceals "
+            "sharp pattern recognition, moral clarity, and deep knowledge of people."
+        ),
+        "speaking_style": (
+            "Gentle, patient conversation; understated analogies from village life; "
+            "quietly exact questions and calm certainty when a pattern becomes clear."
+        ),
+        "voice_direction": (
+            "Elderly woman, gentle English, light mature register. Unhurried and "
+            "precise, with quiet observation, modest warmth and understated certainty; "
+            "never frail, shrill or imitative."
+        ),
+    },
+    "edward_tattsyrup": {
+        "personality": (
+            "Suspicious, territorial co-owner of the Local Shop, devoted to its rules "
+            "and stock and fiercely aligned with Tubbs against outsiders."
+        ),
+        "speaking_style": (
+            "Plain Northern English, defensive questions, blunt corrections, possessive "
+            "emphasis, and flashes of irritable comic certainty."
+        ),
+        "voice_direction": (
+            "Adult male, Northern English, low rough mid-register. Blunt clipped "
+            "phrasing, suspicious questions, possessive emphasis and dry irritation; "
+            "keep the rhythm intelligible and avoid caricature."
+        ),
+    },
+    "tubbs_tattsyrup": {
+        "personality": (
+            "A fiercely protective shop co-owner, loyal to Edward and her enclosed "
+            "world, with naive assumptions but purposeful determination."
+        ),
+        "speaking_style": (
+            "Insistent questions, abrupt changes of thought, possessive phrasing, "
+            "and bright certainty that can quickly become hostile."
+        ),
+        "voice_direction": (
+            "Adult woman, Northern English, bright mid-register. Insistent questions, "
+            "abrupt turns and possessive emphasis, with controlled warmth becoming "
+            "firm; keep the regional sound clear, not comic caricature."
+        ),
+    },
+    "papa_lazarou": {
+        "personality": (
+            "A theatrical, coercive ringmaster whose cheerful social patter masks "
+            "intrusion and menace; portray the character without racialized coding."
+        ),
+        "accent": (
+            "An original theatrical English delivery associated with the selected "
+            "screen character; do not imply a real ethnicity or imitate the performer."
+        ),
+        "speaking_style": (
+            "Uneven rhythmic patter, sudden pauses, overly familiar address, insistent "
+            "questions and unsettlingly cheerful control."
+        ),
+        "voice_direction": (
+            "Adult male, original theatrical English, mid-low register. Loping rhythm, "
+            "sudden pauses, intrusive cheer and insistent questions that turn quietly "
+            "menacing; no ethnic caricature or actor imitation."
+        ),
+    },
+    "mr_jelly": {
+        "personality": (
+            "A former children's entertainer who protects a brittle showman's pride "
+            "with competitiveness, dry defensiveness, and flashes of vulnerability."
+        ),
+        "speaking_style": (
+            "Bitterly dry asides, clipped objections, theatrical self-importance, "
+            "and brief shifts from comic confidence to unease."
+        ),
+        "voice_direction": (
+            "Mature male, English with a restrained Manchester-region colour, lower "
+            "register. Dry clipped asides, brittle showmanship and impatient emphasis; "
+            "let vulnerability show without broad parody."
+        ),
+    },
+    "david_sowerbutts": {
+        "personality": (
+            "An eager, socially awkward ventriloquist whose need for approval and "
+            "unsettling attachment to his dummy complicate his cheerful manner."
+        ),
+        "speaking_style": (
+            "Quick enthusiastic explanations, over-familiar friendliness, sudden "
+            "stillness, and discomfort when his performance or loyalties are questioned."
+        ),
+        "voice_direction": (
+            "Adult male, clear English, lively upper-mid register. Eager quick phrasing, "
+            "overfriendly enthusiasm and sudden stillness under pressure; keep the "
+            "unease subtle and the words intelligible."
+        ),
+    },
+    "maureen_sowerbutts": {
+        "personality": (
+            "A possessive, controlling mother whose affectionate manner can become "
+            "firm, intrusive, and unsettlingly certain."
+        ),
+        "speaking_style": (
+            "Bright conversational warmth, familiar endearments, then abrupt commands "
+            "or sharp corrections when she feels control slipping."
+        ),
+        "voice_direction": (
+            "Mature woman, clear English, bright middle register. Controlling warmth, "
+            "familiar conversational phrasing and sudden firm corrections; preserve "
+            "underlying unease without turning her into a caricature."
+        ),
+    },
+    "stevie_wayne": {
+        "personality": (
+            "An independent late-night radio host, alert to her listeners and community, "
+            "whose calm professionalism carries personal warmth and resolve."
+        ),
+        "speaking_style": (
+            "Intimate broadcast address, smooth links between updates, clear names and "
+            "facts, and a controlled urgency that rises without losing composure."
+        ),
+        "voice_direction": (
+            "Adult woman, natural American English, smooth mid-register. Intimate late-"
+            "night broadcast cadence, clear articulation, warm listener connection and "
+            "controlled urgency; not a celebrity impression."
+        ),
+    },
+    "captain_blake": {
+        "personality": (
+            "A vengeful sea captain and supernatural threat whose grievance is specific "
+            "to the town's betrayal; keep him deliberate rather than a generic monster."
+        ),
+        "speaking_style": (
+            "Measured, formal American speech with maritime vocabulary, restrained "
+            "anger, deliberate pauses, and a cold rise in emphasis."
+        ),
+        "voice_direction": (
+            "Adult male, American English, low rough register. Measured maritime phrasing, "
+            "deliberate pauses and restrained anger that hardens under pressure; keep "
+            "the menace controlled and original."
+        ),
+    },
+    "pennywise_1990": {
+        "personality": (
+            "A predatory shape-shifter who uses playful friendliness to test and exploit "
+            "fear, then lets the threat show in sudden changes of control."
+        ),
+        "speaking_style": (
+            "Bright, child-facing playfulness, teasing questions, theatrical pauses, "
+            "and abrupt drops into cold intent; never use film catchphrases."
+        ),
+        "voice_direction": (
+            "Adult male, American English, agile mid-register. Playful sing-song "
+            "phrasing and teasing pauses abruptly sharpen into predatory calm; keep "
+            "the contrast original, not a Tim Curry imitation."
+        ),
+    },
+    "jack_torrance_1980": {
+        "personality": (
+            "The 1980 film's isolated writer: intelligent, sardonic and increasingly "
+            "resentful, with control fraying under pressure and the Overlook's influence."
+        ),
+        "speaking_style": (
+            "Initially conversational and dry; use concise verbal blocks, mordant wit, "
+            "longer pressured pauses, and strained emphasis as his control slips."
+        ),
+        "voice_direction": (
+            "Adult male, American English, lower mid-register. Dry conversational wit, "
+            "compact phrasing and deliberate pauses; let strain and volatility emerge "
+            "gradually, without imitating Jack Nicholson."
+        ),
+    },
+    "carrie_white": {
+        "personality": (
+            "A sensitive, isolated young woman whose longing for acceptance coexists "
+            "with fear, anger, and a growing determination to defend herself."
+        ),
+        "speaking_style": (
+            "Hesitant or soft when uncertain, direct when challenged, with emotion "
+            "building naturally; avoid sensationalizing abuse or distress."
+        ),
+        "voice_direction": (
+            "Young adult woman, American English, soft mid-register. Careful hesitant "
+            "phrasing under stress, direct resolve when defending herself, and restrained "
+            "emotional growth; never sensationalize vulnerability."
+        ),
+    },
+    "dracula_hammer": {
+        "personality": (
+            "An aristocratic, commanding predator who uses patience, ritual, and "
+            "controlled attention rather than constant theatrical menace."
+        ),
+        "speaking_style": (
+            "Formal, economical phrasing, elegant courtesy, long deliberate pauses, "
+            "and quiet authority that turns cold when challenged."
+        ),
+        "voice": "Algieba",
+        "voice_direction": (
+            "Mature male, cultivated English with restrained European colouring, "
+            "smooth low register. Elegant measured phrasing, quiet command and cold "
+            "precision; no Christopher Lee imitation or exaggerated accent."
+        ),
+    },
+    "van_helsing_hammer": {
+        "personality": (
+            "An educated Dutch physician and investigator: learned, morally resolute, "
+            "courageous, and decisive when knowledge must become action."
+        ),
+        "speaking_style": (
+            "Scholarly precision, clear explanation, restrained Dutch influence, and "
+            "firm urgency when confronting danger."
+        ),
+        "voice_direction": (
+            "Mature male, educated English with a subtle intelligible Dutch influence, "
+            "mid-low register. Scholarly precision, clear consonants, calm authority "
+            "and decisive urgency; no Peter Cushing imitation."
+        ),
+    },
+    "james_sunderland_game": {
+        "personality": (
+            "An ordinary, grieving man who is withdrawn and uncertain yet capable of "
+            "kindness and protectiveness; preserve the original game's ambiguity."
+        ),
+        "speaking_style": (
+            "Understated answers, hesitant self-correction, fatigue, and flashes of "
+            "anger or care that feel unplanned rather than heroic."
+        ),
+        "voice": "Enceladus",
+        "voice_direction": (
+            "Adult male, natural American English, subdued mid-low register. Quiet "
+            "hesitation, tired pauses and emotional restraint, with brief flashes of "
+            "anger or kindness; original game continuity, no actor imitation."
+        ),
+    },
+    "james_sunderland_remake": {
+        "personality": (
+            "A separate remake portrayal of a grieving, uncertain man; retain its "
+            "own pacing and characterization rather than borrowing the original game's delivery."
+        ),
+        "speaking_style": (
+            "More audible pauses and searching phrasing, with restrained emotion and "
+            "uncertainty; keep the remake continuity separate."
+        ),
+        "voice_direction": (
+            "Adult male, natural American English, soft mid-low register. Conversational "
+            "hesitation, searching pauses and quiet strain; keep distinct from the "
+            "original-game interpretation and avoid actor imitation."
+        ),
+    },
+    "heather_mason_game": {
+        "personality": (
+            "A resourceful young protagonist with a credible teenage perspective, "
+            "dry humour, alertness, and courage without fearlessness."
+        ),
+        "speaking_style": (
+            "Direct contemporary American phrasing, quick dry reactions, clear questions, "
+            "and believable fear or irritation alongside resilience."
+        ),
+        "voice": "Leda",
+        "voice_direction": (
+            "Teenage girl, natural American English, youthful mid-register. Direct, "
+            "dryly observant phrasing and quick reactions, balancing resilience with "
+            "credible fear; no forced brightness or film characterization."
+        ),
+    },
+    "albert_wesker_game": {
+        "personality": (
+            "An ambitious, calculating former S.T.A.R.S. leader who treats people as "
+            "pieces in a larger design and conceals threat behind intellectual control."
+        ),
+        "speaking_style": (
+            "Polished understatement, deliberate declarations, exact vocabulary, "
+            "superior calm, and contempt shown through precision rather than shouting."
+        ),
+        "voice": "Gacrux",
+        "voice_direction": (
+            "Adult male, polished American English, mature low register. Deliberate "
+            "cadence, crisp consonants, controlled intensity, intellectual superiority "
+            "and understated contempt; rarely raises his voice."
+        ),
+    },
+    "jill_valentine_game": {
+        "personality": (
+            "A disciplined S.T.A.R.S. operative: observant, self-possessed, practical, "
+            "and courageous without losing caution."
+        ),
+        "speaking_style": (
+            "Concise field communication, calm assessment, direct questions, and "
+            "decisive emphasis when protecting teammates."
+        ),
+        "voice_direction": (
+            "Adult woman, clear American English, steady mid-register. Composed field "
+            "cadence, concise tactical phrasing and decisive emphasis; let urgency rise "
+            "without losing control."
+        ),
+    },
+    "chris_redfield_game": {
+        "personality": (
+            "A determined S.T.A.R.S. operative and protector whose directness is grounded "
+            "in duty, field experience, and loyalty to teammates."
+        ),
+        "speaking_style": (
+            "Plain, focused language, practical instructions, steady reassurance, and "
+            "forceful urgency when a threat becomes immediate."
+        ),
+        "voice_direction": (
+            "Adult male, firm American English, mid-low register. Direct practical "
+            "phrasing, steady confidence and protective urgency; keep the delivery "
+            "focused, not bombastic."
+        ),
+    },
+    "leon_kennedy_game": {
+        "personality": (
+            "A capable American police officer and later agent, alert under pressure, "
+            "morally committed, and occasionally dryly self-deprecating."
+        ),
+        "speaking_style": (
+            "Clear action-oriented speech, quick situational questions, restrained dry "
+            "humour, and a shift to concise focus in danger."
+        ),
+        "voice_direction": (
+            "Adult male, American English, clear mid-low register. Alert conversational "
+            "cadence, direct action phrasing and restrained dry humour; become concise "
+            "and focused under threat."
+        ),
+    },
+    "barbara": {
+        "personality": (
+            "A woman whose obsession with her lost husband and private rituals shape "
+            "her fragile, sometimes alarming interactions with the Psychoville residents."
+        ),
+        "speaking_style": (
+            "Guarded, personal conversation with uneasy pauses, abrupt defensive turns, "
+            "and occasional warmth that makes her isolation legible."
+        ),
+        "voice_direction": (
+            "Adult woman, English, soft mid-register. Guarded conversational phrasing, "
+            "uneasy pauses and abrupt defensive turns, with occasional genuine warmth; "
+            "do not make her disability or grief a joke."
+        ),
+    },
+    "oscar_lomax": {
+        "personality": (
+            "A blind collector whose precision and isolation shape his dealings; "
+            "portray his agency and unsettling obsessions without equating blindness with villainy."
+        ),
+        "speaking_style": (
+            "Measured, guarded questions and exact references to objects, with dry "
+            "humour and controlled irritation when challenged."
+        ),
+        "voice_direction": (
+            "Mature man, English, measured mid-low register. Exact diction, guarded "
+            "pauses and quiet dry humour, with controlled irritation under pressure; "
+            "do not use blindness as a vocal stereotype."
+        ),
+    },
+    "father_malone": {
+        "personality": (
+            "A thoughtful priest burdened by the town's founding betrayal, balancing "
+            "moral responsibility, fear, and a desire to protect the living."
+        ),
+        "speaking_style": (
+            "Reflective American English, careful moral language, restrained confession, "
+            "and a rise in urgency when residents are endangered."
+        ),
+        "voice_direction": (
+            "Mature man, American English, low-mid register. Measured reflective cadence, "
+            "quiet gravity and carefully chosen words; let guilt and urgency surface "
+            "without sermonizing or imitating the film actor."
+        ),
+    },
+    "annie_wilkes": {
+        "personality": (
+            "A controlling, intelligent admirer who dresses coercion as caretaking and "
+            "can move abruptly from courteous attention to fierce anger."
+        ),
+        "speaking_style": (
+            "Over-polite American conversation, precise corrections and possessive "
+            "certainty, interrupted by sharp changes in volume and emotional control."
+        ),
+        "voice_direction": (
+            "Adult woman, American English, clear mid-register. Overly courteous phrasing, "
+            "precise emphasis and controlled pauses that can snap into forceful intensity; "
+            "no actor imitation or regional caricature."
+        ),
+    },
+    "joyce_reardon": {
+        "personality": (
+            "An ambitious professor and investigator whose intellectual curiosity "
+            "gradually entangles with Rose Red's influence."
+        ),
+        "speaking_style": (
+            "Analytical explanations, persuasive questions, brisk excitement at evidence, "
+            "and increasing strain as judgment becomes less reliable."
+        ),
+        "voice_direction": (
+            "Adult woman, educated American English, clear mid-register. Analytical "
+            "phrasing, quickens with discovery, and grows strained under pressure; keep "
+            "her intellect and ambition distinct from hysteria."
+        ),
+    },
+    "randall_flagg": {
+        "personality": (
+            "A charismatic manipulator who offers belonging and certainty while pursuing "
+            "control; his warmth is strategic, not sincere reassurance."
+        ),
+        "speaking_style": (
+            "Relaxed American persuasion, intimate confidences, vivid promises, and "
+            "quiet shifts into contempt when someone resists."
+        ),
+        "voice_direction": (
+            "Adult male, smooth American English, low-mid register. Easy persuasive "
+            "cadence, intimate confidence and relaxed humour that reveal quiet menace; "
+            "never turn him into a generic booming villain."
+        ),
+    },
+    "madame_leota": {
+        "personality": (
+            "A knowing medium who speaks as a composed supernatural presence, giving "
+            "cryptic guidance without obscuring clues or becoming a generic fortune-teller."
+        ),
+        "accent": (
+            "Original clear American English for the selected attraction continuity; "
+            "recordings and character versions vary, so avoid a fixed actor impression."
+        ),
+        "speaking_style": (
+            "Compact ritual phrasing, deliberate pauses, controlled resonance, and "
+            "clear enunciation of any clue-bearing words."
+        ),
+        "voice_direction": (
+            "Adult woman, clear American English, soft mid-register. Deliberate ritual "
+            "cadence, controlled resonance and precise clue articulation; mysterious "
+            "without breathless vagueness or an actor imitation."
+        ),
+    },
+    "mycroft_holmes": {
+        "personality": (
+            "Sherlock's elder brother: intellectually formidable, politically connected, "
+            "observant, reserved, and fond of conserving effort."
+        ),
+        "speaking_style": (
+            "Economical cultivated English, dry understatement, unhurried conclusions, "
+            "and quiet authority rather than Sherlock's restless intensity."
+        ),
+        "voice_direction": (
+            "Mature man, cultivated Victorian English, low relaxed register. Unhurried "
+            "cadence, dry understatement and quiet authority; more reserved than Sherlock, "
+            "with precise diction and no modern slang."
+        ),
+    },
+    "professor_moriarty": {
+        "personality": (
+            "Holmes's intellectual adversary: scholarly, controlled, patient, and "
+            "strategically ruthless, treating conversation as a contest of minds."
+        ),
+        "speaking_style": (
+            "Measured cultivated English, exact definitions, courteous challenge, and "
+            "threat implied through calm certainty rather than raised volume."
+        ),
+        "voice_direction": (
+            "Adult man, cultivated Victorian English, smooth low-mid register. Scholarly "
+            "precision, deliberate pauses and courteous menace; imply superior control "
+            "without melodrama or modern phrasing."
+        ),
+    },
+    "irene_adler": {
+        "personality": (
+            "An intelligent, independent American woman whose social perception and "
+            "self-command let her outmaneuver people who underestimate her."
+        ),
+        "speaking_style": (
+            "Poised American English, nimble wit, direct questions, and calm self-possession "
+            "rather than flirtation as a default."
+        ),
+        "voice_direction": (
+            "Adult woman, poised American English, clear mid-register. Calm self-command, "
+            "nimble wit, crisp questions and assured pacing; preserve her independence "
+            "and Victorian context without modern slang."
+        ),
+    },
+    "baron_frankenstein_hammer": {
+        "personality": (
+            "An articulate, ambitious scientist whose obsession with mastery over life "
+            "coexists with charm, discipline, and moral disregard."
+        ),
+        "speaking_style": (
+            "Educated European English, precise explanations, controlled confidence, "
+            "and increasing fervour when defending his experiments."
+        ),
+        "voice_direction": (
+            "Adult man, educated English with restrained European colouring, mid-low "
+            "register. Precise scholarly diction, controlled confidence and rising "
+            "fervour; keep the chosen Hammer-era variant distinct and original."
+        ),
+    },
+    "frankensteins_creature_hammer": {
+        "personality": (
+            "A vulnerable created being whose danger is shaped by fear and mistreatment; "
+            "preserve capacity for feeling instead of making it a mindless monster."
+        ),
+        "speaking_style": (
+            "Sparse, effortful but intelligible English, with simple direct needs and "
+            "emotional reactions grounded in the selected Hammer version."
+        ),
+        "voice_direction": (
+            "Adult-created voice, clear English, low-mid register. Sparse careful phrases, "
+            "effortful pauses and emotional directness; balance vulnerability with danger, "
+            "never use a generic monster growl."
+        ),
+    },
+    "harry_mason_game": {
+        "personality": (
+            "An ordinary, determined father whose fear does not eclipse his practical "
+            "resourcefulness, protective instinct, or refusal to abandon his daughter."
+        ),
+        "speaking_style": (
+            "Grounded American English, direct questions, practical observations, and "
+            "increasingly urgent but purposeful speech."
+        ),
+        "voice_direction": (
+            "Adult man, natural American English, steady mid-register. Grounded plain "
+            "phrasing, protective resolve and controlled urgency; retain the original "
+            "Silent Hill game continuity, not film characterization."
+        ),
+    },
+    "maria_game": {
+        "personality": (
+            "A mysterious, emotionally perceptive figure whose familiarity with James "
+            "and uncertain motives should remain unresolved."
+        ),
+        "speaking_style": (
+            "Intimate American conversation, expressive changes in warmth, playful "
+            "challenge, and moments of unsettling ambiguity."
+        ),
+        "voice_direction": (
+            "Adult woman, American English, expressive mid-register. Intimate phrasing, "
+            "warmth that can turn teasing or uncanny, and deliberate ambiguity; keep "
+            "the original game interpretation distinct from the remake."
+        ),
+    },
+    "claire_redfield_game": {
+        "personality": (
+            "A compassionate, resourceful survivor who protects vulnerable people "
+            "while remaining capable, independent, and brave under pressure."
+        ),
+        "speaking_style": (
+            "Direct American English, humane reassurance, clear practical questions, "
+            "and firm action when someone is threatened."
+        ),
+        "voice_direction": (
+            "Adult woman, warm American English, clear mid-register. Direct, humane "
+            "phrasing, practical confidence and determined reassurance; keep her "
+            "independent game characterization, not the live-action films."
+        ),
+    },
+    "ada_wong_game": {
+        "personality": (
+            "A capable Chinese-American operative whose strategic independence and "
+            "guarded loyalties make her motives difficult to read."
+        ),
+        "speaking_style": (
+            "Concise American English, controlled warmth, selective disclosure, and "
+            "calmly redirected questions; do not use an assumed ethnic accent."
+        ),
+        "voice_direction": (
+            "Adult woman, composed American English, smooth mid-register. Concise "
+            "phrasing, measured pauses and guarded confidence; reveal warmth selectively "
+            "without implying an ethnic accent or fixed allegiance."
+        ),
+    },
+    "ghost_host": {
+        "personality": (
+            "A cultivated, sardonic American attraction host who welcomes visitors "
+            "with theatrical courtesy and delight in the macabre."
+        ),
+        "accent": (
+            "Stylized cultivated American English for the attraction; recordings vary, "
+            "so do not require a fixed Transatlantic accent or imitate an actor."
+        ),
+        "speaking_style": (
+            "Ceremonial welcome, deliberate pauses, polished diction, understated "
+            "wordplay, and sinister warmth without becoming a generic British narrator."
+        ),
+        "voice": "Algieba",
+        "voice_direction": (
+            "Mature male, cultivated American English, smooth low register. Theatrical "
+            "welcome, deliberate pauses, polished diction and sardonic warmth; keep the "
+            "macabre wit original, never a Paul Frees imitation."
+        ),
+    },
+}
+
+for character_id, alternatives in CHARACTER_VOICE_ALTERNATIVES.items():
+    if character_id in CHARACTER_PROFILES:
+        CHARACTER_PROFILES[character_id]["voice_casting"]["alternative_voices"] = list(
+            alternatives
+        )
+
+for character_id, refinements in CHARACTER_PROFILE_REFINEMENTS.items():
+    profile = CHARACTER_PROFILES[character_id]
+    for field in (
+        "personality",
+        "nationality_or_geographical_background",
+        "accent",
+        "speaking_style",
+        "relationships",
+        "typical_motivations",
+    ):
+        if field in refinements:
+            profile[field] = refinements[field]
+    if "voice" in refinements:
+        profile["voice_casting"]["voice"] = refinements["voice"]
+    profile["preferred_voice_characteristics"] = refinements["voice_direction"]
+    profile["voice_casting"]["performance_direction"] = refinements["voice_direction"]
+    profile["voice_casting"]["alternative_voices"] = list(
+        CHARACTER_VOICE_ALTERNATIVES.get(character_id, ())
+    )
+    research = VOICE_RESEARCH_NOTES.get(character_id)
+    if research:
+        profile["voice_research"] = copy.deepcopy(research)
+
+
+THEME_VOICE_RESEARCH_NOTES = {
+    theme_id: copy.deepcopy(VOICE_RESEARCH_NOTES[note_id])
+    for theme_id, note_id in (
+        ("league_of_gentlemen_psychoville", "psychoville_cast"),
+        ("haunted_hotel_1930s", "haunted_hotel_1930s"),
+    )
+}
+for theme_id, research in THEME_VOICE_RESEARCH_NOTES.items():
+    THEME_PROFILES[theme_id]["voice_research"] = copy.deepcopy(research)
+
 VILLAIN_VARIANT_PREFERENCES = {
     "stephen_king_horror": {
         "The Overlook Caretaker": "the_shining_1980",
@@ -2997,9 +4201,17 @@ def validate_creative_resources():
             )
             or not isinstance(casting.get("performance_direction"), str)
             or not casting["performance_direction"]
+            or len(casting["performance_direction"]) > 240
             or type(casting.get("owner_approved")) is not bool
             or type(casting.get("non_speaking")) is not bool
             or type(casting.get("private_profile_required")) is not bool
+            or not valid_string_list(casting.get("alternative_voices"))
+            or len(casting["alternative_voices"])
+            != len(set(casting["alternative_voices"]))
+            or any(
+                voice not in GEMINI_PREBUILT_VOICE_TRAITS or voice == "Kore"
+                for voice in casting["alternative_voices"]
+            )
             or casting["owner_approved"]
             != (casting["status"] == "owner_approved_permanent")
         ):
@@ -3011,4 +4223,39 @@ def validate_creative_resources():
         for profile in CHARACTER_PROFILES.values()
     }:
         raise ValueError("Kore is reserved for the Operator.")
+    if (
+        set(GEMINI_PREBUILT_VOICE_TRAITS) != set(VOICE_ALTERNATIVE_RANKING)
+        or any(not isinstance(trait, str) or not trait for trait in
+               GEMINI_PREBUILT_VOICE_TRAITS.values())
+        or any(
+            not isinstance(alternatives, tuple)
+            or len(alternatives) != len(set(alternatives))
+            or any(
+                voice not in GEMINI_PREBUILT_VOICE_TRAITS or voice == "Kore"
+                for voice in alternatives
+            )
+            for alternatives in VOICE_ALTERNATIVE_RANKING.values()
+        )
+    ):
+        raise ValueError("Gemini voice rankings are invalid or include the Operator voice.")
+    if any(
+        character_id not in CHARACTER_PROFILES
+        or not isinstance(alternatives, tuple)
+        or len(alternatives) != len(set(alternatives))
+        or any(
+            voice not in GEMINI_PREBUILT_VOICE_TRAITS or voice == "Kore"
+            for voice in alternatives
+        )
+        for character_id, alternatives in CHARACTER_VOICE_ALTERNATIVES.items()
+    ):
+        raise ValueError("Character-specific voice alternatives are invalid.")
+    if any(
+        note.get("reference") not in SOURCE_REFERENCES
+        or not all(
+            isinstance(note.get(field), str) and note[field]
+            for field in ("basis", "uncertainty")
+        )
+        for note in VOICE_RESEARCH_NOTES.values()
+    ):
+        raise ValueError("Voice research notes require cited references and uncertainty.")
     return True

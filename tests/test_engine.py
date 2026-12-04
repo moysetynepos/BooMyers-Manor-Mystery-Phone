@@ -1722,6 +1722,49 @@ class MysteryEngineTests(unittest.TestCase):
         with patch.object(engine, "api_post", return_value=response):
             self.assertEqual(engine.gemini_tts_pcm24k("Hello", "Kore", "", "test-key"), pcm_frames)
 
+    def test_single_speaker_tts_keeps_performance_metadata_out_of_spoken_text(self):
+        response = tts_response(b"\x01\x00" * 24)
+        direction = (
+            "Adult male, polished American English, mature low register. "
+            "Deliberate cadence, crisp consonants and controlled intensity."
+        )
+        with patch.object(engine, "api_post", return_value=response) as post:
+            engine.gemini_tts_pcm24k(
+                "The evidence is clear.",
+                "Gacrux",
+                direction,
+                "test-key",
+            )
+        payload = post.call_args.args[1]
+        part = payload["contents"][0]["parts"][0]
+        self.assertEqual(len(post.call_args_list), 1)
+        self.assertEqual(part["text"], "The evidence is clear.")
+        self.assertEqual(part["speechMetadata"]["style"], direction)
+        self.assertNotIn("performance", part["text"])
+
+        with patch.object(
+            engine,
+            "api_post",
+            side_effect=[RuntimeError("temporary failure"), response],
+        ) as retry_post:
+            engine.gemini_tts_pcm24k(
+                "The evidence is clear.",
+                "Gacrux",
+                direction,
+                "test-key",
+                max_attempts=2,
+            )
+        retry_parts = [
+            call.args[1]["contents"][0]["parts"][0]
+            for call in retry_post.call_args_list
+        ]
+        self.assertEqual(len(retry_parts), 2)
+        self.assertEqual(retry_parts[0]["speechMetadata"]["style"], direction)
+        self.assertNotIn("speechMetadata", retry_parts[1])
+        self.assertTrue(all(
+            part["text"] == "The evidence is clear." for part in retry_parts
+        ))
+
     def test_tts_quota_and_timeout_stop_without_model_fallback(self):
         failures = (
             engine.GeminiRequestError("quota_limit", status_code=429),
@@ -1861,6 +1904,14 @@ class MysteryEngineTests(unittest.TestCase):
             multi.assert_not_called()
             self.assertEqual(single.call_count, 3)
             self.assertTrue(all(call.kwargs["max_attempts"] == 2 for call in single.call_args_list))
+            self.assertEqual(
+                [call.args[2] for call in single.call_args_list],
+                [profiles[turn["speaker"]]["style"] for turn in turns],
+            )
+            self.assertEqual(
+                [call.args[0] for call in single.call_args_list],
+                [turn["text"] for turn in turns],
+            )
             with wave.open(str(output_path), "rb") as audio_file:
                 self.assertEqual(audio_file.getframerate(), 8000)
 
