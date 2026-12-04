@@ -446,7 +446,8 @@ class CreativeResourceTests(unittest.TestCase):
         )
         wesker = creative_resources.CHARACTER_PROFILES["albert_wesker_game"]
         self.assertIn("intellectual superiority", wesker["voice_casting"]["performance_direction"])
-        self.assertIn("Gacrux", wesker["voice_casting"]["alternative_voices"])
+        self.assertEqual(wesker["voice_casting"]["voice"], "Algieba")
+        self.assertNotIn("Gacrux", wesker["voice_casting"]["alternative_voices"])
         self.assertEqual(
             creative_resources.THEME_PROFILES["haunted_hotel_1930s"][
                 "voice_research"
@@ -468,6 +469,134 @@ class CreativeResourceTests(unittest.TestCase):
         self.assertIn("performance_direction", holmes_prompt)
         self.assertNotIn("voice_research", holmes_prompt)
         self.assertNotIn("alternative_voices", holmes_prompt)
+        self.assertEqual(holmes_prompt["intended_vocal_presentation"], "male")
+
+    def test_google_prebuilt_voice_gender_catalogue_and_character_casting(self):
+        male_voices = {
+            "Achird", "Algenib", "Algieba", "Alnilam", "Charon", "Enceladus",
+            "Fenrir", "Iapetus", "Orus", "Puck", "Rasalgethi", "Sadachbia",
+            "Sadaltager", "Schedar", "Umbriel", "Zubenelgenubi",
+        }
+        female_voices = {
+            "Achernar", "Aoede", "Autonoe", "Callirrhoe", "Despina", "Erinome",
+            "Gacrux", "Kore", "Laomedeia", "Leda", "Pulcherrima", "Sulafat",
+            "Vindemiatrix", "Zephyr",
+        }
+        genders = creative_resources.GEMINI_PREBUILT_VOICE_GENDERS
+        self.assertEqual(len(genders), 30)
+        self.assertEqual(
+            {voice for voice, gender in genders.items() if gender == "male"},
+            male_voices,
+        )
+        self.assertEqual(
+            {voice for voice, gender in genders.items() if gender == "female"},
+            female_voices,
+        )
+        self.assertEqual(genders["Kore"], "female")
+        self.assertIn(
+            "https://docs.cloud.google.com/text-to-speech/docs/gemini-tts",
+            creative_resources.SOURCE_REFERENCES[
+                "gemini_tts_voice_gender_catalogue"
+            ],
+        )
+        for character_id, profile in creative_resources.CHARACTER_PROFILES.items():
+            casting = profile["voice_casting"]
+            presentation = profile["intended_vocal_presentation"]
+            with self.subTest(character_id=character_id):
+                if casting["voice"] and not casting["owner_approved"]:
+                    self.assertTrue(
+                        creative_resources.voice_matches_vocal_presentation(
+                            casting["voice"], presentation
+                        )
+                    )
+                self.assertNotIn(
+                    casting["voice"], casting["alternative_voices"]
+                )
+                for voice in casting["alternative_voices"]:
+                    self.assertTrue(
+                        creative_resources.voice_matches_vocal_presentation(
+                            voice, presentation
+                        )
+                    )
+
+        for character_id in (
+            "tubbs_tattsyrup", "pauline_campbell_jones", "barbara",
+            "maureen_sowerbutts", "reverend_bernice",
+        ):
+            self.assertEqual(
+                creative_resources.CHARACTER_PROFILES[character_id][
+                    "intended_vocal_presentation"
+                ],
+                "female",
+            )
+        for character_id in (
+            "william_murdoch", "thomas_brackenreid", "george_crabtree",
+            "sherlock_holmes_cushing", "miss_marple", "annie_wilkes",
+            "albert_wesker_game",
+        ):
+            profile = creative_resources.CHARACTER_PROFILES[character_id]
+            presentation = profile["intended_vocal_presentation"]
+            self.assertTrue(
+                all(
+                    creative_resources.voice_matches_vocal_presentation(
+                        voice, presentation
+                    )
+                    for voice in profile["voice_casting"]["alternative_voices"]
+                )
+            )
+
+    def test_david_sowerbutts_profile_and_research_match_character_reference(self):
+        profile = creative_resources.CHARACTER_PROFILES["david_sowerbutts"]
+        details = " ".join(
+            (
+                profile["personality"],
+                profile["speaking_style"],
+                profile["relationships"],
+                profile["voice_research"]["basis"],
+            )
+        ).casefold()
+        self.assertIn("socially awkward", details)
+        self.assertIn("eager", details)
+        self.assertIn("serial", details)
+        self.assertIn("maureen", details)
+        self.assertNotIn("ventriloquist", details)
+        self.assertNotIn("dummy", details)
+        self.assertEqual(
+            profile["voice_research"]["reference"],
+            "psychoville",
+        )
+        self.assertIn(
+            "not the profile's socially awkward/eager-to-please synthesis",
+            profile["voice_research"]["uncertainty"],
+        )
+        self.assertIn(
+            "precise regional accent",
+            profile["voice_research"]["uncertainty"],
+        )
+
+    def test_barbara_dixon_profile_matches_league_character_and_gender_presentation(self):
+        profile = creative_resources.CHARACTER_PROFILES["barbara"]
+        details = " ".join(
+            (
+                profile["personality"],
+                profile["relationships"],
+                profile["typical_motivations"],
+                profile["voice_casting"]["performance_direction"],
+                profile["voice_research"]["basis"],
+            )
+        ).casefold()
+        self.assertEqual(profile["display_name"], "Barbara Dixon")
+        self.assertEqual(profile["intended_vocal_presentation"], "female")
+        self.assertEqual(profile["voice_casting"]["voice"], "Gacrux")
+        self.assertIn("bab's cabs", details)
+        self.assertIn("trans woman", details)
+        self.assertIn("not inferred from the performer's gender", details)
+        self.assertNotIn("lost husband", details)
+        self.assertNotIn("disability or grief", details)
+        self.assertEqual(
+            profile["voice_research"]["reference"],
+            "barbara_dixon_portrayal",
+        )
 
     def test_established_voice_collision_uses_ranked_alternative_and_current_direction(self):
         context = creative_resources.select_theme_context(
@@ -544,8 +673,11 @@ class CreativeResourceTests(unittest.TestCase):
         )
         approved["voice_casting"].update({
             "status": "owner_approved_permanent",
-            "voice": "Erinome",
+            "voice": "Schedar",
             "performance_direction": "Owner-approved English voice, calm and precise.",
+            "vocal_presentation_exception": (
+                "The owner deliberately approved this interpretation-specific voice."
+            ),
             "owner_approved": True,
         })
         case = {
@@ -560,6 +692,7 @@ class CreativeResourceTests(unittest.TestCase):
             creative_resources.CHARACTER_PROFILES,
             {"miss_marple": approved},
         ):
+            self.assertTrue(creative_resources.validate_creative_resources())
             profiles = engine._case_voice_profiles(
                 case,
                 "The Caller",
@@ -573,7 +706,7 @@ class CreativeResourceTests(unittest.TestCase):
                 }],
                 creative_context=context,
             )
-        self.assertEqual(profiles["Miss Jane Marple"]["voice"], "Erinome")
+        self.assertEqual(profiles["Miss Jane Marple"]["voice"], "Schedar")
         self.assertEqual(
             profiles["Miss Jane Marple"]["style"],
             "Owner-approved English voice, calm and precise.",
@@ -602,6 +735,10 @@ class CreativeResourceTests(unittest.TestCase):
             {"Gravelly", "Mature", "Firm"},
         )
         self.assertEqual(selected["style"], direction)
+        self.assertEqual(
+            creative_resources.GEMINI_PREBUILT_VOICE_GENDERS[selected["voice"]],
+            "female",
+        )
         self.assertNotEqual(selected["voice"], "Kore")
 
         historical = engine._case_voice_profiles(
@@ -618,6 +755,146 @@ class CreativeResourceTests(unittest.TestCase):
         )
         self.assertEqual(historical["Marta Lind"]["voice"], "Sulafat")
         self.assertEqual(historical["Marta Lind"]["style"], direction)
+
+    def test_incompatible_history_is_replaced_without_mutating_saved_voice_profiles(self):
+        context = creative_resources.select_theme_context(
+            "33", interpretation_id="miss_marple"
+        )
+        character = creative_resources.character_profile_for_speaker(
+            "Miss Jane Marple", context
+        )
+        history_key = engine._creative_voice_history_key(character, context)
+        stale_profile = {
+            "voice": "Sadachbia",
+            "style": "Old male provisional direction.",
+        }
+        history = [{
+            "creative_voice_profiles": {history_key: copy.deepcopy(stale_profile)}
+        }]
+        original_history = copy.deepcopy(history)
+        case = {
+            "supporting_characters": ["Miss Jane Marple"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Miss Jane Marple", "text": "A familiar pattern."}
+                ]
+            }],
+        }
+        profiles = engine._case_voice_profiles(
+            case, "The Caller", history, context
+        )
+        self.assertEqual(
+            creative_resources.GEMINI_PREBUILT_VOICE_GENDERS[
+                profiles["Miss Jane Marple"]["voice"]
+            ],
+            "female",
+        )
+        self.assertEqual(
+            profiles["Miss Jane Marple"]["style"],
+            character["voice_casting"]["performance_direction"],
+        )
+        self.assertEqual(history, original_history)
+
+    def test_voice_collision_alternatives_never_cross_presentation_and_reuse_when_exhausted(self):
+        for presentation, direction in (
+            ("male", "Adult male, measured American English."),
+            ("female", "Adult woman, measured American English."),
+        ):
+            ranked = engine._ranked_voice_alternatives(
+                "Puck", direction, vocal_presentation=presentation
+            )
+            self.assertTrue(ranked)
+            self.assertTrue(all(
+                creative_resources.GEMINI_PREBUILT_VOICE_GENDERS[voice]
+                == presentation
+                for voice in ranked
+            ))
+            self.assertLessEqual(len(ranked), 5)
+            self.assertNotIn("Kore", ranked)
+
+        speakers = [f"Male Witness {index}" for index in range(17)]
+        direction = "Adult male, clear English, composed and concise."
+        case = {
+            "supporting_characters": speakers,
+            "character_voice_directions": [
+                {"speaker": speaker, "direction": direction}
+                for speaker in speakers
+            ],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": speaker, "text": "A short test line."}
+                    for speaker in speakers
+                ]
+            }],
+        }
+        profiles = engine._case_voice_profiles(case, "The Caller")
+        voices = [profiles[speaker]["voice"] for speaker in speakers]
+        self.assertTrue(all(
+            creative_resources.GEMINI_PREBUILT_VOICE_GENDERS[voice] == "male"
+            for voice in voices
+        ))
+        self.assertLess(len(set(voices)), len(speakers))
+        self.assertTrue(all(profiles[speaker]["style"] == direction for speaker in speakers))
+
+    def test_private_cat_provisional_voices_match_profile_and_approved_voice_stays_fixed(self):
+        private_profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        private_profile["cats"] = [{
+            "profile_id": "private_cat_a",
+            "name": "Fictional Cat One",
+            "personality": "An invented, composed character.",
+            "habits": "No real-world habits supplied.",
+            "sex": "female",
+            "voice_direction": "Mature, steady, warm delivery.",
+            "voice_assignment": {
+                "status": "provisional_candidate",
+                "voice": "Puck",
+                "style": "Mature, steady, warm delivery.",
+                "owner_approved": False,
+            },
+        }]
+        private_profile = engine.validate_private_profile(private_profile)
+        context = creative_resources.select_theme_context(
+            "34",
+            available_private_character_ids=engine._private_profile_character_ids(
+                private_profile
+            ),
+        )
+        case = {
+            "supporting_characters": ["Fictional Cat One"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Fictional Cat One", "text": "A fictional line."}
+                ]
+            }],
+        }
+        selected = engine._case_voice_profiles(
+            case, "Fictional Cat One", creative_context=context,
+            private_profile=private_profile,
+        )["Fictional Cat One"]
+        self.assertEqual(
+            creative_resources.GEMINI_PREBUILT_VOICE_GENDERS[selected["voice"]],
+            "female",
+        )
+        self.assertEqual(selected["style"], "Mature, steady, warm delivery.")
+
+        private_profile["cats"][0]["voice_assignment"] = {
+            "status": "owner_approved_permanent",
+            "voice": "Puck",
+            "style": "Owner-approved exception for this private character.",
+            "vocal_presentation_exception": (
+                "The owner deliberately approved this private-character voice."
+            ),
+            "owner_approved": True,
+        }
+        approved = engine._case_voice_profiles(
+            case, "Fictional Cat One", creative_context=context,
+            private_profile=engine.validate_private_profile(private_profile),
+        )["Fictional Cat One"]
+        self.assertEqual(approved["voice"], "Puck")
+        self.assertEqual(
+            approved["style"],
+            "Owner-approved exception for this private character.",
+        )
 
     def test_new_theme_casts_keep_interpretations_and_provisional_voices_compatible(self):
         for theme_code, interpretation_id in (

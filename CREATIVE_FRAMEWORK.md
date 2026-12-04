@@ -238,14 +238,16 @@ accent/adaptation questions are stored locally in `voice_research` metadata
 and are not sent as dialogue prompts.
 
 The local Gemini preset catalogue records Google's short voice descriptors
-(for example, *Gravelly*, *Mature*, *Youthful*, and *Even*) and a small ranked
-alternative list. Those descriptors do not establish accent, gender, precise
-age, or reliable phonetic qualities. Candidate assignments therefore remain
-provisional; style directions do not claim to transform an incompatible base
-voice. Original characters use their generated performance directions to rank
-compatible available descriptors before casting; this cannot verify an accent
-or gender match without listening. No voice was auditioned or heard for this
-refinement. In particular,
+(for example, *Gravelly*, *Mature*, *Youthful*, and *Even*) alongside Google's
+published male/female classifications and at most five ranked, compatible
+collision alternatives.
+Those descriptors do not establish accent, precise age, or reliable phonetic
+qualities. Candidate assignments therefore remain provisional; style
+directions do not claim to transform an incompatible base voice. Original
+characters use explicit presentation cues in their generated directions to
+filter compatible voices before ranking their other traits; this cannot verify
+an accent or audible gender match without listening. No voice was auditioned
+or heard for this refinement. In particular,
 Thomas Craig's Sheffield birthplace and his reported Yorkshire screen accent
 are distinguished from claims about Thomas Brackenreid's exact birthplace.
 Murdoch's profile uses the Toronto series setting without inventing a narrower
@@ -262,13 +264,57 @@ direction. No extra generation or voice-selection requests were added. There
 were no auditions, paid API requests, latency measurements, or claims of
 audibly verified improvement for Assignment 21D.
 
+### Assignment 21E voice compatibility and fact correction
+
+The local catalogue records gender classifications for all 30 prebuilt voices
+from Google's Gemini-TTS and Firebase AI Logic tables. Candidate voices and
+ranked alternatives for established characters must match the profile's
+intended vocal presentation. Generic, historical, and collision-replacement
+candidates are filtered by the same rule; when no unused compatible voice
+remains, a compatible voice may be shared rather than replaced with an
+incompatible one. Original-character directions and optional private-cat
+presentation metadata use the same local filter. Kore remains exclusive to
+the Operator.
+
+The catalogue audit corrected 12 incompatible primary assignments and 45
+incompatible ranked alternatives. In particular, William Murdoch, George
+Crabtree, Thomas Brackenreid, Watson, Peter Cushing's Holmes, and Albert Wesker
+no longer have opposite-class alternatives. A presentation exception must be
+explicitly documented on an owner-approved permanent assignment; no
+established story-character exception is currently approved. Existing
+owner-approved private voice assignments remain fixed.
+
+David Sowerbutts is characterized as a socially awkward, eager-to-please adult
+obsessed with serial killers and murder, with an unusually close relationship
+with Maureen. The ventriloquist/dummy claim has been removed. The cited British
+Comedy Guide entry supports his murder fixation and close maternal
+relationship; exact regional accent and vocal acoustics remain unspecified.
+Research notes distinguish source-supported facts from proposed synthesis
+directions.
+
+The same factual audit corrected Barbara Dixon: her profile now follows the
+League of Gentlemen portrayal as a trans woman who drives for Bab's Cabs,
+instead of unrelated lost-husband, disability, and grief details. NME's
+retrospective supports the trans taxi-driver characterization; the British
+Comedy Guide links are cited only for the character entry and cast credit. Her
+intended vocal presentation remains female irrespective of the male performer;
+her provisional base candidate is now Gacrux, with no voice imitation intended.
+
+The character presentation and voice-gender checks do not change voice
+directions, TTS models, generation/synthesis call counts, retries, or timeout
+limits. Existing saved case assignments and recordings are not rewritten.
+There were no auditions, paid API requests, deployments, latency measurements,
+or claims of audible improvement for Assignment 21E.
+
 To approve a permanent assignment later:
 
 1. Run a separately owner-approved, controlled audition using the plan below.
 2. For a public reusable character, update that character's `voice_casting`
    record to `status: "owner_approved_permanent"`, set the chosen supported
    synthetic voice and descriptive performance direction, and set
-   `owner_approved: true`. Keep the Operator's Kore assignment exclusive.
+   `owner_approved: true`. If its published vocal presentation differs from
+   the character's intended presentation, document the reason in
+   `vocal_presentation_exception`. Keep the Operator's Kore assignment exclusive.
 3. For a private household character, store the same status, voice, and
    direction only in the local private profile. Do not add that assignment to
    tracked resources.
@@ -308,8 +354,10 @@ data directory, replace every placeholder, set `"schema_version": 2`, and
 retain only accurate, owner-approved facts. Older cat entries without
 `profile_id` are assigned `private_cat_a` / `private_cat_b` by list order;
 explicit stable IDs are recommended. Optional fields include aliases,
-non-numeric age descriptions/relationships, voice direction, and a voice
-assignment. Avoid a current numeric age that will become stale.
+non-numeric age descriptions/relationships, voice direction, vocal
+presentation, and a voice assignment. A private `vocal_presentation_exception`
+can document an owner-approved permanent casting choice. Avoid a current
+numeric age that will become stale.
 
 The profile can contain resident roles/responsibilities, cat profiles, theme
 preferences, and optional home/garden/landscape details. Add only information

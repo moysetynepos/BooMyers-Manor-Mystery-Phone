@@ -51,6 +51,14 @@ SOURCE_REFERENCES = {
         "voice catalogue: "
         "https://ai.google.dev/gemini-api/docs/generate-content/speech-generation"
     ),
+    "gemini_tts_voice_gender_catalogue": (
+        "Google Cloud Gemini-TTS prebuilt voice gender table: "
+        "https://docs.cloud.google.com/text-to-speech/docs/gemini-tts ; "
+        "Firebase AI Logic Gemini speech voice table: "
+        "https://firebase.google.com/docs/ai-logic/generate-speech ; "
+        "Google Cloud storytelling notebook: "
+        "https://colab.research.google.com/github/GoogleCloudPlatform/generative-ai/blob/main/audio/speech/use-cases/storytelling/storytelling.ipynb"
+    ),
     "league": (
         "The League of Gentlemen television series; British Comedy Guide "
         "character index: "
@@ -59,6 +67,13 @@ SOURCE_REFERENCES = {
     "psychoville": (
         "Psychoville television series; British Comedy Guide character index: "
         "https://www.comedy.co.uk/tv/psychoville/characters/"
+    ),
+    "barbara_dixon_portrayal": (
+        "NME's retrospective discusses Barbara as a trans taxi driver in Bab's "
+        "Cabs; British Comedy Guide character index and cast credit: "
+        "https://www.nme.com/blogs/nme-blogs/we-need-to-talk-about-barbara-why-the-league-of-gentlemen-feels-out-of-time-2178013 ; "
+        "https://www.comedy.co.uk/tv/the_league_of_gentlemen/characters/ ; "
+        "https://www.comedy.co.uk/tv/the_league_of_gentlemen/cast_crew/full/"
     ),
     "murdoch": (
         "Murdoch Mysteries television series; use the selected series-era "
@@ -890,6 +905,82 @@ GEMINI_PREBUILT_VOICE_TRAITS = {
     "Zubenelgenubi": "Casual",
 }
 
+GEMINI_PREBUILT_VOICE_GENDERS = {
+    **dict.fromkeys((
+        "Achird", "Algenib", "Algieba", "Alnilam", "Charon", "Enceladus",
+        "Fenrir", "Iapetus", "Orus", "Puck", "Rasalgethi", "Sadachbia",
+        "Sadaltager", "Schedar", "Umbriel", "Zubenelgenubi",
+    ), "male"),
+    **dict.fromkeys((
+        "Achernar", "Aoede", "Autonoe", "Callirrhoe", "Despina", "Erinome",
+        "Gacrux", "Kore", "Laomedeia", "Leda", "Pulcherrima", "Sulafat",
+        "Vindemiatrix", "Zephyr",
+    ), "female"),
+}
+
+CHARACTER_VOCAL_PRESENTATIONS = {
+    **dict.fromkeys((
+        "santa_american", "father_christmas_british", "krampus", "jack_frost",
+        "the_grinch", "long_john_silver", "captain_flint", "blackbeard",
+        "calico_jack", "captain_blake", "father_malone", "pennywise_1990",
+        "jack_torrance_1980", "kurt_barlow", "louis_creed", "randall_flagg",
+        "david_drayton", "edward_tattsyrup", "papa_lazarou", "hilary_briss",
+        "herr_lipp", "geoff_tipps", "les_mcqueen", "mickey", "ross",
+        "benjamin_denton", "harvey_denton", "dr_chinnery", "mr_jelly",
+        "david_sowerbutts", "oscar_lomax", "ghost_host", "hatbox_ghost",
+        "gus_hitchhiking_ghost", "ezra_hitchhiking_ghost",
+        "phineas_hitchhiking_ghost", "sherlock_holmes_brett",
+        "sherlock_holmes_cushing", "dr_watson", "inspector_lestrade",
+        "mycroft_holmes", "professor_moriarty", "sebastian_moran",
+        "william_murdoch", "george_crabtree", "thomas_brackenreid",
+        "henry_higgins", "llewellyn_watts", "james_gillies", "ralph_fellows",
+        "dracula_hammer", "van_helsing_hammer", "baron_frankenstein_hammer",
+        "frankensteins_creature_hammer", "harry_mason_game",
+        "james_sunderland_game", "james_sunderland_remake",
+        "douglas_cartland_game", "leon_kennedy_game", "chris_redfield_game",
+        "albert_wesker_game", "barry_burton_game", "hunk_game", "rudolph",
+    ), "male"),
+    **dict.fromkeys((
+        "mrs_claus", "anne_bonny", "mary_read", "stevie_wayne",
+        "elizabeth_solley", "joyce_reardon", "ellen_rimbauer", "carrie_white",
+        "annie_wilkes", "tubbs_tattsyrup", "pauline_campbell_jones",
+        "reverend_bernice", "barbara", "val_denton", "maureen_sowerbutts",
+        "joy_aston", "madame_leota", "constance_hatchaway", "mrs_hudson",
+        "irene_adler", "julia_ogden", "emily_grace", "violet_hart",
+        "eva_pearce", "miss_marple", "maria_game", "maria_remake",
+        "angela_orosco_game", "heather_mason_game", "claudia_wolf_game",
+        "jill_valentine_game", "claire_redfield_game", "ada_wong_game",
+        "rebecca_chambers_game",
+    ), "female"),
+}
+
+def infer_vocal_presentation(*descriptions):
+    """Infer a binary voice-presentation constraint only from explicit wording."""
+    text = " ".join(
+        value.casefold()
+        for value in descriptions
+        if isinstance(value, str)
+    ).replace("-", " ").replace("/", " ")
+    text = "".join(character if character.isalnum() else " " for character in text)
+    masculine = any(
+        word in text.split()
+        for word in ("male", "man", "boy", "masculine", "he", "him", "his")
+    )
+    feminine = any(
+        word in text.split()
+        for word in ("female", "woman", "girl", "feminine", "she", "her")
+    )
+    if masculine == feminine:
+        return "flexible"
+    return "male" if masculine else "female"
+
+
+def voice_matches_vocal_presentation(voice, presentation):
+    if presentation in {"flexible", "private_profile"}:
+        return True
+    return GEMINI_PREBUILT_VOICE_GENDERS.get(voice) == presentation
+
+
 VOICE_ALTERNATIVE_RANKING = {
     "Achernar": ("Enceladus", "Vindemiatrix", "Leda"),
     "Achird": ("Sulafat", "Rasalgethi", "Zephyr"),
@@ -924,55 +1015,55 @@ VOICE_ALTERNATIVE_RANKING = {
 }
 
 CHARACTER_VOICE_ALTERNATIVES = {
-    "santa_american": ("Alnilam", "Gacrux", "Charon"),
-    "father_christmas_british": ("Algieba", "Gacrux", "Sadaltager"),
-    "william_murdoch": ("Erinome", "Schedar", "Charon"),
+    "santa_american": ("Alnilam", "Charon", "Algieba"),
+    "father_christmas_british": ("Algieba", "Sadaltager", "Charon"),
+    "william_murdoch": ("Schedar", "Charon", "Alnilam"),
     "julia_ogden": ("Despina", "Sulafat", "Vindemiatrix"),
-    "george_crabtree": ("Zephyr", "Sulafat", "Rasalgethi"),
-    "thomas_brackenreid": ("Gacrux", "Alnilam", "Orus"),
-    "henry_higgins": ("Achird", "Sulafat", "Sadaltager"),
-    "llewellyn_watts": ("Achernar", "Vindemiatrix", "Callirrhoe"),
-    "sherlock_holmes_brett": ("Sadaltager", "Schedar", "Gacrux"),
-    "sherlock_holmes_cushing": ("Despina", "Gacrux", "Charon"),
-    "dr_watson": ("Sulafat", "Gacrux", "Schedar"),
-    "miss_marple": ("Sulafat", "Achernar", "Schedar"),
-    "papa_lazarou": ("Laomedeia", "Algenib", "Fenrir"),
+    "george_crabtree": ("Rasalgethi", "Alnilam", "Orus"),
+    "thomas_brackenreid": ("Alnilam", "Orus", "Algenib"),
+    "henry_higgins": ("Achird", "Sadaltager", "Algieba"),
+    "llewellyn_watts": ("Zubenelgenubi", "Sadaltager", "Iapetus"),
+    "sherlock_holmes_brett": ("Sadaltager", "Schedar", "Charon"),
+    "sherlock_holmes_cushing": ("Algieba", "Charon", "Sadaltager"),
+    "dr_watson": ("Schedar", "Charon", "Algieba"),
+    "miss_marple": ("Sulafat", "Achernar", "Vindemiatrix"),
+    "papa_lazarou": ("Algenib", "Fenrir", "Puck"),
     "edward_tattsyrup": ("Algenib", "Alnilam", "Charon"),
-    "tubbs_tattsyrup": ("Callirrhoe", "Sulafat", "Achird"),
+    "tubbs_tattsyrup": ("Callirrhoe", "Sulafat", "Laomedeia"),
     "barbara": ("Leda", "Achernar", "Vindemiatrix"),
-    "mr_jelly": ("Gacrux", "Algenib", "Charon"),
-    "david_sowerbutts": ("Laomedeia", "Fenrir", "Sadachbia"),
-    "maureen_sowerbutts": ("Callirrhoe", "Sulafat", "Achird"),
+    "mr_jelly": ("Algenib", "Charon", "Orus"),
+    "david_sowerbutts": ("Fenrir", "Sadachbia", "Puck"),
+    "maureen_sowerbutts": ("Callirrhoe", "Sulafat", "Laomedeia"),
     "joy_aston": ("Achernar", "Vindemiatrix", "Sulafat"),
     "oscar_lomax": ("Sadaltager", "Charon", "Schedar"),
-    "stevie_wayne": ("Sulafat", "Algieba", "Schedar"),
-    "father_malone": ("Gacrux", "Sadaltager", "Algieba"),
-    "captain_blake": ("Algenib", "Gacrux", "Alnilam"),
-    "annie_wilkes": ("Autonoe", "Alnilam", "Fenrir"),
-    "joyce_reardon": ("Sadaltager", "Schedar", "Despina"),
-    "randall_flagg": ("Algieba", "Charon", "Gacrux"),
+    "stevie_wayne": ("Sulafat", "Achernar", "Vindemiatrix"),
+    "father_malone": ("Sadaltager", "Algieba", "Charon"),
+    "captain_blake": ("Algenib", "Alnilam", "Orus"),
+    "annie_wilkes": ("Autonoe", "Despina", "Sulafat"),
+    "joyce_reardon": ("Callirrhoe", "Erinome", "Vindemiatrix"),
+    "randall_flagg": ("Algieba", "Charon", "Rasalgethi"),
     "ghost_host": ("Algenib", "Charon", "Algieba"),
     "madame_leota": ("Achernar", "Vindemiatrix", "Sulafat"),
-    "mycroft_holmes": ("Sadaltager", "Charon", "Gacrux"),
+    "mycroft_holmes": ("Sadaltager", "Charon", "Algieba"),
     "professor_moriarty": ("Algieba", "Sadaltager", "Charon"),
     "irene_adler": ("Despina", "Sulafat", "Vindemiatrix"),
     "baron_frankenstein_hammer": ("Sadaltager", "Algieba", "Charon"),
-    "frankensteins_creature_hammer": ("Enceladus", "Achernar", "Gacrux"),
-    "harry_mason_game": ("Erinome", "Alnilam", "Gacrux"),
-    "pennywise_1990": ("Laomedeia", "Fenrir", "Algenib"),
-    "jack_torrance_1980": ("Orus", "Gacrux", "Algenib"),
+    "frankensteins_creature_hammer": ("Enceladus", "Iapetus", "Algenib"),
+    "harry_mason_game": ("Alnilam", "Iapetus", "Orus"),
+    "pennywise_1990": ("Fenrir", "Algenib", "Puck"),
+    "jack_torrance_1980": ("Orus", "Algenib", "Charon"),
     "carrie_white": ("Leda", "Achernar", "Vindemiatrix"),
     "heather_mason_game": ("Zephyr", "Autonoe", "Vindemiatrix"),
-    "jill_valentine_game": ("Erinome", "Schedar", "Despina"),
-    "chris_redfield_game": ("Alnilam", "Gacrux", "Algenib"),
-    "leon_kennedy_game": ("Orus", "Erinome", "Gacrux"),
+    "jill_valentine_game": ("Erinome", "Despina", "Zephyr"),
+    "chris_redfield_game": ("Alnilam", "Algenib", "Orus"),
+    "leon_kennedy_game": ("Orus", "Alnilam", "Charon"),
     "james_sunderland_game": ("Enceladus", "Iapetus", "Schedar"),
     "james_sunderland_remake": ("Enceladus", "Umbriel", "Iapetus"),
     "maria_game": ("Autonoe", "Despina", "Leda"),
     "claire_redfield_game": ("Leda", "Sulafat", "Despina"),
-    "ada_wong_game": ("Despina", "Algieba", "Schedar"),
-    "albert_wesker_game": ("Orus", "Gacrux", "Algenib"),
-    "dracula_hammer": ("Charon", "Algenib", "Gacrux"),
+    "ada_wong_game": ("Despina", "Erinome", "Callirrhoe"),
+    "albert_wesker_game": ("Orus", "Algenib", "Charon"),
+    "dracula_hammer": ("Charon", "Algenib", "Algieba"),
     "van_helsing_hammer": ("Charon", "Iapetus", "Schedar"),
 }
 
@@ -1024,6 +1115,20 @@ VOICE_RESEARCH_NOTES = {
             "avoid ethnic caricature or actor imitation."
         ),
     },
+    "barbara": {
+        "reference": "barbara_dixon_portrayal",
+        "basis": (
+            "NME's discussion of the television portrayal identifies Barbara "
+            "Dixon as a trans taxi driver associated with Bab's Cabs. British "
+            "Comedy Guide lists the Barbara Dixon role as a voice credit; her "
+            "character presentation is not inferred from the performer's gender."
+        ),
+        "uncertainty": (
+            "Use the broad fictional Northern English setting only; no exact "
+            "regional accent or acoustic voice profile is asserted. Do not "
+            "imitate the performer or make her identity a punchline."
+        ),
+    },
     "mr_jelly": {
         "reference": "psychoville",
         "basis": (
@@ -1038,12 +1143,14 @@ VOICE_RESEARCH_NOTES = {
     "david_sowerbutts": {
         "reference": "psychoville",
         "basis": (
-            "The series establishes an eager, socially awkward ventriloquist "
-            "whose bright manner can turn unsettling."
+            "British Comedy Guide describes David as a serial-killer-obsessed "
+            "man-child, notes his murder reading, and describes Maureen as caring "
+            "with an unusually close relationship to her son."
         ),
         "uncertainty": (
-            "Keep this tied to the selected series portrayal, not an actor's "
-            "private voice or exact imitation."
+            "The reference supports his murder fixation and close maternal "
+            "relationship, but not the profile's socially awkward/eager-to-please "
+            "synthesis or a precise regional accent and acoustic voice profile."
         ),
     },
     "maureen_sowerbutts": {
@@ -1257,10 +1364,16 @@ def _character_profile(
         "typical_motivations": typical_motivations,
         "character_specific_restrictions": list(restrictions),
         "preferred_voice_characteristics": voice_direction,
+        "intended_vocal_presentation": (
+            "non_speaking" if non_speaking
+            else "private_profile" if private_profile_required
+            else CHARACTER_VOCAL_PRESENTATIONS.get(character_id, "flexible")
+        ),
         "voice_casting": {
             "status": casting_status,
             "voice": voice,
             "performance_direction": voice_direction,
+            "vocal_presentation_exception": None,
             "owner_approved": False,
             "non_speaking": non_speaking,
             "private_profile_required": private_profile_required,
@@ -1282,7 +1395,7 @@ CHARACTER_PROFILES = {
         relationships="Partner of Mrs Claus; trusted leader of the North Pole community.",
         typical_motivations="Protect the Christmas journey and care for everyone in the North Pole community.",
         restrictions=("Keep this interpretation stable throughout the adventure.",),
-        voice="Gacrux", voice_direction="Deep, warm, mature male-presenting voice; jolly and reassuring, firm only when needed.",
+        voice="Alnilam", voice_direction="Deep, warm, mature male-presenting voice; jolly and reassuring, firm only when needed.",
         selection_weight=10, prominence="principal", interpretation_id="santa_american",
         eligible_interpretations=("santa_american",), aliases=("Santa",),
         identity_id="santa_claus",
@@ -1435,7 +1548,7 @@ CHARACTER_PROFILES = {
         relationships="One of Santa's reindeer; trusted member of the team.",
         typical_motivations="Help the team through uncertainty and protect others.",
         restrictions=("Keep accent origins broadly related to the other reindeer.",),
-        voice="Vindemiatrix", voice_direction="Gentle mid-range voice with thoughtful pauses and quiet resolve.",
+        voice="Iapetus", voice_direction="Gentle mid-range voice with thoughtful pauses and quiet resolve.",
         selection_weight=2, prominence="featured",
         eligible_interpretations=("santa_american", "father_christmas_british"),
     ),
@@ -1657,7 +1770,7 @@ CHARACTER_PROFILES = {
         relationships="Leads the team investigating Rose Red.",
         typical_motivations="Prove the house is active and reveal its history.",
         restrictions=("Keep the Rose Red continuity separate from other King works.",),
-        voice="Sadaltager", voice_direction="Educated American mid-low voice, thoughtful and increasingly urgent.",
+        voice="Despina", voice_direction="Educated American mid-low voice, thoughtful and increasingly urgent.",
         selection_weight=8, prominence="principal", interpretation_id="rose_red",
         eligible_interpretations=("rose_red",),
     ),
@@ -1882,7 +1995,7 @@ CHARACTER_PROFILES = {
         relationships="Former musician whose past remains important to him.",
         typical_motivations="Recover dignity and connection to music.",
         restrictions=("Keep him distinct from the show's more grotesque residents.",),
-        voice="Vindemiatrix", voice_direction="Gentle Northern English candidate with reflective pacing.",
+        voice="Zubenelgenubi", voice_direction="Gentle Northern English candidate with reflective pacing.",
         selection_weight=5, interpretation_id="league_of_gentlemen",
         eligible_interpretations=("league_of_gentlemen",),
     ),
@@ -1910,7 +2023,7 @@ CHARACTER_PROFILES = {
         relationships="Use only relationships established in the selected series era.",
         typical_motivations="Adventure-specific; do not assign an unsupported recurring motive.",
         restrictions=("Treat this as a source-reference profile; verify the specific episode role before use.",),
-        voice="Erinome", voice_direction="Clear Northern English candidate with understated delivery.",
+        voice="Algieba", voice_direction="Clear Northern English candidate with understated delivery.",
         selection_weight=2, interpretation_id="league_of_gentlemen",
         eligible_interpretations=("league_of_gentlemen",),
     ),
@@ -1929,18 +2042,22 @@ CHARACTER_PROFILES = {
         eligible_interpretations=("league_of_gentlemen",),
     ),
     "barbara": _character_profile(
-        "barbara", "Barbara", "The League of Gentlemen",
-        SOURCE_REFERENCES["league"],
-        personality="A confident performer with a strong sense of self and community.",
+        "barbara", "Barbara Dixon", "The League of Gentlemen",
+        SOURCE_REFERENCES["barbara_dixon_portrayal"],
+        personality="An outspoken, self-assured local taxi driver.",
         nationality="English; fictional Northern town",
-        accent="Use the screen portrayal; do not exaggerate gender or regional identity.",
-        speaking_style="Performance-aware, assured, and expressive.",
-        relationships="A local performer connected to the town's entertainment scene.",
-        typical_motivations="Pursue performance, dignity, and belonging.",
-        restrictions=("Keep identity respectful and avoid reducing the character to a caricature.",),
-        voice="Aoede", voice_direction="Expressive English candidate with assured, stage-aware delivery.",
+        accent="Broad Northern English in the fictional Royston Vasey setting; no narrower origin is established.",
+        speaking_style="Direct, candid, and conversational, with confident personal anecdotes.",
+        relationships="Drives for Bab's Cabs, serving residents of Royston Vasey.",
+        typical_motivations="Drive local residents and engage with the town on her own terms.",
+        restrictions=(
+            "Treat Barbara as a woman; never make her trans identity or body a punchline.",
+            "Do not reduce the character to transition-related dialogue or imitate the performer.",
+        ),
+        voice="Gacrux", voice_direction="Adult trans woman, Northern English, low resonant register. Candid, direct and conversational, with wry confidence and clear diction; respect her gender and avoid caricature or actor imitation.",
         selection_weight=3, interpretation_id="league_of_gentlemen",
         eligible_interpretations=("league_of_gentlemen",),
+        aliases=("Barbara", "Babs"),
     ),
     "benjamin_denton": _character_profile(
         "benjamin_denton", "Benjamin Denton", "The League of Gentlemen",
@@ -1952,7 +2069,7 @@ CHARACTER_PROFILES = {
         relationships="Nephew of Harvey and Val Denton.",
         typical_motivations="Navigate family visits and the town's strange social rules.",
         restrictions=("Preserve his age and family relationship; no unsupported adult backstory.",),
-        voice="Zephyr", voice_direction="Clear youthful English candidate with natural, conversational pacing.",
+        voice="Puck", voice_direction="Clear youthful English candidate with natural, conversational pacing.",
         selection_weight=4, interpretation_id="league_of_gentlemen",
         eligible_interpretations=("league_of_gentlemen",),
     ),
@@ -1994,7 +2111,7 @@ CHARACTER_PROFILES = {
         relationships="Local veterinarian serving the town's residents.",
         typical_motivations="Help animals and explain mishaps.",
         restrictions=("Keep failures comic rather than cruel; retain his humane intentions.",),
-        voice="Achernar", voice_direction="Soft Northern English candidate with anxious, careful phrasing.",
+        voice="Algieba", voice_direction="Soft Northern English candidate with anxious, careful phrasing.",
         selection_weight=4, interpretation_id="league_of_gentlemen",
         eligible_interpretations=("league_of_gentlemen",),
     ),
@@ -2013,11 +2130,17 @@ CHARACTER_PROFILES = {
     ),
     "david_sowerbutts": _character_profile(
         "david_sowerbutts", "David Sowerbutts", "Psychoville", SOURCE_REFERENCES["psychoville"],
-        personality="Socially isolated, eager to please, and preoccupied with murder stories.",
+        personality=(
+            "A socially awkward, eager-to-please adult obsessed with serial "
+            "killers and murder."
+        ),
         nationality="English",
         accent="English shaped by the selected screen portrayal; avoid childish caricature.",
         speaking_style="Overenthusiastic, tangential, and unsettlingly matter-of-fact.",
-        relationships="Adult son of Maureen Sowerbutts; their dependence is central to his story.",
+        relationships=(
+            "Adult son of Maureen Sowerbutts; their unusually close, dependent "
+            "relationship is central to his story."
+        ),
         typical_motivations="Gain his mother's approval and indulge his morbid interests.",
         restrictions=("Use only in Psychoville continuity; preserve adult psychological complexity.",),
         voice="Puck", voice_direction="Animated English candidate with quick, eager phrasing and sudden stillness.",
@@ -2088,7 +2211,7 @@ CHARACTER_PROFILES = {
         relationships="A medium among the mansion's supernatural residents.",
         typical_motivations="Reveal or interpret supernatural clues.",
         restrictions=("Do not add musical clues that obscure essential spoken information.",),
-        voice="Enceladus", voice_direction="Soft, mysterious American voice with measured, ritual-like phrasing.",
+        voice="Achernar", voice_direction="Soft, mysterious American voice with measured, ritual-like phrasing.",
         selection_weight=7, interpretation_id="haunted_mansion_attraction",
         eligible_interpretations=("haunted_mansion_attraction",),
     ),
@@ -2203,7 +2326,7 @@ CHARACTER_PROFILES = {
         relationships="Holmes's friend, companion, and useful investigative partner.",
         typical_motivations="Help Holmes and protect people through sound judgment.",
         restrictions=("Never reduce Watson to an incompetent sidekick.",),
-        voice="Callirrhoe", voice_direction="Warm educated English candidate, clear and steady with humane authority.",
+        voice="Schedar", voice_direction="Warm educated English candidate, clear and steady with humane authority.",
         selection_weight=9, prominence="principal", eligible_interpretations=("holmes_jeremy_brett", "holmes_peter_cushing"),
         aliases=("Watson",),
     ),
@@ -2596,7 +2719,7 @@ CHARACTER_PROFILES = {
         relationships="Searches Silent Hill in response to a letter from his deceased wife.",
         typical_motivations="Understand the letter and confront his memories.",
         restrictions=("Use remake continuity only; do not mix with original-game characterization.",),
-        voice="Achernar", voice_direction="Soft American candidate with natural hesitation and quiet strain.",
+        voice="Enceladus", voice_direction="Soft American candidate with natural hesitation and quiet strain.",
         selection_weight=10, prominence="principal", interpretation_id="silent_hill_2_remake",
         eligible_interpretations=("silent_hill_2_remake",),
     ),
@@ -2820,7 +2943,7 @@ CHARACTER_PROFILES = {
         relationships="S.T.A.R.S. member and family man; details depend on game era.",
         typical_motivations="Protect teammates and family.",
         restrictions=("Keep family and game-era details compatible.",),
-        voice="Gacrux", voice_direction="Mature American candidate with steady, protective warmth.",
+        voice="Alnilam", voice_direction="Mature American candidate with steady, protective warmth.",
         selection_weight=5, interpretation_id="resident_evil_1",
         eligible_interpretations=("resident_evil_1", "resident_evil_other_game"),
     ),
@@ -3113,12 +3236,12 @@ CHARACTER_PROFILE_REFINEMENTS = {
     },
     "david_sowerbutts": {
         "personality": (
-            "An eager, socially awkward ventriloquist whose need for approval and "
-            "unsettling attachment to his dummy complicate his cheerful manner."
+            "A socially awkward adult, eager to please, and obsessed with serial "
+            "killers and murder; his bright manner can become unsettling."
         ),
         "speaking_style": (
-            "Quick enthusiastic explanations, over-familiar friendliness, sudden "
-            "stillness, and discomfort when his performance or loyalties are questioned."
+            "Eager overexplaining, quick friendly phrasing, approval-seeking warmth, "
+            "and sudden stillness when challenged."
         ),
         "voice_direction": (
             "Adult male, clear English, lively upper-mid register. Eager quick phrasing, "
@@ -3303,7 +3426,7 @@ CHARACTER_PROFILE_REFINEMENTS = {
             "Polished understatement, deliberate declarations, exact vocabulary, "
             "superior calm, and contempt shown through precision rather than shouting."
         ),
-        "voice": "Gacrux",
+        "voice": "Algieba",
         "voice_direction": (
             "Adult male, polished American English, mature low register. Deliberate "
             "cadence, crisp consonants, controlled intensity, intellectual superiority "
@@ -3357,17 +3480,18 @@ CHARACTER_PROFILE_REFINEMENTS = {
     },
     "barbara": {
         "personality": (
-            "A woman whose obsession with her lost husband and private rituals shape "
-            "her fragile, sometimes alarming interactions with the Psychoville residents."
+            "An outspoken, self-assured trans woman who drives for Bab's Cabs in "
+            "the distinctive social world of Royston Vasey."
         ),
         "speaking_style": (
-            "Guarded, personal conversation with uneasy pauses, abrupt defensive turns, "
-            "and occasional warmth that makes her isolation legible."
+            "Direct, candid conversation, confident personal anecdotes, wry bluntness, "
+            "and clear delivery; never make her identity the joke."
         ),
+        "voice": "Gacrux",
         "voice_direction": (
-            "Adult woman, English, soft mid-register. Guarded conversational phrasing, "
-            "uneasy pauses and abrupt defensive turns, with occasional genuine warmth; "
-            "do not make her disability or grief a joke."
+            "Adult trans woman, Northern English, low resonant register. Candid, direct "
+            "and conversational, with wry confidence and clear diction; respect her "
+            "gender and avoid caricature or actor imitation."
         ),
     },
     "oscar_lomax": {
@@ -3649,6 +3773,16 @@ for character_id, refinements in CHARACTER_PROFILE_REFINEMENTS.items():
     research = VOICE_RESEARCH_NOTES.get(character_id)
     if research:
         profile["voice_research"] = copy.deepcopy(research)
+
+for character_id, profile in CHARACTER_PROFILES.items():
+    primary_voice = profile["voice_casting"]["voice"]
+    alternatives = profile["voice_casting"]["alternative_voices"]
+    alternatives = [
+        voice for voice in alternatives if voice != primary_voice
+    ]
+    profile["voice_casting"]["alternative_voices"] = alternatives
+    if character_id in CHARACTER_VOICE_ALTERNATIVES:
+        CHARACTER_VOICE_ALTERNATIVES[character_id] = tuple(alternatives)
 
 
 THEME_VOICE_RESEARCH_NOTES = {
@@ -3978,6 +4112,7 @@ def generation_prompt_context(context):
                 "speaking_style", "relationships", "typical_motivations",
                 "character_specific_restrictions",
                 "preferred_voice_characteristics",
+                "intended_vocal_presentation",
             )
         })
         selected_characters[-1]["performance_direction"] = casting[
@@ -4041,6 +4176,25 @@ def validate_creative_resources():
         raise ValueError("The creative bible must define 25 individual theme profiles.")
     if len(THEME_ID_BY_DIAL_CODE) != 26:
         raise ValueError("The dial-code registry must contain 25 themes and Random Surprise.")
+    if (
+        set(GEMINI_PREBUILT_VOICE_GENDERS) != set(GEMINI_PREBUILT_VOICE_TRAITS)
+        or any(gender not in {"male", "female"}
+               for gender in GEMINI_PREBUILT_VOICE_GENDERS.values())
+        or GEMINI_PREBUILT_VOICE_GENDERS.get("Kore") != "female"
+    ):
+        raise ValueError("The Gemini voice gender catalogue is invalid.")
+    if (
+        not set(CHARACTER_VOCAL_PRESENTATIONS).issubset(CHARACTER_PROFILES)
+        or any(
+            presentation not in {"male", "female"}
+            or CHARACTER_PROFILES[character_id][
+                "intended_vocal_presentation"
+            ] != presentation
+            for character_id, presentation
+            in CHARACTER_VOCAL_PRESENTATIONS.items()
+        )
+    ):
+        raise ValueError("Character vocal-presentation metadata is invalid.")
     if (
         THEME_ID_BY_DIAL_CODE.get(RANDOM_SURPRISE_DIAL_CODE) != RANDOM_SURPRISE_ID
         or RANDOM_SURPRISE_PROFILE.get("inherits_selected_theme_profile") is not True
@@ -4169,15 +4323,20 @@ def validate_creative_resources():
     for character_id, profile in CHARACTER_PROFILES.items():
         if character_id != profile["character_id"]:
             raise ValueError("Character profile identifier mismatch.")
-        if not all(
-            isinstance(profile.get(field), str) and profile[field]
-            for field in (
-                "display_name", "identity_id", "fictional_universe",
-                "source_or_interpretation_reference", "personality",
-                "nationality_or_geographical_background", "accent",
-                "speaking_style", "relationships", "typical_motivations",
-                "preferred_voice_characteristics",
+        if (
+            not all(
+                isinstance(profile.get(field), str) and profile[field]
+                for field in (
+                    "display_name", "identity_id", "fictional_universe",
+                    "source_or_interpretation_reference", "personality",
+                    "nationality_or_geographical_background", "accent",
+                    "speaking_style", "relationships", "typical_motivations",
+                    "preferred_voice_characteristics",
+                )
             )
+            or profile.get("intended_vocal_presentation") not in {
+                "male", "female", "flexible", "private_profile", "non_speaking",
+            }
         ):
             raise ValueError("Character profile is missing required descriptive fields.")
         for field in (
@@ -4205,15 +4364,55 @@ def validate_creative_resources():
             or type(casting.get("owner_approved")) is not bool
             or type(casting.get("non_speaking")) is not bool
             or type(casting.get("private_profile_required")) is not bool
+            or (
+                casting.get("vocal_presentation_exception") is not None
+                and (
+                    not casting.get("owner_approved")
+                    or not isinstance(
+                        casting.get("vocal_presentation_exception"), str
+                    )
+                    or not casting["vocal_presentation_exception"]
+                    or len(casting["vocal_presentation_exception"]) > 240
+                )
+            )
             or not valid_string_list(casting.get("alternative_voices"))
             or len(casting["alternative_voices"])
             != len(set(casting["alternative_voices"]))
+            or casting.get("voice") in casting["alternative_voices"]
             or any(
                 voice not in GEMINI_PREBUILT_VOICE_TRAITS or voice == "Kore"
                 for voice in casting["alternative_voices"]
             )
             or casting["owner_approved"]
             != (casting["status"] == "owner_approved_permanent")
+            or (
+                casting["non_speaking"]
+                != (profile["intended_vocal_presentation"] == "non_speaking")
+            )
+            or (
+                casting["private_profile_required"]
+                != (profile["intended_vocal_presentation"] == "private_profile")
+            )
+            or (
+                casting["non_speaking"]
+                and (casting.get("voice") or casting["alternative_voices"])
+            )
+            or (
+                casting.get("voice")
+                and not voice_matches_vocal_presentation(
+                    casting["voice"], profile["intended_vocal_presentation"]
+                )
+                and not (
+                    casting["owner_approved"]
+                    and casting.get("vocal_presentation_exception")
+                )
+            )
+            or any(
+                not voice_matches_vocal_presentation(
+                    voice, profile["intended_vocal_presentation"]
+                )
+                for voice in casting.get("alternative_voices", [])
+            )
         ):
             raise ValueError("Character voice-casting metadata is invalid.")
         if profile["voice_casting"]["private_profile_required"] and profile["voice_casting"]["voice"]:
@@ -4225,6 +4424,8 @@ def validate_creative_resources():
         raise ValueError("Kore is reserved for the Operator.")
     if (
         set(GEMINI_PREBUILT_VOICE_TRAITS) != set(VOICE_ALTERNATIVE_RANKING)
+        or set(GEMINI_PREBUILT_VOICE_TRAITS)
+        != set(GEMINI_PREBUILT_VOICE_GENDERS)
         or any(not isinstance(trait, str) or not trait for trait in
                GEMINI_PREBUILT_VOICE_TRAITS.values())
         or any(

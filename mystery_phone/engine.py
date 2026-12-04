@@ -1337,10 +1337,15 @@ def validate_private_profile(profile):
             raise ValueError("invalid private profile")
         for field in (
             "profile_id", "species", "breed", "sex", "appearance",
-            "age_description", "age_relationship", "relationship", "voice_direction",
+            "age_description", "age_relationship", "relationship",
+            "voice_direction", "vocal_presentation",
         ):
             if field in cat and not _profile_string(cat[field], 900):
                 raise ValueError("invalid private profile")
+        if "vocal_presentation" in cat and cat["vocal_presentation"] not in {
+            "male", "female", "flexible",
+        }:
+            raise ValueError("invalid private profile")
         if "aliases" in cat and (
             not isinstance(cat["aliases"], list)
             or len(cat["aliases"]) > 8
@@ -1357,6 +1362,13 @@ def validate_private_profile(profile):
             if "voice" in assignment and not _profile_string(assignment["voice"], 80):
                 raise ValueError("invalid private profile")
             if "style" in assignment and not _profile_string(assignment["style"], 900):
+                raise ValueError("invalid private profile")
+            if "vocal_presentation_exception" in assignment and (
+                status != "owner_approved_permanent"
+                or not _profile_string(
+                    assignment["vocal_presentation_exception"], 240
+                )
+            ):
                 raise ValueError("invalid private profile")
             if "owner_approved" in assignment and type(assignment["owner_approved"]) is not bool:
                 raise ValueError("invalid private profile")
@@ -1466,7 +1478,7 @@ def _profile_prompt_context(profile, theme_code=None):
         cat_fields = {
             "profile_id", "name", "species", "breed", "sex", "appearance",
             "age_description", "age_relationship", "personality", "habits",
-            "relationship", "voice_direction",
+            "relationship", "voice_direction", "vocal_presentation",
         }
         context["cats"] = [
             {key: value for key, value in cat.items() if key in cat_fields}
@@ -1569,11 +1581,47 @@ def _creative_voice_history_key(character, creative_context):
     return "|".join((identity_id, interpretation_id, continuity_id))
 
 
-def _ranked_voice_alternatives(base_voice, style, character=None):
+def _private_cat_vocal_presentation(cat):
+    if not isinstance(cat, dict):
+        return "flexible"
+    presentation = cat.get("vocal_presentation")
+    if presentation in {"male", "female", "flexible"}:
+        return presentation
+    presentation = creative_resources.infer_vocal_presentation(cat.get("sex"))
+    if presentation != "flexible":
+        return presentation
+    return creative_resources.infer_vocal_presentation(
+        cat.get("voice_direction")
+    )
+
+
+def _ranked_voice_alternatives(
+    base_voice, style, character=None, vocal_presentation=None
+):
+    if vocal_presentation is None:
+        vocal_presentation = (
+            character.get("intended_vocal_presentation")
+            if isinstance(character, dict)
+            else None
+        )
+    if vocal_presentation in {None, "private_profile", "non_speaking"}:
+        vocal_presentation = creative_resources.infer_vocal_presentation(style)
+    compatible_voices = {
+        voice
+        for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+        if voice != OPERATOR_VOICE
+        and creative_resources.voice_matches_vocal_presentation(
+            voice, vocal_presentation
+        )
+    }
     ranked = []
     if isinstance(character, dict):
         ranked.extend(
-            character.get("voice_casting", {}).get("alternative_voices", [])
+            voice
+            for voice in character.get("voice_casting", {}).get(
+                "alternative_voices", []
+            )
+            if voice in compatible_voices
         )
 
     direction = str(style or "").casefold()
@@ -1596,25 +1644,28 @@ def _ranked_voice_alternatives(base_voice, style, character=None):
             ranked.extend(
                 voice for voice, trait
                 in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS.items()
-                if trait in preferred_traits
+                if trait in preferred_traits and voice in compatible_voices
             )
     ranked.extend(
-        creative_resources.VOICE_ALTERNATIVE_RANKING.get(base_voice, ())
+        voice
+        for voice in creative_resources.VOICE_ALTERNATIVE_RANKING.get(
+            base_voice, ()
+        )
+        if voice in compatible_voices
     )
     ranked.extend(
         voice for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
-        if voice != OPERATOR_VOICE
+        if voice in compatible_voices
     )
     unique = []
     for voice in ranked:
         if (
             voice != base_voice
-            and voice != OPERATOR_VOICE
-            and voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+            and voice in compatible_voices
             and voice not in unique
         ):
             unique.append(voice)
-    return unique
+    return unique[:5]
 
 
 def voice_profile_for_character(speaker, creative_context=None, private_profile=None):
@@ -1637,7 +1688,8 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
                 or cat.get("voice_direction")
                 or "Use the owner's private character-specific performance direction."
             )
-            return {"voice": assignment["voice"], "style": style}
+            if assignment["voice"] != OPERATOR_VOICE:
+                return {"voice": assignment["voice"], "style": style}
 
     profile = creative_resources.character_profile_for_speaker(
         speaker, creative_context, include_incompatible=True
@@ -1673,10 +1725,28 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
             "provisional_candidate",
             "owner_approved_permanent",
         }:
-            return {
-                "voice": casting["voice"],
-                "style": casting["performance_direction"],
-            }
+            if (
+                casting["status"] == "owner_approved_permanent"
+                or creative_resources.voice_matches_vocal_presentation(
+                    casting["voice"],
+                    profile["intended_vocal_presentation"],
+                )
+            ):
+                return {
+                    "voice": casting["voice"],
+                    "style": casting["performance_direction"],
+                }
+            alternatives = _ranked_voice_alternatives(
+                casting["voice"],
+                casting["performance_direction"],
+                profile,
+            )
+            if alternatives:
+                return {
+                    "voice": alternatives[0],
+                    "style": casting["performance_direction"],
+                }
+            raise ValueError("No compatible voice is available for this character.")
 
     if cat:
         assignment = cat.get("voice_assignment", {})
@@ -1690,11 +1760,45 @@ def voice_profile_for_character(speaker, creative_context=None, private_profile=
                 or cat.get("voice_direction")
                 or "Use the owner's private character-specific performance direction."
             )
-            return {"voice": assignment["voice"], "style": style}
+            presentation = _private_cat_vocal_presentation(cat)
+            if (
+                assignment["voice"] != OPERATOR_VOICE
+                and creative_resources.voice_matches_vocal_presentation(
+                    assignment["voice"], presentation
+                )
+            ):
+                return {"voice": assignment["voice"], "style": style}
+            alternatives = _ranked_voice_alternatives(
+                assignment.get("voice"),
+                style,
+                vocal_presentation=presentation,
+            )
+            if alternatives:
+                return {"voice": alternatives[0], "style": style}
     digest = hashlib.sha256(normalized.encode("utf-8")).digest()
-    profile = dict(VOICE_PROFILE_POOL[digest[0] % len(VOICE_PROFILE_POOL)])
-    if cat and cat.get("voice_direction"):
-        profile["style"] = cat["voice_direction"]
+    presentation = (
+        _private_cat_vocal_presentation(cat)
+        if cat
+        else creative_resources.infer_vocal_presentation(
+            cat.get("voice_direction") if cat else None
+        )
+    )
+    compatible_profiles = tuple(
+        item for item in VOICE_PROFILE_POOL
+        if creative_resources.voice_matches_vocal_presentation(
+            item["voice"], presentation
+        )
+    )
+    if not compatible_profiles:
+        raise ValueError("No compatible voice is available for this character.")
+    profile = dict(compatible_profiles[digest[0] % len(compatible_profiles)])
+    if cat:
+        assignment = cat.get("voice_assignment", {})
+        profile["style"] = (
+            assignment.get("style")
+            if isinstance(assignment, dict)
+            else None
+        ) or cat.get("voice_direction") or profile["style"]
     return profile
 
 
@@ -1850,21 +1954,64 @@ def _case_voice_profiles(
     used_voices = set()
     non_speaking_speakers = set()
 
+    def expected_vocal_presentation(speaker, profile, character_profile):
+        if isinstance(character_profile, dict):
+            presentation = character_profile.get(
+                "intended_vocal_presentation"
+            )
+            if presentation in {"male", "female", "flexible"}:
+                return presentation
+            cat = _private_profile_cat_for_speaker(
+                speaker, private_profile, creative_context
+            )
+            if cat:
+                return _private_cat_vocal_presentation(cat)
+        return creative_resources.infer_vocal_presentation(
+            profile.get("style")
+        )
+
     def assign(speaker, profile, fixed=False, character_profile=None):
         profile = dict(profile)
         voice = profile.get("voice")
         if speaker != OPERATOR_NAME and voice == OPERATOR_VOICE:
             fixed = False
-        if not fixed and (voice == OPERATOR_VOICE or voice in used_voices):
-            for candidate in _ranked_voice_alternatives(
-                voice, profile.get("style"), character_profile
-            ):
-                if candidate not in used_voices:
-                    profile["voice"] = candidate
-                    voice = candidate
-                    break
+        presentation = expected_vocal_presentation(
+            speaker, profile, character_profile
+        )
+        compatible = (
+            voice != OPERATOR_VOICE
+            and creative_resources.voice_matches_vocal_presentation(
+                voice, presentation
+            )
+        )
+        alternatives = _ranked_voice_alternatives(
+            voice,
+            profile.get("style"),
+            character_profile,
+            presentation,
+        )
+        if not fixed and not compatible:
+            candidate = next(
+                (item for item in alternatives if item not in used_voices),
+                alternatives[0] if alternatives else None,
+            )
+            if candidate is None:
+                raise ValueError(
+                    "No compatible voice is available for this character."
+                )
+            profile["voice"] = candidate
+            voice = candidate
+        elif not fixed and voice in used_voices:
+            candidate = next(
+                (item for item in alternatives if item not in used_voices),
+                None,
+            )
+            if candidate is not None:
+                profile["voice"] = candidate
+                voice = candidate
         profiles[speaker] = profile
-        used_voices.add(voice)
+        if voice:
+            used_voices.add(voice)
 
     for speaker in speakers:
         character_name = _recurring_character_identity(speaker)
