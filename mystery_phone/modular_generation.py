@@ -248,7 +248,10 @@ def _prompt_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def story_architect_prompt(theme, difficulty, setting=None):
+def story_architect_prompt(
+    theme, difficulty, setting=None, creative_context=None,
+    personalization_context=None,
+):
     standard = puzzle_quality.DIFFICULTY_STANDARDS[difficulty]
     return f"""
 You are the Story Architect. Build a complete, coherent audio-drama
@@ -257,6 +260,10 @@ dialogue is designed.
 
 Theme: {_prompt_json(theme)}
 Existing theme setting: {_prompt_json(setting or "")}
+Selected local Theme, Character, and Voice Bible context:
+{_prompt_json(creative_context or {})}
+Relevant private personalization, when permitted for this theme:
+{_prompt_json(personalization_context or {})}
 Selected puzzle difficulty: {difficulty} of 5 — {standard["name"]}.
 Difficulty describes puzzle reasoning, not how elaborate, dark, or complex the
 story must be. A light theme may have a simple, warm story; do not force a
@@ -286,8 +293,18 @@ Create:
   player's contribution; failure must not claim the player solved the problem.
 
 Keep the story interesting even if its puzzles were removed. Do not disclose
-real people, private household details, or real-world current events. Use
-fictional details only.
+real people, private household details beyond the supplied optional
+personalization, or real-world current events. Personal details may be used
+only when included above and relevant; never invent real observations or
+relationships. Use fictional details only.
+
+Use the selected local creative context to establish one compatible
+interpretation, timeline, continuity, and relevant recurring cast before
+downstream puzzle and dialogue work. Respect every listed exclusion. Spoken
+dialogue is English, but accents and vocabulary must fit character background
+and period; do not default every character to British English or use
+exaggerated accents. Performance direction is not spoken dialogue. Do not
+imitate an actor or reuse the Operator's Kore voice.
 
 {creative_calibration_block("architect")}
 
@@ -549,7 +566,9 @@ instruct the player. Use The Operator sparingly as the existing exclusive
 Operator voice; never invent her identity, biography, origin, or ultimate
 connection. Avoid repetitive greetings, administrative announcements,
 artificial gameplay explanations, excessive exposition, and puzzle facts
-delivered as disconnected lists. British English is preferred where natural.
+delivered as disconnected lists. Spoken dialogue is always English, but accents,
+vocabulary, and spelling must fit each character's background and period; do not
+default every character to British English or use exaggerated accents.
 
 Each successful transition for stages 1-4 is part of the same audio callback
 as the next investigation scene. Continue the story and lead into the next
@@ -1622,7 +1641,8 @@ events, secrets, twists, or endings. Confirm required evidence is spoken
 before its answer is required. Assess the multi-character success and failure
 conversations; failure must not claim the player solved the problem.
 Production directions and atmospheric notes are non-spoken and must remain
-separate from dialogue.
+separate from dialogue. Do not request protected recordings, and never rely on
+sound cues to convey essential clues or obscure spoken information.
 Use the theme's natural complexity; do not force a genre formula.
 
 {creative_calibration_block("story_editor")}
@@ -1767,6 +1787,8 @@ def generate_modular_case(
     case_review_prompt,
     request_timeout_seconds,
     repetition_history="No previous cases are recorded.",
+    creative_context=None,
+    personalization_context=None,
 ):
     """Run the fixed five-request experimental pipeline; never repair or retry."""
     if (
@@ -1818,7 +1840,13 @@ def generate_modular_case(
     try:
         foundation = _validate_foundation(
             request(
-                story_architect_prompt(theme, difficulty, setting),
+                story_architect_prompt(
+                    theme,
+                    difficulty,
+                    setting,
+                    creative_context=creative_context,
+                    personalization_context=personalization_context,
+                ),
                 REQUEST_SEQUENCE[0],
             ),
             theme,

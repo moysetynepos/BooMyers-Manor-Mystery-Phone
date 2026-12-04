@@ -49,6 +49,16 @@ def valid_case(answers=None, stage_count=5):
         "case_title": "The Test Case",
         "case_summary": "A caller reports a troubling disappearance at the manor.",
         "supporting_characters": ["William Murdoch", "Julia Ogden"],
+        "character_voice_directions": [
+            {
+                "speaker": "William Murdoch",
+                "direction": "Educated Canadian English; precise, measured, and observant.",
+            },
+            {
+                "speaker": "Julia Ogden",
+                "direction": "Educated Canadian English; composed, clear, and assured.",
+            },
+        ],
         "operator_intro": "Good evening.",
         "stages": stages,
         "victory_operator": "Well done.",
@@ -273,8 +283,13 @@ class MysteryEngineTests(unittest.TestCase):
                 prompt = generator.call_args_list[0].args[0]
                 self.assertIn("LIVES PER CLUE: 5", prompt)
                 self.assertIn("PRIVATE PERSONALIZATION CONTEXT", prompt)
+                self.assertIn("SELECTED LOCAL CREATIVE RESOURCES", prompt)
+                self.assertIn('"creative_bible_version"', prompt)
                 self.assertIn("The Operator", prompt)
                 self.assertIn("Never provide her real identity, biography, origin", prompt)
+                self.assertIn("Do not make every character British", prompt)
+                self.assertIn("character_voice_directions", prompt)
+                self.assertIn("never read them aloud", prompt)
                 self.assertIn("dialogue_turns", prompt)
                 self.assertIn("aim for 70 to 130 spoken words", prompt)
                 self.assertIn("hard limit is 50 to 200", prompt)
@@ -296,6 +311,40 @@ class MysteryEngineTests(unittest.TestCase):
                     self.assertIn(f"[{level} —", prompt)
                 self.assertNotIn("Fictional Resident One", prompt)
                 self.assertNotIn("Placeholder House", prompt)
+                self.assertEqual(generator.call_count, 2)
+                review_prompt = generator.call_args_list[1].args[0]
+                self.assertNotIn("creative_bible_version", review_prompt)
+                self.assertNotIn("creative_selection", review_prompt)
+                self.assertNotIn("character_voice_directions", review_prompt)
+
+    def test_character_voice_direction_metadata_is_separate_and_complete(self):
+        case = valid_case()
+        engine.validate_case_data(
+            case,
+            max_lives=5,
+            require_character_voice_directions=True,
+        )
+        self.assertIn("character_voice_directions", case)
+        case["character_voice_directions"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete or duplicated"):
+            engine.validate_case_data(
+                case,
+                max_lives=5,
+                require_character_voice_directions=True,
+            )
+
+        case = valid_case()
+        case["stages"][0]["production_directions"] = {
+            "performance": [{
+                "speaker": "William Murdoch",
+                "direction": "Non-spoken cue: measured delivery, then rising urgency.",
+            }],
+            "atmosphere": ["Optional, original room tone; keep all clues intelligible."],
+        }
+        engine.validate_case_data(case, max_lives=5)
+        case["stages"][0]["production_directions"]["performance"][0]["direction"] = ""
+        with self.assertRaisesRegex(ValueError, "stage production directions"):
+            engine.validate_case_data(case, max_lives=5)
 
     def test_christmas_generation_keeps_its_dialogue_prompt_and_validator_bounds(self):
         case = valid_case()
@@ -355,6 +404,35 @@ class MysteryEngineTests(unittest.TestCase):
             self.assertNotIn(stage["answer"], review_prompt)
             self.assertNotIn(stage["solvability_proof"], review_prompt)
         self.assertEqual(generator.call_count, 2)
+
+    def test_christmas_opening_uses_available_residents_without_forcing_cats(self):
+        with patch.object(
+            engine,
+            "load_private_profile",
+            return_value=engine.DEFAULT_PRIVATE_PROFILE,
+        ):
+            generic_opening = engine.christmas_opening_text()
+        self.assertIn("Players, if you please", generic_opening)
+        self.assertNotIn("Resident One", generic_opening)
+        self.assertNotIn("manor cats", generic_opening)
+
+        profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        profile["residents"] = [
+            {"name": "Fictional Resident One"},
+            {"name": "Fictional Resident Two"},
+        ]
+        profile["cats"] = [
+            {"name": "Fictional Cat One"},
+            {"name": "Fictional Cat Two"},
+        ]
+        with patch.object(engine, "load_private_profile", return_value=profile):
+            personalized_opening = engine.christmas_opening_text()
+        self.assertLess(
+            personalized_opening.index("Fictional Resident One"),
+            personalized_opening.index("Fictional Resident Two"),
+        )
+        self.assertNotIn("Fictional Cat One", personalized_opening)
+        self.assertNotIn("Fictional Cat Two", personalized_opening)
 
     def test_modular_generation_is_opt_in_and_restricted_to_five_stages(self):
         with patch.dict(engine.os.environ, {}, clear=True):
@@ -958,6 +1036,10 @@ class MysteryEngineTests(unittest.TestCase):
     def test_missing_and_malformed_private_profiles_use_generic_defaults(self):
         profile_path = Path(engine.BASE_DIR) / "private_profile.json"
         self.assertEqual(engine.load_private_profile(), engine.DEFAULT_PRIVATE_PROFILE)
+        self.assertEqual(
+            engine._profile_prompt_context(engine.load_private_profile(), "11"),
+            "{}",
+        )
         with self.assertNoLogs(engine.LOGGER, level="WARNING"):
             profile_path.write_text("{broken", encoding="utf-8")
             self.assertEqual(engine.load_private_profile(), engine.DEFAULT_PRIVATE_PROFILE)
@@ -970,19 +1052,68 @@ class MysteryEngineTests(unittest.TestCase):
         source = (ROOT / "mystery_phone/engine.py").read_text(encoding="utf-8")
         self.assertNotIn("Fictional Resident One", source)
 
+    def test_legacy_private_profile_filename_and_schema_remain_supported(self):
+        profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        profile["schema_version"] = 1
+        profile["residents"][0]["name"] = "Synthetic Legacy Resident"
+        legacy_path = Path(engine.BASE_DIR) / "boomyers_private_profile.json"
+        legacy_path.write_text(json.dumps(profile), encoding="utf-8")
+        self.assertEqual(engine.load_private_profile(), profile)
+
     def test_private_context_includes_only_story_relevant_profile_fields(self):
         profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
         profile["residents"][0]["name"] = "Fictional Resident One"
+        profile["residents"][0]["habits"] = "Synthetic private habit marker."
+        profile["residents"][0]["responsibilities"] = "Synthetic garden duty marker."
         profile["home"]["name"] = "Placeholder House"
-        profile["cats"][0]["name"] = "Fictional Cat One"
+        profile["preferences"]["humour"] = "Synthetic private preference marker."
+        profile["cats"] = [{
+            "profile_id": "private_cat_a",
+            "name": "Fictional Cat One",
+            "personality": "An invented, inquisitive character.",
+            "habits": "No real-world habits supplied.",
+        }]
         profile_path = Path(engine.BASE_DIR) / "private_profile.json"
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
 
-        context = engine._profile_prompt_context(engine.load_private_profile(), "11")
-        self.assertIn("Fictional Resident One", context)
-        self.assertIn("Fictional Cat One", context)
-        self.assertNotIn("Placeholder House", context)
-        self.assertNotIn("landscape", context)
+        santa_context = engine._profile_prompt_context(
+            engine.load_private_profile(), "11"
+        )
+        self.assertIn("Fictional Resident One", santa_context)
+        self.assertNotIn("Fictional Cat One", santa_context)
+        self.assertNotIn("Synthetic private habit marker", santa_context)
+        self.assertNotIn("Synthetic garden duty marker", santa_context)
+        self.assertNotIn("Synthetic private preference marker", santa_context)
+        self.assertNotIn("Placeholder House", santa_context)
+        self.assertNotIn("landscape", santa_context)
+
+        cat_caper_context = engine._profile_prompt_context(
+            engine.load_private_profile(), "34"
+        )
+        self.assertIn("Fictional Cat One", cat_caper_context)
+        self.assertIn("Synthetic garden duty marker", cat_caper_context)
+        self.assertNotIn("Synthetic private habit marker", cat_caper_context)
+        self.assertNotIn("Synthetic private preference marker", cat_caper_context)
+        self.assertIn("Placeholder House", cat_caper_context)
+
+    def test_easter_egg_prompts_do_not_receive_private_profile_context(self):
+        private_profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        private_profile["residents"][0]["name"] = "SYNTHETIC PRIVATE MARKER"
+        with (
+            patch.object(engine, "load_state", return_value=None),
+            patch.object(engine, "_replay_unnotified_transition", return_value=False),
+            patch.object(engine, "_replay_duplicate_gameplay_action", return_value=False),
+            patch.object(engine, "get_api_key", return_value="test-key"),
+            patch.object(engine, "load_private_profile", return_value=private_profile),
+            patch.object(engine, "gemini_text_plain", return_value="A fictional message.") as generator,
+            patch.object(engine, "render_call"),
+        ):
+            engine.handle_dial("6369")
+
+        self.assertEqual(
+            generator.call_args.args,
+            (engine.EASTER_EGGS["6369"]["prompt"], "test-key"),
+        )
 
     def test_private_profile_values_are_not_archived_or_logged(self):
         profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)

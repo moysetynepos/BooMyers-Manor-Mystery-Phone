@@ -1,43 +1,82 @@
 {
+  "schema_version": 2,
   "residents": [
     {
       "name": "Fictional Resident One",
       "personality": "An imaginative, sharp-eyed mystery enthusiast.",
-      "habits": "Keeps a notebook beside the telephone.",
-      "relationship": "The older of two fictional siblings."
+      "habits": "Keeps a notebook beside a fictional telephone.",
+      "relationship": "Equal household protagonist; listed first for introductions.",
+      "story_role": "Player and co-investigator",
+      "responsibilities": "Invented example responsibility; replace only with owner-approved details."
     },
     {
       "name": "Fictional Resident Two",
-      "personality": "Warm, practical and quietly witty.",
-      "habits": "Makes tea while listening to a case.",
-      "relationship": "The younger sibling; the first resident is addressed first."
+      "personality": "Warm, practical, and quietly witty.",
+      "habits": "Enjoys solving fictional clues.",
+      "relationship": "Equal household protagonist and co-investigator.",
+      "story_role": "Player and co-investigator",
+      "responsibilities": "Invented example responsibility; replace only with owner-approved details."
     }
   ],
   "home": {
     "name": "Placeholder House",
     "atmosphere": "A fictional Gothic home with candlelit corners and a welcoming kitchen.",
-    "creative_influence": "The residents enjoy shaping the house and garden with imaginative details.",
-    "landscape": "A fictional coast with historic paths, old stone buildings and open sea air."
+    "creative_influence": "The fictional residents enjoy imaginative decor.",
+    "landscape": "An invented coast with historic paths and open sea air.",
+    "built_year": 1998,
+    "interior_details": "Invented antique touches and whimsical glass ornaments.",
+    "garden_design": "A fictional herb garden with bright flowers.",
+    "landscape_details": [
+      "An invented mountain village",
+      "A fictional lake and forest"
+    ],
+    "local_features": "A fictional wooded ridge and abandoned observatory.",
+    "fictionalisation_rules": "Never present imagined events, observations, or history as real."
   },
   "cats": [
     {
+      "profile_id": "private_cat_a",
       "name": "Fictional Cat One",
-      "personality": "Calm, affectionate and fond of familiar routines.",
-      "habits": "Claims the warmest chair and watches the hallway."
+      "aliases": ["Example Cat A"],
+      "species": "Domestic cat",
+      "breed": "Invented mixed-breed example",
+      "appearance": "A fictional black-and-copper cat.",
+      "age_description": "Same age as the other fictional cat; age not specified.",
+      "age_relationship": "Littermate and same-age sibling of Fictional Cat Two.",
+      "personality": "Invented, observant, and affectionate character.",
+      "habits": "Fictional example habits only.",
+      "relationship": "Littermate and same-age sibling of Fictional Cat Two.",
+      "voice_direction": "Formal, precise English delivery; provisional example only.",
+      "voice_assignment": {
+        "status": "provisional_candidate",
+        "voice": "Zephyr",
+        "style": "Clear, bright synthetic voice candidate; audition and approve privately.",
+        "owner_approved": false
+      }
     },
     {
+      "profile_id": "private_cat_b",
       "name": "Fictional Cat Two",
-      "personality": "Curious, playful and easily distracted by rustling paper.",
-      "habits": "Investigates boxes and occasionally steals a soft prop."
+      "aliases": ["Example Cat B"],
+      "species": "Domestic cat",
+      "breed": "Invented mixed-breed example",
+      "appearance": "A fictional grey tabby cat.",
+      "age_description": "Same age as the other fictional cat; age not specified.",
+      "age_relationship": "Littermate and same-age sibling of Fictional Cat One.",
+      "personality": "Invented, bold, and outgoing character.",
+      "habits": "Fictional example habits only.",
+      "relationship": "Littermate and same-age sibling of Fictional Cat One.",
+      "voice_direction": "Soft, slow English delivery; provisional example only."
     }
   ],
   "preferences": {
     "genres": [
       "Gothic mystery",
-      "coastal adventure",
-      "gentle British comedy"
+      "space mystery",
+      "courtroom drama",
+      "slapstick comedy"
     ],
     "humour": "Dry, affectionate humour without cruelty.",
-    "boundaries": "Keep peril fictional and non-graphic; avoid distressing personal subjects."
+    "boundaries": "Keep all fictional events distinct from real people and actual observations."
   }
 }
