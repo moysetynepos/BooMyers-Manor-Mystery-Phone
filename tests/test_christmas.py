@@ -402,6 +402,32 @@ class ChristmasPreparationTests(unittest.TestCase):
         self.assertEqual(engine.load_state()["hint_index"], 1)
         self.assertTrue(Path(self.paths["STATE_FILE"]).exists())
 
+    def test_christmas_case_validation_rejects_every_theme_dial_code_as_an_answer(self):
+        dial_codes = {
+            f"{theme_code}0{difficulty}"
+            for theme_code in (*engine.THEMES, "50")
+            for difficulty in range(1, 6)
+        }
+        self.assertEqual(len(dial_codes), 130)
+        for answer in dial_codes:
+            with self.subTest(answer=answer):
+                case = christmas_case()
+                case["stages"][0]["answer"] = answer
+                with self.assertRaisesRegex(
+                    ValueError, "stage 1 answer uses a reserved telephone code"
+                ):
+                    engine.validate_case_data(
+                        case,
+                        max_lives=engine.DIFFICULTY_PROFILES[1]["lives"],
+                        expected_stage_count=5,
+                        require_speaker_dialogue=True,
+                        min_dialogue_words=50,
+                        max_dialogue_words=80,
+                        minimum_distinct_styles=4,
+                        difficulty=1,
+                        christmas=True,
+                    )
+
 
 class ChristmasConfigurationTests(unittest.TestCase):
     def test_scheduled_automations_are_disabled_and_date_guarded(self):

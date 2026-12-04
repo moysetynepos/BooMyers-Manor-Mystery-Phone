@@ -298,6 +298,31 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertEqual(server.work_queue.get_nowait(), (job["job_id"], "0001"))
         server.release_job_id(job["job_id"])
 
+    def test_four_digit_dial_plan_preserves_theme_codes_and_leading_zero_answers(self):
+        dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
+        installation = (ROOT / "INSTALLATION.md").read_text(encoding="utf-8")
+        self.assertIn("exten => _XXXX,1,", dialplan)
+        self.assertIn('"code":"${EXTEN}"', dialplan)
+        self.assertIn("four-digit dial plan `(xxxxS0)`", installation)
+
+        with patch.object(
+            server.secrets,
+            "randbelow",
+            side_effect=(123, 124, 125),
+        ):
+            for code in ("2801", "4705", "0040"):
+                with self.subTest(code=code):
+                    response = self.post(
+                        {"code": code, "origin_channel_id": f"PJSIP-uniqueid-{code}"},
+                        self.token,
+                    )
+                    self.assertEqual(response.status, 202)
+                    job = json.loads(response.read())
+                    self.assertEqual(
+                        server.work_queue.get_nowait(), (job["job_id"], code)
+                    )
+                    server.release_job_id(job["job_id"])
+
     def test_ordinary_playback_path_matches_production_job_audio_directory(self):
         dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
         relative_media_directory = Path(server.engine.MEDIA_DIR).relative_to(

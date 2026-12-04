@@ -1,6 +1,7 @@
 import copy
 import json
 import random
+import re
 import unittest
 from pathlib import Path
 
@@ -120,6 +121,12 @@ class CreativeResourceTests(unittest.TestCase):
         }
         self.assertEqual(len(all_selectable_codes), 130)
         self.assertFalse(all_selectable_codes & system_and_easter_egg_codes)
+        self.assertTrue(all(
+            re.fullmatch(r"\d{4}", code)
+            and engine._is_new_game_code(code)
+            and code in engine.RESERVED_CODES
+            for code in all_selectable_codes
+        ))
         self.assertTrue(all(
             creative_resources.THEME_ID_BY_DIAL_CODE.get(theme_code)
             for theme_code in creative_resources.THEME_ID_BY_DIAL_CODE
@@ -353,6 +360,127 @@ class CreativeResourceTests(unittest.TestCase):
                     "theme"
                 ]["sound_design"]
                 self.assertEqual(sound["deferred_to"], "Assignment 22")
+
+    def test_silent_hill_and_resident_evil_casts_include_compatible_established_threats(self):
+        expected = (
+            ("28", "silent_hill_1_game", "harry_mason_game"),
+            ("28", "silent_hill_2_game", "red_pyramid_thing_game"),
+            ("28", "silent_hill_2_remake", "red_pyramid_thing_game"),
+            ("28", "silent_hill_3_game", "claudia_wolf_game"),
+            ("29", "resident_evil_1", "albert_wesker_game"),
+            ("29", "resident_evil_2", "mr_x_game"),
+            ("29", "resident_evil_3", "nemesis_game"),
+            ("29", "resident_evil_4", "leon_kennedy_game"),
+        )
+        for theme_code, interpretation_id, expected_character_id in expected:
+            with self.subTest(theme_code=theme_code, interpretation=interpretation_id):
+                canonical_villains = [
+                    villain
+                    for villain in engine.THEMES[theme_code]["villains"]
+                    if villain.get("character_id") == expected_character_id
+                ]
+                context = creative_resources.select_theme_context(
+                    theme_code,
+                    villain_name=(
+                        canonical_villains[0]["name"] if canonical_villains else None
+                    ),
+                    interpretation_id=interpretation_id,
+                    rng=random.Random(2101),
+                )
+                self.assertIn(expected_character_id, context["character_ids"])
+                self.assertEqual(context["interpretation_id"], interpretation_id)
+                self.assertTrue(all(
+                    interpretation_id in character["eligible_interpretations"]
+                    for character in context["characters"]
+                ))
+
+        selected_silent_hill = creative_resources.select_theme_context(
+            "28",
+            interpretation_id="silent_hill_2_game",
+            rng=random.Random(21),
+        )
+        pyramid_context = creative_resources.generation_prompt_context(
+            selected_silent_hill
+        )
+        pyramid = next(
+            character
+            for character in pyramid_context["selected_characters"]
+            if character["character_id"] == "red_pyramid_thing_game"
+        )
+        self.assertEqual(pyramid["speaking_status"], "non_speaking")
+        self.assertIn("never invent dialogue", " ".join(
+            pyramid["character_specific_restrictions"]
+        ).casefold())
+        self.assertNotIn("voice", pyramid)
+        quiet_case = {
+            "supporting_characters": ["Pyramid Head"],
+            "stages": [],
+        }
+        profiles = engine._case_voice_profiles(
+            quiet_case,
+            "The Room with No Number",
+            creative_context=selected_silent_hill,
+        )
+        self.assertNotIn("Pyramid Head", profiles)
+        speaking_case = {
+            "supporting_characters": ["Pyramid Head"],
+            "stages": [{
+                "dialogue_turns": [{
+                    "speaker": "Pyramid Head",
+                    "text": "An invalid invented line.",
+                }]
+            }],
+        }
+        with self.assertRaisesRegex(ValueError, "non-speaking character"):
+            engine._case_voice_profiles(
+                speaking_case,
+                "The Room with No Number",
+                creative_context=selected_silent_hill,
+            )
+
+    def test_prominent_silent_hill_and_resident_evil_characters_drive_cast_weights(self):
+        class CaptureChoices:
+            def __init__(self):
+                self.character_weights = None
+
+            def choices(self, population, weights, k):
+                if population and isinstance(population[0], dict) and "character_id" in population[0]:
+                    self.character_weights = dict(zip(
+                        (item["character_id"] for item in population), weights
+                    ))
+                return [population[0]]
+
+        for theme_code, interpretation_id, expected in (
+            (
+                "28",
+                "silent_hill_3_game",
+                {
+                    "heather_mason_game": 10,
+                    "douglas_cartland_game": 5,
+                    "claudia_wolf_game": 8,
+                },
+            ),
+            (
+                "29",
+                "resident_evil_1",
+                {
+                    "jill_valentine_game": 9,
+                    "chris_redfield_game": 9,
+                    "albert_wesker_game": 8,
+                    "rebecca_chambers_game": 5,
+                    "barry_burton_game": 5,
+                },
+            ),
+        ):
+            with self.subTest(theme_code=theme_code):
+                chooser = CaptureChoices()
+                creative_resources.select_theme_context(
+                    theme_code,
+                    interpretation_id=interpretation_id,
+                    rng=chooser,
+                    max_characters=1,
+                )
+                self.assertEqual(chooser.character_weights, expected)
 
     def test_cat_conspiracy_uses_only_available_private_profiles_and_voices(self):
         private_profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)

@@ -662,9 +662,11 @@ THEME_PROFILES = {
         ),
         characters=("harry_mason_game", "james_sunderland_game", "james_sunderland_remake",
                     "maria_game", "maria_remake", "angela_orosco_game",
-                    "heather_mason_game", "douglas_cartland_game", "claudia_wolf_game"),
+                    "heather_mason_game", "douglas_cartland_game", "claudia_wolf_game",
+                    "red_pyramid_thing_game"),
         continuity=("Select one game and interpretation; do not mix incompatible continuities.",
                     "Use established threats only when narratively relevant.",
+                    "The Red Pyramid Thing is a non-speaking Silent Hill 2 threat; do not invent dialogue for it.",
                     "Psychological vulnerability and symbolism matter more than combat."),
         atmosphere="Isolated, uncertain, symbolic, mournful, and psychologically disturbing.",
         pacing="Use silence, ambiguity, and discoveries rather than continuous monster combat.",
@@ -2125,7 +2127,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Find and protect his daughter.",
         restrictions=("Use only in compatible original game continuity.",),
         voice="Iapetus", voice_direction="Grounded American candidate, protective and increasingly urgent.",
-        selection_weight=7, interpretation_id="silent_hill_1_game",
+        selection_weight=10, prominence="principal", interpretation_id="silent_hill_1_game",
         eligible_interpretations=("silent_hill_1_game",),
     ),
     "james_sunderland_game": _character_profile(
@@ -2139,7 +2141,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Understand the letter and confront his memories.",
         restrictions=("Keep the original game continuity; do not import remake-specific reinterpretations.",),
         voice="Umbriel", voice_direction="Quiet American candidate with hesitation and emotional restraint.",
-        selection_weight=8, interpretation_id="silent_hill_2_game",
+        selection_weight=10, prominence="principal", interpretation_id="silent_hill_2_game",
         eligible_interpretations=("silent_hill_2_game",),
     ),
     "james_sunderland_remake": _character_profile(
@@ -2153,7 +2155,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Understand the letter and confront his memories.",
         restrictions=("Use remake continuity only; do not mix with original-game characterization.",),
         voice="Achernar", voice_direction="Soft American candidate with natural hesitation and quiet strain.",
-        selection_weight=8, interpretation_id="silent_hill_2_remake",
+        selection_weight=10, prominence="principal", interpretation_id="silent_hill_2_remake",
         eligible_interpretations=("silent_hill_2_remake",),
     ),
     "maria_game": _character_profile(
@@ -2167,7 +2169,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Interpretation-specific; preserve ambiguity.",
         restrictions=("Do not explain away ambiguity or combine adaptation versions.",),
         voice="Leda", voice_direction="Expressive American candidate with intimate warmth and controlled ambiguity.",
-        selection_weight=6, interpretation_id="silent_hill_2_game",
+        selection_weight=7, prominence="featured", interpretation_id="silent_hill_2_game",
         eligible_interpretations=("silent_hill_2_game",),
     ),
     "maria_remake": _character_profile(
@@ -2181,7 +2183,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Interpretation-specific; preserve ambiguity.",
         restrictions=("Use remake continuity only.",),
         voice="Autonoe", voice_direction="Expressive American candidate, intimate and carefully ambiguous.",
-        selection_weight=6, interpretation_id="silent_hill_2_remake",
+        selection_weight=7, prominence="featured", interpretation_id="silent_hill_2_remake",
         eligible_interpretations=("silent_hill_2_remake",),
     ),
     "angela_orosco_game": _character_profile(
@@ -2209,7 +2211,7 @@ CHARACTER_PROFILES = {
         typical_motivations="Survive and understand the threat directed at her.",
         restrictions=("Use Silent Hill 3 continuity, not film characterization.",),
         voice="Zephyr", voice_direction="Clear youthful American candidate, direct and resilient without forced brightness.",
-        selection_weight=8, interpretation_id="silent_hill_3_game",
+        selection_weight=10, prominence="principal", interpretation_id="silent_hill_3_game",
         eligible_interpretations=("silent_hill_3_game",),
     ),
     "douglas_cartland_game": _character_profile(
@@ -2237,8 +2239,31 @@ CHARACTER_PROFILES = {
         typical_motivations="Bring about the future promised by her beliefs.",
         restrictions=("Keep the game's continuity and avoid reducing belief to a caricature.",),
         voice="Despina", voice_direction="Calm American candidate with quiet conviction and controlled intensity.",
-        selection_weight=6, interpretation_id="silent_hill_3_game",
+        selection_weight=8, prominence="featured", interpretation_id="silent_hill_3_game",
         eligible_interpretations=("silent_hill_3_game",),
+    ),
+    "red_pyramid_thing_game": _character_profile(
+        "red_pyramid_thing_game", "Red Pyramid Thing", "Silent Hill video games",
+        "Silent Hill 2 original game or remake; compatible interpretation only.",
+        personality="A threatening symbolic presence, not a conversational character.",
+        nationality="Supernatural presence associated with Silent Hill.",
+        accent="Non-speaking; no dialogue.",
+        speaking_style="No ordinary dialogue; communicate presence through the story.",
+        relationships="A threat connected to Silent Hill 2 and its psychological symbolism.",
+        typical_motivations="Do not assign a conventional human motive or biography.",
+        restrictions=(
+            "Use only in Silent Hill 2 original or remake continuity.",
+            "Keep non-speaking; never invent dialogue or a spoken voice.",
+            "Do not treat the character as a generic monster or use film continuity.",
+        ),
+        voice=None,
+        voice_direction="Non-speaking threat; do not assign or synthesize a voice.",
+        selection_weight=10,
+        prominence="principal",
+        interpretation_id="silent_hill_2_game",
+        eligible_interpretations=("silent_hill_2_game", "silent_hill_2_remake"),
+        aliases=("Pyramid Head",),
+        non_speaking=True,
     ),
 
     "leon_kennedy_game": _character_profile(
@@ -2623,6 +2648,9 @@ def generation_prompt_context(context):
         selected_characters[-1]["performance_direction"] = casting[
             "performance_direction"
         ]
+        selected_characters[-1]["speaking_status"] = (
+            "non_speaking" if casting["non_speaking"] else "speaking"
+        )
     return {
         "creative_bible_version": CREATIVE_BIBLE_VERSION,
         "theme": {

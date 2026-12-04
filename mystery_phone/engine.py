@@ -1023,16 +1023,25 @@ for _theme_code, _villains in ADDITIONAL_VILLAINS.items():
 
 
 def _additional_theme_villains(entries):
-    return [
-        {
+    villains = []
+    for entry in entries:
+        if len(entry) not in (5, 6):
+            raise ValueError(
+                "Additional antagonists must have five fields and an optional "
+                "character identifier."
+            )
+        name, motivation, escalation, bad_ending, interpretation_id = entry[:5]
+        villain = {
             "name": name,
             "motivation": motivation,
             "escalation": escalation,
             "bad_ending": bad_ending,
             "interpretation_id": interpretation_id,
         }
-        for name, motivation, escalation, bad_ending, interpretation_id in entries
-    ]
+        if len(entry) == 6:
+            villain["character_id"] = entry[5]
+        villains.append(villain)
+    return villains
 
 
 THEMES.update({
@@ -1082,6 +1091,7 @@ THEMES.update({
             ("The Unanswered Guest", "Make a visitor abandon a difficult truth by changing the order of remembered events.", "A familiar voice repeats a conversation with one detail altered each time.", "The visitor leaves town without resolving the memory that brought them there.", "silent_hill_2_remake"),
             ("The Closed School Witness", "Keep a witness from reaching the place where a childhood promise was broken.", "A school bell sounds from an impossible distance while the witness revises the route.", "The witness returns to the fog before the truth can be acknowledged.", "silent_hill_3_game"),
             ("The Fog-Bound Caretaker", "Preserve a symbolic boundary that hides what a caller is unwilling to face.", "A radio hiss rises whenever the caller approaches the boundary in the story.", "The boundary holds, and the caller remains alone with an unresolved fear.", "silent_hill_1_game"),
+            ("Claudia Wolf", "Advance her religious vision through events in Silent Hill 3.", "Claudia's calm certainty sharpens as Heather uncovers the history behind her purpose.", "Claudia's plan proceeds and Heather is left facing its consequences.", "silent_hill_3_game", "claudia_wolf_game"),
         ]),
     },
     "29": {
@@ -1098,6 +1108,7 @@ THEMES.update({
             ("The Evacuation Coordinator", "Conceal a blocked route that leaves a civilian group exposed.", "An emergency channel repeats a warning with each landmark removed.", "The safe route closes before the group can be redirected.", "resident_evil_3"),
             ("The Village Bell Keeper", "Use a coded bell schedule to move evidence before investigators reach the village.", "A bell sounds at the wrong interval and a witness changes their account.", "The evidence leaves the village before its chain of custody is established.", "resident_evil_4"),
             ("The Facility Archivist", "Erase a chain of custody linking a dangerous sample to its destination.", "A numbered inventory is read over a failing radio link, with one entry repeatedly omitted.", "The sample's destination remains unknown and the archive is sealed.", "resident_evil_other_game"),
+            ("Albert Wesker", "Keep his role in the Resident Evil 1 conspiracy hidden while pursuing control of the research.", "Wesker calmly changes the account of the facility's security decisions as evidence closes in.", "Wesker's betrayal remains undiscovered and the research survives beyond the facility.", "resident_evil_1", "albert_wesker_game"),
         ]),
     },
     "35": {
@@ -1687,6 +1698,25 @@ def _case_voice_profiles(
         if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
     )
     speakers = sorted({speaker for speaker in speakers if speaker})
+    spoken_speakers = set()
+
+    def record_spoken_speakers(turns):
+        if not isinstance(turns, list):
+            return
+        for turn in turns:
+            if isinstance(turn, dict) and isinstance(turn.get("speaker"), str):
+                spoken_speakers.add(
+                    " ".join(turn["speaker"].casefold().split())
+                )
+
+    for stage in case_data.get("stages", []):
+        if not isinstance(stage, dict):
+            continue
+        record_spoken_speakers(_stage_dialogue_turns(stage, villain_name))
+        record_spoken_speakers(stage.get("success_transition"))
+    record_spoken_speakers(case_data.get("success_ending_dialogue"))
+    for ending in case_data.get("failure_ending_dialogues", []):
+        record_spoken_speakers(ending)
     voice_directions = {}
     for entry in case_data.get("character_voice_directions", []):
         if isinstance(entry, dict):
@@ -1721,6 +1751,7 @@ def _case_voice_profiles(
 
     profiles = {}
     used_voices = set()
+    non_speaking_speakers = set()
 
     def assign(speaker, profile, fixed=False):
         profile = dict(profile)
@@ -1753,6 +1784,13 @@ def _case_voice_profiles(
             speaker, creative_context
         )
         casting = character["voice_casting"] if character else {}
+        if casting.get("non_speaking"):
+            non_speaking_speakers.add(speaker)
+            if normalized_speaker in spoken_speakers:
+                raise ValueError(
+                    "A non-speaking character cannot be a dialogue speaker."
+                )
+            continue
         if (
             casting.get("voice")
             and casting["status"] == "owner_approved_permanent"
@@ -1820,7 +1858,7 @@ def _case_voice_profiles(
             continue
 
     for speaker in speakers:
-        if speaker in profiles:
+        if speaker in profiles or speaker in non_speaking_speakers:
             continue
         profile = dict(
             established_profiles.get(speaker)
@@ -4073,11 +4111,37 @@ def choose_villain(theme, theme_code, recent_history=None):
         }
         if any(variant_id not in variant_weights for variant_id in variant_ids):
             raise ValueError("A theme antagonist references an unknown interpretation.")
+        preference_weights = []
+        for villain in villains:
+            character_id = villain.get("character_id")
+            if character_id is None:
+                preference_weights.append(1)
+                continue
+            character = creative_resources.CHARACTER_PROFILES.get(character_id)
+            if (
+                character is None
+                or character_id not in profile["character_ids"]
+                or villain["interpretation_id"]
+                not in character["eligible_interpretations"]
+            ):
+                raise ValueError(
+                    "A theme antagonist references an incompatible character."
+                )
+            preference_weights.append(character["selection_weight"])
+        variant_preference_totals = {
+            variant_id: sum(
+                preference
+                for villain, preference in zip(villains, preference_weights)
+                if villain["interpretation_id"] == variant_id
+            )
+            for variant_id in set(variant_ids)
+        }
         weights = [
             variant_weights[villain["interpretation_id"]]
-            / variant_counts[villain["interpretation_id"]]
+            * preference
+            / variant_preference_totals[villain["interpretation_id"]]
             / (1 + recent_names.count(villain["name"]) * 3)
-            for villain in villains
+            for villain, preference in zip(villains, preference_weights)
         ]
     else:
         weights = [
@@ -4777,6 +4841,11 @@ THEME: {theme['name']}
 SETTING & CHARACTERS: {theme['setting']}
 SELECTED LOCAL CREATIVE RESOURCES (one interpretation and continuity for this entire adventure):
 {creative_prompt_context}
+The selected established characters in this creative context are the preselected
+cast, not optional reference metadata. Use them meaningfully in roles consistent
+with their profiles; do not replace them with interchangeable original characters.
+Keep non-speaking characters silent. Original characters may fill additional
+roles only when the selected theme allows them.
 ACTIVE ANTAGONIST FOR THIS ENTIRE STORY (stay strictly faithful to this villain—never mix in villains from other themes):
 - Villain: {villain['name']}
 - Motivation and source-character direction: {villain.get('motivation', 'Keep the antagonist consistent with the named theme and the supplied escalation and ending.')}

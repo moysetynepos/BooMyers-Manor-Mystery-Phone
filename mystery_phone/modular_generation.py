@@ -305,6 +305,11 @@ dialogue is English, but accents and vocabulary must fit character background
 and period; do not default every character to British English or use
 exaggerated accents. Performance direction is not spoken dialogue. Do not
 imitate an actor or reuse the Operator's Kore voice.
+When selected_characters are supplied, treat them as the preselected cast rather
+than optional reference metadata. Use them meaningfully in roles consistent
+with their profiles; do not replace them with interchangeable original
+characters. Keep any non-speaking character silent. Original characters may
+fill additional roles only when the selected theme allows them.
 
 {creative_calibration_block("architect")}
 

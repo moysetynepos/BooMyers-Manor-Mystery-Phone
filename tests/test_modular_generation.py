@@ -489,6 +489,11 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertNotIn('"puzzle_style":', prompt)
         self.assertNotIn("Christmas Eve", prompt)
         self.assertIn('"theme_id": "test_theme"', prompt)
+        self.assertIn(
+            "rather than optional reference metadata",
+            " ".join(prompt.split()),
+        )
+        self.assertIn("Keep any non-speaking character silent", prompt)
         self.assertIn("Fictional Resident", prompt)
         self.assertIn("do not default every character to British English", prompt)
 
@@ -511,6 +516,25 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertNotIn("Fictional Resident", prompts[3])
         self.assertNotIn("solvability_proof", prompts[3])
         self.assertEqual(len(case["stages"]), 5)
+
+    def test_modular_puzzle_blueprint_rejects_all_theme_dial_codes_as_answers(self):
+        dial_codes = {
+            f"{theme_code}0{difficulty}"
+            for theme_code in (*engine.THEMES, "50")
+            for difficulty in range(1, 6)
+        }
+        self.assertEqual(len(dial_codes), 130)
+        for answer in dial_codes:
+            with self.subTest(answer=answer):
+                blueprint = copy.deepcopy(self.puzzles)
+                blueprint["puzzles"][0]["answer"] = answer
+                with self.assertRaisesRegex(
+                    modular_generation.ModularGenerationError,
+                    "puzzle_blueprint_answer_invalid",
+                ):
+                    modular_generation._validate_puzzle_blueprint(
+                        blueprint, self.foundation, engine.RESERVED_CODES
+                    )
 
     def test_story_foundation_rejects_unestablished_twist_and_duplicated_progression(self):
         foundation = copy.deepcopy(self.foundation)

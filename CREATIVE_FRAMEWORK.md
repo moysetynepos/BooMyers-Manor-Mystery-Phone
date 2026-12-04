@@ -187,8 +187,11 @@ Established pools and reference interpretations include:
 - **Classic Hammer:** Dracula, Van Helsing, Baron Frankenstein, and
   Frankenstein's Creature are kept within a classic Hammer-era interpretation.
 - **Silent Hill / Resident Evil:** game characters have separate game/remake
-  interpretation identifiers and continuity restrictions. Nemesis and Mr. X
-  are marked non-speaking; no dialogue is invented for them.
+  interpretation identifiers and continuity restrictions. Claudia Wolf and
+  Albert Wesker are available as continuity-matched antagonists. The Red
+  Pyramid Thing, Nemesis, and Mr. X are marked non-speaking; no dialogue is
+  invented for them. Silent Hill's principal protagonists receive principal
+  selection weights.
 - **Private household cats:** the reusable catalogue contains only two
   anonymous placeholders (`private_cat_a`, `private_cat_b`). No actual pet
   name, appearance, habit, or health detail is stored in this repository.
@@ -207,8 +210,8 @@ The Operator remains the only owner-approved story-system voice: Kore, with
 the established composed, professional 1940s British switchboard direction.
 Kore is excluded from all story-character voice candidates and assignments.
 
-Of the 112 character records, 106 have a **provisional synthetic voice
-candidate**, four provisional records have no preassigned speaking voice
+Of the 113 character records, 106 have a **provisional synthetic voice
+candidate**, five provisional records have no preassigned speaking voice
 (including non-speaking characters and an original role), and two private-cat
 placeholders are **pending private profile**. No story-character voice is
 owner-approved yet. Candidate voice identifiers and directions are stored

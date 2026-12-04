@@ -1299,6 +1299,22 @@ class MysteryEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "between five and ten"):
             engine.validate_case_data({**valid_case(), "stages": []}, max_lives=5)
 
+    def test_all_theme_and_random_surprise_codes_are_rejected_as_puzzle_answers(self):
+        dial_codes = {
+            f"{theme_code}0{difficulty}"
+            for theme_code in (*engine.THEMES, "50")
+            for difficulty in range(1, 6)
+        }
+        self.assertEqual(len(dial_codes), 130)
+        for answer in dial_codes:
+            with self.subTest(answer=answer):
+                case = valid_case()
+                case["stages"][0]["answer"] = answer
+                with self.assertRaisesRegex(
+                    ValueError, "stage 1 answer uses a reserved telephone code"
+                ):
+                    engine.validate_case_data(case, max_lives=5)
+
     def test_puzzle_validator_keeps_correctness_checks_and_requires_mechanism_variety(self):
         case = valid_case()
         case["stages"][0]["solvability_proof"] = "The clue gives a different result."
@@ -1566,12 +1582,26 @@ class MysteryEngineTests(unittest.TestCase):
                     item["interpretation_id"]: item["weight"]
                     for item in profile["variants"]
                 }
-                variant_ids = [
-                    villain["interpretation_id"] for villain in theme["villains"]
+                preference_weights = [
+                    engine.creative_resources.CHARACTER_PROFILES[
+                        villain["character_id"]
+                    ]["selection_weight"]
+                    if villain.get("character_id")
+                    else 1
+                    for villain in theme["villains"]
                 ]
-                variant_counts = {
-                    variant_id: variant_ids.count(variant_id)
-                    for variant_id in set(variant_ids)
+                variant_preference_totals = {
+                    variant_id: sum(
+                        preference
+                        for villain, preference in zip(
+                            theme["villains"], preference_weights
+                        )
+                        if villain["interpretation_id"] == variant_id
+                    )
+                    for variant_id in {
+                        villain["interpretation_id"]
+                        for villain in theme["villains"]
+                    }
                 }
                 with patch.object(
                     engine.random, "choices", return_value=[theme["villains"][0]]
@@ -1581,10 +1611,50 @@ class MysteryEngineTests(unittest.TestCase):
                     chooser.call_args.kwargs["weights"],
                     [
                         variant_weights[villain["interpretation_id"]]
-                        / variant_counts[villain["interpretation_id"]]
-                        for villain in theme["villains"]
+                        * preference
+                        / variant_preference_totals[villain["interpretation_id"]]
+                        for villain, preference in zip(
+                            theme["villains"], preference_weights
+                        )
                     ],
                 )
+
+    def test_established_silent_hill_and_resident_evil_antagonists_are_selectable(self):
+        cases = (
+            ("28", "Claudia Wolf", "claudia_wolf_game", "silent_hill_3_game"),
+            ("29", "Albert Wesker", "albert_wesker_game", "resident_evil_1"),
+        )
+        for theme_code, name, character_id, interpretation_id in cases:
+            with self.subTest(name=name):
+                theme = engine.THEMES[theme_code]
+                matching = [
+                    villain for villain in theme["villains"]
+                    if villain["name"] == name
+                ]
+                self.assertEqual(len(matching), 1)
+                self.assertEqual(matching[0]["character_id"], character_id)
+                with patch.object(
+                    engine.random, "choices", return_value=[matching[0]]
+                ) as chooser:
+                    selected = engine.choose_villain(theme, theme_code, [])
+                self.assertIs(selected, matching[0])
+                selected_index = theme["villains"].index(matching[0])
+                original_index = next(
+                    index
+                    for index, villain in enumerate(theme["villains"])
+                    if villain["interpretation_id"] == interpretation_id
+                    and not villain.get("character_id")
+                )
+                self.assertGreater(
+                    chooser.call_args.kwargs["weights"][selected_index],
+                    chooser.call_args.kwargs["weights"][original_index],
+                )
+                context = engine.creative_resources.select_theme_context(
+                    theme_code,
+                    villain_name=name,
+                    interpretation_id=interpretation_id,
+                )
+                self.assertEqual(context["character_ids"][0], character_id)
 
     def test_demo_audio_is_playable_without_gemini_and_replay_uses_last_audio(self):
         with tempfile.TemporaryDirectory() as directory:
