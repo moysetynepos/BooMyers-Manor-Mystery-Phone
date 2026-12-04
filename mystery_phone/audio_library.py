@@ -54,12 +54,22 @@ REUSABLE_SPEECH_KEYS = {
     "switchboard_greeting",
     "connection_failure",
     "no_active_adventure",
+    "incorrect_answer_4",
+    "incorrect_answer_3",
+    "incorrect_answer_2",
+    "final_life_warning",
     "progress_saved",
     "hint_introduction",
     "replay_introduction",
     "recovery_message",
     "invalid_number",
     "maintenance_message",
+    "directory_instructions",
+}
+PUZZLE_SAFETY_STATUSES = {
+    "not_verified",
+    "procedural_single_event",
+    "owner_approved_single_event",
 }
 MAX_PROMPT_ASSETS = 20
 MAX_ASSET_COUNT = 5000
@@ -171,6 +181,10 @@ def validate_cue_specification(cue):
         raise AudioLibraryError("The audio cue segment index is invalid.")
     if placement == "between_segments" and segment_index not in (None, 0):
         raise AudioLibraryError("Between-segment cues support only the available dialogue gap.")
+    if placement == "character_arrival" and segment_index not in (None, 1):
+        raise AudioLibraryError(
+            "Character-arrival cues support only the available Operator/dialogue boundary."
+        )
     offset_seconds = _finite_number(
         cue.get("offset_seconds", 0.0),
         "Cue offset",
@@ -243,6 +257,43 @@ def _procedural_samples(asset_id):
         return tone_mix(((784, 1.0), (1176, 0.48), (1568, 0.18)), 1.1, 0.2, 2.4)
     if asset_id == "shared.clock.chime":
         return tone_mix(((659, 0.8), (988, 0.4), (1318, 0.2)), 1.25, 0.18, 1.9)
+    if asset_id == "shared.puzzle.knock.single":
+        return hit(145, 0.18, 0.6, decay=9.0, seed=41)
+    if asset_id == "shared.puzzle.bell.single":
+        return tone_mix(
+            ((880, 1.0), (1320, 0.46), (1760, 0.16)),
+            0.95,
+            0.22,
+            3.2,
+        )
+    if asset_id == "shared.puzzle.clock.single":
+        return tone_mix(((660, 0.9), (990, 0.38), (1320, 0.13)), 1.1, 0.2, 2.8)
+    if asset_id == "shared.music.soft_transition":
+        return tone_mix(((220, 0.45), (330, 0.6), (440, 0.38)), 1.8, 0.13, 1.2)
+    if asset_id == "shared.music.revelation":
+        return (
+            tone_mix(((392, 0.75), (494, 0.34)), 0.62, 0.14, 2.0)
+            + silence(0.06)
+            + tone_mix(((523, 0.75), (659, 0.34)), 0.82, 0.14, 1.8)
+        )
+    if asset_id == "save_santa.music.gentle_suspense":
+        return tone_mix(((110, 0.62), (147, 0.45), (185, 0.3)), 2.0, 0.11, 0.45)
+    if asset_id == "save_santa.music.revelation":
+        return (
+            tone_mix(((392, 0.65), (494, 0.35)), 0.58, 0.13, 2.0)
+            + silence(0.06)
+            + tone_mix(((523, 0.68), (659, 0.35)), 0.88, 0.13, 1.7)
+        )
+    if asset_id == "save_santa.music.triumphant":
+        return tone_mix(((262, 0.62), (330, 0.5), (392, 0.42), (523, 0.24)), 2.4, 0.12, 0.75)
+    if asset_id == "save_santa.music.warm_ending":
+        return tone_mix(((262, 0.55), (330, 0.45), (392, 0.4), (523, 0.22)), 3.6, 0.105, 0.4)
+    if asset_id == "save_santa.music.soft_transition":
+        return tone_mix(((294, 0.48), (370, 0.42), (440, 0.34)), 1.7, 0.12, 1.1)
+    if asset_id == "save_santa.magic.sparkle":
+        return tone_mix(((1175, 0.7), (1568, 0.55), (2093, 0.36)), 0.9, 0.14, 3.0)
+    if asset_id == "save_santa.magic.disturbance":
+        return tone_mix(((196, 0.58), (294, 0.42), (880, 0.24)), 1.5, 0.12, 0.95)
     if asset_id == "shared.footsteps.heavy":
         return (
             hit(72, 0.32, 0.55, seed=4)
@@ -314,6 +365,15 @@ def _procedural_samples(asset_id):
             0.18,
         )
         return bells + silence(0.08) + chord
+    if asset_id == "save_santa.music.magical_opening":
+        bells = _procedural_samples("save_santa.sleigh_bells")
+        chord = tone_mix(
+            ((294, 0.5), (370, 0.42), (440, 0.36), (587, 0.22)),
+            2.6,
+            0.11,
+            0.48,
+        )
+        return bells + silence(0.08) + chord
     if asset_id == "resident_evil.mrx.footsteps":
         return (
             hit(58, 0.4, 0.65, seed=11)
@@ -341,6 +401,7 @@ _STARTER_ASSETS = (
         "themes": [],
         "loop_suitable": False,
         "speech_overlap_behavior": "never_overlap_dialogue",
+        "puzzle_safety": "procedural_single_event",
         "selection_weight": 1.0,
     },
     {
@@ -352,6 +413,7 @@ _STARTER_ASSETS = (
         "themes": [],
         "loop_suitable": False,
         "speech_overlap_behavior": "never_overlap_dialogue",
+        "puzzle_safety": "procedural_single_event",
         "selection_weight": 1.0,
     },
     {
@@ -363,6 +425,7 @@ _STARTER_ASSETS = (
         "themes": [],
         "loop_suitable": False,
         "speech_overlap_behavior": "never_overlap_dialogue",
+        "puzzle_safety": "procedural_single_event",
         "selection_weight": 1.0,
     },
     {
@@ -545,9 +608,14 @@ _STARTER_ASSETS = (
         "id": "resident_evil.mrx.footsteps",
         "display_name": "Heavy pursuit footsteps",
         "category": "footsteps",
-        "description": "Three deliberate heavy impacts with a slightly faster final step.",
-        "intended_use": "A generic Resident Evil pursuit cue; not an authentic game recording.",
+        "description": "Slow, heavy, deliberate boots approaching along a corridor.",
+        "intended_use": "Mr. X approaching or pursuing in Resident Evil 2; not an authentic game recording.",
         "themes": ["resident_evil"],
+        "characters": ["mr_x_game"],
+        "interpretations": ["resident_evil_2"],
+        "prohibited_uses": [
+            "Do not use for ordinary humans, military movement, zombies, or Nemesis."
+        ],
         "loop_suitable": False,
         "speech_overlap_behavior": "between_dialogue_only",
         "selection_weight": 1.0,
@@ -702,6 +770,16 @@ class AudioLibrary:
         if not candidate.is_relative_to(self.root):
             raise AudioLibraryError("The audio catalogue contains an unsafe file reference.")
         return candidate
+
+    @staticmethod
+    def _has_valid_recording(asset):
+        technical = asset.get("technical_metadata") if isinstance(asset, dict) else None
+        return (
+            isinstance(technical, dict)
+            and technical.get("validation_status") == "valid"
+            and isinstance(asset.get("telephone_file_reference"), str)
+            and bool(asset["telephone_file_reference"])
+        )
 
     def _check_storage(self, additional_bytes=0):
         usage = self.storage_usage()
@@ -941,6 +1019,81 @@ class AudioLibrary:
             ):
                 raise AudioLibraryError("The telephone derivative failed WAV validation.")
 
+    @staticmethod
+    def _inspect_telephone(path):
+        try:
+            with wave.open(os.fspath(path), "rb") as wav_file:
+                if (
+                    wav_file.getnchannels() != 1
+                    or wav_file.getsampwidth() != 2
+                    or wav_file.getframerate() != TELEPHONE_FORMAT["sample_rate_hz"]
+                ):
+                    raise AudioLibraryError(
+                        "The telephone derivative failed quality inspection."
+                    )
+                sample_count = 0
+                sum_squares = 0
+                peak = 0
+                clipped = 0
+                while True:
+                    frames = wav_file.readframes(8192)
+                    if not frames:
+                        break
+                    for (sample,) in struct.iter_unpack("<h", frames):
+                        magnitude = abs(sample)
+                        sample_count += 1
+                        sum_squares += sample * sample
+                        peak = max(peak, magnitude)
+                        clipped += magnitude >= 32760
+        except (OSError, wave.Error) as error:
+            raise AudioLibraryError(
+                "The telephone derivative failed quality inspection."
+            ) from error
+        if sample_count == 0:
+            raise AudioLibraryError("The telephone derivative contains no audio.")
+        rms = math.sqrt(sum_squares / sample_count)
+        clipped_fraction = clipped / sample_count
+        if peak < 64 or rms < 16:
+            status = "silent_or_near_silent"
+        elif clipped_fraction > 0.001:
+            status = "clipping"
+        elif peak >= 31100 or rms >= 16000:
+            status = "high_level_review"
+        else:
+            status = "valid"
+        peak_dbfs = 20 * math.log10(peak / 32768) if peak else -120.0
+        rms_dbfs = 20 * math.log10(rms / 32768) if rms else -120.0
+        return {
+            "status": status,
+            "peak_dbfs": round(peak_dbfs, 2),
+            "rms_dbfs": round(rms_dbfs, 2),
+            "clipped_fraction": round(clipped_fraction, 6),
+            "sample_count": sample_count,
+            "measurement": "Telephone derivative peak, RMS, digital silence, and full-scale sample ratio.",
+        }
+
+    def validate_audio_candidate(self, content, filename):
+        """Decode and inspect a candidate without registering it in the catalogue."""
+        if not isinstance(content, bytes) or not content:
+            raise AudioLibraryError("An audio file is required.")
+        if len(content) > self.max_upload_bytes:
+            raise AudioLibraryError("The audio file exceeds the configured upload limit.")
+        extension = Path(str(filename)).suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise AudioLibraryError("Use a WAV, MP3, OGG, FLAC, or M4A audio file.")
+        with tempfile.TemporaryDirectory(
+            prefix="candidate-", dir=self.root / "temporary"
+        ) as directory:
+            source = Path(directory) / f"candidate{extension}"
+            telephone = Path(directory) / "telephone.wav"
+            source.write_bytes(content)
+            technical = self._probe_audio(source, len(content))
+            self._convert_telephone(source, telephone)
+            quality = self._inspect_telephone(telephone)
+            technical["telephone_file_size_bytes"] = telephone.stat().st_size
+            technical["quality"] = quality
+            return technical
+
     def _store_upload(self, content, filename):
         if not isinstance(content, bytes) or not content:
             raise AudioLibraryError("An audio file is required.")
@@ -991,6 +1144,7 @@ class AudioLibrary:
                 os.replace(temp_master, master_path)
                 temp_master = None
             technical["telephone_file_size_bytes"] = telephone_path.stat().st_size
+            technical["quality"] = self._inspect_telephone(telephone_path)
             return content_hash, master_relative, telephone_relative, technical
         finally:
             for temporary in (temp_master, temp_telephone):
@@ -1076,12 +1230,22 @@ class AudioLibrary:
         owner_supplied = metadata.get(
             "owner_supplied", previous.get("owner_supplied", True)
         )
+        puzzle_safety = metadata.get(
+            "puzzle_safety", previous.get("puzzle_safety", "not_verified")
+        )
         if type(loop_suitable) is not bool:
             raise AudioLibraryError("Loop suitability must be enabled or disabled.")
         if type(enabled) is not bool:
             raise AudioLibraryError("Enabled state must be enabled or disabled.")
         if type(owner_supplied) is not bool:
             raise AudioLibraryError("Source ownership must be selected.")
+        if (
+            not isinstance(puzzle_safety, str)
+            or puzzle_safety not in PUZZLE_SAFETY_STATUSES
+        ):
+            raise AudioLibraryError("Puzzle-sound validation status is invalid.")
+        if category != "puzzle_sound":
+            puzzle_safety = "not_verified"
         fades = metadata.get(
             "fade_preferences", previous.get("fade_preferences", {})
         )
@@ -1183,6 +1347,7 @@ class AudioLibrary:
             "loop_suitable": loop_suitable,
             "fade_preferences": fade_preferences,
             "speech_overlap_behavior": speech_behavior,
+            "puzzle_safety": puzzle_safety,
             "suggested_duration_limits": {
                 "minimum_seconds": minimum_duration,
                 "maximum_seconds": maximum_duration,
@@ -1440,28 +1605,73 @@ class AudioLibrary:
                 return item
         return None
 
+    def _available_reusable_speech(self, *, text_hash=None, speech_key=None, voice):
+        matches = []
+        for asset in self.list_assets(include_disabled=False):
+            if (
+                asset.get("category") != "reusable_speech"
+                or asset.get("speech_voice") != voice
+                or (
+                    text_hash is not None
+                    and asset.get("speech_text_sha256") != text_hash
+                )
+                or (
+                    speech_key is not None
+                    and asset.get("speech_key") != speech_key
+                )
+                or not self._has_valid_recording(asset)
+            ):
+                continue
+            try:
+                telephone_path = self._safe_path(
+                    asset.get("telephone_file_reference")
+                )
+            except AudioLibraryError:
+                continue
+            if telephone_path.is_file():
+                matches.append(asset)
+        return matches
+
     def find_reusable_speech(self, text, voice="Kore"):
         digest = reusable_speech_text_sha256(text)
-        matches = [
-            asset for asset in self.list_assets(include_disabled=False)
-            if asset.get("category") == "reusable_speech"
-            and asset.get("speech_text_sha256") == digest
-            and asset.get("speech_voice") == voice
-        ]
+        matches = self._available_reusable_speech(
+            text_hash=digest,
+            voice=voice,
+        )
         return matches[0] if matches else None
 
-    def find_reusable_speech_by_key(self, speech_key, voice="Kore"):
-        matches = [
-            asset for asset in self.list_assets(include_disabled=False)
-            if asset.get("category") == "reusable_speech"
-            and asset.get("speech_key") == speech_key
-            and asset.get("speech_voice") == voice
-        ]
+    def find_reusable_speech_by_key(
+        self,
+        speech_key,
+        voice="Kore",
+        deterministic_key=None,
+        approved_text_hashes=None,
+    ):
+        matches = self._available_reusable_speech(
+            speech_key=speech_key,
+            voice=voice,
+        )
+        if approved_text_hashes is not None:
+            approved = set(approved_text_hashes)
+            matches = [
+                item for item in matches
+                if item.get("speech_text_sha256") in approved
+            ]
         if not matches:
             return None
-        return sorted(
+        matches = sorted(
             matches,
             key=lambda item: (-item["selection_weight"], item["id"]),
+        )
+        if deterministic_key is None:
+            return matches[0]
+        seed = hashlib.sha256(
+            f"{speech_key}:{voice}:{deterministic_key}".encode("utf-8")
+        ).digest()
+        return random.Random(int.from_bytes(seed[:8], "big")).choices(
+            matches,
+            weights=[item["selection_weight"] for item in matches],
+            k=1,
         )[0]
 
     def _eligible(self, asset, theme_id, character_ids, interpretation_id):
@@ -1482,10 +1692,34 @@ class AudioLibrary:
         interpretation_id=None,
         theme_tags=(),
         max_assets=MAX_PROMPT_ASSETS,
+        categories=None,
+        exclude_categories=(),
     ):
         if theme_id not in creative_resources.THEME_PROFILES:
             return []
         max_assets = max(1, min(int(max_assets), MAX_PROMPT_ASSETS))
+        category_filter = None
+        if categories is not None:
+            category_filter = (
+                {categories} if isinstance(categories, str) else set(categories)
+            )
+            if not category_filter or any(
+                not isinstance(category, str)
+                or not CATEGORY_PATTERN.fullmatch(category)
+                for category in category_filter
+            ):
+                return []
+        excluded_categories = (
+            {exclude_categories}
+            if isinstance(exclude_categories, str)
+            else set(exclude_categories or ())
+        )
+        if any(
+            not isinstance(category, str)
+            or not CATEGORY_PATTERN.fullmatch(category)
+            for category in excluded_categories
+        ):
+            return []
         character_ids = set(character_ids or ())
         tag_words = {
             word.casefold()
@@ -1496,6 +1730,12 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if self._eligible(asset, theme_id, character_ids, interpretation_id)
+            and (
+                category_filter is None
+                or asset["category"] in category_filter
+            )
+            and asset["category"] not in excluded_categories
+            and self._has_valid_recording(asset)
         ]
 
         def rank(asset):
@@ -1549,7 +1789,7 @@ class AudioLibrary:
             asset, theme_id, set(character_ids or ()), interpretation_id
         ):
             return None
-        if asset["technical_metadata"].get("validation_status") != "valid":
+        if not self._has_valid_recording(asset):
             return None
         if pinned_revision:
             selected = self.get_asset(pinned_revision.get("asset_id"))
@@ -1567,6 +1807,7 @@ class AudioLibrary:
                 choices = [
                     item for item in self.list_assets(include_disabled=False)
                     if item["alternative_group"] == asset["alternative_group"]
+                    and self._has_valid_recording(item)
                     and self._eligible(
                         item, theme_id, set(character_ids or ()), interpretation_id
                     )
@@ -1574,6 +1815,7 @@ class AudioLibrary:
             overrides = [
                 item for item in self.list_assets(include_disabled=False)
                 if asset_id in item["overrides"]
+                and self._has_valid_recording(item)
                 and self._eligible(
                     item, theme_id, set(character_ids or ()), interpretation_id
                 )
@@ -1613,7 +1855,11 @@ class AudioLibrary:
             "segment_index": segment_index,
             "offset_seconds": offset_seconds,
             "gain_db": gain_db if gain_db is not None else selected["default_gain_db"],
-            "loop": loop and selected["loop_suitable"],
+            "loop": (
+                loop
+                and selected["loop_suitable"]
+                and selected["category"] not in {"music", "musical_transition"}
+            ),
             "duration_limit_seconds": min(
                 duration_limit or MAX_CUE_DURATION_SECONDS,
                 selected["suggested_duration_limits"]["maximum_seconds"],
@@ -1636,12 +1882,18 @@ class AudioLibrary:
         deterministic_key="",
         category=None,
         max_results=1,
+        exclude_categories=(),
     ):
         """Select a matching local asset deterministically without calling a provider."""
         if not isinstance(tags, str) or len(tags) > 500:
             return None
         if category is not None and not CATEGORY_PATTERN.fullmatch(str(category)):
             return None
+        excluded_categories = (
+            {exclude_categories}
+            if isinstance(exclude_categories, str)
+            else set(exclude_categories or ())
+        )
         tag_words = {
             word for word in re.findall(r"[a-z0-9]+", tags.casefold())
             if len(word) > 2
@@ -1649,7 +1901,9 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if (category is None or asset["category"] == category)
+            and asset["category"] not in excluded_categories
             and asset["category"] not in {"puzzle_sound", "reusable_speech"}
+            and self._has_valid_recording(asset)
             and self._eligible(
                 asset,
                 theme_id,
@@ -1732,6 +1986,8 @@ class AudioLibrary:
         if require_enabled and not self._eligible(
             asset, theme_id, set(character_ids or ()), interpretation_id
         ):
+            return None
+        if not self._has_valid_recording(asset):
             return None
         revision = self._revision_for(asset, None)
         if not revision:

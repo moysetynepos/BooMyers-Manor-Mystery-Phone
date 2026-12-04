@@ -55,6 +55,15 @@ deployed automatically, so do not expect the panel on an existing installation
 until the reviewed change is merged and the owner performs a coordinated
 update.
 
+After that update, use **Audio Library → Prepare audio collections** to preview
+and explicitly start a curated local batch. Original procedural assets work
+offline; Commons source preparation needs outbound internet only while that
+owner-started batch is running and does not require an API key. The 10 GiB
+library allocation is a configurable soft warning, not a hard limit. Ordinary
+gameplay does not search for or download recordings. The built-in Kore Operator
+phrase batch is a separate paid TTS action: review the missing recordings and
+provider-attempt cap, then explicitly approve it before synthesis.
+
 ### Optional private story profile
 
 To personalize new stories, create `/data/private_profile.json` in the add-on's persistent data directory. This add-on's configured slug is `boomyers_mystery_phone`, so on the Home Assistant host the matching add-on data directory is `/addon_configs/boomyers_mystery_phone/`; use your existing file-management method to write the file there so the add-on sees it at `/data/private_profile.json`. Copy the structure of [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json), replacing only the fictional placeholders with details you choose to share. Do not edit the public source code or commit the real file.

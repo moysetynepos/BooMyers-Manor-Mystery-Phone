@@ -1,3 +1,4 @@
+from array import array
 import hashlib
 import io
 import json
@@ -86,6 +87,20 @@ class AudioLibraryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_default_seeded_library_contains_playable_save_santa_signature(self):
+        library = AudioLibrary(
+            self.root / "seeded",
+            low_space_min_bytes=0,
+        )
+
+        asset = library.get_asset("save_santa.opening_signature")
+        self.assertIsNotNone(asset)
+        self.assertEqual(asset["category"], "music")
+        self.assertGreater(len(library.read_audio(asset["id"])), 44)
+        mr_x = library.get_asset("resident_evil.mrx.footsteps")
+        self.assertEqual(mr_x["characters"], ["mr_x_game"])
+        self.assertEqual(mr_x["interpretations"], ["resident_evil_2"])
 
     def test_persistence_stable_id_and_content_revisions(self):
         original_wav = make_wav()
@@ -556,6 +571,34 @@ class AudioMixerAndPuzzleTests(unittest.TestCase):
             speech, [cue], self.library, segment_gaps=[(2500, 3000)]
         )
         self.assertEqual(_validate_final_wav(output)["duration_seconds"], 0.8)
+
+    def test_dropped_arrival_does_not_consume_optional_cue_budget(self):
+        speech = make_wav(rate=8000, seconds=0.5, amplitude=1500)
+        cues = [
+            {
+                "asset_id": "arrival",
+                "placement": "character_arrival",
+                "segment_index": 1,
+                "category": "doors",
+            },
+            {
+                "asset_id": "ending",
+                "placement": "after_dialogue",
+                "category": "doors",
+            },
+        ]
+        with patch(
+            "mystery_phone.audio_mixer._cue_samples",
+            side_effect=[
+                array("h", [100]) * (8000 * 120),
+                array("h", [100]),
+            ],
+        ):
+            output = mix_telephone_wav(speech, cues, self.library)
+        self.assertGreater(
+            _validate_final_wav(output)["duration_seconds"],
+            0.5,
+        )
 
     def test_count_puzzle_has_exact_separated_events_and_blind_review_shape(self):
         sequence = build_count_sequence(self.telephone, [2, 1, 3, 4])

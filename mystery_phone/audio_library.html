@@ -113,6 +113,12 @@
             <option value="allow_overlap">Allow overlap</option>
           </select>
         </label>
+        <label>May this recording be used as countable sound evidence?
+          <select name="puzzle_safety">
+            <option value="not_verified">No — not verified for sound puzzles</option>
+            <option value="owner_approved_single_event">Yes — I verified one clear audible event</option>
+          </select>
+        </label>
         <label><input name="loop_suitable" type="checkbox"> Suitable for bounded looping</label>
         <div class="filters">
           <label>Fade in (seconds)<input name="fade_in" type="number" min="0" max="30" step="0.1"></label>
@@ -146,6 +152,11 @@
             <option value="recovery_message">Recovery message</option>
             <option value="invalid_number">Invalid number</option>
             <option value="maintenance_message">Maintenance message</option>
+            <option value="incorrect_answer_4">Incorrect answer — four lives</option>
+            <option value="incorrect_answer_3">Incorrect answer — three lives</option>
+            <option value="incorrect_answer_2">Incorrect answer — two lives</option>
+            <option value="final_life_warning">Final-life warning</option>
+            <option value="directory_instructions">Directory instructions</option>
           </select>
         </label>
         <label><input name="enabled" type="checkbox"> Enabled</label>
@@ -182,6 +193,12 @@
             <option value="allow_overlap">Allow overlap</option>
           </select>
         </label>
+        <label>Sound clue safety
+          <select name="puzzle_safety">
+            <option value="not_verified">Not verified for sound puzzles</option>
+            <option value="owner_approved_single_event">I verified one clear audible event</option>
+          </select>
+        </label>
         <fieldset>
           <legend>Optional reusable Operator speech</legend>
           <p class="muted">Use only for an existing recording of The Operator speaking the exact wording in Kore. This does not synthesize audio.</p>
@@ -199,6 +216,11 @@
               <option value="recovery_message">Recovery message</option>
               <option value="invalid_number">Invalid number</option>
               <option value="maintenance_message">Maintenance message</option>
+              <option value="incorrect_answer_4">Incorrect answer — four lives</option>
+              <option value="incorrect_answer_3">Incorrect answer — three lives</option>
+              <option value="incorrect_answer_2">Incorrect answer — two lives</option>
+              <option value="final_life_warning">Final-life warning</option>
+              <option value="directory_instructions">Directory instructions</option>
             </select>
           </label>
           <label>Voice assignment
@@ -206,6 +228,45 @@
           </label>
         </fieldset>
         <div class="actions"><button type="submit">Upload and validate</button></div>
+      </form>
+      <hr>
+      <h2>Prepare audio collections</h2>
+      <p class="muted">Collections are prepared only when you start a batch. Procedural assets are original; Commons candidates are checked individually for licence, duration and telephone quality. Music is not acquired without separate composition-rights review.</p>
+      <div class="filters">
+        <label>Collection
+          <select id="collection-select"></select>
+        </label>
+        <button id="collection-preview-button" type="button">Preview collection</button>
+        <button id="collection-prepare-button" type="button" disabled>Prepare this collection</button>
+      </div>
+      <p id="collection-summary" class="muted" role="status"></p>
+      <details>
+        <summary>Collection asset and source details</summary>
+        <ul id="collection-assets"></ul>
+      </details>
+      <h3>Preparation jobs</h3>
+      <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Failed collection assets can be retried individually.</p>
+      <div class="filters">
+        <label>Additional approved speech requests (only for resume or retry)
+          <input id="speech-additional-requests" type="number" min="4" max="1000" step="4" value="4">
+        </label>
+      </div>
+      <label><input id="speech-additional-confirm" type="checkbox"> I approve this additional maximum for paid speech preparation</label>
+      <ul id="preparation-jobs"></ul>
+      <hr>
+      <h2>Prepare the built-in Operator phrase batch</h2>
+      <p class="muted">Preview the built-in original Kore phrases and existing recordings first. No synthesis happens during preview. Each missing phrase uses the configured Gemini TTS model and existing four-attempt retry policy. Cost cannot be estimated from the configured model and project settings; check provider pricing before approving.</p>
+      <p id="speech-batch-summary" class="muted" role="status">Loading phrase availability…</p>
+      <details>
+        <summary>Review exact phrases and availability</summary>
+        <ul id="speech-batch-phrases"></ul>
+      </details>
+      <form id="speech-batch-form">
+        <label>Maximum provider attempts to approve
+          <input name="max_approved_requests" type="number" min="4" max="1000" step="1" required>
+        </label>
+        <label><input name="confirm_paid_synthesis" type="checkbox" required> I approve no more than this number of provider attempts for this batch.</label>
+        <button type="submit">Start approved Operator phrase batch</button>
       </form>
       <hr>
       <h2>Prepare reusable Operator speech</h2>
@@ -224,6 +285,11 @@
             <option value="recovery_message">Recovery message</option>
             <option value="invalid_number">Invalid number</option>
             <option value="maintenance_message">Maintenance message</option>
+            <option value="incorrect_answer_4">Incorrect answer — four lives</option>
+            <option value="incorrect_answer_3">Incorrect answer — three lives</option>
+            <option value="incorrect_answer_2">Incorrect answer — two lives</option>
+            <option value="final_life_warning">Final-life warning</option>
+            <option value="directory_instructions">Directory instructions</option>
           </select>
         </label>
         <label>Display name<input name="display_name" maxlength="120" required></label>

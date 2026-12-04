@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
     from . import creative_resources
+    from .audio_collections import OPERATOR_SPEECH_MESSAGES
     from .audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryConflict,
@@ -25,8 +26,10 @@ if __package__:
         REUSABLE_SPEECH_KEYS,
         reusable_speech_text_sha256,
     )
+    from .audio_preparation import AudioPreparationError, AudioPreparationManager
 else:
     import creative_resources
+    from audio_collections import OPERATOR_SPEECH_MESSAGES
     from audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryConflict,
@@ -37,6 +40,7 @@ else:
         REUSABLE_SPEECH_KEYS,
         reusable_speech_text_sha256,
     )
+    from audio_preparation import AudioPreparationError, AudioPreparationManager
 
 
 LOG = logging.getLogger("boomyers_audio_library")
@@ -62,6 +66,7 @@ EDITABLE_FIELDS = {
     "loop_suitable",
     "fade_preferences",
     "speech_overlap_behavior",
+    "puzzle_safety",
     "suggested_duration_limits",
     "alternative_group",
     "selection_weight",
@@ -179,7 +184,15 @@ def _asset_identifier(library, display_name, category, themes):
 
 
 def _technical_failure_audio(library, engine):
-    asset = library.find_reusable_speech_by_key("technical_failure", voice="Kore")
+    approved_hashes = {
+        reusable_speech_text_sha256(phrase)
+        for phrase in OPERATOR_SPEECH_MESSAGES["technical_failure"]
+    }
+    asset = library.find_reusable_speech_by_key(
+        "technical_failure",
+        voice="Kore",
+        approved_text_hashes=approved_hashes,
+    )
     if not asset:
         return engine.UNAVAILABLE_AUDIO, False
     try:
@@ -219,6 +232,7 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         options,
         max_upload_bytes=MAX_UPLOAD_BYTES,
         trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
+        preparation_manager=None,
     ):
         super().__init__(address, handler_class)
         self.library = library
@@ -227,6 +241,9 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.max_upload_bytes = max_upload_bytes
         self.trusted_proxy_ip = trusted_proxy_ip
         self.enabled = options.get("audio_library_management_enabled", True)
+        self.preparation = preparation_manager or AudioPreparationManager(
+            library, engine
+        )
         self._request_slots = threading.BoundedSemaphore(
             MAX_CONCURRENT_MANAGEMENT_REQUESTS
         )
@@ -499,6 +516,71 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self._options())
         if path == "/api/diagnostics":
             return self._send_json(200, self.server.library.storage_usage())
+        if path == "/api/preparations/collections":
+            try:
+                return self._send_json(
+                    200, self.server.preparation.collection_plans()
+                )
+            except AudioPreparationError as error:
+                return self._send_error(503, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except OSError as error:
+                return _library_io_error(self, error)
+        if path == "/api/preparations/jobs":
+            try:
+                return self._send_json(200, self.server.preparation.list_jobs())
+            except AudioPreparationError as error:
+                return self._send_error(503, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+        if path == "/api/speech/batch-plan":
+            try:
+                return self._send_json(
+                    200, self.server.preparation.speech_batch_plan()
+                )
+            except AudioPreparationError as error:
+                return self._send_error(503, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except OSError as error:
+                return _library_io_error(self, error)
+        collection_match = re.fullmatch(
+            r"/api/preparations/collections/([a-z0-9._-]{1,100})",
+            path,
+        )
+        if collection_match:
+            try:
+                return self._send_json(
+                    200,
+                    self.server.preparation.collection_plan(
+                        collection_match.group(1)
+                    ),
+                )
+            except AudioPreparationError as error:
+                return self._send_error(404, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except OSError as error:
+                return _library_io_error(self, error)
+        job_match = re.fullmatch(
+            r"/api/preparations/jobs/([a-f0-9]{32})",
+            path,
+        )
+        if job_match:
+            job = self.server.preparation.get_job(job_match.group(1))
+            if not job:
+                return self._send_error(404, "Audio preparation job not found.")
+            return self._send_json(200, job)
+        jobs_speech_match = re.fullmatch(
+            r"/api/speech/batches/([a-f0-9]{32})",
+            path,
+        )
+        if jobs_speech_match:
+            job = self.server.preparation.get_job(jobs_speech_match.group(1))
+            if not job or job.get("kind") != "operator_speech":
+                return self._send_error(404, "Operator speech batch not found.")
+            return self._send_json(200, job)
         if path == "/api/assets":
             try:
                 return self._send_json(200, self._filtered_assets())
@@ -563,6 +645,121 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 LOG.warning("Operator speech preparation failed (%s).", type(error).__name__)
                 return self._send_error(502, "Operator speech could not be prepared.")
             return self._send_json(200, _jsonable_asset(asset))
+        collection_match = re.fullmatch(
+            r"/api/preparations/collections/([a-z0-9._-]{1,100})",
+            path,
+        )
+        if collection_match:
+            try:
+                job = self.server.preparation.start_collection(
+                    collection_match.group(1)
+                )
+            except AudioPreparationError as error:
+                return self._send_error(400, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except OSError as error:
+                return _library_io_error(self, error)
+            return self._send_json(202, job)
+        if path == "/api/speech/batches":
+            try:
+                body = self._json_body()
+                if set(body) - {
+                    "max_approved_requests",
+                    "confirm_paid_synthesis",
+                }:
+                    raise AudioPreparationError(
+                        "Unknown speech batch options were supplied."
+                    )
+                if body.get("confirm_paid_synthesis") is not True:
+                    raise AudioPreparationError(
+                        "Explicit confirmation is required before paid speech preparation."
+                    )
+                job = self.server.preparation.start_speech_batch(
+                    body.get("max_approved_requests"),
+                    confirm_paid_synthesis=(
+                        body.get("confirm_paid_synthesis") is True
+                    ),
+                )
+            except AudioPreparationError as error:
+                return self._send_error(400, str(error))
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except ValueError as error:
+                return self._send_error(400, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+            return self._send_json(202, job)
+        resume_match = re.fullmatch(
+            r"/api/preparations/jobs/([a-f0-9]{32})/resume",
+            path,
+        )
+        if resume_match:
+            try:
+                body = self._json_body()
+                unknown = set(body) - {
+                    "additional_max_requests",
+                    "confirm_paid_synthesis",
+                }
+                if unknown:
+                    raise AudioPreparationError("Unknown resume options were supplied.")
+                job = self.server.preparation.resume_job(
+                    resume_match.group(1),
+                    additional_max_requests=body.get(
+                        "additional_max_requests", 0
+                    ),
+                    confirm_paid_synthesis=(
+                        body.get("confirm_paid_synthesis") is True
+                    ),
+                )
+            except AudioPreparationError as error:
+                return self._send_error(400, str(error))
+            except ValueError as error:
+                return self._send_error(400, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+            return self._send_json(202, job)
+        cancel_match = re.fullmatch(
+            r"/api/preparations/jobs/([a-f0-9]{32})/cancel",
+            path,
+        )
+        if cancel_match:
+            try:
+                job = self.server.preparation.cancel_job(cancel_match.group(1))
+            except AudioPreparationError as error:
+                return self._send_error(400, str(error))
+            return self._send_json(202, job)
+        retry_match = re.fullmatch(
+            r"/api/preparations/jobs/([a-f0-9]{32})/retry",
+            path,
+        )
+        if retry_match:
+            try:
+                body = self._json_body()
+                unknown = set(body) - {
+                    "asset_id",
+                    "additional_max_requests",
+                    "confirm_paid_synthesis",
+                }
+                if unknown:
+                    raise AudioPreparationError("Unknown retry options were supplied.")
+                job = self.server.preparation.retry_job_item(
+                    retry_match.group(1),
+                    body.get("asset_id"),
+                    additional_max_requests=body.get(
+                        "additional_max_requests", 0
+                    ),
+                    confirm_paid_synthesis=(
+                        body.get("confirm_paid_synthesis") is True
+                    ),
+                )
+            except AudioPreparationError as error:
+                return self._send_error(400, str(error))
+            except ValueError as error:
+                return self._send_error(400, str(error))
+            except OSError as error:
+                return _library_io_error(self, error)
+            return self._send_json(202, job)
         disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)
         if disable_match:
             try:
@@ -599,6 +796,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     ).lower() in {"true", "on", "1"},
                     "speech_overlap_behavior": fields.get(
                         "speech_overlap_behavior", "duck_under_dialogue"
+                    ),
+                    "puzzle_safety": fields.get(
+                        "puzzle_safety", "not_verified"
                     ),
                 }
                 if metadata["category"] == "reusable_speech":
@@ -723,6 +923,7 @@ def create_server(
     options,
     max_upload_bytes=MAX_UPLOAD_BYTES,
     trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
+    preparation_manager=None,
 ):
     return AudioLibraryManagementServer(
         address,
@@ -732,6 +933,7 @@ def create_server(
         options=options,
         max_upload_bytes=max_upload_bytes,
         trusted_proxy_ip=trusted_proxy_ip,
+        preparation_manager=preparation_manager,
     )
 
 

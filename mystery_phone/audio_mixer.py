@@ -173,10 +173,6 @@ def mix_telephone_wav(
     prefix = []
     overlays = []
     suffix = []
-    boundaries = sorted(
-        int(item) for item in segment_boundaries
-        if isinstance(item, int) and 0 <= item <= len(speech)
-    )
     gaps = [
         (int(start), int(duration))
         for start, duration in segment_gaps
@@ -254,15 +250,15 @@ def mix_telephone_wav(
                 suffix.extend([0] * int(0.12 * SAMPLE_RATE))
         elif placement == "character_arrival":
             boundary_index = cue.get("segment_index")
-            boundary_index = boundary_index if isinstance(boundary_index, int) else 0
-            start = boundaries[boundary_index] if boundary_index < len(boundaries) else 0
-            overlays.append({
-                "start": start,
-                "samples": samples,
-                "gain": gain,
-                "cue": cue,
-                "mode": "event",
-            })
+            boundary_index = (
+                boundary_index if isinstance(boundary_index, int) else 1
+            )
+            gap_index = boundary_index - 1
+            if gap_index >= 0 and add_to_gap(
+                {**cue, "segment_index": gap_index}, samples, gain
+            ):
+                continue
+            used_cue_frames = used_before
         elif placement in {"under_dialogue", "gradual_approach"}:
             if behavior in {"never_overlap_dialogue", "between_dialogue_only"}:
                 if not add_to_gap(cue, samples, gain):

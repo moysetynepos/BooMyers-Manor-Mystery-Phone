@@ -5,6 +5,10 @@ let selectedAssetId = "";
 let themes = [];
 let characters = [];
 let searchTimer = null;
+let jobTimer = null;
+let lastJobStateSignature = "";
+let collections = [];
+let currentSpeechPlan = null;
 
 function showStatus(message, isError = false) {
   const element = byId("status");
@@ -56,6 +60,10 @@ function appendTechnical(container, technical) {
     ["Telephone file size", `${technical.telephone_file_size_bytes ?? "Unknown"} bytes`],
     ["Validation", technical.validation_status || "Unknown"],
     ["Telephone conversion", technical.telephone_conversion_status || "Unknown"],
+    ["Audio quality", technical.quality?.status || "Not checked"],
+    ["Peak level", technical.quality?.peak_dbfs == null ? "Unknown" : `${technical.quality.peak_dbfs} dBFS`],
+    ["RMS level", technical.quality?.rms_dbfs == null ? "Unknown" : `${technical.quality.rms_dbfs} dBFS`],
+    ["Clipped samples", technical.quality?.clipped_fraction == null ? "Unknown" : `${(technical.quality.clipped_fraction * 100).toFixed(3)}%`],
   ];
   for (const [label, value] of items) {
     const cell = document.createElement("div");
@@ -98,6 +106,7 @@ function populateMetadata(asset) {
   setFormValue(form, "prohibited_uses", (asset.prohibited_uses || []).join("\n"));
   setFormValue(form, "default_gain_db", asset.default_gain_db);
   setFormValue(form, "speech_overlap_behavior", asset.speech_overlap_behavior);
+  setFormValue(form, "puzzle_safety", asset.puzzle_safety || "not_verified");
   setFormValue(form, "loop_suitable", asset.loop_suitable);
   setFormValue(form, "fade_in", asset.fade_preferences?.in_seconds);
   setFormValue(form, "fade_out", asset.fade_preferences?.out_seconds);
@@ -197,6 +206,7 @@ function formMetadata(form) {
       maximum_seconds: Number(data.get("maximum_duration") || 600),
     },
     speech_overlap_behavior: String(data.get("speech_overlap_behavior") || "duck_under_dialogue"),
+    puzzle_safety: String(data.get("puzzle_safety") || "not_verified"),
     alternative_group: String(data.get("alternative_group") || ""),
     selection_weight: Number(data.get("selection_weight") || 1),
     overrides: selectedCommaValues(String(data.get("overrides") || "")),
@@ -289,6 +299,271 @@ byId("disable-button").addEventListener("click", async () => {
   }
 });
 
+function renderCollectionPlan(plan) {
+  const counts = plan.counts || {};
+  byId("collection-summary").textContent =
+    `${plan.name}: ${counts.existing_valid_assets || 0} exact manifest recordings already valid; ` +
+    `${counts.eligible_existing_recordings || 0} eligible library recordings available; ` +
+    `${counts.procedural_ready || 0} original procedural assets ready; ` +
+    `${counts.awaiting_source_verification || 0} source candidates need individual verification; ` +
+    `${counts.rights_review_required || 0} assets blocked for rights review.`;
+  const list = byId("collection-assets");
+  list.replaceChildren();
+  for (const asset of plan.assets || []) {
+    const item = document.createElement("li");
+    item.textContent =
+      `${asset.display_name} (${asset.id}) — ${asset.state}. ` +
+      `${asset.description || ""} Intended use: ${asset.intended_use || ""} ` +
+      `${asset.reason || ""}`;
+    list.append(item);
+  }
+  byId("collection-prepare-button").disabled =
+    !(counts.procedural_ready || counts.awaiting_source_verification);
+}
+
+async function refreshCollectionPlan() {
+  const collectionId = byId("collection-select").value;
+  if (!collectionId) return;
+  try {
+    const plan = await request(
+      `api/preparations/collections/${encodeURIComponent(collectionId)}`,
+    );
+    renderCollectionPlan(plan);
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+async function loadCollections() {
+  try {
+    collections = await request("api/preparations/collections");
+    fillOptions(byId("collection-select"), collections);
+    if (collections.length) await refreshCollectionPlan();
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+function renderSpeechBatchPlan(plan) {
+  currentSpeechPlan = plan;
+  byId("speech-batch-summary").textContent =
+    `${plan.total_phrases} original phrases; ${plan.existing_valid} enabled recordings already valid; ` +
+    `${plan.disabled_existing} valid recordings are disabled; ` +
+    `${plan.existing_needs_review} existing recordings need review; ${plan.missing} missing. ` +
+    `Expected provider attempts: ${plan.expected_provider_requests}; worst case with the existing ` +
+    `${plan.maximum_attempts_per_phrase}-attempt retry policy: ${plan.maximum_provider_requests}. ` +
+    plan.cost_estimate_note;
+  const list = byId("speech-batch-phrases");
+  list.replaceChildren();
+  for (const phrase of plan.items || []) {
+    const item = document.createElement("li");
+    item.textContent =
+      `${phrase.display_name} [${phrase.state}] — ${phrase.text}`;
+    list.append(item);
+  }
+  byId("speech-batch-form").querySelector("button[type=submit]").disabled =
+    plan.missing === 0;
+}
+
+async function refreshSpeechBatchPlan() {
+  try {
+    renderSpeechBatchPlan(await request("api/speech/batch-plan"));
+  } catch (error) {
+    showStatus(error.message, true);
+    byId("speech-batch-summary").textContent = "The speech batch preview is unavailable.";
+  }
+}
+
+function speechApproval(maximum) {
+  if (!byId("speech-additional-confirm").checked) {
+    throw new Error("Confirm the additional paid speech request limit first.");
+  }
+  const input = byId("speech-additional-requests");
+  const count = Number(input.value);
+  if (!Number.isInteger(count) || count < 4 || count > 1000) {
+    throw new Error("Approve at least four and no more than 1,000 additional attempts.");
+  }
+  if (maximum && count > maximum) {
+    throw new Error("The requested speech attempt limit exceeds the remaining batch maximum.");
+  }
+  return count;
+}
+
+async function jobAction(path, body) {
+  await request(path, {
+    method: "POST",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  await refreshJobs();
+}
+
+function appendJobAction(container, label, callback) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", async () => {
+    try {
+      await callback();
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
+  container.append(button);
+}
+
+function renderJobs(jobs) {
+  const list = byId("preparation-jobs");
+  list.replaceChildren();
+  for (const job of jobs) {
+    const item = document.createElement("li");
+    const heading = document.createElement("strong");
+    heading.textContent =
+      `${job.collection_name || "Operator speech"} — ${job.status}`;
+    item.append(heading);
+    const detail = document.createElement("p");
+    detail.className = "muted";
+    detail.textContent =
+      `${job.message || ""} ` +
+      `${job.kind === "operator_speech"
+        ? `Approved attempts: ${job.approved_request_budget}; worst-case reserved: ${job.reserved_request_upper_bound}.`
+        : ""}`;
+    item.append(detail);
+    const itemList = document.createElement("ul");
+    for (const jobItem of job.items || []) {
+      const child = document.createElement("li");
+      child.textContent =
+        `${jobItem.asset_id}: ${jobItem.status}` +
+        `${jobItem.error ? ` — ${jobItem.error}` : ""}`;
+      if (jobItem.status === "failed") {
+        appendJobAction(child, "Retry this item", async () => {
+          let body = { asset_id: jobItem.asset_id };
+          if (job.kind === "operator_speech") {
+            body = {
+              ...body,
+              additional_max_requests: speechApproval(),
+              confirm_paid_synthesis: true,
+            };
+          }
+          await jobAction(
+            `api/preparations/jobs/${encodeURIComponent(job.id)}/retry`,
+            body,
+          );
+        });
+      }
+      itemList.append(child);
+    }
+    item.append(itemList);
+    if (["queued", "running"].includes(job.status)) {
+      appendJobAction(item, "Cancel after current item", async () => {
+        await jobAction(
+          `api/preparations/jobs/${encodeURIComponent(job.id)}/cancel`,
+        );
+      });
+    } else if (
+      ["paused", "awaiting_approval", "completed_with_errors"].includes(job.status)
+      && (job.items || []).some((jobItem) => jobItem.status === "pending")
+    ) {
+      appendJobAction(item, "Resume pending items", async () => {
+        let body = {};
+        if (job.kind === "operator_speech") {
+          const pending = job.items.filter((jobItem) => jobItem.status === "pending").length;
+          const available = job.approved_request_budget - job.reserved_request_upper_bound;
+          const additional = available >= 4 ? 0 : speechApproval();
+          if (additional && additional < Math.min(4, pending * 4)) {
+            throw new Error("Approve at least four additional attempts to resume speech.");
+          }
+          body = {
+            additional_max_requests: additional,
+            confirm_paid_synthesis: additional > 0,
+          };
+        }
+        await jobAction(
+          `api/preparations/jobs/${encodeURIComponent(job.id)}/resume`,
+          body,
+        );
+      });
+    }
+    list.append(item);
+  }
+}
+
+async function refreshJobs() {
+  try {
+    const jobs = await request("api/preparations/jobs");
+    renderJobs(jobs);
+    const signature = JSON.stringify(
+      jobs.map((job) => [
+        job.id,
+        job.status,
+        (job.items || []).map((item) => [item.asset_id, item.status]),
+      ]),
+    );
+    if (signature !== lastJobStateSignature) {
+      lastJobStateSignature = signature;
+      await Promise.all([
+        refreshAssets(),
+        refreshCollectionPlan(),
+        refreshSpeechBatchPlan(),
+      ]);
+    }
+    const active = jobs.some((job) => ["queued", "running"].includes(job.status));
+    if (jobTimer) clearTimeout(jobTimer);
+    jobTimer = active
+      ? setTimeout(() => {
+        jobTimer = null;
+        refreshJobs();
+      }, 1200)
+      : null;
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+}
+
+byId("collection-select").addEventListener("change", refreshCollectionPlan);
+byId("collection-preview-button").addEventListener("click", refreshCollectionPlan);
+byId("collection-prepare-button").addEventListener("click", async () => {
+  const collectionId = byId("collection-select").value;
+  if (!collectionId) return;
+  try {
+    await jobAction(
+      `api/preparations/collections/${encodeURIComponent(collectionId)}`,
+    );
+    showStatus("The owner-initiated collection job has started.");
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+});
+
+byId("speech-batch-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const data = new FormData(event.currentTarget);
+  if (!currentSpeechPlan || currentSpeechPlan.missing === 0) return;
+  try {
+    const cap = Number(data.get("max_approved_requests"));
+    if (!Number.isInteger(cap) || cap < 4 || cap > 1000) {
+      throw new Error("Approve between four and 1,000 maximum provider attempts.");
+    }
+    if (data.get("confirm_paid_synthesis") !== "on") {
+      throw new Error("Explicit approval is required before paid speech preparation.");
+    }
+    const job = await request("api/speech/batches", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        max_approved_requests: cap,
+        confirm_paid_synthesis: true,
+      }),
+    });
+    showStatus("The explicitly approved Operator phrase batch has started.");
+    await refreshJobs();
+    await refreshSpeechBatchPlan();
+    return job;
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+});
+
 byId("speech-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const data = new FormData(event.currentTarget);
@@ -347,7 +622,12 @@ async function start() {
       `${diagnostics.soft_limit_exceeded ? " (above allocation; files were not deleted)" : ""}. ` +
       `Free storage: ${diagnostics.free_bytes} bytes` +
       `${diagnostics.low_space ? " (low-space safeguard active)" : ""}.`;
-    await refreshAssets();
+    await Promise.all([
+      refreshAssets(),
+      loadCollections(),
+      refreshSpeechBatchPlan(),
+      refreshJobs(),
+    ]);
   } catch (error) {
     showStatus(error.message, true);
     byId("storage").textContent = "Storage diagnostics are unavailable.";
