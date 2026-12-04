@@ -21,14 +21,23 @@ class CreativeResourceTests(unittest.TestCase):
             "23": "stephen_king_horror",
             "24": "league_of_gentlemen_psychoville",
             "25": "gothic_haunted_mansion",
+            "26": "haunted_seaside_pier",
+            "27": "village_that_vanished",
+            "28": "silent_hill",
+            "29": "resident_evil",
             "31": "victorian_sherlock_holmes",
             "32": "murdoch_mysteries",
             "33": "agatha_christie_whodunnit",
             "34": "boomyers_manor_cat_caper",
+            "35": "murder_on_midnight_crossing",
+            "36": "great_british_cat_conspiracy",
             "41": "wartime_coastal_wireless_1940s",
             "42": "haunted_hotel_1930s",
             "43": "hammer_horror",
             "44": "daft_british_village_caper",
+            "45": "the_house_is_calling",
+            "46": "the_last_shift",
+            "47": "midnight_conservatory",
         }
         self.assertTrue(creative_resources.validate_creative_resources())
         self.assertEqual(len(creative_resources.THEME_PROFILES), 25)
@@ -38,36 +47,83 @@ class CreativeResourceTests(unittest.TestCase):
         )
         self.assertEqual(set(engine.THEMES), set(expected))
         self.assertEqual(set(creative_resources.random_theme_candidates()), set(expected))
-        self.assertEqual(len(expected) + 1, 17)
+        self.assertEqual(len(expected) + 1, 26)
         self.assertEqual(
             creative_resources.get_theme_profile("50")["display_name"],
             "Random Surprise",
         )
 
-    def test_nine_additional_profiles_are_unselectable_without_owner_codes(self):
+    def test_new_theme_codes_have_five_difficulties_without_system_conflicts(self):
         expected = {
-            "haunted_seaside_pier",
-            "village_that_vanished",
-            "murder_on_midnight_crossing",
-            "the_house_is_calling",
-            "great_british_cat_conspiracy",
-            "silent_hill",
-            "resident_evil",
-            "the_last_shift",
-            "midnight_conservatory",
+            "26": "haunted_seaside_pier",
+            "27": "village_that_vanished",
+            "28": "silent_hill",
+            "29": "resident_evil",
+            "35": "murder_on_midnight_crossing",
+            "36": "great_british_cat_conspiracy",
+            "45": "the_house_is_calling",
+            "46": "the_last_shift",
+            "47": "midnight_conservatory",
         }
-        profiles = {
-            theme_id: profile
-            for theme_id, profile in creative_resources.THEME_PROFILES.items()
-            if profile["dial_code"] is None
+        command_codes = {
+            "0000", "0001", "0101", "0202", "0303",
+            "0404", "0505", "9999", *engine.EASTER_EGGS,
         }
-        self.assertEqual(set(profiles), expected)
-        for theme_id, profile in profiles.items():
+        for dial_code, theme_id in expected.items():
+            with self.subTest(theme=theme_id):
+                profile = creative_resources.get_theme_profile(theme_id)
+                self.assertEqual(profile["dial_code"], dial_code)
+                self.assertTrue(profile["selectable"])
+                expected_difficulty_codes = [
+                    f"{dial_code}0{difficulty}" for difficulty in range(1, 6)
+                ]
+                self.assertEqual(
+                    profile["difficulty_dial_codes"], expected_difficulty_codes
+                )
+                self.assertTrue(all(
+                    engine._is_new_game_code(code)
+                    for code in expected_difficulty_codes
+                ))
+                self.assertFalse(set(expected_difficulty_codes) & command_codes)
+                self.assertTrue(set(expected_difficulty_codes).issubset(
+                    engine.RESERVED_CODES
+                ))
+                context = creative_resources.select_theme_context(
+                    dial_code, rng=random.Random(2101)
+                )
+                self.assertEqual(context["theme_id"], theme_id)
+                self.assertTrue(context["interpretation_id"])
+
+    def test_all_theme_difficulty_codes_preserve_old_mappings_and_exclusions(self):
+        for theme_id, profile in creative_resources.THEME_PROFILES.items():
             with self.subTest(theme_id=theme_id):
-                self.assertFalse(profile["selectable"])
-                self.assertEqual(profile["difficulty_dial_codes"], [])
-                with self.assertRaisesRegex(ValueError, "not selectable"):
-                    creative_resources.select_theme_context(theme_id)
+                self.assertEqual(len(profile["difficulty_dial_codes"]), 5)
+                self.assertTrue(profile["selectable"])
+                self.assertNotIn(
+                    "No dial code is currently implemented",
+                    " ".join(profile["explicit_exclusions"]),
+                )
+        self.assertEqual(creative_resources.THEME_ID_BY_DIAL_CODE["50"], "random_surprise")
+        self.assertTrue(
+            creative_resources.RANDOM_SURPRISE_PROFILE[
+                "inherits_selected_theme_profile"
+            ]
+        )
+        all_selectable_codes = {
+            dial_code
+            for profile in creative_resources.THEME_PROFILES.values()
+            for dial_code in profile["difficulty_dial_codes"]
+        } | set(creative_resources.RANDOM_SURPRISE_PROFILE["difficulty_dial_codes"])
+        system_and_easter_egg_codes = {
+            "0000", "0001", "0101", "0202", "0303",
+            "0404", "0505", "9999", *engine.EASTER_EGGS,
+        }
+        self.assertEqual(len(all_selectable_codes), 130)
+        self.assertFalse(all_selectable_codes & system_and_easter_egg_codes)
+        self.assertTrue(all(
+            creative_resources.THEME_ID_BY_DIAL_CODE.get(theme_code)
+            for theme_code in creative_resources.THEME_ID_BY_DIAL_CODE
+        ))
 
     def test_resource_profiles_have_stable_identifiers_and_valid_schemas(self):
         self.assertTrue(creative_resources.validate_creative_resources())
@@ -240,6 +296,116 @@ class CreativeResourceTests(unittest.TestCase):
         self.assertEqual(first["James Gillies"], second["James Gillies"])
         self.assertEqual(first["The Operator"]["voice"], "Kore")
         self.assertNotEqual(first["James Gillies"]["voice"], "Kore")
+
+    def test_new_theme_casts_keep_interpretations_and_provisional_voices_compatible(self):
+        for theme_code, interpretation_id in (
+            ("28", "silent_hill_1_game"),
+            ("29", "resident_evil_2"),
+        ):
+            with self.subTest(theme_code=theme_code):
+                context = creative_resources.select_theme_context(
+                    theme_code,
+                    interpretation_id=interpretation_id,
+                    rng=random.Random(2101),
+                )
+                self.assertTrue(context["characters"])
+                speaking_characters = [
+                    character for character in context["characters"]
+                    if not character["voice_casting"]["non_speaking"]
+                ]
+                self.assertTrue(speaking_characters)
+                self.assertTrue(all(
+                    character["voice_casting"]["status"] == "provisional_candidate"
+                    and interpretation_id in character["eligible_interpretations"]
+                    for character in speaking_characters
+                ))
+                speakers = [
+                    character["display_name"] for character in speaking_characters
+                ]
+                case = {
+                    "supporting_characters": speakers,
+                    "stages": [{
+                        "dialogue_turns": [
+                            {"speaker": speaker, "text": "A neutral test line."}
+                            for speaker in speakers
+                        ]
+                    }],
+                }
+                voices = engine._case_voice_profiles(
+                    case,
+                    speakers[0],
+                    creative_context=context,
+                )
+                self.assertTrue(all(
+                    profile["voice"] != "Kore"
+                    for speaker, profile in voices.items()
+                    if speaker != engine.OPERATOR_NAME
+                ))
+                self.assertEqual(
+                    voices,
+                    engine._case_voice_profiles(
+                        case,
+                        speakers[0],
+                        creative_context=context,
+                    ),
+                )
+                sound = creative_resources.generation_prompt_context(context)[
+                    "theme"
+                ]["sound_design"]
+                self.assertEqual(sound["deferred_to"], "Assignment 22")
+
+    def test_cat_conspiracy_uses_only_available_private_profiles_and_voices(self):
+        private_profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
+        private_profile["cats"] = [
+            {
+                "profile_id": "private_cat_a",
+                "name": "Fictional Cat One",
+                "personality": "An invented alert character.",
+                "habits": "No real-world habits supplied.",
+                "voice_direction": "Dry, lower-pitched British English; provisional.",
+                "voice_assignment": {
+                    "status": "provisional_candidate",
+                    "voice": "Zephyr",
+                    "style": "Dry, lower-pitched British English; provisional.",
+                    "owner_approved": False,
+                },
+            },
+            {
+                "profile_id": "private_cat_b",
+                "name": "Fictional Cat Two",
+                "personality": "An invented inquisitive character.",
+                "habits": "No real-world habits supplied.",
+            },
+        ]
+        available = engine._private_profile_character_ids(private_profile)
+        context = creative_resources.select_theme_context(
+            "36",
+            available_private_character_ids=available,
+            rng=random.Random(2101),
+        )
+        self.assertEqual(set(context["character_ids"]), available)
+        case = {
+            "supporting_characters": ["Fictional Cat One", "Fictional Cat Two"],
+            "stages": [{
+                "dialogue_turns": [
+                    {"speaker": "Fictional Cat One", "text": "A neutral line."},
+                    {"speaker": "Fictional Cat Two", "text": "Another neutral line."},
+                ]
+            }],
+        }
+        voices = engine._case_voice_profiles(
+            case,
+            "Fictional Cat One",
+            creative_context=context,
+            private_profile=private_profile,
+        )
+        self.assertEqual(voices["Fictional Cat One"]["voice"], "Zephyr")
+        self.assertNotEqual(voices["Fictional Cat One"]["voice"], "Kore")
+        self.assertNotEqual(voices["Fictional Cat Two"]["voice"], "Kore")
+        self.assertIn(
+            "Fictional Cat One",
+            engine._profile_prompt_context(private_profile, "36"),
+        )
 
     def test_private_cat_profiles_are_only_selected_and_shared_when_available(self):
         with (ROOT / "mystery_phone/private_profile.example.json").open(

@@ -550,7 +550,7 @@ THEME_PROFILES = {
         sound_design=("village fete", "parish hall", "church bell", "marquee"),
     ),
     "haunted_seaside_pier": _theme_profile(
-        "haunted_seaside_pier", "Haunted Seaside Pier", None,
+        "haunted_seaside_pier", "Haunted Seaside Pier", "26",
         primary=("Traditional British seaside resorts and supernatural encounters",),
         secondary=("Faded glamour, nostalgia, amusement attractions, and disappearances",),
         periods=("Historical or modern, selected coherently",),
@@ -565,11 +565,11 @@ THEME_PROFILES = {
         pacing="Reveal disappearances and supernatural clues through pier locations and routines.",
         humour="Gentle seaside humour where appropriate.",
         horror="Atmospheric supernatural encounters; avoid unrelated maritime piracy.",
-        exclusions=("No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Keep the pier central and distinct from open-sea ghost-ship stories.",),
         sound_design=("arcade", "pier boards", "sea", "fairground ride", "distant gulls"),
     ),
     "village_that_vanished": _theme_profile(
-        "village_that_vanished", "Village That Vanished", None,
+        "village_that_vanished", "Village That Vanished", "27",
         primary=("Folk horror, rural isolation, and lost-place mysteries",),
         secondary=("Hidden traditions and gradually escalating unease",),
         periods=("Any coherent historical period or modern setting",),
@@ -582,11 +582,11 @@ THEME_PROFILES = {
         pacing="Escalate through discoveries about the village and its disappearance.",
         humour="Use sparingly.",
         horror="Slow-burn folk horror; do not turn the village into a comedy.",
-        exclusions=("No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Keep the vanished village central; do not turn the story into a comedy.",),
         sound_design=("rural night", "wind", "empty village", "distant bells"),
     ),
     "murder_on_midnight_crossing": _theme_profile(
-        "murder_on_midnight_crossing", "Murder on the Midnight Crossing", None,
+        "murder_on_midnight_crossing", "Murder on the Midnight Crossing", "35",
         primary=("Fair-play mysteries in isolated overnight transport",),
         secondary=("Conflicting accounts, concealed identities, timelines, and motives",),
         periods=("Any coherent period with compatible transport technology",),
@@ -602,11 +602,11 @@ THEME_PROFILES = {
         pacing="Make deduction and timeline reconstruction central, especially at higher puzzle difficulty.",
         humour="Use only where compatible with the mystery.",
         horror="Not inherently a horror theme.",
-        exclusions=("No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Use fair-play clues and keep the transport, timetable, and geography coherent.",),
         sound_design=("train wheels", "ferry engines", "ship's bell", "night crossing"),
     ),
     "the_house_is_calling": _theme_profile(
-        "the_house_is_calling", "The House Is Calling", None,
+        "the_house_is_calling", "The House Is Calling", "45",
         primary=("Intimate telephone-centered supernatural mystery",),
         secondary=("Impossible calls, messages from the past, and fictional former residents",),
         periods=("Any coherent historical or modern period",),
@@ -620,8 +620,7 @@ THEME_PROFILES = {
         pacing="Build uncertainty through calls and messages while preserving the player's sense of safety.",
         humour="Use sparingly and gently.",
         horror="Supernatural and psychological; keep all events explicitly fictional.",
-        exclusions=("Never present fictional events as genuine observations of the actual property.",
-                    "No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Never present fictional events as genuine observations of the actual property.",),
         personalisation={
             "home": True,
             "resident_fields": [
@@ -631,7 +630,7 @@ THEME_PROFILES = {
         sound_design=("telephone ring", "line noise", "impossible connection", "quiet house"),
     ),
     "great_british_cat_conspiracy": _theme_profile(
-        "great_british_cat_conspiracy", "Great British Cat Conspiracy", None,
+        "great_british_cat_conspiracy", "Great British Cat Conspiracy", "36",
         primary=("Absurd feline espionage and elaborate conspiracies",),
         secondary=("Neighbourhood networks, undercover agents, and serious cat schemes",),
         periods=("Year-round contemporary setting",),
@@ -645,13 +644,12 @@ THEME_PROFILES = {
         pacing="Escalate from a local cat scheme to an implausibly grand plan.",
         humour="The comedy comes from cats taking their plans seriously.",
         horror="No serious horror.",
-        exclusions=("Distinguish large-scale conspiracy from the domestic Cat Caper.",
-                    "No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Distinguish large-scale conspiracy from the domestic Cat Caper.",),
         personalisation={"cats": True},
         sound_design=("cat movement", "secret signal", "neighbourhood ambience", "telephone espionage"),
     ),
     "silent_hill": _theme_profile(
-        "silent_hill", "Silent Hill", None,
+        "silent_hill", "Silent Hill", "28",
         primary=("Original Silent Hill video games", "Silent Hill 2 remake"),
         secondary=("Psychological horror, isolation, guilt, grief, and symbolism",),
         periods=("Only the selected game continuity",),
@@ -673,13 +671,12 @@ THEME_PROFILES = {
         humour="Rare and restrained.",
         horror="Adult psychological horror is permitted; avoid gratuitous violence and constant shocks.",
         exclusions=("Exclude film adaptations.",
-                    "Do not use copyrighted game audio; sound references are metadata for Assignment 22 only.",
-                    "No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+                    "Do not use copyrighted game audio; sound references are metadata for Assignment 22 only."),
         sound_design=("radio static", "air-raid siren", "metal scraping", "industrial machinery",
                       "distant footsteps", "haunting ambience", "deliberate silence"),
     ),
     "resident_evil": _theme_profile(
-        "resident_evil", "Resident Evil", None,
+        "resident_evil", "Resident Evil", "29",
         primary=("Resident Evil video games, including compatible original and remake interpretations",),
         secondary=("Puzzle-based survival horror, exploration, conspiracy, and escalating urgency",),
         periods=("Only the selected game continuity",),
@@ -702,13 +699,12 @@ THEME_PROFILES = {
         pacing="Escalate through clues, dangerous facilities, allies in peril, and approaching threats.",
         humour="Use only where appropriate to the selected game continuity.",
         horror="Adult survival horror is permitted; action must not displace puzzle-solving and story.",
-        exclusions=("Do not add timed puzzle penalties or change the approved lives system.",
-                    "No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Do not add timed puzzle penalties or change the approved lives system.",),
         sound_design=("heavy footsteps", "emergency alarm", "laboratory machinery",
                       "security doors", "radio communication", "approaching threat"),
     ),
     "the_last_shift": _theme_profile(
-        "the_last_shift", "The Last Shift", None,
+        "the_last_shift", "The Last Shift", "46",
         primary=("North East English coal-mining heritage and a fictionalized quarry landscape",),
         secondary=("Impossible calls and wireless transmissions from long-gone miners",),
         periods=("Fictional former workings across a coherent historical period",),
@@ -724,14 +720,13 @@ THEME_PROFILES = {
         pacing="Reveal the impossible signal through shift records, machinery, and worker accounts.",
         humour="Use sparingly and respectfully.",
         horror="Slow-building occupational and supernatural dread.",
-        exclusions=("Invent fictional mining incidents; do not attribute supernatural events or disasters to real local people.",
-                    "No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Invent fictional mining incidents; do not attribute supernatural events or disasters to real local people.",),
         personalisation={"home": True},
         sound_design=("mining machinery", "underground echoes", "dripping water",
                       "winding gear", "mine bell", "distant voices"),
     ),
     "midnight_conservatory": _theme_profile(
-        "midnight_conservatory", "Midnight Conservatory", None,
+        "midnight_conservatory", "Midnight Conservatory", "47",
         primary=("Gothic garden design, with owner-specific details supplied from the local private profile",),
         secondary=("Dark foliage and a fictional grand Gothic conservatory",),
         periods=("Historical or modern, selected coherently",),
@@ -747,7 +742,7 @@ THEME_PROFILES = {
         pacing="Uncover botanical clues and rivalries through careful observation.",
         humour="Use lightly where suitable.",
         horror="Supernatural horticulture may be mysterious or unsettling without inventing real garden facts.",
-        exclusions=("No dial code is currently implemented; keep this profile unselectable pending owner assignment."),
+        exclusions=("Do not claim particular plants currently grow in the real garden unless the private profile documents them.",),
         personalisation={
             "home": True,
             "resident_fields": [
@@ -2513,6 +2508,7 @@ def select_theme_context(
     theme_id_or_code,
     *,
     villain_name=None,
+    interpretation_id=None,
     rng=None,
     max_characters=4,
     available_private_character_ids=(),
@@ -2533,7 +2529,16 @@ def select_theme_context(
     available_private_ids = set(available_private_character_ids)
     chooser = rng or random.SystemRandom()
     variants = profile["variants"]
-    forced_variant_id = VILLAIN_VARIANT_PREFERENCES.get(theme_id, {}).get(villain_name)
+    preferred_variant_id = VILLAIN_VARIANT_PREFERENCES.get(
+        theme_id, {}
+    ).get(villain_name)
+    if (
+        interpretation_id is not None
+        and preferred_variant_id is not None
+        and interpretation_id != preferred_variant_id
+    ):
+        raise ValueError("The antagonist conflicts with the selected interpretation.")
+    forced_variant_id = interpretation_id or preferred_variant_id
     if forced_variant_id:
         matching = [
             item for item in variants
@@ -2671,8 +2676,13 @@ def validate_creative_resources():
     """Raise a content-free ValueError if the local resource graph is inconsistent."""
     if len(THEME_PROFILES) != 25:
         raise ValueError("The creative bible must define 25 individual theme profiles.")
-    if len(THEME_ID_BY_DIAL_CODE) != 17:
-        raise ValueError("The implemented dial-code registry must contain 16 themes and Random Surprise.")
+    if len(THEME_ID_BY_DIAL_CODE) != 26:
+        raise ValueError("The dial-code registry must contain 25 themes and Random Surprise.")
+    if (
+        THEME_ID_BY_DIAL_CODE.get(RANDOM_SURPRISE_DIAL_CODE) != RANDOM_SURPRISE_ID
+        or RANDOM_SURPRISE_PROFILE.get("inherits_selected_theme_profile") is not True
+    ):
+        raise ValueError("Random Surprise must retain its inherited-theme mapping.")
 
     def valid_string_list(value):
         return isinstance(value, list) and all(
@@ -2683,6 +2693,11 @@ def validate_creative_resources():
         profile["dial_code"] for profile in THEME_PROFILES.values()
         if profile["dial_code"] is not None
     ]
+    if len(dial_codes) != 25 or any(
+        not profile["selectable"] or profile["dial_code"] is None
+        for profile in THEME_PROFILES.values()
+    ):
+        raise ValueError("Every individual theme must be selectable.")
     if len(dial_codes) != len(set(dial_codes)):
         raise ValueError("Theme dial codes must be unique.")
     for theme_id, profile in THEME_PROFILES.items():
@@ -2734,10 +2749,14 @@ def validate_creative_resources():
         if profile["dial_code"] is not None:
             if THEME_ID_BY_DIAL_CODE.get(profile["dial_code"]) != theme_id:
                 raise ValueError("Theme dial-code mapping mismatch.")
-            if len(profile["difficulty_dial_codes"]) != 5:
-                raise ValueError("Every implemented theme must preserve five difficulty codes.")
-        elif profile["selectable"] or profile["difficulty_dial_codes"]:
-            raise ValueError("An unassigned theme must not be selectable.")
+            expected_difficulties = [
+                f"{profile['dial_code']}0{difficulty}"
+                for difficulty in range(1, 6)
+            ]
+            if profile["difficulty_dial_codes"] != expected_difficulties:
+                raise ValueError("Every theme must map all five difficulty codes.")
+        else:
+            raise ValueError("Every individual theme must have an assigned dial code.")
         variant_ids = []
         for variant in profile["variants"]:
             if (

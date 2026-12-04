@@ -7,7 +7,9 @@ The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.doc
 The authoritative owner-reported physical rehearsal and revised next-phase
 requirements are recorded in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
 The installation guide records the verified PAP2 configuration and current
-safe playtest guidance.
+safe playtest guidance. The selectable catalogue now contains 25 adventure
+themes plus Random Surprise, each with five difficulty choices; the complete
+dial-code directory is in [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md).
 
 ## What is included
 

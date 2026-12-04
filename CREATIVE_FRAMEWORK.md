@@ -6,51 +6,58 @@ schema version 1). Theme and character identifiers are stable machine keys;
 display names and legacy display names are descriptive, not identifiers.
 The catalogue is versioned source data, not a content-library service.
 
-## Catalogue reconciliation
+## Complete selectable catalogue
 
-The merged game engine contains **16 coded themes**, each with five existing
-difficulty choices, plus **Random Surprise**, for **17 currently selectable
-options**. The recollection of 25 coded themes is not confirmed by the merged
-repository. The creative bible contains 25
-individual theme profiles: those 16 coded themes and the nine additional
-profiles below. Random Surprise inherits a randomly selected coded theme; it
-is not a twenty-sixth individual theme profile.
+After Assignment 21, the repository had **16 coded adventure themes plus
+Random Surprise: 17 selectable options**. Assignment 21A adds the nine agreed
+themes to the dial-code registry and generation paths. The final catalogue is
+**25 selectable adventure themes plus Random Surprise: 26 selectable options**.
+Every adventure has the five established difficulty choices, `TT01` through
+`TT05`; `TT` below is the two-digit theme code. For example, Silent Hill Level
+1 is `2801`, Resident Evil Level 3 is `2903`, and The Last Shift Level 2 is
+`4602`.
 
-| Existing dial code | Current display name | Profile identifier and selected interpretations |
+| Theme code | Difficulty codes | Selectable theme and profile |
 | --- | --- | --- |
-| `11` | Save Santa | `save_santa`: American Santa (70) or British Father Christmas (30) |
-| `12` | Christmas Murder Mystery | `christmas_murder_mystery`: period or modern |
-| `13` | Christmas Ghost Story | `christmas_ghost_story`: Dickensian Victorian, classic British supernatural, or American supernatural |
-| `21` | Classic Pirates | `classic_pirates`: Treasure Island, historical Golden Age piracy, or Disney attraction |
-| `22` | Ghost Ship Pirates / The Fog | `ghost_ship_pirates_the_fog`: original 1980 film continuity or a fictionalized North East original |
-| `23` | Stephen King Horror | `stephen_king_horror`: one eligible work/continuity, published under King's own name through *Cell* (2006) |
-| `24` | The League of Gentlemen / Psychoville | `league_of_gentlemen_psychoville`: choose one programme; no crossover |
-| `25` | Gothic Haunted Mansion | `gothic_haunted_mansion`: American Haunted Mansion attraction |
-| `31` | Victorian Sherlock Holmes | `victorian_sherlock_holmes`: Jeremy Brett or Peter Cushing Victorian interpretation |
-| `32` | Murdoch Mysteries | `murdoch_mysteries`: compatible early, middle, or later series era |
-| `33` | Agatha Christie Whodunnit | `agatha_christie_whodunnit`: Miss Marple or standalone original mystery; no Poirot |
-| `34` | BooMyers Manor Cat Caper | `boomyers_manor_cat_caper`: domestic manor caper using available private cat profiles |
-| `41` | 1940s Wartime Coastal Wireless | `wartime_coastal_wireless_1940s`: coherent 1939–1945 radio-drama setting |
-| `42` | 1930s Haunted Hotel | `haunted_hotel_1930s`: original American Hollywood Tower Hotel attraction |
-| `43` | Hammer Horror | `hammer_horror`: classic Hammer-era interpretation |
-| `44` | Daft British Village Caper | `daft_british_village_caper`: original fictional village |
-| — | Haunted Seaside Pier | `haunted_seaside_pier`: historical or modern pier; **no dial code assigned** |
-| — | Village That Vanished | `village_that_vanished`: vanished-village mystery; **no dial code assigned** |
-| — | Murder on the Midnight Crossing | `murder_on_midnight_crossing`: overnight train, ferry, or steamship; **no dial code assigned** |
-| — | The House Is Calling | `the_house_is_calling`: fictionalized manor telephone mystery; **no dial code assigned** |
-| — | Great British Cat Conspiracy | `great_british_cat_conspiracy`: large-scale feline conspiracy, distinct from the domestic caper; **no dial code assigned** |
-| — | Silent Hill | `silent_hill`: original game continuities, including separately modelled original/remake interpretations; **no dial code assigned** |
-| — | Resident Evil | `resident_evil`: compatible video-game continuities only; **no dial code assigned** |
-| — | The Last Shift | `the_last_shift`: historical mining shift or later impossible transmission; **no dial code assigned** |
-| — | Midnight Conservatory | `midnight_conservatory`: historical or modern conservatory; **no dial code assigned** |
-| `50` | Random Surprise | `random_surprise`: inherits the selected coded theme and all of its rules |
+| `11` | `1101`–`1105` | Save Santa — `save_santa`: American Santa (70) or British Father Christmas (30) |
+| `12` | `1201`–`1205` | Christmas Murder Mystery — `christmas_murder_mystery`: period or modern |
+| `13` | `1301`–`1305` | Christmas Ghost Story — `christmas_ghost_story`: Dickensian Victorian, classic British supernatural, or American supernatural |
+| `21` | `2101`–`2105` | Classic Pirates — `classic_pirates`: Treasure Island, historical Golden Age piracy, or Disney attraction |
+| `22` | `2201`–`2205` | Ghost Ship Pirates / The Fog — `ghost_ship_pirates_the_fog`: original 1980 film continuity or fictionalized North East original |
+| `23` | `2301`–`2305` | Stephen King Horror — `stephen_king_horror`: one eligible work/continuity, published under King's own name through *Cell* (2006) |
+| `24` | `2401`–`2405` | The League of Gentlemen / Psychoville — `league_of_gentlemen_psychoville`: choose one programme; no crossover |
+| `25` | `2501`–`2505` | Gothic Haunted Mansion — `gothic_haunted_mansion`: American Haunted Mansion attraction |
+| `26` | `2601`–`2605` | Haunted Seaside Pier — `haunted_seaside_pier`: historical or modern pier |
+| `27` | `2701`–`2705` | Village That Vanished — `village_that_vanished`: isolated folk-horror disappearance |
+| `28` | `2801`–`2805` | Silent Hill — `silent_hill`: compatible game continuities, including separately modelled original/remake interpretations; no films |
+| `29` | `2901`–`2905` | Resident Evil — `resident_evil`: compatible video-game continuities only; no live-action characterizations |
+| `31` | `3101`–`3105` | Victorian Sherlock Holmes — `victorian_sherlock_holmes`: Jeremy Brett or Peter Cushing Victorian interpretation |
+| `32` | `3201`–`3205` | Murdoch Mysteries — `murdoch_mysteries`: compatible early, middle, or later series era |
+| `33` | `3301`–`3305` | Agatha Christie Whodunnit — `agatha_christie_whodunnit`: Miss Marple or standalone original mystery; no Poirot |
+| `34` | `3401`–`3405` | BooMyers Manor Cat Caper — `boomyers_manor_cat_caper`: domestic caper using available private cat profiles |
+| `35` | `3501`–`3505` | Murder on the Midnight Crossing — `murder_on_midnight_crossing`: overnight train, ferry, or steamship |
+| `36` | `3601`–`3605` | Great British Cat Conspiracy — `great_british_cat_conspiracy`: large-scale feline espionage, distinct from the domestic caper |
+| `41` | `4101`–`4105` | 1940s Wartime Coastal Wireless — `wartime_coastal_wireless_1940s`: coherent 1939–1945 radio-drama setting |
+| `42` | `4201`–`4205` | 1930s Haunted Hotel — `haunted_hotel_1930s`: original American Hollywood Tower Hotel attraction |
+| `43` | `4301`–`4305` | Hammer Horror — `hammer_horror`: classic Hammer-era interpretation |
+| `44` | `4401`–`4405` | Daft British Village Caper — `daft_british_village_caper`: original fictional village |
+| `45` | `4501`–`4505` | The House Is Calling — `the_house_is_calling`: fictionalized manor telephone mystery |
+| `46` | `4601`–`4605` | The Last Shift — `the_last_shift`: historical mining shift or later impossible transmission |
+| `47` | `4701`–`4705` | Midnight Conservatory — `midnight_conservatory`: historical or modern conservatory |
+| `50` | `5001`–`5005` | Random Surprise — `random_surprise`: randomly selects one of the 25 adventure themes |
 
-The existing codes remain unchanged. Each coded theme retains its existing
-`TT01`–`TT05` difficulty choices (for example, `1101`–`1105`); Random Surprise
-retains `50` and its existing difficulty handling. No codes were inferred for
-the nine new profiles. They are marked unselectable in the resource API until
-the owner assigns codes and adds them to the production theme catalogue.
-There are no duplicate profile identifiers or dial-code conflicts.
+All 16 pre-existing adventure codes and `50` are preserved. The nine new
+allocations are `26`, `27`, `28`, `29`, `35`, `36`, `45`, `46`, and `47`.
+The 130 adventure/difficulty combinations and five Random Surprise choices
+were checked against system/replay/Christmas commands and Easter-egg codes;
+there are no conflicts. New theme choices are also reserved against puzzle
+answers. Random Surprise selects among the 25 adventure themes, carries the
+requested difficulty into the selected case, and cannot select itself.
+
+The spoken `0000` directory has been updated. The printable Switchboard
+Directory/card is not maintained in this repository; update that owner-held
+artifact separately before physical play. No printable asset was generated
+or deployed for this assignment.
 
 ### Existing descriptions revised
 

@@ -1022,6 +1022,167 @@ for _theme_code, _villains in ADDITIONAL_VILLAINS.items():
     _theme["villains"].extend(_villains)
 
 
+def _additional_theme_villains(entries):
+    return [
+        {
+            "name": name,
+            "motivation": motivation,
+            "escalation": escalation,
+            "bad_ending": bad_ending,
+            "interpretation_id": interpretation_id,
+        }
+        for name, motivation, escalation, bad_ending, interpretation_id in entries
+    ]
+
+
+THEMES.update({
+    "26": {
+        "name": "Haunted Seaside Pier",
+        "voice": "Enceladus",
+        "voice_style": "Measured, eerie English delivery with nostalgic warmth and controlled unease.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Low, restrained, intelligible supernatural performance.",
+        "sfx_tag": "foghorn",
+        "setting": "A fictional British seaside pier, in the single historical or modern interpretation selected in the local creative profile.",
+        "villains": _additional_theme_villains([
+            ("The Last Pier Keeper", "Keep a sealed historical pier ledger from revealing why the end pavilion was closed.", "A key turns slowly in the distant pavilion door after each wrong answer.", "The pavilion is sealed before the ledger can be recovered, and the pier's oldest disappearance remains unexplained.", "pier_historical"),
+            ("The Vanished Illusionist", "Recover a stage prop that records the last performance before the old pier theatre closed.", "A faint stage bell rings from the empty theatre, followed by a missing line from the show.", "The final curtain falls on an empty stage, and the evidence is lost beneath the closed theatre.", "pier_historical"),
+            ("The Night-Tide Ticket Clerk", "Alter the old excursion register so a passenger's final crossing is forgotten.", "The ticket machine stamps a new time over each earlier entry.", "The register is carried out with the tide, taking the only record of the passenger's last journey.", "pier_historical"),
+            ("The Arcade Caretaker", "Keep a modern arcade's recovered security log from exposing a staged disappearance.", "Machines switch on one by one while the caretaker reports a different closing time.", "The arcade shuts for good, and the missing visitor's trail disappears with its last digital log.", "pier_modern"),
+            ("The Caller at the End Pier", "Use a series of impossible calls to draw the night staff away from a locked modern pavilion.", "A phone rings farther along the boards after every mistake, though the pier is closed.", "The final call goes unanswered and the pavilion locks with its evidence still inside.", "pier_modern"),
+        ]),
+    },
+    "27": {
+        "name": "Village That Vanished",
+        "voice": "Sadaltager",
+        "voice_style": "Quiet, steady English narration; thoughtful pace and gradual unease.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Soft, unsettling delivery; intelligible and never caricatured.",
+        "sfx_tag": "wind",
+        "setting": "An isolated, wholly fictional village whose disappearance is uncovered through the selected period's records and witnesses.",
+        "villains": _additional_theme_villains([
+            ("The Parish Archivist", "Keep a replacement page in the parish register from revealing the village's last night.", "Each recovered entry contradicts the archivist's account of who remained in the village.", "The register is buried with its final page missing, leaving the vanished community without an honest record.", "vanished_village_original"),
+            ("The Empty-Street Watcher", "Prevent an outsider from finding the path that leads back to the abandoned village.", "Footsteps cross the empty street whenever the caller names a different landmark.", "The path closes behind the investigators, and the village disappears from the map once more.", "vanished_village_original"),
+            ("The Bell-Ringer", "Silence the church bell whose pattern preserves the villagers' departure sequence.", "A distant bell repeats one fewer stroke after each failed answer.", "The last bell falls silent before the sequence is understood, and the village's final warning is lost.", "vanished_village_original"),
+            ("The Travelling Surveyor", "Alter the boundary notes so the village's location cannot be verified.", "The surveyor gives a new distance for the same crossroads each time.", "The map is corrected too late; the road ends at empty fields and the settlement remains unrecorded.", "vanished_village_original"),
+            ("The Last Resident", "Protect a painful secret about why the community left together.", "A familiar household sound returns between calls, followed by another withheld name.", "The last testimony ends before the reason is told, leaving the village's fate unresolved.", "vanished_village_original"),
+        ]),
+    },
+    "28": {
+        "name": "Silent Hill",
+        "voice": "Enceladus",
+        "voice_style": "Intimate, restrained English performance; emotionally grounded and psychologically unsettling.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Low, controlled voice with clear diction; avoid theatrical monster caricature.",
+        "sfx_tag": "static",
+        "setting": "A psychological-horror mystery in one selected Silent Hill game continuity; use only the compatible game interpretation named in the creative context.",
+        "villains": _additional_theme_villains([
+            ("The Highway Radio Caller", "Keep a lost traveller from discovering the sequence of signs leading into town.", "Static briefly clears to reveal a different road marker after each mistake.", "The signal fades and the traveller follows the wrong road into the fog.", "silent_hill_1_game"),
+            ("The Room with No Number", "Conceal the connection between a caller's account and a locked hotel room.", "A hotel key scrapes across the line, followed by details the caller insists they never knew.", "The room is sealed before its history can be confronted, and the caller remains trapped in denial.", "silent_hill_2_game"),
+            ("The Unanswered Guest", "Make a visitor abandon a difficult truth by changing the order of remembered events.", "A familiar voice repeats a conversation with one detail altered each time.", "The visitor leaves town without resolving the memory that brought them there.", "silent_hill_2_remake"),
+            ("The Closed School Witness", "Keep a witness from reaching the place where a childhood promise was broken.", "A school bell sounds from an impossible distance while the witness revises the route.", "The witness returns to the fog before the truth can be acknowledged.", "silent_hill_3_game"),
+            ("The Fog-Bound Caretaker", "Preserve a symbolic boundary that hides what a caller is unwilling to face.", "A radio hiss rises whenever the caller approaches the boundary in the story.", "The boundary holds, and the caller remains alone with an unresolved fear.", "silent_hill_1_game"),
+        ]),
+    },
+    "29": {
+        "name": "Resident Evil",
+        "voice": "Orus",
+        "voice_style": "Clear, urgent English delivery; controlled under pressure and distinct from other speakers.",
+        "villain_voice": "Fenrir",
+        "villain_style": "Tense, forceful delivery with intelligible diction; avoid exaggerated action-hero imitation.",
+        "sfx_tag": "static",
+        "setting": "A puzzle-led survival-horror mystery in one compatible Resident Evil video-game continuity selected in the creative context.",
+        "villains": _additional_theme_villains([
+            ("The Estate Research Director", "Keep an experiment record from exposing the estate's hidden research route.", "A security relay clicks through the line as another archive room locks.", "The final record is destroyed before the facility's purpose is understood.", "resident_evil_1"),
+            ("The Raccoon City Dispatcher", "Divert a rescue team by changing the order of evacuation reports.", "Two radio reports arrive with the same location and conflicting times.", "The rescue reaches an empty station after the remaining survivors have moved on.", "resident_evil_2"),
+            ("The Evacuation Coordinator", "Conceal a blocked route that leaves a civilian group exposed.", "An emergency channel repeats a warning with each landmark removed.", "The safe route closes before the group can be redirected.", "resident_evil_3"),
+            ("The Village Bell Keeper", "Use a coded bell schedule to move evidence before investigators reach the village.", "A bell sounds at the wrong interval and a witness changes their account.", "The evidence leaves the village before its chain of custody is established.", "resident_evil_4"),
+            ("The Facility Archivist", "Erase a chain of custody linking a dangerous sample to its destination.", "A numbered inventory is read over a failing radio link, with one entry repeatedly omitted.", "The sample's destination remains unknown and the archive is sealed.", "resident_evil_other_game"),
+        ]),
+    },
+    "35": {
+        "name": "Murder on the Midnight Crossing",
+        "voice": "Sadaltager",
+        "voice_style": "Composed, observant English delivery; measured questioning and precise chronology.",
+        "villain_voice": "Algenib",
+        "villain_style": "Distinct, restrained performance suited to the selected transport and period.",
+        "sfx_tag": "clock",
+        "setting": "A fair-play murder mystery aboard one overnight train, ferry, or steamship, with period and route fixed by the selected creative interpretation.",
+        "villains": _additional_theme_villains([
+            ("The Sleeping-Car Attendant", "Conceal a change of berth that places a passenger near the victim at the critical time.", "A carriage door slides shut as the attendant revises the order of stops.", "The train reaches its terminal before the passenger movements can be reconstructed.", "midnight_train"),
+            ("The Dining-Car Steward", "Hide a switched place setting that changes who had access to the victim's table.", "Crockery rattles while the steward gives a different service time.", "The dining car is cleared and the only reliable seating record is lost.", "midnight_train"),
+            ("The Ferry Purser", "Alter the passenger list to conceal an unrecorded crossing between decks.", "A ship's bell interrupts the purser at a different point in each account.", "The ferry docks before the missing passenger can be identified.", "midnight_ferry"),
+            ("The Night Engineer", "Keep a machinery-room access log from revealing a false emergency report.", "The engine rhythm falters as the engineer offers conflicting watch times.", "The ship changes course without the missing log, leaving the case at sea.", "midnight_ferry"),
+            ("The Steamship Correspondent", "Suppress a letter that would connect a passenger to the final port of call.", "The wireless operator receives fragments of the same message in a different order.", "The ship reaches port with the letter still missing and the motive unresolved.", "midnight_steamship"),
+        ]),
+    },
+    "36": {
+        "name": "Great British Cat Conspiracy",
+        "voice": "Laomedeia",
+        "voice_style": "Bright, quick, clever English delivery; mischievous but never childish.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Dry, self-important feline conspirator; keep the delivery natural.",
+        "sfx_tag": "cat",
+        "setting": "An absurd, wholly fictional feline espionage caper; use household cats only when valid private profiles are available.",
+        "villains": _additional_theme_villains([
+            ("The Minister of Midnight Naps", "Delay a feline summit until every district has submitted its nap schedule.", "A muffled paw signal interrupts the line with increasingly contradictory timings.", "The summit is postponed indefinitely and the cats' elaborate plan collapses into committee minutes.", "feline_conspiracy"),
+            ("The Whisker Intelligence Chief", "Keep a network of fictional cat couriers from revealing who redirected the ceremonial fish tin.", "A paper map rustles as each courier denies visiting the same windowsill.", "The tin reaches the wrong borough and the intelligence network blames a pigeon.", "feline_conspiracy"),
+            ("The Keeper of the Red Dot", "Control the movement of a mysterious red light before the cats discover it is only a reflection.", "A tiny tapping signal darts from one side of the line to the other.", "The reflection vanishes at sunrise and the conspiracy's central evidence disappears.", "feline_conspiracy"),
+            ("The Biscuit Cipher Clerk", "Keep a coded biscuit ledger from exposing a harmless but grand feline misunderstanding.", "A packet crinkles while the clerk reads entries in the wrong order.", "The ledger is eaten before the council can agree what its markings mean.", "feline_conspiracy"),
+            ("The Pigeon Double Agent", "Convince the cats that a routine delivery is a secret exchange.", "Wingbeats and a scratched message interrupt an increasingly elaborate cover story.", "The message is carried away, and the cats declare a wholly unnecessary state of alert.", "feline_conspiracy"),
+        ]),
+    },
+    "45": {
+        "name": "The House Is Calling",
+        "voice": "Enceladus",
+        "voice_style": "Close, intimate English delivery; gentle unease and clear emotional shifts.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Quiet, measured, uncanny voice with intelligible diction.",
+        "sfx_tag": "telephone",
+        "setting": "A fictionalized telephone-centered manor mystery. Use only permitted private setting details, and keep the real home a safe haven.",
+        "villains": _additional_theme_villains([
+            ("The Caller from the Closed Room", "Keep a fictional former resident's final message from being understood.", "The extension rings from a room that is empty in the present-day story.", "The line disconnects before the message is resolved, leaving the former resident unheard.", "house_telephone_mystery"),
+            ("The Switchboard Shadow", "Redirect a sequence of impossible calls away from the person who can explain them.", "A second voice joins the line only when the caller names a room.", "The connection is lost and the house's fictional mystery remains sealed.", "house_telephone_mystery"),
+            ("The Former Housekeeper", "Protect a private promise made by fictional residents long ago.", "A careful voice corrects the order of events but refuses to explain why.", "The promise is carried into silence and its intended recipient never learns the truth.", "house_telephone_mystery"),
+            ("The Voice in the Attic Line", "Prevent an old telephone message from revealing who left the manor and when.", "Dusty wires crackle as a recorded greeting changes one word after each mistake.", "The message fades before its sender can be identified.", "house_telephone_mystery"),
+            ("The Night Porter", "Keep a fictional visitor from discovering that the house's calls began before the telephone was installed.", "A bell sounds on the line, followed by a date that cannot belong to the current story.", "The visitor leaves without learning why the impossible calls continue.", "house_telephone_mystery"),
+        ]),
+    },
+    "46": {
+        "name": "The Last Shift",
+        "voice": "Orus",
+        "voice_style": "Grounded North East English delivery where appropriate; steady, respectful and clear.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Low, restrained industrial unease; do not caricature regional speech.",
+        "sfx_tag": "radio",
+        "setting": "A fictionalized coal-working mystery told through one coherent historical shift or a later impossible transmission.",
+        "villains": _additional_theme_villains([
+            ("The Missing Deputy", "Keep the shift book from showing why one worker was sent to a closed roadway.", "A mine bell sounds from below while the deputy changes the order of the lamp checks.", "The shift ends without locating the worker or recovering the true record.", "last_shift_historical"),
+            ("The Winding Engine Clerk", "Conceal a false cage movement that sent the crew to the wrong seam.", "The engine counter clicks through a total that does not match the clerk's log.", "The cage is stopped and the crew's final route remains unknown.", "last_shift_historical"),
+            ("The Unlisted Voice", "Keep a later wireless caller's identity hidden from the present-day investigator.", "A transmission gives the same shift time in two different voices.", "The signal ends before the caller can be identified or answered.", "last_shift_later_signal"),
+            ("The Colliery Archivist", "Protect a fictional incident report that contradicts the official account of a closure.", "Paper turns against the line as the archivist reads dates that do not align.", "The archive is locked before the contradiction can be documented.", "last_shift_historical"),
+            ("The Voice Beyond the Seam", "Draw a listener toward a fictional underground route that no longer appears on the plans.", "Water drips in a measured pattern while the caller describes a changing tunnel.", "The route remains sealed, and the voice continues without an answer.", "last_shift_later_signal"),
+        ]),
+    },
+    "47": {
+        "name": "Midnight Conservatory",
+        "voice": "Vindemiatrix",
+        "voice_style": "Soft, observant English delivery; measured pace and quiet wonder.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Hushed, elegant, gently unsettling performance.",
+        "sfx_tag": "rain",
+        "setting": "A fictional Gothic conservatory mystery in one selected historical or modern interpretation; use only permitted private garden details.",
+        "villains": _additional_theme_villains([
+            ("The Night Botanist", "Hide a plant accession that proves a rare specimen was moved before the glasshouse closed.", "Rain taps faster as the botanist gives a different greenhouse number.", "The specimen is removed before its origin can be established.", "conservatory_historical"),
+            ("The Glasshouse Curator", "Keep a fictional collection ledger from revealing who entered the conservatory after midnight.", "A pane ticks in the cold while the curator revises the sequence of keys.", "The glasshouse is locked and the collection's history remains incomplete.", "conservatory_historical"),
+            ("The Midnight Gardener", "Protect a modern restoration plan from a rival who has changed the planting labels.", "Watering valves click on in a pattern that contradicts the gardener's map.", "The restored beds are replanted incorrectly and the original plan is lost.", "conservatory_modern"),
+            ("The Orchid Registrar", "Conceal the source of a fictional plant that appeared without an entry in the modern inventory.", "A humidity alarm sounds as the registrar swaps two accession numbers.", "The orchid is removed before its unexplained arrival can be traced.", "conservatory_modern"),
+            ("The Keeper of the Winter House", "Preserve a private botanical correspondence hidden among the conservatory's records.", "A latch clicks behind the caller while a date is read twice in different orders.", "The correspondence is sealed away and its intended recipient remains unknown.", "conservatory_historical"),
+        ]),
+    },
+})
+
+
 # =============================================================================
 # SECRET EASTER EGG NOVELTY NUMBERS (Always 1-call, never spoil active game!)
 # =============================================================================
@@ -3897,10 +4058,32 @@ def choose_villain(theme, theme_code, recent_history=None):
         if item.get("theme_code") == theme_code
     ]
     villains = theme["villains"]
-    weights = [
-        1 / (1 + recent_names.count(villain["name"]) * 3)
-        for villain in villains
-    ]
+    variant_ids = [villain.get("interpretation_id") for villain in villains]
+    if any(variant_id is not None for variant_id in variant_ids):
+        if not all(isinstance(variant_id, str) and variant_id for variant_id in variant_ids):
+            raise ValueError("Theme antagonists must all declare a compatible interpretation.")
+        profile = creative_resources.get_theme_profile(theme_code)
+        variant_weights = {
+            variant["interpretation_id"]: variant["weight"]
+            for variant in profile["variants"]
+        }
+        variant_counts = {
+            variant_id: variant_ids.count(variant_id)
+            for variant_id in set(variant_ids)
+        }
+        if any(variant_id not in variant_weights for variant_id in variant_ids):
+            raise ValueError("A theme antagonist references an unknown interpretation.")
+        weights = [
+            variant_weights[villain["interpretation_id"]]
+            / variant_counts[villain["interpretation_id"]]
+            / (1 + recent_names.count(villain["name"]) * 3)
+            for villain in villains
+        ]
+    else:
+        weights = [
+            1 / (1 + recent_names.count(villain["name"]) * 3)
+            for villain in villains
+        ]
     return random.choices(villains, weights=weights, k=1)[0]
 
 
@@ -4544,6 +4727,7 @@ def generate_full_case(
     creative_context = creative_resources.select_theme_context(
         theme_code,
         villain_name=villain["name"],
+        interpretation_id=villain.get("interpretation_id"),
         available_private_character_ids=_private_profile_character_ids(
             private_profile
         ),
@@ -5337,11 +5521,15 @@ def _handle_dial(raw_code, output_wav=None):
             "Zero and one have no letters. "
             "For a no-internet telephone test, dial zero, zero, zero, one. "
             "Dial zero, four, zero, four to pause an active case, and zero, five, zero, five to resume it. "
-            "Dial eleven-oh-one through thirteen-oh-five for Christmas mysteries; "
-            "twenty-one to twenty-five for Pirates, The Fog, Stephen King, Royston Vasey, or Haunted Mansion; "
-            "thirty-one to thirty-four for Sherlock Holmes, Murdoch Mysteries, Agatha Christie, or the Manor Cat Caper; "
-            "forty-one to forty-four for Wartime Wireless, Haunted Hotel, Hammer Horror, or Village Caper; "
-            "or fifty-oh-one through fifty-oh-five for my surprise choice. "
+            "For a theme, dial its two digits, then zero, then a difficulty from one to five. "
+            "Eleven to thirteen are Christmas mysteries; twenty-one to twenty-nine are Pirates, The Fog, "
+            "Stephen King, League of Gentlemen or Psychoville, Haunted Mansion, Haunted Seaside Pier, "
+            "Village That Vanished, Silent Hill, or Resident Evil. "
+            "Thirty-one to thirty-six are Sherlock Holmes, Murdoch Mysteries, Agatha Christie, "
+            "the Manor Cat Caper, Murder on the Midnight Crossing, or Great British Cat Conspiracy. "
+            "Forty-one to forty-seven are Wartime Wireless, Haunted Hotel, Hammer Horror, Village Caper, "
+            "The House Is Calling, The Last Shift, or Midnight Conservatory. "
+            "Fifty-oh-one through fifty-oh-five select a Random Surprise. "
             "The final digit selects difficulty: one Easy, two Casual, three Moderate, four Hard, or five Expert. "
             "Dial zero, two, zero, two to replay the last recording."
         )

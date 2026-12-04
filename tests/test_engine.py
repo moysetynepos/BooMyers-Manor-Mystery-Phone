@@ -194,7 +194,7 @@ class MysteryEngineTests(unittest.TestCase):
             audio_file.writeframes(b"\x01\x00" * 800)
 
     def test_existing_creative_catalogues_are_preserved(self):
-        self.assertEqual(len(engine.THEMES), 16)
+        self.assertEqual(len(engine.THEMES), 25)
         self.assertEqual(len(engine.EASTER_EGGS), 6)
         self.assertEqual(len(engine.DIFFICULTY_PROFILES), 5)
         self.assertEqual(
@@ -219,7 +219,8 @@ class MysteryEngineTests(unittest.TestCase):
         )
         self.assertEqual(set(engine.THEMES), {
             "11", "12", "13", "21", "22", "23", "24", "25",
-            "31", "32", "33", "34", "41", "42", "43", "44",
+            "26", "27", "28", "29", "31", "32", "33", "34",
+            "35", "36", "41", "42", "43", "44", "45", "46", "47",
         })
         self.assertTrue(all(len(theme["villains"]) >= 5 for theme in engine.THEMES.values()))
         for villains in engine.ADDITIONAL_VILLAINS.values():
@@ -248,6 +249,32 @@ class MysteryEngineTests(unittest.TestCase):
             ):
                 state = engine.generate_full_case("50", 1, "test-key", stage_count=5)
             self.assertEqual(state["theme_code"], "11")
+
+    def test_random_surprise_can_select_new_theme_without_recursion(self):
+        case = valid_case()
+        review = valid_review(case)
+        for stage_review in review["stages"]:
+            stage_review["reviewed_difficulty"] = 3
+        selected_villain = engine.THEMES["29"]["villains"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine.random, "choice", return_value="29") as selector,
+                patch.object(engine.random, "choices", return_value=[selected_villain]),
+                patch.object(
+                    engine, "gemini_text_json",
+                    side_effect=[case, review],
+                ),
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "STATE_FILE", str(Path(directory) / "case_state.json")),
+                patch.object(engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")),
+            ):
+                state = engine.generate_full_case(
+                    "50", 3, "test-key", stage_count=5
+                )
+        self.assertEqual(state["theme_code"], "29")
+        self.assertEqual(state["difficulty"], 3)
+        self.assertEqual(state["case"]["creative_selection"]["theme_id"], "resident_evil")
+        selector.assert_called_once_with(list(engine.THEMES.keys()))
 
     def test_story_generation_prompt_preserves_personalization_formatting(self):
         for theme_code in engine.THEMES:
@@ -278,9 +305,15 @@ class MysteryEngineTests(unittest.TestCase):
                         }],
                     ),
                 ):
-                    engine.generate_full_case(theme_code, 1, "test-key", stage_count=5)
+                    state = engine.generate_full_case(
+                        theme_code, 1, "test-key", stage_count=5,
+                    )
 
                 prompt = generator.call_args_list[0].args[0]
+                self.assertEqual(
+                    state["case"]["creative_selection"]["theme_id"],
+                    engine.creative_resources.THEME_ID_BY_DIAL_CODE[theme_code],
+                )
                 self.assertIn("LIVES PER CLUE: 5", prompt)
                 self.assertIn("PRIVATE PERSONALIZATION CONTEXT", prompt)
                 self.assertIn("SELECTED LOCAL CREATIVE RESOURCES", prompt)
@@ -316,6 +349,69 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertNotIn("creative_bible_version", review_prompt)
                 self.assertNotIn("creative_selection", review_prompt)
                 self.assertNotIn("character_voice_directions", review_prompt)
+
+    def test_new_themes_enter_the_opt_in_modular_pipeline_with_selected_resources(self):
+        new_themes = {
+            "26": "haunted_seaside_pier",
+            "27": "village_that_vanished",
+            "28": "silent_hill",
+            "29": "resident_evil",
+            "35": "murder_on_midnight_crossing",
+            "36": "great_british_cat_conspiracy",
+            "45": "the_house_is_calling",
+            "46": "the_last_shift",
+            "47": "midnight_conservatory",
+        }
+        modular_case = {
+            "case_title": "Offline modular integration fixture",
+            "case_summary": "An invented fixture for theme-routing tests.",
+            "supporting_characters": ["Fixture Caller"],
+            "story_foundation": {
+                "opposing_force": {"name": "Fixture Opposition"},
+                "characters": [],
+            },
+            "stages": [
+                {
+                    "stage": stage,
+                    "dialogue_turns": [{
+                        "speaker": "Fixture Caller",
+                        "text": "A neutral synthetic caller line.",
+                    }],
+                }
+                for stage in range(1, 6)
+            ],
+        }
+        for dial_code, theme_id in new_themes.items():
+            with self.subTest(theme=theme_id):
+                with (
+                    patch.object(engine, "load_state", return_value=None),
+                    patch.object(engine, "_recent_case_history", return_value=[]),
+                    patch.object(
+                        engine, "load_private_profile",
+                        return_value=engine.DEFAULT_PRIVATE_PROFILE,
+                    ),
+                    patch.object(
+                        engine.modular_generation,
+                        "generate_modular_case",
+                        return_value=copy.deepcopy(modular_case),
+                    ) as modular_request,
+                ):
+                    state = engine.generate_full_case(
+                        dial_code,
+                        2,
+                        "offline-test-key",
+                        stage_count=5,
+                        persist_active=False,
+                        generation_path="modular_experimental",
+                    )
+                self.assertEqual(state["theme_code"], dial_code)
+                self.assertEqual(
+                    state["case"]["creative_selection"]["theme_id"], theme_id
+                )
+                context = modular_request.call_args.kwargs["creative_context"]
+                self.assertEqual(context["theme"]["theme_id"], theme_id)
+                self.assertEqual(modular_request.call_args.kwargs["difficulty"], 2)
+                self.assertEqual(len(state["case"]["stages"]), 5)
 
     def test_character_voice_direction_metadata_is_separate_and_complete(self):
         case = valid_case()
@@ -1460,6 +1556,35 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertLess(used_weights[0], used_weights[1])
         self.assertEqual(unused_weights[0], unused_weights[1])
         self.assertNotEqual(selected_recent["name"], selected_other["name"])
+
+    def test_production_antagonist_weights_preserve_theme_interpretation_preferences(self):
+        for theme_code in ("26", "27", "28", "29", "35", "36", "45", "46", "47"):
+            with self.subTest(theme_code=theme_code):
+                theme = engine.THEMES[theme_code]
+                profile = engine.creative_resources.get_theme_profile(theme_code)
+                variant_weights = {
+                    item["interpretation_id"]: item["weight"]
+                    for item in profile["variants"]
+                }
+                variant_ids = [
+                    villain["interpretation_id"] for villain in theme["villains"]
+                ]
+                variant_counts = {
+                    variant_id: variant_ids.count(variant_id)
+                    for variant_id in set(variant_ids)
+                }
+                with patch.object(
+                    engine.random, "choices", return_value=[theme["villains"][0]]
+                ) as chooser:
+                    engine.choose_villain(theme, theme_code, [])
+                self.assertEqual(
+                    chooser.call_args.kwargs["weights"],
+                    [
+                        variant_weights[villain["interpretation_id"]]
+                        / variant_counts[villain["interpretation_id"]]
+                        for villain in theme["villains"]
+                    ],
+                )
 
     def test_demo_audio_is_playable_without_gemini_and_replay_uses_last_audio(self):
         with tempfile.TemporaryDirectory() as directory:
