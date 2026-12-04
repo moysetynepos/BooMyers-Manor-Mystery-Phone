@@ -230,7 +230,7 @@ approved call; do not copy credentials into documentation.
 ## 4. Start and play a mystery
 
 1. Add your Gemini API key in the mystery-phone add-on's **Configuration** tab, then restart that add-on.
-2. Pick up the phone and dial a theme/difficulty code. For example, `1101` starts the original Santa theme at its easiest level. The original game engine contains the full theme, voice, difficulty, Easter-egg and ending catalog.
+2. Pick up the phone and dial a theme/difficulty code. For example, `1101` starts Save Santa at Level 1, `2801` starts Silent Hill at Level 1, and `5003` selects a Level 3 Random Surprise. The catalogue has 25 selectable adventure themes plus Random Surprise; see [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md) for all dial codes and theme restrictions. The owner-held printable Switchboard Directory/card must be updated separately before using the newly added codes on a physical handset.
 3. The add-on generates the case and audio in its background worker. It asks Home Assistant to ring only after the WAV is ready. Stay off the handset until it rings back.
 4. Dial `0101` for the next hint, `0303` for a recap, `0404` to pause, and `0505` to resume. A correct answer advances the case; limited lives and the existing endings remain in effect. `0202` repeats the latest recording, and `9999` gives up.
 5. Dial `0000` for the directory. Starting another theme replaces the current case; the directory pauses it rather than deleting it.

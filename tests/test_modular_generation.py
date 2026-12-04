@@ -379,6 +379,8 @@ class ModularGenerationTests(unittest.TestCase):
         responses,
         difficulty=1,
         repetition_history="No previous cases are recorded.",
+        creative_context=None,
+        personalization_context=None,
     ):
         prompts = []
         purposes = []
@@ -407,6 +409,8 @@ class ModularGenerationTests(unittest.TestCase):
             ),
             request_timeout_seconds=120,
             repetition_history=repetition_history,
+            creative_context=creative_context,
+            personalization_context=personalization_context,
         )
         return case, prompts, purposes
 
@@ -464,7 +468,13 @@ class ModularGenerationTests(unittest.TestCase):
         )
 
     def test_story_architect_contract_covers_story_before_mechanisms(self):
-        prompt = modular_generation.story_architect_prompt(THEME, 3, "A radio archive")
+        prompt = modular_generation.story_architect_prompt(
+            THEME,
+            3,
+            "A radio archive",
+            creative_context={"theme_id": "test_theme"},
+            personalization_context={"residents": [{"name": "Fictional Resident"}]},
+        )
 
         self.assertIn("You are the Story Architect", prompt)
         self.assertIn(
@@ -478,6 +488,56 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertIn("Stronger:", prompt)
         self.assertNotIn('"puzzle_style":', prompt)
         self.assertNotIn("Christmas Eve", prompt)
+        self.assertIn('"theme_id": "test_theme"', prompt)
+        self.assertIn(
+            "rather than optional reference metadata",
+            " ".join(prompt.split()),
+        )
+        self.assertIn("Keep any non-speaking character silent", prompt)
+        self.assertIn("Fictional Resident", prompt)
+        self.assertIn("do not default every character to British English", prompt)
+
+    def test_selected_resources_enter_only_the_architect_request_without_budget_growth(self):
+        private_context = {"residents": [{"name": "Fictional Resident"}]}
+        selected_context = {
+            "theme_id": "synthetic_theme",
+            "interpretation_id": "v1",
+        }
+        case, prompts, purposes = self._run_pipeline(
+            self._responses(),
+            creative_context=selected_context,
+            personalization_context=private_context,
+        )
+        self.assertEqual(len(prompts), 5)
+        self.assertEqual(purposes, list(modular_generation.REQUEST_SEQUENCE))
+        self.assertIn('"theme_id": "synthetic_theme"', prompts[0])
+        self.assertIn("Fictional Resident", prompts[0])
+        self.assertIn('"theme_id": "synthetic_theme"', prompts[2])
+        self.assertIn('"theme_id": "synthetic_theme"', prompts[4])
+        self.assertNotIn("synthetic_theme", prompts[3])
+        self.assertNotIn("Fictional Resident", prompts[3])
+        self.assertNotIn("solvability_proof", prompts[3])
+        self.assertNotIn("synthetic_theme", prompts[1])
+        self.assertEqual(len(case["stages"]), 5)
+
+    def test_modular_puzzle_blueprint_rejects_all_theme_dial_codes_as_answers(self):
+        dial_codes = {
+            f"{theme_code}0{difficulty}"
+            for theme_code in (*engine.THEMES, "50")
+            for difficulty in range(1, 6)
+        }
+        self.assertEqual(len(dial_codes), 130)
+        for answer in dial_codes:
+            with self.subTest(answer=answer):
+                blueprint = copy.deepcopy(self.puzzles)
+                blueprint["puzzles"][0]["answer"] = answer
+                with self.assertRaisesRegex(
+                    modular_generation.ModularGenerationError,
+                    "puzzle_blueprint_answer_invalid",
+                ):
+                    modular_generation._validate_puzzle_blueprint(
+                        blueprint, self.foundation, engine.RESERVED_CODES
+                    )
 
     def test_story_foundation_rejects_unestablished_twist_and_duplicated_progression(self):
         foundation = copy.deepcopy(self.foundation)

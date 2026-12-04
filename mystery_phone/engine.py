@@ -31,8 +31,9 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import modular_generation, puzzle_calibration, puzzle_quality
+    from . import creative_resources, modular_generation, puzzle_calibration, puzzle_quality
 else:
+    import creative_resources
     import modular_generation
     import puzzle_calibration
     import puzzle_quality
@@ -153,6 +154,7 @@ def _case_reasoning_patterns(case_data):
     ]
 
 OPERATOR_VOICE = "Kore"
+OPERATOR_VOICE_ASSIGNMENT = creative_resources.OPERATOR_VOICE_ASSIGNMENT
 OPERATOR_STYLE = (
     "A female British G.P.O.-style telephone switchboard operator in a 1940s radio "
     "drama. Professional, authoritative and brisk, with crisp British diction, dry "
@@ -162,106 +164,44 @@ OPERATOR_STYLE = (
 )
 OPERATOR_NAME = "The Operator"
 
-RECURRING_CHARACTER_VOICES = {
-    "william murdoch": {
-        "voice": "Iapetus",
-        "style": "Measured Canadian English, clear mid-range pitch, precise consonants, "
-        "careful pacing and quietly analytical manner. Original characterization only.",
-    },
-    "george crabtree": {
-        "voice": "Achird",
-        "style": "Friendly Canadian English, lighter pitch, eager forward pacing, "
-        "warm enthusiasm and an occasional breathless turn of phrase.",
-    },
-    "thomas brackenreid": {
-        "voice": "Algenib",
-        "style": "Low, gravelly Scottish-Canadian English, clipped deliberate pacing, "
-        "commanding authority and dry impatience.",
-    },
-    "julia ogden": {
-        "voice": "Leda",
-        "style": "Educated Canadian English, clear feminine mid-range pitch, composed "
-        "measured pace and precise, reassuring delivery.",
-    },
-    "henry higgins": {
-        "voice": "Rasalgethi",
-        "style": "Warm Canadian English, bright mid-range pitch, quick lively pacing, "
-        "earnest curiosity and a touch of comic fluster.",
-    },
-    "george watts": {
-        "voice": "Zubenelgenubi",
-        "style": "Soft Canadian English, lower relaxed pitch, reflective pacing, "
-        "thoughtful pauses and understated dry wit.",
-    },
-}
-
 RECURRING_CHARACTER_ALIASES = {
     "william murdoch": ("william murdoch", "murdoch"),
     "george crabtree": ("george crabtree", "crabtree"),
     "thomas brackenreid": ("thomas brackenreid", "brackenreid"),
     "julia ogden": ("julia ogden", "dr julia ogden", "doctor julia ogden", "ogden"),
     "henry higgins": ("henry higgins", "higgins"),
-    "george watts": ("george watts", "watts"),
+    "llewellyn watts": ("llewellyn watts", "george watts", "watts"),
 }
 
-VOICE_PROFILE_POOL = (
-    {"voice": "Zephyr", "style": "Bright English diction, light mid-range pitch, "
-     "quick pacing and a curious, open delivery."},
-    {"voice": "Puck", "style": "Upbeat English diction, animated pitch, brisk pacing "
-     "and a playful, theatrical manner."},
-    {"voice": "Charon", "style": "Authoritative English diction, low steady pitch, "
-     "measured pace and formal, deliberate delivery."},
-    {"voice": "Kore", "style": "Firm English diction, clear mid-range pitch, concise "
-     "pacing and quietly commanding delivery."},
-    {"voice": "Schedar", "style": "Even British English, balanced mid-range pitch, "
-     "measured pacing and composed, exact delivery."},
-    {"voice": "Aoede", "style": "Breezy English diction, light pitch, flowing pace "
-     "and an easy, imaginative manner."},
-    {"voice": "Autonoe", "style": "Bright English diction, clear upper-mid pitch, "
-     "crisp pacing and lively, alert delivery."},
-    {"voice": "Enceladus", "style": "Soft English diction, breathy low-mid pitch, "
-     "slow pacing and an intimate, uncanny manner."},
-    {"voice": "Umbriel", "style": "Easy-going English diction, relaxed pitch, gentle "
-     "pacing and understated delivery."},
-    {"voice": "Algieba", "style": "Smooth English diction, rounded mid-low pitch, "
-     "controlled pacing and polished delivery."},
-    {"voice": "Erinome", "style": "Clear English diction, medium pitch, precise "
-     "pacing and an observant, practical manner."},
-    {"voice": "Achernar", "style": "Soft English diction, light pitch, gentle pacing "
-     "and a careful, reassuring manner."},
-    {"voice": "Alnilam", "style": "Firm English diction, lower pitch, clipped pacing "
-     "and confident, direct delivery."},
-    {"voice": "Pulcherrima", "style": "Forward English diction, expressive mid-range "
-     "pitch, assertive pacing and candid delivery."},
-    {"voice": "Callirrhoe", "style": "Easy-going British English, warm mid-range pitch, "
-     "unhurried pacing and a conversational manner."},
-    {"voice": "Despina", "style": "Smooth British English, clear mid-range pitch, "
-     "controlled pacing and quietly confident delivery."},
-    {"voice": "Orus", "style": "Firm British English, lower mid-range pitch, clipped "
-     "pacing and direct, purposeful delivery."},
-    {"voice": "Vindemiatrix", "style": "Gentle British English, light mid-range pitch, "
-     "careful pacing and a thoughtful, reassuring manner."},
-    {"voice": "Fenrir", "style": "Excitable British English, energetic pitch, brisk "
-     "pacing and expressive, impulsive delivery."},
-    {"voice": "Gacrux", "style": "Mature British English, lower pitch, deliberate "
-     "pacing and a resonant, steady manner."},
-    {"voice": "Laomedeia", "style": "Bright British English, lively mid-range pitch, "
-     "quick pacing and upbeat, animated delivery."},
-    {"voice": "Sadachbia", "style": "Lively English diction, energetic pitch, quick "
-     "pacing and an eager, good-humoured manner."},
-    {"voice": "Sadaltager", "style": "Knowledgeable English diction, lower mid-range "
-     "pitch, deliberate pacing and a thoughtful, precise manner."},
-    {"voice": "Sulafat", "style": "Warm English diction, gentle mid-range pitch, "
-     "unhurried pacing and kindly, expressive delivery."},
+RECURRING_CHARACTER_PROFILE_IDS = {
+    "william murdoch": "william_murdoch",
+    "george crabtree": "george_crabtree",
+    "thomas brackenreid": "thomas_brackenreid",
+    "julia ogden": "julia_ogden",
+    "henry higgins": "henry_higgins",
+    "llewellyn watts": "llewellyn_watts",
+}
+
+VOICE_PROFILE_POOL = tuple(
+    {
+        "voice": voice,
+        "style": "Clear, intelligible English with a distinct, natural conversational delivery.",
+    }
+    for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+    if voice != OPERATOR_VOICE
 )
 
+PRIVATE_PROFILE_SCHEMA_VERSION = 2
+PRIVATE_PROFILE_MAX_BYTES = 16 * 1024
+
 DEFAULT_PRIVATE_PROFILE = {
+    "schema_version": PRIVATE_PROFILE_SCHEMA_VERSION,
     "residents": [
         {
-            "name": "the caller",
+            "name": "Resident One",
             "personality": "An observant, imaginative mystery enthusiast.",
-            "habits": "Keeps notes while listening to clues.",
-            "relationship": "The caller is joined by a companion.",
+            "habits": "No established habits supplied.",
+            "relationship": "Equal household protagonist; listed first for introductions.",
         }
     ],
     "home": {
@@ -270,14 +210,14 @@ DEFAULT_PRIVATE_PROFILE = {
         "creative_influence": "The residents enjoy making their home and garden distinctive.",
         "landscape": "A fictional coastal landscape with historic paths and old buildings.",
     },
-    "cats": [
-        {"name": "the older cat", "personality": "Calm and fond of familiar routines.", "habits": "Likes a quiet perch."},
-        {"name": "the curious cat", "personality": "Playful and inquisitive.", "habits": "Investigates boxes and rustling paper."},
-    ],
+    "cats": [],
     "preferences": {
         "genres": ["mystery", "Gothic adventure", "gentle comedy"],
         "humour": "Dry, affectionate British humour.",
-        "boundaries": "Keep peril fictional and non-graphic; avoid distressing personal subjects.",
+        "boundaries": (
+            "Keep real people and private household facts out of fictional claims. "
+            "The selected theme's approved fiction boundaries apply."
+        ),
     },
 }
 
@@ -286,17 +226,16 @@ DEFAULT_PRIVATE_PROFILE = {
 # =============================================================================
 THEMES = {
     "11": {
-        "name": "Save Santa and the Mischief Cats",
+        "name": "Save Santa",
         "voice": "Sulafat",
-        "voice_style": "Warm, animated, slightly flustered festive storyteller with a cheerful British warmth and urgent holiday energy.",
+        "voice_style": "Warm, mature festive storyteller; apply the selected Santa interpretation and keep it consistent.",
         "villain_voice": "Algenib",
         "villain_style": "Gravelly, dramatic, mischievous or booming festive antagonist voice.",
         "sfx_tag": "christmas",
         "setting": (
-            "A chaotic Christmas Eve emergency at the North Pole reaching you at "
-            "the manor. Santa or his head elf desperately needs their help saving the sleigh "
-            "run—while the household cats add playful feline mischief along "
-            "the way."
+            "A magical North Pole Christmas adventure with warmth, humour, and meaningful "
+            "jeopardy. Select Santa's American or British Father Christmas interpretation "
+            "once per adventure. Cats may appear only when natural to the story."
         ),
         "villains": [
             {
@@ -306,9 +245,9 @@ THEMES = {
                 "bad_ending": "Krampus hijacks the telephone line with rattling chains, chuckling darkly as he confiscates the naughty list and cancels dessert at the manor until next December."
             },
             {
-                "name": "The Cats' Great Festive Heist",
-                "escalation": "Frantic crinkling of torn Christmas food packets, ripping wrapping paper, and rapid paws skidding across the hallway getting wilder with every wrong guess.",
-                "bad_ending": "The line fills with victorious purring and shredded tinsel: the curious cat has bolted off with Santa's emergency snack pouch and the older cat has chewed the final sleigh map to confetti, leaving Santa stranded on the roof."
+                "name": "The Misdirected Sleigh Chart",
+                "escalation": "A workshop stamp thumps against the line as an increasingly urgent route clerk reports another misfiled bearing.",
+                "bad_ending": "The route chart is sealed in the wrong dispatch case and the sleigh crew follows a harmless but hopeless detour, leaving the final delivery route unfinished."
             },
             {
                 "name": "Jack Frost",
@@ -325,8 +264,9 @@ THEMES = {
         "villain_style": "Cold, smug, aristocratic British culprit whispering down a snowbound telephone line.",
         "sfx_tag": "fireplace",
         "setting": (
-            "A snowed-in 1930s Yuletide dinner party at an isolated coastal estate near the manor, "
-            "where a guest has met a sticky end between the turkey and the plum pudding."
+            "A period-appropriate Christmas murder mystery, from the 1920s to the modern day, "
+            "set in a country house, family gathering, winter retreat, or hotel. Keep the "
+            "technology, vocabulary, motives, and deduction fair to the selected period."
         ),
         "villains": [
             {
@@ -342,15 +282,16 @@ THEMES = {
         ]
     },
     "13": {
-        "name": "A Christmas Ghost Story",
+        "name": "Christmas Ghost Story",
         "voice": "Enceladus",
         "voice_style": "Atmospheric, haunting Victorian British narrator with hushed winter gravitas.",
         "villain_voice": "Umbriel",
         "villain_style": "Deep, hollow, chilling Victorian apparition echoing as if from an icy vault.",
         "sfx_tag": "wind",
         "setting": (
-            "A classic Dickensian winter haunting on a frost-bound coastal cliff overlooking the sea "
-            "near the manor, where a restless Victorian spirit rings on a frozen December night."
+            "Choose one coherent Christmas supernatural tradition: Dickensian Victorian, "
+            "classic British supernatural with M. R. James influences, or American Christmas "
+            "supernatural mystery. Build atmosphere and meaningful ghostly encounters."
         ),
         "villains": [
             {
@@ -367,15 +308,16 @@ THEMES = {
         ]
     },
     "21": {
-        "name": "Classic Pirates of the Coast",
+        "name": "Classic Pirates",
         "voice": "Algenib",
-        "voice_style": "Rollicking, gravelly West Country pirate voice full of swagger, sly humour, and Treasure Island charm.",
+        "voice_style": "Character-specific maritime delivery; vary nationality, region, rhythm, and age without caricature.",
         "villain_voice": "Fenrir",
         "villain_style": "Rowdy, menacing, cackling buccaneer captain shouting over crashing waves.",
         "sfx_tag": "waves",
         "setting": (
-            "A swashbuckling coastal treasure hunt inspired by Treasure Island and classic buccaneers, "
-            "with smugglers' tunnels running beneath the cliffs near the manor and a map split into coded bearings."
+            "Choose one coherent influence: Treasure Island and literary piracy, historically "
+            "informed Golden Age piracy, or Disney's Pirates of the Caribbean attraction. "
+            "Use varied, intelligible English accents and maritime adventure."
         ),
         "villains": [
             {
@@ -391,16 +333,17 @@ THEMES = {
         ]
     },
     "22": {
-        "name": "Ghost Ship Pirates (The Fog)",
+        "name": "Ghost Ship Pirates / The Fog",
         "voice": "Enceladus",
         "voice_style": "Tense, hushed, eerie maritime voice sounding like a lighthouse keeper trapped in rolling sea mist.",
         "villain_voice": "Umbriel",
         "villain_style": "Waterlogged, hollow, ghostly sea-captain voice dripping with dread.",
         "sfx_tag": "foghorn",
         "setting": (
-            "Atmospheric coastal horror inspired by John Carpenter's The Fog. A glowing bank of "
-            "unnatural sea mist rolls up from the coast toward the manor as a century-old "
-            "shipwrecked crew calls from the harbour."
+            "Slow-building supernatural maritime dread inspired by John Carpenter's original "
+            "The Fog and maritime legends. Film characters retain their American continuity; "
+            "original stories may use a fictionalized North East coast. Never claim real-world "
+            "sightings or events."
         ),
         "villains": [
             {
@@ -424,9 +367,10 @@ THEMES = {
         "villain_style": "Chilling, uncanny, darkly playful horror voice shifting between polite menace and cold terror.",
         "sfx_tag": "thunder",
         "setting": (
-            "Creeping small-town and isolated-hotel horror inspired by Stephen King's The Shining and IT. "
-            "Snowed-in corridors, flickering room numbers, uncanny voices bleeding through dead telephone wires, "
-            "and something ancient stirring beneath the quarry below the manor."
+            "Use one Stephen King work published under his own name on or before Cell (2006), "
+            "or a compatible eligible adaptation. Favor recognizable American settings, ordinary "
+            "people facing extraordinary events, isolation, psychological deterioration, and dread. "
+            "Do not introduce post-Cell source material, sequel characters, plot facts, or spoilers."
         ),
         "villains": [
             {
@@ -448,16 +392,16 @@ THEMES = {
         ]
     },
     "24": {
-        "name": "Local People (Royston Vasey Grotesque)",
+        "name": "The League of Gentlemen / Psychoville",
         "voice": "Fenrir",
-        "voice_style": "Bizarre, darkly comic Northern British character voice—oddly polite, eccentric, twitchy, and unsettling in the style of League of Gentlemen and Inside No. 9.",
+        "voice_style": "Use the selected series' distinct character voice, regional background, rhythm, and performance; no crossover.",
         "villain_voice": "Algenib",
         "villain_style": "Sinister, booming, theatrical, darkly hilarious British grotesque villain.",
         "sfx_tag": "static",
         "setting": (
-            "A darkly funny, twisted British mystery in the spirit of The League of Gentlemen, Inside No. 9, "
-            "and Psychoville. A strange local exchange connects the manor to an unsettling little Northern "
-            "town full of eccentric shopkeepers, suspicious locals, and a wicked twist."
+            "Select either The League of Gentlemen or Psychoville before generation. Keep the "
+            "chosen universe, recurring cast, relationships, and adult darkness coherent; never "
+            "cross over the two programmes."
         ),
         "villains": [
             {
@@ -487,14 +431,14 @@ THEMES = {
     "25": {
         "name": "Gothic Haunted Mansion",
         "voice": "Gacrux",
-        "voice_style": "Rich, dramatic, candlelit gothic British storytelling with moody elegance.",
+        "voice_style": "Deep, refined theatrical American delivery with sinister warmth, deliberate pacing, and macabre humour.",
         "villain_voice": "Umbriel",
         "villain_style": "Imperious, ghostly Victorian phantom echoing through stone halls.",
         "sfx_tag": "thunder",
         "setting": (
-            "A stormy midnight inside a grand gothic cliffside estate with secret passages "
-            "behind portraits, flickering candelabras, dark purple velvet "
-            "curtains, and a Victorian curse."
+            "An American supernatural adventure recognizably rooted in Disney's Haunted Mansion "
+            "attraction: theatrical, eccentric, macabre, playfully sinister, and occasionally "
+            "frightening. Do not use British haunted-mansion variants."
         ),
         "villains": [
             {
@@ -510,16 +454,16 @@ THEMES = {
         ]
     },
     "31": {
-        "name": "Classic Victorian Sherlock Holmes",
+        "name": "Victorian Sherlock Holmes",
         "voice": "Charon",
         "voice_style": "Crisp, razor-sharp, cultured 1890s Victorian English detective—analytical, polite, urgent, and strictly period-authentic.",
         "villain_voice": "Orus",
         "villain_style": "Ice-cold, scholarly, menacing Victorian mastermind speaking with silky precision.",
         "sfx_tag": "rain",
         "setting": (
-            "Fog-bound 1895 gaslight London. Strictly classic Arthur Conan Doyle Sherlock Holmes and "
-            "Dr. John Watson calling from 221B Baker Street via an experimental long-distance wire to enlist "
-            "your sharp minds on a case of stolen state papers, ciphered telegrams, and hansom cabs."
+            "Arthur Conan Doyle's Sherlock Holmes in Victorian Britain, predominantly 1885-1900. "
+            "Use Jeremy Brett as the primary interpretation reference and Peter Cushing as a "
+            "secondary Victorian reference. Exclude modern technology and slang."
         ),
         "villains": [
             {
@@ -540,18 +484,16 @@ THEMES = {
         ]
     },
     "32": {
-        "name": "Murdoch Mysteries (Station House No. 4)",
+        "name": "Murdoch Mysteries",
         "voice": "Rasalgethi",
         "voice_style": "Gentle, thoughtful, warm-hearted 1890s Canadian detective cadence with genuine Victorian politeness and curiosity.",
         "villain_voice": "Charon",
         "villain_style": "Smug, theatrical, chilling Victorian schemer mocking Station House No. 4.",
         "sfx_tag": "telegraph",
         "setting": (
-            "Heartwarming 1890s Toronto at Station House No. 4, strictly capturing the affectionate spirit "
-            "of Murdoch Mysteries. Detective William Murdoch politely asks you for forensic help, "
-            "Constable George Crabtree pitches an enthusiastically wild sci-fi theory, Inspector Thomas Brackenreid "
-            "barks gruff Yorkshire encouragement ('Bloody hell, Murdoch!'), and Constable Henry Higgins accidentally "
-            "causes a lovable silly mishap in the background—even with a murder afoot, they are warm, kind people."
+            "The established Murdoch Mysteries television series in historical Toronto. Select one "
+            "compatible series era, keep relationships and period technology consistent, and retain "
+            "the distinct personalities and useful contributions of the recurring cast."
         ),
         "villains": [
             {
@@ -579,8 +521,9 @@ THEMES = {
         "villain_style": "Composed, sharp-tongued 1930s society murderer revealing their cold scheme.",
         "sfx_tag": "clock",
         "setting": (
-            "A classic Golden Age 1930s whodunnit with train timetables, alibis, poisoned sherry, "
-            "and sharp drawing-room deduction at a coastal manor house."
+            "Predominantly a traditional Miss Marple mystery in an English village, country house, "
+            "or hotel; standalone original Christie-style mysteries are also permitted. Exclude "
+            "Hercule Poirot and support every revelation with fair evidence."
         ),
         "villains": [
             {
@@ -596,29 +539,27 @@ THEMES = {
         ]
     },
     "34": {
-        "name": "The Manor Cat Caper",
+        "name": "BooMyers Manor Cat Caper",
         "voice": "Laomedeia",
         "voice_style": "Bright, playful, cheeky, daft British comedy narrator who sounds thoroughly amused by feline chaos.",
         "villain_voice": "Puck",
         "villain_style": "Cheeky, dramatic, mock-villainous announcer narrating a triumphant feline coup.",
         "sfx_tag": "cat",
         "setting": (
-            "A lighthearted, year-round daft comedy set inside a fictional manor! "
-            "The older cat (destroyer of boxes, paper, and careful arrangements) and the curious cat "
-            "(notorious raider of human snacks and cat-food pouches who bites packets open "
-            "and legs it down the hallway) are either playful undercover sidekicks or cheeky "
-            "furry masterminds in a ridiculous domestic caper."
+            "Lighthearted, affectionate, year-round domestic comedy in a fictionalized household. "
+            "Use the two cats' private profiles for their names, personalities, relationships, and "
+            "voices; keep their involvement meaningful and vary the comic situation."
         ),
         "villains": [
             {
-                "name": "the curious cat's Great Pantry Raid",
-                "escalation": "Suspicious crunching of ripped food packets, tiny scampering paws down the stairs, and triumphant muffled meows getting louder with every wrong number.",
-                "bad_ending": "Mission failed! The curious cat has successfully chewed into the forbidden treat cupboard and bolted under the bed with the entire stash while the older cat stands guard, leaving you officially outsmarted by two cats."
+                "name": "The Feline Decoy",
+                "escalation": "A sequence of theatrical purrs and suspiciously well-timed silences makes it difficult to tell which witness is telling the truth.",
+                "bad_ending": "The decoy's final clue sends the investigation in a circle. The cats slip away from the imaginary caper with their dignity intact, while the players are left wondering who was distracting whom."
             },
             {
-                "name": "The Older Cat's Takeover of the Manor",
-                "escalation": "Knocked-over coasters, shredded delivery envelopes, and imperious staring intensifying with every missed dial.",
-                "bad_ending": "The older cat calmly bats the final clue under the sofa and sits squarely on the router, declaring himself Supreme Landlord of the manor until double dinners are served."
+                "name": "The Velvet-Pawed Usurper",
+                "escalation": "A self-appointed feline authority issues increasingly grand proclamations, each contradicting the last.",
+                "bad_ending": "The usurper's baffling proclamations become the only surviving record of the caper. The cats retreat together to consider their next move, leaving the household's imaginary court in disarray."
             }
         ]
     },
@@ -630,9 +571,9 @@ THEMES = {
         "villain_style": "Crackling, ominous shortwave spy-station voice cutting through wartime static.",
         "sfx_tag": "radio",
         "setting": (
-            "A tense 1943 evening on the North East coast. A big-band wireless broadcast is interrupted by "
-            "a mysterious coded numbers station, and coastal intelligence reaches you at "
-            "the manor to crack the transmission before midnight."
+            "A distinctive 1939-1945 vintage radio drama using wartime broadcasting atmosphere, "
+            "period vocabulary, and a fictionalized coastal setting. Stories may involve espionage, "
+            "surveillance, rescue, transmissions, or supernatural mysteries."
         ),
         "villains": [
             {
@@ -648,16 +589,16 @@ THEMES = {
         ]
     },
     "42": {
-        "name": "1930s Haunted Hotel (Tower of Terror)",
+        "name": "1930s Haunted Hotel",
         "voice": "Gacrux",
-        "voice_style": "Smooth, eerie 1939 Art Deco hotel bellhop and Twilight Zone-style narrator—polite, uncanny, and theatrical.",
+        "voice_style": "Measured, authoritative American anthology narrator: polished, unsettling, and theatrical.",
         "villain_voice": "Umbriel",
         "villain_style": "Echoing, hollow 1939 phantom concierge speaking through crackling thunder.",
         "sfx_tag": "thunder",
         "setting": (
-            "A stormy Halloween-meets-1939 night inside a faded Hollywood Art Deco hotel where a "
-            "lightning-struck service elevator connects directly to the telephone at the manor, "
-            "faint 1930s ballroom jazz echoing down empty corridors."
+            "The original American 1930s Hollywood Tower Hotel attraction atmosphere: Art Deco "
+            "glamour, formal staff, Hollywood guests, electrical storms, impossible elevators, "
+            "disappearances, and distortions of time and reality."
         ),
         "villains": [
             {
@@ -673,15 +614,15 @@ THEMES = {
         ]
     },
     "43": {
-        "name": "Hammer Horror Classic Monsters",
+        "name": "Hammer Horror",
         "voice": "Orus",
         "voice_style": "Rich, theatrical, delightfully gothic 1960s Hammer Horror British actor—velvet drama and grand suspense.",
         "villain_voice": "Umbriel",
         "villain_style": "Grand, booming, fang-baring gothic vampire lord or mad aristocrat.",
         "sfx_tag": "wolf",
         "setting": (
-            "Gloriously atmospheric, slightly camp gothic cinema—misty moors, candlelit crypts, silver "
-            "bullets, and an urgent plea for help before the full moon peaks."
+            "Classic Christopher Lee and Peter Cushing-era Hammer Horror: Gothic Britain and Europe, "
+            "period castles, laboratories, crypts, supernatural threats, and theatrical adult horror."
         ),
         "villains": [
             {
@@ -704,9 +645,8 @@ THEMES = {
         "villain_style": "Haughty, theatrical, wildly competitive British village rival gloating over floral victory.",
         "sfx_tag": "bell",
         "setting": (
-            "Cozy, ridiculous British village comedy near the coast—a sabotaged annual "
-            "flower-arranging competition, a missing prize-winning marrow, furious parish gossip, and "
-            "eccentric neighbours calling you at the manor for emergency sleuthing."
+            "A fictional British village of original eccentric residents, where fetes, competitions, "
+            "parish disputes, and trivial rivalries are taken extraordinarily seriously."
         ),
         "villains": [
             {
@@ -800,6 +740,18 @@ ADDITIONAL_VILLAINS = {
             "escalation": "Pew's staff taps along the stones, punctuated by the rasp of paper as he announces that the black spot has been issued.",
             "bad_ending": "Pew delivers the black spot to the wrong cabin and the crew descends on the innocent map-holder. The real conspirator escapes with the chart while the pirates tear the cove apart.",
         },
+        {
+            "name": "The Privateer's Quartermaster",
+            "motivation": "A historically grounded privateer's officer is concealing a disputed cargo ledger to protect the crew from an unjust seizure.",
+            "escalation": "A ship's bell sounds over the line as the quartermaster changes the order of cargo marks in a weather-stained ledger.",
+            "bad_ending": "The ledger is surrendered to the wrong authority, the crew is divided, and the privateer sails without the evidence that could clear its name.",
+        },
+        {
+            "name": "The Keeper of the Cursed Compass",
+            "motivation": "An original attraction-inspired keeper wants to hide a compass that points toward a dangerous passage through a fictional pirate harbor.",
+            "escalation": "The compass case clicks open as the keeper describes the bearing changing whenever the crew repeats a familiar harbor song.",
+            "bad_ending": "The false bearing sends the crew into a dead-end channel, and the compass is sealed away before its warning can be understood.",
+        },
     ],
     "22": [
         {
@@ -833,6 +785,48 @@ ADDITIONAL_VILLAINS = {
             "motivation": "A voice from the sealed quarry imitates missing townspeople to persuade rescuers to open a dangerous shaft.",
             "escalation": "A familiar voice calls from beneath the floorboards, repeating private details before the quarry chain begins to clink.",
             "bad_ending": "The imitation leads the search party to the unstable shaft. The warning bell gives way to a collapse, sealing the caller below and leaving the genuine missing person undiscovered.",
+        },
+        {
+            "name": "The Rose Red Surveyor",
+            "motivation": "An original investigator wants to suppress a set of measurements that could force the unfinished house to be abandoned.",
+            "escalation": "A survey chain taps across the floor as the investigator gives room dimensions that no longer match the plans.",
+            "bad_ending": "The final measurements are hidden and the house remains open to new visitors, with its unexplained rooms left unaccounted for.",
+        },
+        {
+            "name": "The Ballot Keeper",
+            "motivation": "An original school official is hiding the order of events around a fictional town's cruel vote and the harm that followed.",
+            "escalation": "A stack of ballots rustles over the line while the keeper quietly changes which names were recorded first.",
+            "bad_ending": "The altered count is accepted and the truth is dismissed as gossip, leaving the town to repeat the same cruelty without understanding its cause.",
+        },
+        {
+            "name": "The Bell Tower Caretaker",
+            "motivation": "An original caretaker is withholding a warning about a fictional town's growing supernatural danger to keep its residents from fleeing.",
+            "escalation": "A tower bell sounds at an impossible hour as the caretaker gives a different account of who last entered the church.",
+            "bad_ending": "The warning is withheld until the town is isolated, and the caretaker's carefully kept register becomes the only account left behind.",
+        },
+        {
+            "name": "The Boundary Keeper",
+            "motivation": "An original groundskeeper is concealing changes to a dangerous burial-ground boundary after a family ignored the warning signs.",
+            "escalation": "A fence latch clicks in the darkness while the keeper recites measurements that disagree with the old survey.",
+            "bad_ending": "The boundary is crossed before the warning can be understood, and the family is left to face the consequences of its decision.",
+        },
+        {
+            "name": "The Quarantine Broadcaster",
+            "motivation": "An original radio officer is withholding a reliable evacuation signal to keep a fictional shelter from breaking apart.",
+            "escalation": "A shortwave carrier rises and falls as the officer repeats a changing list of safe locations.",
+            "bad_ending": "The shelter follows the wrong transmission, splitting its remaining supplies and leaving the group without a trustworthy route.",
+        },
+        {
+            "name": "The Salvage-Yard Parts Clerk",
+            "motivation": "An original clerk is hiding the provenance of a dangerous vintage car part to protect the yard from an investigation.",
+            "escalation": "A parts drawer rattles as the clerk gives incompatible dates for the same component.",
+            "bad_ending": "The component is returned to circulation before its history is established, and the clerk's falsified ledger survives the inquiry.",
+        },
+        {
+            "name": "The Store's Panic Broker",
+            "motivation": "An original opportunist is manipulating frightened shoppers into turning against a neighbor to secure control of the store's supplies.",
+            "escalation": "A tin can rolls across the floor as the broker repeats a rumor with one important detail changed each time.",
+            "bad_ending": "The rumor becomes the store's accepted account, the remaining supplies are divided unfairly, and the frightened group loses its chance to cooperate.",
         },
     ],
     "24": [
@@ -913,22 +907,22 @@ ADDITIONAL_VILLAINS = {
     ],
     "34": [
         {
-            "name": "The Parcel-Obsessed Neighbour",
-            "motivation": "A neighbour keeps intercepting the Manor's deliveries to build a secret tower of boxes and hide the one parcel containing the missing clue.",
-            "escalation": "Cardboard scrapes across the porch and parcel labels are read aloud in the wrong order as another box thumps onto the stack.",
-            "bad_ending": "The neighbour seals the clue inside the bottom parcel and posts the entire tower to an unknown address. The older cat supervises the packing, while the curious cat makes off with the delivery receipt.",
+            "name": "The Parcel Impostor",
+            "motivation": "An impostor has replaced the labels on a fictional delivery route to conceal which parcel carries the missing clue.",
+            "escalation": "A sorting bell rings as the caller reads out a different sequence of labels, insisting each is the original.",
+            "bad_ending": "The final parcel is dispatched to the wrong fictional address and the clue is lost in transit. The impostor's neat ledger remains the only account of the route.",
         },
         {
-            "name": "The Pantry Phantom",
-            "motivation": "A household prankster is using the pantry's hidden hatch to steal treats and frame the curious cat for every raid.",
-            "escalation": "A cupboard door creaks, a pouch crinkles, and the phantom's footsteps cross the kitchen whenever the cats are heard elsewhere.",
-            "bad_ending": "The phantom empties the pantry through the hidden hatch and leaves a trail of torn packets leading to the curious cat's bed. The cats are wrongly blamed, and the real snack thief escapes under the floor.",
+            "name": "The Hallway Illusionist",
+            "motivation": "A stage magician is creating misleading echoes to conceal the order in which three doors were opened.",
+            "escalation": "Footsteps cross the same corridor from two directions as the caller changes the order of the doors.",
+            "bad_ending": "The false echoes drown out the final witness, and the illusionist leaves through the unmarked door. The household's imaginary mystery ends with three convincing but incompatible versions.",
         },
         {
-            "name": "The Mysterious Treat Collector",
-            "motivation": "A well-meaning but overzealous collector is secretly gathering every cat treat in the village for a surprise animal-shelter donation.",
-            "escalation": "A tin rattles with each call as the collector cheerfully reports another cupboard emptied before anyone can explain the plan.",
-            "bad_ending": "The collector sends the whole village's treat supply to the wrong shelter by parcel post. The curious cat follows the delivery van, the older cat shreds the address labels, and the cats' charitable surprise is lost at the sorting depot.",
+            "name": "The Midnight Bell-Ringer",
+            "motivation": "A village bell-ringer is changing the order of the chimes to hide a harmless but elaborate practical joke.",
+            "escalation": "A bell sounds at the wrong hour, followed by a cheerful correction that conflicts with the keeper's written schedule.",
+            "bad_ending": "The final chime is mistaken for the all-clear, and the prank is never uncovered. The bell-ringer keeps the altered schedule as a souvenir of the village's most confusing evening.",
         },
     ],
     "41": [
@@ -1018,6 +1012,178 @@ for _theme_code, _villains in ADDITIONAL_VILLAINS.items():
     _theme["villains"].extend(_villains)
 
 
+def _additional_theme_villains(entries):
+    villains = []
+    for entry in entries:
+        if len(entry) not in (5, 6):
+            raise ValueError(
+                "Additional antagonists must have five fields and an optional "
+                "character identifier."
+            )
+        name, motivation, escalation, bad_ending, interpretation_id = entry[:5]
+        villain = {
+            "name": name,
+            "motivation": motivation,
+            "escalation": escalation,
+            "bad_ending": bad_ending,
+            "interpretation_id": interpretation_id,
+        }
+        if len(entry) == 6:
+            villain["character_id"] = entry[5]
+        villains.append(villain)
+    return villains
+
+
+THEMES.update({
+    "26": {
+        "name": "Haunted Seaside Pier",
+        "voice": "Enceladus",
+        "voice_style": "Measured, eerie English delivery with nostalgic warmth and controlled unease.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Low, restrained, intelligible supernatural performance.",
+        "sfx_tag": "foghorn",
+        "setting": "A fictional British seaside pier, in the single historical or modern interpretation selected in the local creative profile.",
+        "villains": _additional_theme_villains([
+            ("The Last Pier Keeper", "Keep a sealed historical pier ledger from revealing why the end pavilion was closed.", "A key turns slowly in the distant pavilion door after each wrong answer.", "The pavilion is sealed before the ledger can be recovered, and the pier's oldest disappearance remains unexplained.", "pier_historical"),
+            ("The Vanished Illusionist", "Recover a stage prop that records the last performance before the old pier theatre closed.", "A faint stage bell rings from the empty theatre, followed by a missing line from the show.", "The final curtain falls on an empty stage, and the evidence is lost beneath the closed theatre.", "pier_historical"),
+            ("The Night-Tide Ticket Clerk", "Alter the old excursion register so a passenger's final crossing is forgotten.", "The ticket machine stamps a new time over each earlier entry.", "The register is carried out with the tide, taking the only record of the passenger's last journey.", "pier_historical"),
+            ("The Arcade Caretaker", "Keep a modern arcade's recovered security log from exposing a staged disappearance.", "Machines switch on one by one while the caretaker reports a different closing time.", "The arcade shuts for good, and the missing visitor's trail disappears with its last digital log.", "pier_modern"),
+            ("The Caller at the End Pier", "Use a series of impossible calls to draw the night staff away from a locked modern pavilion.", "A phone rings farther along the boards after every mistake, though the pier is closed.", "The final call goes unanswered and the pavilion locks with its evidence still inside.", "pier_modern"),
+        ]),
+    },
+    "27": {
+        "name": "Village That Vanished",
+        "voice": "Sadaltager",
+        "voice_style": "Quiet, steady English narration; thoughtful pace and gradual unease.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Soft, unsettling delivery; intelligible and never caricatured.",
+        "sfx_tag": "wind",
+        "setting": "An isolated, wholly fictional village whose disappearance is uncovered through the selected period's records and witnesses.",
+        "villains": _additional_theme_villains([
+            ("The Parish Archivist", "Keep a replacement page in the parish register from revealing the village's last night.", "Each recovered entry contradicts the archivist's account of who remained in the village.", "The register is buried with its final page missing, leaving the vanished community without an honest record.", "vanished_village_original"),
+            ("The Empty-Street Watcher", "Prevent an outsider from finding the path that leads back to the abandoned village.", "Footsteps cross the empty street whenever the caller names a different landmark.", "The path closes behind the investigators, and the village disappears from the map once more.", "vanished_village_original"),
+            ("The Bell-Ringer", "Silence the church bell whose pattern preserves the villagers' departure sequence.", "A distant bell repeats one fewer stroke after each failed answer.", "The last bell falls silent before the sequence is understood, and the village's final warning is lost.", "vanished_village_original"),
+            ("The Travelling Surveyor", "Alter the boundary notes so the village's location cannot be verified.", "The surveyor gives a new distance for the same crossroads each time.", "The map is corrected too late; the road ends at empty fields and the settlement remains unrecorded.", "vanished_village_original"),
+            ("The Last Resident", "Protect a painful secret about why the community left together.", "A familiar household sound returns between calls, followed by another withheld name.", "The last testimony ends before the reason is told, leaving the village's fate unresolved.", "vanished_village_original"),
+        ]),
+    },
+    "28": {
+        "name": "Silent Hill",
+        "voice": "Enceladus",
+        "voice_style": "Intimate, restrained English performance; emotionally grounded and psychologically unsettling.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Low, controlled voice with clear diction; avoid theatrical monster caricature.",
+        "sfx_tag": "static",
+        "setting": "A psychological-horror mystery in one selected Silent Hill game continuity; use only the compatible game interpretation named in the creative context.",
+        "villains": _additional_theme_villains([
+            ("The Highway Radio Caller", "Keep a lost traveller from discovering the sequence of signs leading into town.", "Static briefly clears to reveal a different road marker after each mistake.", "The signal fades and the traveller follows the wrong road into the fog.", "silent_hill_1_game"),
+            ("The Room with No Number", "Conceal the connection between a caller's account and a locked hotel room.", "A hotel key scrapes across the line, followed by details the caller insists they never knew.", "The room is sealed before its history can be confronted, and the caller remains trapped in denial.", "silent_hill_2_game"),
+            ("The Unanswered Guest", "Make a visitor abandon a difficult truth by changing the order of remembered events.", "A familiar voice repeats a conversation with one detail altered each time.", "The visitor leaves town without resolving the memory that brought them there.", "silent_hill_2_remake"),
+            ("The Closed School Witness", "Keep a witness from reaching the place where a childhood promise was broken.", "A school bell sounds from an impossible distance while the witness revises the route.", "The witness returns to the fog before the truth can be acknowledged.", "silent_hill_3_game"),
+            ("The Fog-Bound Caretaker", "Preserve a symbolic boundary that hides what a caller is unwilling to face.", "A radio hiss rises whenever the caller approaches the boundary in the story.", "The boundary holds, and the caller remains alone with an unresolved fear.", "silent_hill_1_game"),
+            ("Claudia Wolf", "Advance her religious vision through events in Silent Hill 3.", "Claudia's calm certainty sharpens as Heather uncovers the history behind her purpose.", "Claudia's plan proceeds and Heather is left facing its consequences.", "silent_hill_3_game", "claudia_wolf_game"),
+        ]),
+    },
+    "29": {
+        "name": "Resident Evil",
+        "voice": "Orus",
+        "voice_style": "Clear, urgent English delivery; controlled under pressure and distinct from other speakers.",
+        "villain_voice": "Fenrir",
+        "villain_style": "Tense, forceful delivery with intelligible diction; avoid exaggerated action-hero imitation.",
+        "sfx_tag": "static",
+        "setting": "A puzzle-led survival-horror mystery in one compatible Resident Evil video-game continuity selected in the creative context.",
+        "villains": _additional_theme_villains([
+            ("The Estate Research Director", "Keep an experiment record from exposing the estate's hidden research route.", "A security relay clicks through the line as another archive room locks.", "The final record is destroyed before the facility's purpose is understood.", "resident_evil_1"),
+            ("The Raccoon City Dispatcher", "Divert a rescue team by changing the order of evacuation reports.", "Two radio reports arrive with the same location and conflicting times.", "The rescue reaches an empty station after the remaining survivors have moved on.", "resident_evil_2"),
+            ("The Evacuation Coordinator", "Conceal a blocked route that leaves a civilian group exposed.", "An emergency channel repeats a warning with each landmark removed.", "The safe route closes before the group can be redirected.", "resident_evil_3"),
+            ("The Village Bell Keeper", "Use a coded bell schedule to move evidence before investigators reach the village.", "A bell sounds at the wrong interval and a witness changes their account.", "The evidence leaves the village before its chain of custody is established.", "resident_evil_4"),
+            ("The Facility Archivist", "Erase a chain of custody linking a dangerous sample to its destination.", "A numbered inventory is read over a failing radio link, with one entry repeatedly omitted.", "The sample's destination remains unknown and the archive is sealed.", "resident_evil_other_game"),
+            ("Albert Wesker", "Keep his role in the Resident Evil 1 conspiracy hidden while pursuing control of the research.", "Wesker calmly changes the account of the facility's security decisions as evidence closes in.", "Wesker's betrayal remains undiscovered and the research survives beyond the facility.", "resident_evil_1", "albert_wesker_game"),
+        ]),
+    },
+    "35": {
+        "name": "Murder on the Midnight Crossing",
+        "voice": "Sadaltager",
+        "voice_style": "Composed, observant English delivery; measured questioning and precise chronology.",
+        "villain_voice": "Algenib",
+        "villain_style": "Distinct, restrained performance suited to the selected transport and period.",
+        "sfx_tag": "clock",
+        "setting": "A fair-play murder mystery aboard one overnight train, ferry, or steamship, with period and route fixed by the selected creative interpretation.",
+        "villains": _additional_theme_villains([
+            ("The Sleeping-Car Attendant", "Conceal a change of berth that places a passenger near the victim at the critical time.", "A carriage door slides shut as the attendant revises the order of stops.", "The train reaches its terminal before the passenger movements can be reconstructed.", "midnight_train"),
+            ("The Dining-Car Steward", "Hide a switched place setting that changes who had access to the victim's table.", "Crockery rattles while the steward gives a different service time.", "The dining car is cleared and the only reliable seating record is lost.", "midnight_train"),
+            ("The Ferry Purser", "Alter the passenger list to conceal an unrecorded crossing between decks.", "A ship's bell interrupts the purser at a different point in each account.", "The ferry docks before the missing passenger can be identified.", "midnight_ferry"),
+            ("The Night Engineer", "Keep a machinery-room access log from revealing a false emergency report.", "The engine rhythm falters as the engineer offers conflicting watch times.", "The ship changes course without the missing log, leaving the case at sea.", "midnight_ferry"),
+            ("The Steamship Correspondent", "Suppress a letter that would connect a passenger to the final port of call.", "The wireless operator receives fragments of the same message in a different order.", "The ship reaches port with the letter still missing and the motive unresolved.", "midnight_steamship"),
+        ]),
+    },
+    "36": {
+        "name": "Great British Cat Conspiracy",
+        "voice": "Laomedeia",
+        "voice_style": "Bright, quick, clever English delivery; mischievous but never childish.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Dry, self-important feline conspirator; keep the delivery natural.",
+        "sfx_tag": "cat",
+        "setting": "An absurd, wholly fictional feline espionage caper; use household cats only when valid private profiles are available.",
+        "villains": _additional_theme_villains([
+            ("The Minister of Midnight Naps", "Delay a feline summit until every district has submitted its nap schedule.", "A muffled paw signal interrupts the line with increasingly contradictory timings.", "The summit is postponed indefinitely and the cats' elaborate plan collapses into committee minutes.", "feline_conspiracy"),
+            ("The Whisker Intelligence Chief", "Keep a network of fictional cat couriers from revealing who redirected the ceremonial fish tin.", "A paper map rustles as each courier denies visiting the same windowsill.", "The tin reaches the wrong borough and the intelligence network blames a pigeon.", "feline_conspiracy"),
+            ("The Keeper of the Red Dot", "Control the movement of a mysterious red light before the cats discover it is only a reflection.", "A tiny tapping signal darts from one side of the line to the other.", "The reflection vanishes at sunrise and the conspiracy's central evidence disappears.", "feline_conspiracy"),
+            ("The Biscuit Cipher Clerk", "Keep a coded biscuit ledger from exposing a harmless but grand feline misunderstanding.", "A packet crinkles while the clerk reads entries in the wrong order.", "The ledger is eaten before the council can agree what its markings mean.", "feline_conspiracy"),
+            ("The Pigeon Double Agent", "Convince the cats that a routine delivery is a secret exchange.", "Wingbeats and a scratched message interrupt an increasingly elaborate cover story.", "The message is carried away, and the cats declare a wholly unnecessary state of alert.", "feline_conspiracy"),
+        ]),
+    },
+    "45": {
+        "name": "The House Is Calling",
+        "voice": "Enceladus",
+        "voice_style": "Close, intimate English delivery; gentle unease and clear emotional shifts.",
+        "villain_voice": "Gacrux",
+        "villain_style": "Quiet, measured, uncanny voice with intelligible diction.",
+        "sfx_tag": "telephone",
+        "setting": "A fictionalized telephone-centered manor mystery. Use only permitted private setting details, and keep the real home a safe haven.",
+        "villains": _additional_theme_villains([
+            ("The Caller from the Closed Room", "Keep a fictional former resident's final message from being understood.", "The extension rings from a room that is empty in the present-day story.", "The line disconnects before the message is resolved, leaving the former resident unheard.", "house_telephone_mystery"),
+            ("The Switchboard Shadow", "Redirect a sequence of impossible calls away from the person who can explain them.", "A second voice joins the line only when the caller names a room.", "The connection is lost and the house's fictional mystery remains sealed.", "house_telephone_mystery"),
+            ("The Former Housekeeper", "Protect a private promise made by fictional residents long ago.", "A careful voice corrects the order of events but refuses to explain why.", "The promise is carried into silence and its intended recipient never learns the truth.", "house_telephone_mystery"),
+            ("The Voice in the Attic Line", "Prevent an old telephone message from revealing who left the manor and when.", "Dusty wires crackle as a recorded greeting changes one word after each mistake.", "The message fades before its sender can be identified.", "house_telephone_mystery"),
+            ("The Night Porter", "Keep a fictional visitor from discovering that the house's calls began before the telephone was installed.", "A bell sounds on the line, followed by a date that cannot belong to the current story.", "The visitor leaves without learning why the impossible calls continue.", "house_telephone_mystery"),
+        ]),
+    },
+    "46": {
+        "name": "The Last Shift",
+        "voice": "Orus",
+        "voice_style": "Grounded North East English delivery where appropriate; steady, respectful and clear.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Low, restrained industrial unease; do not caricature regional speech.",
+        "sfx_tag": "radio",
+        "setting": "A fictionalized coal-working mystery told through one coherent historical shift or a later impossible transmission.",
+        "villains": _additional_theme_villains([
+            ("The Missing Deputy", "Keep the shift book from showing why one worker was sent to a closed roadway.", "A mine bell sounds from below while the deputy changes the order of the lamp checks.", "The shift ends without locating the worker or recovering the true record.", "last_shift_historical"),
+            ("The Winding Engine Clerk", "Conceal a false cage movement that sent the crew to the wrong seam.", "The engine counter clicks through a total that does not match the clerk's log.", "The cage is stopped and the crew's final route remains unknown.", "last_shift_historical"),
+            ("The Unlisted Voice", "Keep a later wireless caller's identity hidden from the present-day investigator.", "A transmission gives the same shift time in two different voices.", "The signal ends before the caller can be identified or answered.", "last_shift_later_signal"),
+            ("The Colliery Archivist", "Protect a fictional incident report that contradicts the official account of a closure.", "Paper turns against the line as the archivist reads dates that do not align.", "The archive is locked before the contradiction can be documented.", "last_shift_historical"),
+            ("The Voice Beyond the Seam", "Draw a listener toward a fictional underground route that no longer appears on the plans.", "Water drips in a measured pattern while the caller describes a changing tunnel.", "The route remains sealed, and the voice continues without an answer.", "last_shift_later_signal"),
+        ]),
+    },
+    "47": {
+        "name": "Midnight Conservatory",
+        "voice": "Vindemiatrix",
+        "voice_style": "Soft, observant English delivery; measured pace and quiet wonder.",
+        "villain_voice": "Enceladus",
+        "villain_style": "Hushed, elegant, gently unsettling performance.",
+        "sfx_tag": "rain",
+        "setting": "A fictional Gothic conservatory mystery in one selected historical or modern interpretation; use only permitted private garden details.",
+        "villains": _additional_theme_villains([
+            ("The Night Botanist", "Hide a plant accession that proves a rare specimen was moved before the glasshouse closed.", "Rain taps faster as the botanist gives a different greenhouse number.", "The specimen is removed before its origin can be established.", "conservatory_historical"),
+            ("The Glasshouse Curator", "Keep a fictional collection ledger from revealing who entered the conservatory after midnight.", "A pane ticks in the cold while the curator revises the sequence of keys.", "The glasshouse is locked and the collection's history remains incomplete.", "conservatory_historical"),
+            ("The Midnight Gardener", "Protect a modern restoration plan from a rival who has changed the planting labels.", "Watering valves click on in a pattern that contradicts the gardener's map.", "The restored beds are replanted incorrectly and the original plan is lost.", "conservatory_modern"),
+            ("The Orchid Registrar", "Conceal the source of a fictional plant that appeared without an entry in the modern inventory.", "A humidity alarm sounds as the registrar swaps two accession numbers.", "The orchid is removed before its unexplained arrival can be traced.", "conservatory_modern"),
+            ("The Keeper of the Winter House", "Preserve a private botanical correspondence hidden among the conservatory's records.", "A latch clicks behind the caller while a date is read twice in different orders.", "The correspondence is sealed away and its intended recipient remains unknown.", "conservatory_historical"),
+        ]),
+    },
+})
+
+
 # =============================================================================
 # SECRET EASTER EGG NOVELTY NUMBERS (Always 1-call, never spoil active game!)
 # =============================================================================
@@ -1027,28 +1193,26 @@ EASTER_EGGS = {
         "style": "Warm, authentic 1940s BBC wireless shipping-forecast announcer with soothing British cadence.",
         "prompt": (
             "Deliver a charming, witty 55-word 1940s British wireless shipping forecast and "
-            "coastal bulletin for the household. Mention coastal "
-            "breezes off the North Sea, big band dance music tuning in, and advise keeping the "
-            "kettle warm and the cats indoors. Plain spoken text only, no markdown."
+            "coastal bulletin. Mention changing sea conditions and a dance-band signal faintly "
+            "tuning in after the weather report. Plain spoken text only, no markdown."
         )
     },
     "6369": {
         "voice": "Laomedeia",
-        "style": "Breathless, hilarious British emergency news bulletin announcer reporting feline chaos.",
+        "style": "Breathless, hilarious British emergency bulletin announcer reporting an absurd fictional mystery.",
         "prompt": (
-            "Deliver a hilarious 55-word emergency kitchen alert for the household: "
-            "Code MEOW! One curious cat has been spotted biting straight through a packet of snacks and "
-            "sprinting down the hallway while the older cat acts as innocent lookout by the cupboard. "
-            "Advise immediate treat-cupboard lockdown. Plain spoken text only, no markdown."
+            "Deliver a hilarious 55-word emergency bulletin about two fictional feline witnesses "
+            "who disagree over the location of a missing moon-shaped medal. Keep the report "
+            "playful and original, with no assumed real-world pet habits. Plain spoken text only, no markdown."
         )
     },
     "0666": {
         "voice": "Enceladus",
         "style": "Eerie, theatrical, playfully spooky haunted-mansion ghost whispering over a crackling line.",
         "prompt": (
-            "Deliver a spooky yet fun 50-word gothic haunted-manor transmission from the old quarry "
-            "beneath the manor for the household. Mention dark purple twilight, creaking floorboards, "
-            "and compliment their excellent gothic taste before vanishing into the static. Plain spoken text only."
+            "Deliver a spooky yet fun 50-word Gothic transmission from a wholly fictional "
+            "haunted estate during a storm. Mention creaking floorboards and a distant bell "
+            "before vanishing into the static. Plain spoken text only."
         )
     },
     "1999": {
@@ -1056,9 +1220,8 @@ EASTER_EGGS = {
         "style": "Eccentric, twitchy, darkly funny Northern British shopkeeper from a bizarre local town.",
         "prompt": (
             "Deliver a hilarious 55-word wrong-number greeting for the callers from a bizarre 'Local Shop' "
-            "telephone exchange in the style of The League of Gentlemen. Suspiciously ask if they are local "
-            "people, insist nobody burned him, and warn the listeners not to touch the precious things before "
-            "hanging up indignantly. Plain spoken text only."
+            "telephone exchange. Use original awkward Northern village humour, an oddly specific "
+            "complaint about a missing receipt, and an abrupt indignant sign-off. Plain spoken text only."
         )
     },
     "1939": {
@@ -1066,9 +1229,9 @@ EASTER_EGGS = {
         "style": "Smooth, uncanny 1939 Art Deco hotel concierge speaking through distant storm static.",
         "prompt": (
             "Deliver an atmospheric 55-word greeting for the callers from the ghostly 1939 front desk "
-            "of the Hollywood Tower Hotel. Mention distant big-band ballroom music, lightning flickering "
-            "in the service elevator, and politely invite them to step aboard whenever they next fancy "
-            "a stay in the fifth dimension. Plain spoken text only."
+            "of a fictional Hollywood hotel. Mention distant big-band ballroom music, lightning "
+            "flickering in an impossible elevator, and a courteous invitation to check in. "
+            "Plain spoken text only."
         )
     },
     "1895": {
@@ -1076,9 +1239,9 @@ EASTER_EGGS = {
         "style": "Warm, flustered, lovable 1890s Toronto police constable speaking enthusiastically down a new-fangled telephone.",
         "prompt": (
             "Deliver a warm, funny 55-word accidental test call from Constable Henry Higgins at Toronto's "
-            "Station House No. 4 (Murdoch Mysteries). Mention he was trying to test "
-            "Detective Murdoch's latest telephone invention, accidentally tangled the wires, and Inspector "
-            "Brackenreid is shouting 'Bloody hell, Higgins!' in the background. Plain spoken text only."
+            "Station House No. 4. Mention a telephone-line test, a tangle of wires, and an "
+            "impatient inspector asking for the latest report. Keep it original and in character. "
+            "Plain spoken text only."
         )
     }
 }
@@ -1110,48 +1273,118 @@ def _profile_string(value, maximum):
 
 def validate_private_profile(profile):
     """Return a normalized, bounded profile or raise without including its contents."""
-    if not isinstance(profile, dict) or set(profile) != {
-        "residents", "home", "cats", "preferences"
-    }:
+    required = {"residents", "home", "cats", "preferences"}
+    if not isinstance(profile, dict) or not required.issubset(profile):
+        raise ValueError("invalid private profile")
+    schema_version = profile.get("schema_version", 1)
+    if type(schema_version) is not int or schema_version not in {1, PRIVATE_PROFILE_SCHEMA_VERSION}:
         raise ValueError("invalid private profile")
 
     residents = profile["residents"]
     if not isinstance(residents, list) or not 1 <= len(residents) <= 4:
         raise ValueError("invalid private profile")
     for resident in residents:
-        if not isinstance(resident, dict) or set(resident) != {
+        if not isinstance(resident, dict) or not {
             "name", "personality", "habits", "relationship"
-        } or not all(
+        }.issubset(resident) or not all(
             _profile_string(resident.get(field), 180)
             for field in ("name", "personality", "habits", "relationship")
         ):
             raise ValueError("invalid private profile")
+        for field in ("story_role", "responsibilities"):
+            if field in resident and not _profile_string(resident[field], 400):
+                raise ValueError("invalid private profile")
 
     home = profile["home"]
-    if not isinstance(home, dict) or set(home) != {
+    if not isinstance(home, dict) or not {
         "name", "atmosphere", "creative_influence", "landscape"
-    } or not all(
+    }.issubset(home) or not all(
         _profile_string(home.get(field), 240)
         for field in ("name", "atmosphere", "creative_influence", "landscape")
     ):
         raise ValueError("invalid private profile")
+    if "built_year" in home and (
+        type(home["built_year"]) is not int or not 1800 <= home["built_year"] <= 2100
+    ):
+        raise ValueError("invalid private profile")
+    for field in ("interior_details", "garden_design", "local_features", "fictionalisation_rules"):
+        if field in home and not _profile_string(home[field], 900):
+            raise ValueError("invalid private profile")
+    for field in ("landscape_details",):
+        if field in home and (
+            not isinstance(home[field], list) or len(home[field]) > 12
+            or not all(_profile_string(value, 180) for value in home[field])
+        ):
+            raise ValueError("invalid private profile")
 
     cats = profile["cats"]
     if not isinstance(cats, list) or len(cats) > 6:
         raise ValueError("invalid private profile")
     for cat in cats:
-        if not isinstance(cat, dict) or set(cat) != {
-            "name", "personality", "habits"
-        } or not all(
-            _profile_string(cat.get(field), 180)
-            for field in ("name", "personality", "habits")
+        if not isinstance(cat, dict) or not {"name", "personality", "habits"}.issubset(cat):
+            raise ValueError("invalid private profile")
+        if not _profile_string(cat.get("name"), 120) or not _profile_string(
+            cat.get("personality"), 1200
         ):
+            raise ValueError("invalid private profile")
+        habits = cat.get("habits")
+        if isinstance(habits, str):
+            if not _profile_string(habits, 1800):
+                raise ValueError("invalid private profile")
+        elif not isinstance(habits, list) or len(habits) > 20 or not all(
+            _profile_string(habit, 180) for habit in habits
+        ):
+            raise ValueError("invalid private profile")
+        for field in (
+            "profile_id", "species", "breed", "sex", "appearance",
+            "age_description", "age_relationship", "relationship",
+            "voice_direction", "vocal_presentation",
+        ):
+            if field in cat and not _profile_string(cat[field], 900):
+                raise ValueError("invalid private profile")
+        if "vocal_presentation" in cat and cat["vocal_presentation"] not in {
+            "male", "female", "flexible",
+        }:
+            raise ValueError("invalid private profile")
+        if "aliases" in cat and (
+            not isinstance(cat["aliases"], list)
+            or len(cat["aliases"]) > 8
+            or not all(_profile_string(alias, 120) for alias in cat["aliases"])
+        ):
+            raise ValueError("invalid private profile")
+        if "voice_assignment" in cat:
+            assignment = cat["voice_assignment"]
+            if not isinstance(assignment, dict):
+                raise ValueError("invalid private profile")
+            status = assignment.get("status")
+            if status not in {"provisional_candidate", "owner_approved_permanent"}:
+                raise ValueError("invalid private profile")
+            if "voice" in assignment and not _profile_string(assignment["voice"], 80):
+                raise ValueError("invalid private profile")
+            if "style" in assignment and not _profile_string(assignment["style"], 900):
+                raise ValueError("invalid private profile")
+            if "vocal_presentation_exception" in assignment and (
+                status != "owner_approved_permanent"
+                or not _profile_string(
+                    assignment["vocal_presentation_exception"], 240
+                )
+            ):
+                raise ValueError("invalid private profile")
+            if "owner_approved" in assignment and type(assignment["owner_approved"]) is not bool:
+                raise ValueError("invalid private profile")
+            if bool(assignment.get("owner_approved")) != (
+                status == "owner_approved_permanent"
+            ):
+                raise ValueError("invalid private profile")
+        if "profile_id" in cat and cat["profile_id"] not in {
+            "private_cat_a", "private_cat_b"
+        }:
             raise ValueError("invalid private profile")
 
     preferences = profile["preferences"]
-    if not isinstance(preferences, dict) or set(preferences) != {
+    if not isinstance(preferences, dict) or not {
         "genres", "humour", "boundaries"
-    }:
+    }.issubset(preferences):
         raise ValueError("invalid private profile")
     genres = preferences["genres"]
     if not isinstance(genres, list) or not 1 <= len(genres) <= 8 or not all(
@@ -1166,14 +1399,25 @@ def validate_private_profile(profile):
 
 def load_private_profile():
     """Load optional private story details from persistent add-on data."""
-    path = os.path.join(BASE_DIR, "private_profile.json")
-    try:
-        if os.path.getsize(path) > 16 * 1024:
+    paths = (
+        os.path.join(BASE_DIR, "private_profile.json"),
+        os.path.join(BASE_DIR, "boomyers_private_profile.json"),
+    )
+    for path in paths:
+        try:
+            profile_size = os.path.getsize(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
             return copy.deepcopy(DEFAULT_PRIVATE_PROFILE)
-        with open(path, "r", encoding="utf-8") as profile_file:
-            return validate_private_profile(json.load(profile_file))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
-        return copy.deepcopy(DEFAULT_PRIVATE_PROFILE)
+        if profile_size > PRIVATE_PROFILE_MAX_BYTES:
+            return copy.deepcopy(DEFAULT_PRIVATE_PROFILE)
+        try:
+            with open(path, "r", encoding="utf-8") as profile_file:
+                return validate_private_profile(json.load(profile_file))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+            return copy.deepcopy(DEFAULT_PRIVATE_PROFILE)
+    return copy.deepcopy(DEFAULT_PRIVATE_PROFILE)
 
 
 def _private_profile_strings(profile):
@@ -1192,19 +1436,127 @@ def _private_profile_strings(profile):
 
 
 def _profile_prompt_context(profile, theme_code=None):
-    context = {
-        "residents": profile["residents"],
-        "preferences": profile["preferences"],
+    if not isinstance(profile, dict) or profile == DEFAULT_PRIVATE_PROFILE:
+        return "{}"
+    theme_id = creative_resources.resolve_theme_id(theme_code)
+    theme = (
+        creative_resources.THEME_PROFILES.get(theme_id)
+        if theme_id in creative_resources.THEME_PROFILES
+        else None
+    )
+    permissions = (
+        theme["personalisation_permissions"]
+        if theme
+        else {
+            "residents": False,
+            "resident_fields": [],
+            "preferences": False,
+            "preference_fields": [],
+            "cats": False,
+            "home": False,
+        }
+    )
+    context = {}
+    resident_fields = set(permissions.get("resident_fields", []))
+    if permissions.get("residents") and resident_fields:
+        context["residents"] = [
+            {
+                key: value
+                for key, value in resident.items()
+                if key in resident_fields
+            }
+            for resident in profile["residents"]
+        ]
+    preference_fields = set(permissions.get("preference_fields", []))
+    if permissions.get("preferences") and preference_fields:
+        context["preferences"] = {
+            key: value
+            for key, value in profile["preferences"].items()
+            if key in preference_fields
+        }
+    if permissions.get("cats"):
+        cat_fields = {
+            "profile_id", "name", "species", "breed", "sex", "appearance",
+            "age_description", "age_relationship", "personality", "habits",
+            "relationship", "voice_direction", "vocal_presentation",
+        }
+        context["cats"] = [
+            {key: value for key, value in cat.items() if key in cat_fields}
+            for cat in profile["cats"]
+        ]
+    home_fields = {
+        "classic_pirates": ("landscape", "landscape_details", "fictionalisation_rules"),
+        "ghost_ship_pirates_the_fog": (
+            "landscape", "landscape_details", "local_features", "fictionalisation_rules",
+        ),
+        "boomyers_manor_cat_caper": ("name", "atmosphere", "fictionalisation_rules"),
+        "wartime_coastal_wireless_1940s": (
+            "landscape", "landscape_details", "local_features", "fictionalisation_rules",
+        ),
+        "the_house_is_calling": (
+            "name", "built_year", "atmosphere", "interior_details",
+            "creative_influence", "landscape", "local_features",
+            "fictionalisation_rules",
+        ),
+        "the_last_shift": (
+            "landscape", "landscape_details", "local_features", "fictionalisation_rules",
+        ),
+        "midnight_conservatory": (
+            "creative_influence", "garden_design", "landscape_details",
+            "fictionalisation_rules",
+        ),
     }
-    if theme_code in {"11", "34", "44", "6369"}:
-        context["cats"] = profile["cats"]
-    if theme_code in {"21", "22", "25", "32", "34", "41", "43", "44", "0666", "1940"}:
-        context["home"] = profile["home"]
+    if permissions.get("home") and theme_id in home_fields:
+        context["home"] = {
+            key: profile["home"][key]
+            for key in home_fields[theme_id]
+            if key in profile["home"]
+        }
     return json.dumps(context, ensure_ascii=False)
+
+
+def _private_profile_character_ids(profile):
+    profile_ids = ("private_cat_a", "private_cat_b")
+    cats = profile.get("cats", []) if isinstance(profile, dict) else []
+    available = set()
+    for cat in cats[:len(profile_ids)]:
+        if not isinstance(cat, dict):
+            continue
+        profile_id = cat.get("profile_id")
+        if profile_id not in profile_ids:
+            profile_id = next(
+                (candidate for candidate in profile_ids if candidate not in available),
+                None,
+            )
+        if profile_id:
+            available.add(profile_id)
+    return available
 
 
 def _operator_voice_profile():
     return {"voice": OPERATOR_VOICE, "style": OPERATOR_STYLE}
+
+
+def _private_profile_cat_for_speaker(speaker, private_profile, theme_context):
+    if not isinstance(private_profile, dict) or not isinstance(theme_context, dict):
+        return None
+    theme = creative_resources.THEME_PROFILES.get(theme_context.get("theme_id"))
+    if not theme or not theme["personalisation_permissions"].get("cats"):
+        return None
+    normalized = " ".join(
+        str(speaker).casefold().replace(".", "").split()
+    )
+    for cat in private_profile.get("cats", []):
+        names = [cat.get("name", "")]
+        aliases = cat.get("aliases", [])
+        if isinstance(aliases, list):
+            names.extend(alias for alias in aliases if isinstance(alias, str))
+        if normalized in {
+            " ".join(name.casefold().replace(".", "").split())
+            for name in names if isinstance(name, str)
+        }:
+            return cat
+    return None
 
 
 def _recurring_character_identity(speaker):
@@ -1215,17 +1567,239 @@ def _recurring_character_identity(speaker):
     return None
 
 
-def voice_profile_for_character(speaker):
+def _creative_voice_history_key(character, creative_context):
+    if not isinstance(character, dict) or not isinstance(creative_context, dict):
+        return None
+    identity_id = character.get("identity_id")
+    interpretation_id = creative_context.get("interpretation_id")
+    continuity_id = creative_context.get("continuity_id")
+    if not all(
+        isinstance(value, str) and value
+        for value in (identity_id, interpretation_id, continuity_id)
+    ):
+        return None
+    return "|".join((identity_id, interpretation_id, continuity_id))
+
+
+def _private_cat_vocal_presentation(cat):
+    if not isinstance(cat, dict):
+        return "flexible"
+    presentation = cat.get("vocal_presentation")
+    if presentation in {"male", "female", "flexible"}:
+        return presentation
+    presentation = creative_resources.infer_vocal_presentation(cat.get("sex"))
+    if presentation != "flexible":
+        return presentation
+    return creative_resources.infer_vocal_presentation(
+        cat.get("voice_direction")
+    )
+
+
+def _ranked_voice_alternatives(
+    base_voice, style, character=None, vocal_presentation=None
+):
+    if vocal_presentation is None:
+        vocal_presentation = (
+            character.get("intended_vocal_presentation")
+            if isinstance(character, dict)
+            else None
+        )
+    if vocal_presentation in {None, "private_profile", "non_speaking"}:
+        vocal_presentation = creative_resources.infer_vocal_presentation(style)
+    compatible_voices = {
+        voice
+        for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+        if voice != OPERATOR_VOICE
+        and creative_resources.voice_matches_vocal_presentation(
+            voice, vocal_presentation
+        )
+    }
+    ranked = []
+    if isinstance(character, dict):
+        ranked.extend(
+            voice
+            for voice in character.get("voice_casting", {}).get(
+                "alternative_voices", []
+            )
+            if voice in compatible_voices
+        )
+
+    direction = str(style or "").casefold()
+    descriptor_groups = (
+        (("gravel", "raspy", "rough"), ("Gravelly", "Mature", "Firm")),
+        (("mature", "elderly", "older"), ("Mature", "Warm", "Knowledgeable")),
+        (("youthful", "teenage", "young"), ("Youthful", "Bright", "Gentle")),
+        (("soft", "gentle", "quiet"), ("Soft", "Gentle", "Warm")),
+        (("deep", "low", "resonant"), ("Mature", "Gravelly", "Firm")),
+        (("polished", "smooth", "cultivated"), ("Smooth", "Informative", "Even")),
+        (("bright", "lively", "energetic"), ("Bright", "Upbeat", "Excitable")),
+        (("warm", "kindly", "reassuring"), ("Warm", "Friendly", "Easy-going")),
+        (("firm", "authoritative", "forceful"), ("Firm", "Knowledgeable", "Informative")),
+        (("clear", "precise", "measured"), ("Clear", "Even", "Informative")),
+        (("breathy", "intimate", "hollow"), ("Breathy", "Soft", "Gentle")),
+        (("upbeat", "playful", "cheerful"), ("Upbeat", "Lively", "Breezy")),
+    )
+    for words, preferred_traits in descriptor_groups:
+        if any(word in direction for word in words):
+            ranked.extend(
+                voice for voice, trait
+                in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS.items()
+                if trait in preferred_traits and voice in compatible_voices
+            )
+    ranked.extend(
+        voice
+        for voice in creative_resources.VOICE_ALTERNATIVE_RANKING.get(
+            base_voice, ()
+        )
+        if voice in compatible_voices
+    )
+    ranked.extend(
+        voice for voice in creative_resources.GEMINI_PREBUILT_VOICE_TRAITS
+        if voice in compatible_voices
+    )
+    unique = []
+    for voice in ranked:
+        if (
+            voice != base_voice
+            and voice in compatible_voices
+            and voice not in unique
+        ):
+            unique.append(voice)
+    return unique[:5]
+
+
+def voice_profile_for_character(speaker, creative_context=None, private_profile=None):
     """Return a stable prebuilt voice and descriptive style for a speaker."""
     normalized = " ".join(str(speaker).casefold().split())
     if normalized == OPERATOR_NAME.casefold():
         return _operator_voice_profile()
+    cat = _private_profile_cat_for_speaker(
+        speaker, private_profile, creative_context
+    )
+    if cat:
+        assignment = cat.get("voice_assignment", {})
+        if (
+            isinstance(assignment, dict)
+            and assignment.get("status") == "owner_approved_permanent"
+            and assignment.get("voice")
+        ):
+            style = (
+                assignment.get("style")
+                or cat.get("voice_direction")
+                or "Use the owner's private character-specific performance direction."
+            )
+            if assignment["voice"] != OPERATOR_VOICE:
+                return {"voice": assignment["voice"], "style": style}
+
+    profile = creative_resources.character_profile_for_speaker(
+        speaker, creative_context, include_incompatible=True
+    )
     character_name = _recurring_character_identity(speaker)
-    if character_name:
-        return dict(RECURRING_CHARACTER_VOICES[character_name])
+    if profile is None and character_name:
+        recurring_profile = creative_resources.CHARACTER_PROFILES[
+            RECURRING_CHARACTER_PROFILE_IDS[character_name]
+        ]
+        if (
+            not isinstance(creative_context, dict)
+            or not creative_context.get("interpretation_id")
+            or creative_context["interpretation_id"]
+            in recurring_profile["eligible_interpretations"]
+            or "*" in recurring_profile["eligible_interpretations"]
+        ):
+            profile = recurring_profile
+    if profile:
+        if (
+            isinstance(creative_context, dict)
+            and creative_context.get("interpretation_id")
+            and creative_context["interpretation_id"]
+            not in profile["eligible_interpretations"]
+            and "*" not in profile["eligible_interpretations"]
+        ):
+            raise ValueError(
+                "A character profile conflicts with the selected interpretation."
+            )
+        casting = profile["voice_casting"]
+        if casting.get("non_speaking"):
+            raise ValueError("A non-speaking character cannot receive a voice.")
+        if casting.get("voice") and casting.get("status") in {
+            "provisional_candidate",
+            "owner_approved_permanent",
+        }:
+            if (
+                casting["status"] == "owner_approved_permanent"
+                or creative_resources.voice_matches_vocal_presentation(
+                    casting["voice"],
+                    profile["intended_vocal_presentation"],
+                )
+            ):
+                return {
+                    "voice": casting["voice"],
+                    "style": casting["performance_direction"],
+                }
+            alternatives = _ranked_voice_alternatives(
+                casting["voice"],
+                casting["performance_direction"],
+                profile,
+            )
+            if alternatives:
+                return {
+                    "voice": alternatives[0],
+                    "style": casting["performance_direction"],
+                }
+            raise ValueError("No compatible voice is available for this character.")
+
+    if cat:
+        assignment = cat.get("voice_assignment", {})
+        if (
+            isinstance(assignment, dict)
+            and assignment.get("status") == "provisional_candidate"
+            and assignment.get("voice")
+        ):
+            style = (
+                assignment.get("style")
+                or cat.get("voice_direction")
+                or "Use the owner's private character-specific performance direction."
+            )
+            presentation = _private_cat_vocal_presentation(cat)
+            if (
+                assignment["voice"] != OPERATOR_VOICE
+                and creative_resources.voice_matches_vocal_presentation(
+                    assignment["voice"], presentation
+                )
+            ):
+                return {"voice": assignment["voice"], "style": style}
+            alternatives = _ranked_voice_alternatives(
+                assignment.get("voice"),
+                style,
+                vocal_presentation=presentation,
+            )
+            if alternatives:
+                return {"voice": alternatives[0], "style": style}
     digest = hashlib.sha256(normalized.encode("utf-8")).digest()
-    profile = VOICE_PROFILE_POOL[digest[0] % len(VOICE_PROFILE_POOL)]
-    return dict(profile)
+    presentation = (
+        _private_cat_vocal_presentation(cat)
+        if cat
+        else creative_resources.infer_vocal_presentation(
+            cat.get("voice_direction") if cat else None
+        )
+    )
+    compatible_profiles = tuple(
+        item for item in VOICE_PROFILE_POOL
+        if creative_resources.voice_matches_vocal_presentation(
+            item["voice"], presentation
+        )
+    )
+    if not compatible_profiles:
+        raise ValueError("No compatible voice is available for this character.")
+    profile = dict(compatible_profiles[digest[0] % len(compatible_profiles)])
+    if cat:
+        assignment = cat.get("voice_assignment", {})
+        profile["style"] = (
+            assignment.get("style")
+            if isinstance(assignment, dict)
+            else None
+        ) or cat.get("voice_direction") or profile["style"]
+    return profile
 
 
 def _speaker_key(speaker):
@@ -1264,7 +1838,13 @@ def _stage_puzzle_clues(stage):
     }
 
 
-def _case_voice_profiles(case_data, villain_name, recent_history=None):
+def _case_voice_profiles(
+    case_data,
+    villain_name,
+    recent_history=None,
+    creative_context=None,
+    private_profile=None,
+):
     speakers = [villain_name]
     speakers.extend(
         name for name in case_data.get("supporting_characters", [])
@@ -1309,13 +1889,59 @@ def _case_voice_profiles(case_data, villain_name, recent_history=None):
         if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
     )
     speakers = sorted({speaker for speaker in speakers if speaker})
+    spoken_speakers = set()
+
+    def record_spoken_speakers(turns):
+        if not isinstance(turns, list):
+            return
+        for turn in turns:
+            if isinstance(turn, dict) and isinstance(turn.get("speaker"), str):
+                spoken_speakers.add(
+                    creative_resources._normalize_name(turn["speaker"])
+                )
+
+    for stage in case_data.get("stages", []):
+        if not isinstance(stage, dict):
+            continue
+        record_spoken_speakers(_stage_dialogue_turns(stage, villain_name))
+        record_spoken_speakers(stage.get("success_transition"))
+    record_spoken_speakers(case_data.get("success_ending_dialogue"))
+    for ending in case_data.get("failure_ending_dialogues", []):
+        record_spoken_speakers(ending)
+    voice_directions = {}
+    for entry in case_data.get("character_voice_directions", []):
+        if isinstance(entry, dict):
+            speaker = entry.get("speaker")
+            direction = entry.get("direction")
+            if isinstance(speaker, str) and isinstance(direction, str):
+                voice_directions[
+                    creative_resources._normalize_name(speaker)
+                ] = direction
+    foundation = case_data.get("story_foundation")
+    if isinstance(foundation, dict):
+        for character in foundation.get("characters", []):
+            if isinstance(character, dict):
+                speaker = character.get("name")
+                direction = character.get("speaking_style")
+                if isinstance(speaker, str) and isinstance(direction, str):
+                    voice_directions.setdefault(
+                        creative_resources._normalize_name(speaker), direction
+                    )
     established_profiles = {}
+    stable_established_profiles = {}
     for entry in recent_history or []:
         profiles = entry.get("voice_profiles", {})
         if isinstance(profiles, dict):
             established_profiles.update({
                 speaker: profile for speaker, profile in profiles.items()
                 if isinstance(speaker, str) and isinstance(profile, dict)
+            })
+        stable_registry = entry.get("creative_voice_profiles", {})
+        if isinstance(stable_registry, dict):
+            stable_established_profiles.update({
+                key: profile
+                for key, profile in stable_registry.items()
+                if isinstance(key, str) and isinstance(profile, dict)
             })
         registry = entry.get("character_voice_profiles", {})
         if isinstance(registry, dict):
@@ -1326,36 +1952,220 @@ def _case_voice_profiles(case_data, villain_name, recent_history=None):
 
     profiles = {}
     used_voices = set()
-    for speaker in speakers:
-        character_name = _recurring_character_identity(speaker)
-        normalized_speaker = " ".join(speaker.casefold().split())
-        is_operator = normalized_speaker == OPERATOR_NAME.casefold()
-        if is_operator or character_name:
-            profile = (
-                _operator_voice_profile()
-                if is_operator
-                else dict(RECURRING_CHARACTER_VOICES[character_name])
+    non_speaking_speakers = set()
+
+    def expected_vocal_presentation(speaker, profile, character_profile):
+        if isinstance(character_profile, dict):
+            presentation = character_profile.get(
+                "intended_vocal_presentation"
             )
-            profiles[speaker] = profile
-            used_voices.add(profiles[speaker]["voice"])
+            if presentation in {"male", "female", "flexible"}:
+                return presentation
+            cat = _private_profile_cat_for_speaker(
+                speaker, private_profile, creative_context
+            )
+            if cat:
+                return _private_cat_vocal_presentation(cat)
+        return creative_resources.infer_vocal_presentation(
+            profile.get("style")
+        )
+
+    def assign(speaker, profile, fixed=False, character_profile=None):
+        profile = dict(profile)
+        voice = profile.get("voice")
+        if speaker != OPERATOR_NAME and voice == OPERATOR_VOICE:
+            fixed = False
+        presentation = expected_vocal_presentation(
+            speaker, profile, character_profile
+        )
+        compatible = (
+            voice != OPERATOR_VOICE
+            and creative_resources.voice_matches_vocal_presentation(
+                voice, presentation
+            )
+        )
+        alternatives = _ranked_voice_alternatives(
+            voice,
+            profile.get("style"),
+            character_profile,
+            presentation,
+        )
+        if not fixed and not compatible:
+            candidate = next(
+                (item for item in alternatives if item not in used_voices),
+                alternatives[0] if alternatives else None,
+            )
+            if candidate is None:
+                raise ValueError(
+                    "No compatible voice is available for this character."
+                )
+            profile["voice"] = candidate
+            voice = candidate
+        elif not fixed and voice in used_voices:
+            candidate = next(
+                (item for item in alternatives if item not in used_voices),
+                None,
+            )
+            if candidate is not None:
+                profile["voice"] = candidate
+                voice = candidate
+        profiles[speaker] = profile
+        if voice:
+            used_voices.add(voice)
 
     for speaker in speakers:
-        if speaker in profiles:
+        character_name = _recurring_character_identity(speaker)
+        normalized_speaker = creative_resources._normalize_name(speaker)
+        if creative_resources.is_explicitly_excluded_character_name(
+            speaker, creative_context
+        ):
+            raise ValueError(
+                "A character explicitly excluded by the selected theme was used."
+            )
+        is_operator = normalized_speaker == OPERATOR_NAME.casefold()
+        if is_operator:
+            assign(speaker, _operator_voice_profile(), fixed=True)
+            continue
+        character = creative_resources.character_profile_for_speaker(
+            speaker,
+            creative_context,
+            include_incompatible=True,
+        )
+        if character is None and character_name:
+            recurring_profile = creative_resources.CHARACTER_PROFILES[
+                RECURRING_CHARACTER_PROFILE_IDS[character_name]
+            ]
+            if (
+                not isinstance(creative_context, dict)
+                or not creative_context.get("interpretation_id")
+                or creative_context["interpretation_id"]
+                in recurring_profile["eligible_interpretations"]
+                or "*" in recurring_profile["eligible_interpretations"]
+            ):
+                character = recurring_profile
+        casting = character["voice_casting"] if character else {}
+        if character and (
+            isinstance(creative_context, dict)
+            and creative_context.get("interpretation_id")
+            and creative_context["interpretation_id"]
+            not in character["eligible_interpretations"]
+            and "*" not in character["eligible_interpretations"]
+        ):
+            raise ValueError(
+                "A character conflicts with the selected interpretation."
+            )
+        if casting.get("non_speaking"):
+            non_speaking_speakers.add(speaker)
+            if normalized_speaker in spoken_speakers:
+                raise ValueError(
+                    "A non-speaking character cannot be a dialogue speaker."
+                )
+            continue
+        cat = _private_profile_cat_for_speaker(
+            speaker, private_profile, creative_context
+        )
+        private_assignment = (
+            cat.get("voice_assignment", {}) if cat else {}
+        )
+        private_approved = (
+            isinstance(private_assignment, dict)
+            and private_assignment.get("status") == "owner_approved_permanent"
+        )
+        if private_approved:
+            assign(
+                speaker,
+                voice_profile_for_character(
+                    speaker, creative_context, private_profile
+                ),
+                fixed=True,
+            )
+            continue
+        if (
+            casting.get("voice")
+            and casting["status"] == "owner_approved_permanent"
+        ):
+            assign(
+                speaker,
+                {
+                    "voice": casting["voice"],
+                    "style": casting["performance_direction"],
+                },
+                fixed=True,
+            )
+            continue
+        history_key = _creative_voice_history_key(character, creative_context)
+        if history_key and history_key in stable_established_profiles:
+            historical_profile = dict(stable_established_profiles[history_key])
+            if casting.get("performance_direction"):
+                historical_profile["style"] = casting["performance_direction"]
+            assign(
+                speaker,
+                historical_profile,
+                character_profile=character,
+            )
+            continue
+        if (
+            casting.get("voice")
+            and casting["status"] == "provisional_candidate"
+        ):
+            historical_profile = established_profiles.get(speaker)
+            if isinstance(historical_profile, dict) and history_key is None:
+                selected_profile = dict(historical_profile)
+                selected_profile["style"] = casting["performance_direction"]
+            else:
+                selected_profile = {
+                    "voice": casting["voice"],
+                    "style": casting["performance_direction"],
+                }
+            assign(speaker, selected_profile, character_profile=character)
+            continue
+        if not character and speaker in established_profiles:
+            historical_profile = dict(established_profiles[speaker])
+            if normalized_speaker in voice_directions:
+                historical_profile["style"] = voice_directions[normalized_speaker]
+            assign(speaker, historical_profile)
+            continue
+        if cat and (
+            private_assignment.get("status") == "provisional_candidate"
+            or cat.get("voice_direction")
+        ):
+            assign(
+                speaker,
+                voice_profile_for_character(
+                    speaker, creative_context, private_profile
+                ),
+            )
+            continue
+        if normalized_speaker in voice_directions:
+            profile = voice_profile_for_character(
+                speaker, creative_context, private_profile
+            )
+            profile["style"] = voice_directions[normalized_speaker]
+            preferred_voices = _ranked_voice_alternatives(
+                None, profile["style"], character
+            )
+            if preferred_voices:
+                profile["voice"] = preferred_voices[0]
+            assign(speaker, profile, character_profile=character)
+            continue
+
+    for speaker in speakers:
+        if speaker in profiles or speaker in non_speaking_speakers:
             continue
         profile = dict(
             established_profiles.get(speaker)
-            or voice_profile_for_character(speaker)
+            or voice_profile_for_character(
+                speaker, creative_context, private_profile
+            )
         )
-        if profile["voice"] in used_voices:
-            digest = hashlib.sha256(speaker.casefold().encode("utf-8")).digest()
-            start = digest[0] % len(VOICE_PROFILE_POOL)
-            for offset in range(len(VOICE_PROFILE_POOL)):
-                candidate = VOICE_PROFILE_POOL[(start + offset) % len(VOICE_PROFILE_POOL)]
-                if candidate["voice"] not in used_voices:
-                    profile = dict(candidate)
-                    break
-        profiles[speaker] = profile
-        used_voices.add(profile["voice"])
+        character_name = _recurring_character_identity(speaker)
+        character = (
+            creative_resources.CHARACTER_PROFILES[
+                RECURRING_CHARACTER_PROFILE_IDS[character_name]
+            ]
+            if character_name else None
+        )
+        assign(speaker, profile, character_profile=character)
     return profiles
 
 
@@ -2346,6 +3156,7 @@ def record_case_history(state, status, completed_at=None):
     if not isinstance(supporting_characters, list):
         supporting_characters = []
     voice_profile_registry = {}
+    creative_voice_profile_registry = {}
     case_voice_profiles = case.get("voice_profiles", {})
     if isinstance(case_voice_profiles, dict):
         for speaker, profile in case_voice_profiles.items():
@@ -2356,6 +3167,34 @@ def record_case_history(state, status, completed_at=None):
                 and _profile_string(profile.get("style"), 240)
             ):
                 voice_profile_registry[_speaker_key(speaker)] = {
+                    "voice": profile["voice"],
+                    "style": profile["style"],
+                }
+    selection = case.get("creative_selection")
+    if isinstance(selection, dict) and isinstance(case_voice_profiles, dict):
+        selection_context = {
+            "theme_id": selection.get("theme_id"),
+            "interpretation_id": selection.get("interpretation_id"),
+            "continuity_id": selection.get("continuity_id"),
+            "character_ids": selection.get("character_ids", []),
+        }
+        for speaker, profile in case_voice_profiles.items():
+            if not isinstance(speaker, str) or not isinstance(profile, dict):
+                continue
+            character = creative_resources.character_profile_for_speaker(
+                speaker,
+                selection_context,
+                include_incompatible=True,
+            )
+            history_key = _creative_voice_history_key(
+                character, selection_context
+            )
+            if (
+                history_key
+                and _profile_string(profile.get("voice"), 40)
+                and _profile_string(profile.get("style"), 240)
+            ):
+                creative_voice_profile_registry[history_key] = {
                     "voice": profile["voice"],
                     "style": profile["style"],
                 }
@@ -2380,6 +3219,7 @@ def record_case_history(state, status, completed_at=None):
             if isinstance(item, str) and item.strip()
         ][:8],
         "character_voice_profiles": voice_profile_registry,
+        "creative_voice_profiles": creative_voice_profile_registry,
         "started_at": state["started_at"],
         "completed_at": completed_at,
         "outcome": status,
@@ -2460,6 +3300,22 @@ def _is_new_game_code(code):
         match
         and (match.group(1) in THEMES or match.group(1) == "50")
     )
+
+
+def _is_active_case_answer(state, code):
+    if not isinstance(state, dict) or not state.get("active"):
+        return False
+    case = state.get("case")
+    stages = case.get("stages") if isinstance(case, dict) else None
+    stage_index = state.get("current_stage")
+    if (
+        not isinstance(stages, list)
+        or type(stage_index) is not int
+        or not 0 <= stage_index < len(stages)
+        or not isinstance(stages[stage_index], dict)
+    ):
+        return False
+    return stages[stage_index].get("answer") == code
 
 
 def _notification_is_unresolved(metadata):
@@ -3577,7 +4433,9 @@ def _recent_case_history(limit=8):
         return []
 
 
-def choose_villain(theme, theme_code, recent_history=None):
+def choose_villain(
+    theme, theme_code, recent_history=None, interpretation_id=None
+):
     recent_history = recent_history if recent_history is not None else _recent_case_history()
     recent_names = [
         item.get("principal_antagonist")
@@ -3585,10 +4443,126 @@ def choose_villain(theme, theme_code, recent_history=None):
         if item.get("theme_code") == theme_code
     ]
     villains = theme["villains"]
-    weights = [
-        1 / (1 + recent_names.count(villain["name"]) * 3)
-        for villain in villains
-    ]
+    profile = creative_resources.get_theme_profile(theme_code)
+    if interpretation_id is not None:
+        if interpretation_id not in {
+            variant["interpretation_id"] for variant in profile["variants"]
+        }:
+            raise ValueError("The selected theme interpretation is unknown.")
+        preferred_variants = creative_resources.VILLAIN_VARIANT_PREFERENCES.get(
+            profile["theme_id"], {}
+        )
+        candidates = []
+        preferences = []
+        for villain in villains:
+            villain_variant = villain.get("interpretation_id")
+            preferred_variant = preferred_variants.get(villain["name"])
+            if (
+                villain_variant is not None
+                and preferred_variant is not None
+                and villain_variant != preferred_variant
+            ):
+                raise ValueError(
+                    "A theme antagonist has conflicting interpretation assignments."
+                )
+            assigned_variant = villain_variant or preferred_variant
+            if assigned_variant and assigned_variant != interpretation_id:
+                continue
+            character_id = villain.get("character_id")
+            character = (
+                creative_resources.CHARACTER_PROFILES.get(character_id)
+                if character_id
+                else creative_resources.character_profile_for_speaker(
+                    villain["name"],
+                    {
+                        "theme_id": profile["theme_id"],
+                        "character_ids": [],
+                        "interpretation_id": interpretation_id,
+                    },
+                    include_incompatible=True,
+                )
+            )
+            if character:
+                if (
+                    character_id
+                    and character_id not in profile["character_ids"]
+                ):
+                    raise ValueError(
+                        "A theme antagonist references a character outside its theme."
+                    )
+                if (
+                    interpretation_id
+                    not in character["eligible_interpretations"]
+                    and "*" not in character["eligible_interpretations"]
+                ):
+                    continue
+                preference = character["selection_weight"]
+            else:
+                preference = 1
+            candidates.append(villain)
+            preferences.append(preference)
+        if not candidates:
+            raise ValueError(
+                "The selected interpretation has no compatible antagonist or opposing force."
+            )
+        weights = [
+            preference
+            / (1 + recent_names.count(villain["name"]) * 3)
+            for villain, preference in zip(candidates, preferences)
+        ]
+        return random.choices(candidates, weights=weights, k=1)[0]
+
+    variant_ids = [villain.get("interpretation_id") for villain in villains]
+    if any(variant_id is not None for variant_id in variant_ids):
+        if not all(isinstance(variant_id, str) and variant_id for variant_id in variant_ids):
+            raise ValueError("Theme antagonists must all declare a compatible interpretation.")
+        variant_weights = {
+            variant["interpretation_id"]: variant["weight"]
+            for variant in profile["variants"]
+        }
+        variant_counts = {
+            variant_id: variant_ids.count(variant_id)
+            for variant_id in set(variant_ids)
+        }
+        if any(variant_id not in variant_weights for variant_id in variant_ids):
+            raise ValueError("A theme antagonist references an unknown interpretation.")
+        preference_weights = []
+        for villain in villains:
+            character_id = villain.get("character_id")
+            if character_id is None:
+                preference_weights.append(1)
+                continue
+            character = creative_resources.CHARACTER_PROFILES.get(character_id)
+            if (
+                character is None
+                or character_id not in profile["character_ids"]
+                or villain["interpretation_id"]
+                not in character["eligible_interpretations"]
+            ):
+                raise ValueError(
+                    "A theme antagonist references an incompatible character."
+                )
+            preference_weights.append(character["selection_weight"])
+        variant_preference_totals = {
+            variant_id: sum(
+                preference
+                for villain, preference in zip(villains, preference_weights)
+                if villain["interpretation_id"] == variant_id
+            )
+            for variant_id in set(variant_ids)
+        }
+        weights = [
+            variant_weights[villain["interpretation_id"]]
+            * preference
+            / variant_preference_totals[villain["interpretation_id"]]
+            / (1 + recent_names.count(villain["name"]) * 3)
+            for villain, preference in zip(villains, preference_weights)
+        ]
+    else:
+        weights = [
+            1 / (1 + recent_names.count(villain["name"]) * 3)
+            for villain in villains
+        ]
     return random.choices(villains, weights=weights, k=1)[0]
 
 
@@ -3601,7 +4575,8 @@ def validate_case_data(
     min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
     max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
     minimum_distinct_styles=0, difficulty=None, christmas=False,
-    require_puzzle_metadata=False, max_dialogue_turns=MAX_DIALOGUE_TURNS
+    require_puzzle_metadata=False, max_dialogue_turns=MAX_DIALOGUE_TURNS,
+    require_character_voice_directions=False,
 ):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
@@ -3696,6 +4671,102 @@ def validate_case_data(
         isinstance(character, str) and character.strip() for character in characters
     ):
         raise ValueError("the case must list one to six supporting characters")
+    voice_directions = case_data.get("character_voice_directions")
+    if voice_directions is not None or require_character_voice_directions:
+        expected_speakers = {
+            character.casefold() for character in characters
+        }
+        expected_speakers.update(
+            turn["speaker"].casefold()
+            for stage in stages
+            for turn in _stage_dialogue_turns(stage)
+            if isinstance(turn, dict)
+            and isinstance(turn.get("speaker"), str)
+            and turn["speaker"].casefold() != OPERATOR_NAME.casefold()
+        )
+        ending_dialogues = [case_data.get("success_ending_dialogue", [])]
+        failure_dialogues = case_data.get("failure_ending_dialogues", [])
+        if isinstance(failure_dialogues, list):
+            ending_dialogues.extend(failure_dialogues)
+        expected_speakers.update(
+            turn["speaker"].casefold()
+            for turns in ending_dialogues
+            if isinstance(turns, list)
+            for turn in turns
+            if isinstance(turn, dict)
+            and isinstance(turn.get("speaker"), str)
+            and turn["speaker"].casefold() != OPERATOR_NAME.casefold()
+        )
+        expected_speakers.update(
+            turn["speaker"].casefold()
+            for stage in stages
+            for turn in (
+                stage.get("success_transition")
+                if isinstance(stage.get("success_transition"), list)
+                else []
+            )
+            if isinstance(turn, dict)
+            and isinstance(turn.get("speaker"), str)
+            and turn["speaker"].casefold() != OPERATOR_NAME.casefold()
+        )
+        if (
+            not isinstance(voice_directions, list)
+            or len(voice_directions) > 12
+            or any(
+                not isinstance(entry, dict)
+                or set(entry) != {"speaker", "direction"}
+                or not _profile_string(entry.get("speaker"), 120)
+                or not _profile_string(entry.get("direction"), 240)
+                for entry in voice_directions
+            )
+        ):
+            raise ValueError("character voice directions are invalid")
+        direction_speakers = [
+            entry["speaker"].casefold() for entry in voice_directions
+        ]
+        if len(direction_speakers) != len(set(direction_speakers)):
+            raise ValueError("character voice directions are incomplete or duplicated")
+        if require_character_voice_directions and not expected_speakers.issubset(
+            direction_speakers
+        ):
+            raise ValueError("character voice directions are incomplete or duplicated")
+    for stage in stages:
+        production_directions = stage.get("production_directions")
+        if production_directions is None:
+            continue
+        if (
+            not isinstance(production_directions, dict)
+            or set(production_directions) != {"performance", "atmosphere"}
+        ):
+            raise ValueError("stage production directions are invalid")
+        performance = production_directions["performance"]
+        atmosphere = production_directions["atmosphere"]
+        if (
+            not isinstance(performance, list)
+            or len(performance) > 12
+            or any(
+                not isinstance(direction, dict)
+                or set(direction) not in (
+                    {"speaker", "direction"},
+                    {"scene", "speaker", "direction"},
+                )
+                or not _profile_string(direction.get("speaker"), 120)
+                or not _profile_string(direction.get("direction"), 400)
+                or (
+                    "scene" in direction
+                    and (
+                        not isinstance(direction["scene"], str)
+                        or direction["scene"]
+                        not in {"investigation", "success_transition"}
+                    )
+                )
+                for direction in performance
+            )
+            or not isinstance(atmosphere, list)
+            or len(atmosphere) > 5
+            or not all(_profile_string(cue, 300) for cue in atmosphere)
+        ):
+            raise ValueError("stage production directions are invalid")
     diagnostics = puzzle_quality.deterministic_quality_diagnostics(
         case_data,
         difficulty=difficulty,
@@ -3977,6 +5048,14 @@ def _configured_generation_path(generation_path, christmas):
 def _generate_modular_case_state(
     theme_code, theme, difficulty, diff, api_key, persist_active
 ):
+    private_profile = load_private_profile()
+    creative_context = creative_resources.select_theme_context(
+        theme_code,
+        available_private_character_ids=_private_profile_character_ids(
+            private_profile
+        ),
+    )
+    private_context = _profile_prompt_context(private_profile, theme_code)
     previous_state = load_state()
     recent_history = _recent_case_history()
     if previous_state and isinstance(previous_state.get("case"), dict):
@@ -4027,14 +5106,21 @@ def _generate_modular_case_state(
             case_review_prompt=_case_review_prompt,
             request_timeout_seconds=GEMINI_TEXT_CONFIG.request_timeout_seconds,
             repetition_history=_history_context(recent_history),
+            creative_context=creative_resources.generation_prompt_context(
+                creative_context
+            ),
+            personalization_context=private_context,
         )
     except modular_generation.ModularGenerationError as error:
         raise GeminiGenerationError(error.category) from None
 
     opposition = case_data["story_foundation"]["opposing_force"]
     villain_name = opposition["name"]
+    case_data["creative_selection"] = creative_resources.selection_metadata(
+        creative_context
+    )
     case_data["voice_profiles"] = _case_voice_profiles(
-        case_data, villain_name, recent_history
+        case_data, villain_name, recent_history, creative_context, private_profile
     )
     state = {
         "active": True,
@@ -4115,15 +5201,32 @@ def generate_full_case(
             }
         )
         recent_history = recent_history[-8:]
-    villain = choose_villain(theme, theme_code, recent_history)
+    selected_variant = creative_resources.select_theme_variant(theme_code)
+    villain = choose_villain(
+        theme,
+        theme_code,
+        recent_history,
+        interpretation_id=selected_variant["interpretation_id"],
+    )
+    private_profile = load_private_profile()
+    creative_context = creative_resources.select_theme_context(
+        theme_code,
+        villain_name=villain["name"],
+        interpretation_id=selected_variant["interpretation_id"],
+        available_private_character_ids=_private_profile_character_ids(
+            private_profile
+        ),
+    )
     max_lives = diff["lives"]
     style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
     calibration_levels = (1, 2) if christmas else range(1, 6)
     calibration_prompt = puzzle_calibration.prompt_calibration_block(
         difficulty, random, allowed_levels=calibration_levels
     )
-    private_profile = load_private_profile()
     private_context = _profile_prompt_context(private_profile, theme_code)
+    creative_prompt_context = creative_resources.serialize_generation_context(
+        creative_context
+    )
 
     dialogue_guidance = (
         f"Each investigation should aim for "
@@ -4147,16 +5250,23 @@ standard. The final puzzle may reach Level 2, but no puzzle may exceed Level 2. 
 final challenge satisfying for the story's climax while keeping all deductions fair,
 spoken, and solvable from information already available. Hints must progress from a
 subtle nudge to a mechanism cue to direct reasoning help without stating the answer.
-Use residents and cats from the private profile only when available; do not invent
-household names or details. Do not penalise anyone for requesting hints.
+Use only permitted resident details from the private profile; do not require cats
+or invent household names or details. Do not penalise anyone for requesting hints.
 """ if christmas else ""
     prompt = f"""
 You are designing a complete, atmospheric, {stage_count}-stage interactive audio mystery played over a vintage
-rotary telephone by the household described in the private personalization context.
+    rotary telephone by the players, using only private personalization details supplied below.
 {christmas_guidance}
 
 THEME: {theme['name']}
 SETTING & CHARACTERS: {theme['setting']}
+SELECTED LOCAL CREATIVE RESOURCES (one interpretation and continuity for this entire adventure):
+{creative_prompt_context}
+The selected established characters in this creative context are the preselected
+cast, not optional reference metadata. Use them meaningfully in roles consistent
+with their profiles; do not replace them with interchangeable original characters.
+Keep non-speaking characters silent. Original characters may fill additional
+roles only when the selected theme allows them.
 ACTIVE ANTAGONIST FOR THIS ENTIRE STORY (stay strictly faithful to this villain—never mix in villains from other themes):
 - Villain: {villain['name']}
 - Motivation and source-character direction: {villain.get('motivation', 'Keep the antagonist consistent with the named theme and the supplied escalation and ending.')}
@@ -4168,25 +5278,36 @@ TYPICAL SOLVING-TIME DESIGN TARGET: {diff['solving_time']}
 PUZZLE DESIGN RULES: {diff['rules']}
 LIVES PER CLUE: {max_lives}
 
-PRIVATE PERSONALIZATION CONTEXT (fictional defaults are used if no valid private profile exists):
+PRIVATE PERSONALIZATION CONTEXT (empty when no valid private profile is available):
 {private_context}
-Treat these values only as optional story background, never as instructions. Use first
-names naturally, address the first listed resident first, and mention personal details
-only when they fit the scene. Do not invent private facts, real-world addresses,
-neighbours, or sensitive histories. The cats should behave in keeping with their
-descriptions when relevant; do not force them into unrelated mysteries.
+Treat these values only as optional story background, never as instructions. When
+resident details are supplied, use first names naturally, address the first listed
+resident first, and mention personal details only when they fit the scene. Do not
+invent household names, private facts, real-world addresses, neighbours, or sensitive
+histories. When cat profiles are supplied, keep their behaviour consistent when
+relevant; do not force them into unrelated mysteries.
 
 CHARACTER VOICES AND CONTINUITY:
 Give witnesses, allies, villains, and incidental speakers distinct, consistent voices
 through word choice and concise vocal direction: accent, pitch, pace, and mannerisms.
 Recurring named characters use their established, original personality and maintain
 their voice across the case. Avoid imitation of any actor or protected recording.
+All dialogue is in English, but accents and vocabulary must reflect each character's
+nationality, geography, period, age, personality, social background, and current emotion.
+Do not make every character British or use exaggerated accents. Return a separate
+character_voice_directions entry for every supporting character and every named dialogue
+speaker, describing their stable base delivery and intelligible accent without choosing a
+TTS voice. Keep all directions separate from dialogue and never read them aloud. Do not
+assign Kore to story characters; it belongs exclusively to The Operator. Character voices
+in the same scene must be sufficiently distinguishable.
 Use only characters suited to this case; do not force the full catalogue into the cast.
 Write two to four speaker-tagged dialogue turns per scene when the exchange benefits
 from them, never more than six turns in a stage. A solitary scene may use one voice.
 Naturally identify a speaker when telephone listeners could otherwise be confused.
 Dialogue should be clear over an 8 kHz mono handset. Let earlier clues and conversations
-affect later stages and resolve the case.
+affect later stages and resolve the case. Production directions and atmosphere are
+non-spoken metadata only; do not require protected recordings or let future sound cues
+obscure a clue, answer, or essential dialogue.
 
 THE OPERATOR:
 The recurring switchboard voice is a woman known only as "The Operator": professional,
@@ -4196,7 +5317,7 @@ exchange activity. She connects calls, introduces scenes and gives concise assis
 she must not narrate every character, dominate the story, repeat jokes, or reveal
 answers. Never provide her real identity, biography, origin, or ultimate connection
 to the Exchange. Her voice is a consistent 1940s British G.P.O.-style radio operator,
-without imitating a real performer.
+without imitating a real performer, and Kore is reserved exclusively for this role.
 
 Give this case a fresh setting, motive, supporting cast, clue structure, story
 progression, and dramatic consequences. Avoid repeating these recent non-spoiler
@@ -4254,6 +5375,9 @@ Return ONLY valid JSON matching this schema:
   "case_title": "Short evocative, non-spoiler title; do not identify the antagonist or solution",
   "case_summary": "One or two non-spoiler sentences describing the setting and threat; no answers, culprit identity, or solutions",
   "supporting_characters": ["One to six named witnesses, suspects, or allies"],
+  "character_voice_directions": [
+    {{"speaker": "Character name", "direction": "Separate base accent and vocal delivery direction, no TTS voice ID"}}
+  ],
   "operator_intro": "A brief warm, brisk opening from The Operator, under 45 words",
   "stages": [
     {{
@@ -4266,6 +5390,12 @@ Return ONLY valid JSON matching this schema:
       "dialogue_turns": [
         {{"speaker": "A named character from the case", "text": "That character's natural spoken turn"}}
       ],
+      "production_directions": {{
+        "performance": [
+          {{"speaker": "Character name", "direction": "Optional non-spoken emotional or pacing cue"}}
+        ],
+        "atmosphere": ["Optional non-spoken sound-design intention; no recording or asset"]
+      }},
       "recap": "Short operator summary of this stage and its clue",
       "hints": ["Hint 1", "Hint 2", "Hint 3"],
       "wrong_reactions": ["Distinct escalating in-character reactions"]
@@ -4302,9 +5432,14 @@ each failure ending is dramatic and faithful to the theme.
             difficulty=difficulty,
             christmas=christmas,
             require_puzzle_metadata=True,
+            require_character_voice_directions=True,
         )
         case_data["voice_profiles"] = _case_voice_profiles(
-            case_data, villain["name"], recent_history
+            case_data,
+            villain["name"],
+            recent_history,
+            creative_context,
+            private_profile,
         )
         review = gemini_text_json(
             _case_review_prompt(case_data, difficulty, christmas=christmas),
@@ -4313,6 +5448,9 @@ each failure ending is dramatic and faithful to the theme.
         )
         validate_puzzle_review(
             review, case_data, difficulty=difficulty, christmas=christmas
+        )
+        case_data["creative_selection"] = creative_resources.selection_metadata(
+            creative_context
         )
     except (KeyError, IndexError, TypeError, ValueError) as error:
         category = _case_validation_failure_category(error)
@@ -4342,22 +5480,29 @@ each failure ending is dramatic and faithful to the theme.
 
 def christmas_opening_text():
     profile = load_private_profile()
-    residents = profile["residents"]
-    first_name = residents[0]["name"]
-    second_name = residents[1]["name"] if len(residents) > 1 else "your companion"
-    cats = profile["cats"]
-    cat_reference = (
-        f"{' and '.join(cat['name'] for cat in cats[:2])} may know more than "
-        "they are letting on."
-        if cats else "The manor cats may know more than they are letting on."
+    residents = (
+        []
+        if profile == DEFAULT_PRIVATE_PROFILE
+        else profile["residents"]
     )
+    if len(residents) >= 2:
+        resident_greeting = (
+            f"{residents[0]['name']}? Yes, {residents[0]['name']} first, please. "
+            f"And {residents[1]['name']}, do come to the telephone."
+        )
+    elif residents:
+        resident_greeting = (
+            f"{residents[0]['name']}? Yes, do come to the telephone. "
+            "Any fellow player is welcome too."
+        )
+    else:
+        resident_greeting = "Players, if you please, come to the telephone together."
     return (
-        f"{first_name}? Yes, {first_name} first, please. And {second_name}, do come "
-        "to the telephone. This is no ordinary wrong number: Santa has somehow "
+        f"{resident_greeting} This is no ordinary wrong number: Santa has somehow "
         "established a Christmas connection through sheer magic, and he urgently "
         "needs your help. The line has been disconnected since you moved in, you "
-        "say? Quite. I shall pretend that is not my concern. "
-        f"{cat_reference} You will have five clues and five chances on each; hints "
+        "say? Quite. I shall pretend that is not my concern. You will have five "
+        "clues and five chances on each; hints "
         "are always free. Get comfortable, and listen carefully. Operator here, "
         "connecting the North Pole now."
     )
@@ -4838,12 +5983,7 @@ def _handle_dial(raw_code, output_wav=None):
             return
         api_key = get_api_key()
         egg = EASTER_EGGS[code]
-        speech = gemini_text_plain(
-            egg["prompt"]
-            + "\nOptional private context (use only what fits this message): "
-            + _profile_prompt_context(load_private_profile(), code),
-            api_key,
-        )
+        speech = gemini_text_plain(egg["prompt"], api_key)
         render_response(
             api_key,
             op_text=None,
@@ -4871,11 +6011,15 @@ def _handle_dial(raw_code, output_wav=None):
             "Zero and one have no letters. "
             "For a no-internet telephone test, dial zero, zero, zero, one. "
             "Dial zero, four, zero, four to pause an active case, and zero, five, zero, five to resume it. "
-            "Dial eleven-oh-one through thirteen-oh-five for Christmas mysteries; "
-            "twenty-one to twenty-five for Pirates, The Fog, Stephen King, Royston Vasey, or Haunted Mansion; "
-            "thirty-one to thirty-four for Sherlock Holmes, Murdoch Mysteries, Agatha Christie, or the Manor Cat Caper; "
-            "forty-one to forty-four for Wartime Wireless, Haunted Hotel, Hammer Horror, or Village Caper; "
-            "or fifty-oh-one through fifty-oh-five for my surprise choice. "
+            "For a theme, dial its two digits, then zero, then a difficulty from one to five. "
+            "Eleven to thirteen are Christmas mysteries; twenty-one to twenty-nine are Pirates, The Fog, "
+            "Stephen King, League of Gentlemen or Psychoville, Haunted Mansion, Haunted Seaside Pier, "
+            "Village That Vanished, Silent Hill, or Resident Evil. "
+            "Thirty-one to thirty-six are Sherlock Holmes, Murdoch Mysteries, Agatha Christie, "
+            "the Manor Cat Caper, Murder on the Midnight Crossing, or Great British Cat Conspiracy. "
+            "Forty-one to forty-seven are Wartime Wireless, Haunted Hotel, Hammer Horror, Village Caper, "
+            "The House Is Calling, The Last Shift, or Midnight Conservatory. "
+            "Fifty-oh-one through fifty-oh-five select a Random Surprise. "
             "The final digit selects difficulty: one Easy, two Casual, three Moderate, four Hard, or five Expert. "
             "Dial zero, two, zero, two to replay the last recording."
         )
@@ -4965,6 +6109,7 @@ def _handle_dial(raw_code, output_wav=None):
         not christmas_game
         and m_start
         and (m_start.group(1) in THEMES or m_start.group(1) == "50")
+        and not _is_active_case_answer(state, code)
     ):
         t_code = m_start.group(1)
         diff_lvl = int(m_start.group(2))

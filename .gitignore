@@ -3,5 +3,6 @@ __pycache__/
 secrets.yaml
 .env
 private_profile.json
+boomyers_private_profile.json
 case_state.json
 case_state.json.tmp

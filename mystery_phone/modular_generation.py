@@ -248,7 +248,10 @@ def _prompt_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def story_architect_prompt(theme, difficulty, setting=None):
+def story_architect_prompt(
+    theme, difficulty, setting=None, creative_context=None,
+    personalization_context=None,
+):
     standard = puzzle_quality.DIFFICULTY_STANDARDS[difficulty]
     return f"""
 You are the Story Architect. Build a complete, coherent audio-drama
@@ -257,6 +260,10 @@ dialogue is designed.
 
 Theme: {_prompt_json(theme)}
 Existing theme setting: {_prompt_json(setting or "")}
+Selected local Theme, Character, and Voice Bible context:
+{_prompt_json(creative_context or {})}
+Relevant private personalization, when permitted for this theme:
+{_prompt_json(personalization_context or {})}
 Selected puzzle difficulty: {difficulty} of 5 — {standard["name"]}.
 Difficulty describes puzzle reasoning, not how elaborate, dark, or complex the
 story must be. A light theme may have a simple, warm story; do not force a
@@ -286,8 +293,23 @@ Create:
   player's contribution; failure must not claim the player solved the problem.
 
 Keep the story interesting even if its puzzles were removed. Do not disclose
-real people, private household details, or real-world current events. Use
-fictional details only.
+real people, private household details beyond the supplied optional
+personalization, or real-world current events. Personal details may be used
+only when included above and relevant; never invent real observations or
+relationships. Use fictional details only.
+
+Use the selected local creative context to establish one compatible
+interpretation, timeline, continuity, and relevant recurring cast before
+downstream puzzle and dialogue work. Respect every listed exclusion. Spoken
+dialogue is English, but accents and vocabulary must fit character background
+and period; do not default every character to British English or use
+exaggerated accents. Performance direction is not spoken dialogue. Do not
+imitate an actor or reuse the Operator's Kore voice.
+When selected_characters are supplied, treat them as the preselected cast rather
+than optional reference metadata. Use them meaningfully in roles consistent
+with their profiles; do not replace them with interchangeable original
+characters. Keep any non-speaking character silent. Original characters may
+fill additional roles only when the selected theme allows them.
 
 {creative_calibration_block("architect")}
 
@@ -526,7 +548,9 @@ def _writer_puzzle_cards(puzzle_blueprint):
     ]
 
 
-def radio_drama_writer_prompt(foundation, puzzle_blueprint, max_lives):
+def radio_drama_writer_prompt(
+    foundation, puzzle_blueprint, max_lives, creative_context=None
+):
     return f"""
 You are the Radio Drama Writer. Turn the approved foundation and puzzle
 designs into an audio-first interactive radio drama, not narration followed
@@ -537,6 +561,14 @@ The answer keys and proofs are deliberately withheld from you. Do not invent
 or alter evidence, solutions, world facts, relationships, or motivations.
 The final case will receive validated answer/proof data through a separate
 local merge; your output must not contain answer or proof fields.
+
+SELECTED AUTHORITATIVE THEME AND CHARACTER CONTEXT:
+{_prompt_json(creative_context or {})}
+Use only this selected theme, interpretation, timeline, fictional universe,
+and character-profile context. Preserve established personalities, accents,
+relationships, and character-specific restrictions. Keep non-speaking
+characters silent and respect every theme exclusion. This bounded selection
+is not the full creative catalogue.
 
 Write genuine character-to-character conversations: questions and replies,
 disagreement, natural interruptions where appropriate, reactions, subtext,
@@ -549,7 +581,9 @@ instruct the player. Use The Operator sparingly as the existing exclusive
 Operator voice; never invent her identity, biography, origin, or ultimate
 connection. Avoid repetitive greetings, administrative announcements,
 artificial gameplay explanations, excessive exposition, and puzzle facts
-delivered as disconnected lists. British English is preferred where natural.
+delivered as disconnected lists. Spoken dialogue is always English, but accents,
+vocabulary, and spelling must fit each character's background and period; do not
+default every character to British English or use exaggerated accents.
 
 Each successful transition for stages 1-4 is part of the same audio callback
 as the next investigation scene. Continue the story and lead into the next
@@ -1563,11 +1597,12 @@ def _validate_player_text(case):
             _reject("player_facing_answer_leakage")
 
 
-def _story_editor_prompt(case):
+def _story_editor_prompt(case, creative_context=None):
     answer_free_case = {
         "creative_contract_version": case["creative_contract_version"],
         "case_title": case["case_title"],
         "case_summary": case["case_summary"],
+        "selected_creative_context": creative_context or {},
         "story_foundation": case["story_foundation"],
         "character_profiles": case["character_profiles"],
         "puzzle_design": case["puzzle_design"],
@@ -1622,8 +1657,14 @@ events, secrets, twists, or endings. Confirm required evidence is spoken
 before its answer is required. Assess the multi-character success and failure
 conversations; failure must not claim the player solved the problem.
 Production directions and atmospheric notes are non-spoken and must remain
-separate from dialogue.
+separate from dialogue. Do not request protected recordings, and never rely on
+sound cues to convey essential clues or obscure spoken information.
 Use the theme's natural complexity; do not force a genre formula.
+Use the selected authoritative theme and character profiles in the case to
+check character fidelity, accent and personality, interpretation and timeline
+compatibility, fictional-universe consistency, theme-specific exclusions,
+and non-speaking-character restrictions. Assess only those selected profiles;
+do not infer facts from an unprovided catalogue.
 
 {creative_calibration_block("story_editor")}
 
@@ -1767,6 +1808,8 @@ def generate_modular_case(
     case_review_prompt,
     request_timeout_seconds,
     repetition_history="No previous cases are recorded.",
+    creative_context=None,
+    personalization_context=None,
 ):
     """Run the fixed five-request experimental pipeline; never repair or retry."""
     if (
@@ -1818,7 +1861,13 @@ def generate_modular_case(
     try:
         foundation = _validate_foundation(
             request(
-                story_architect_prompt(theme, difficulty, setting),
+                story_architect_prompt(
+                    theme,
+                    difficulty,
+                    setting,
+                    creative_context=creative_context,
+                    personalization_context=personalization_context,
+                ),
                 REQUEST_SEQUENCE[0],
             ),
             theme,
@@ -1862,7 +1911,10 @@ def generate_modular_case(
         script = _validate_script(
             request(
                 radio_drama_writer_prompt(
-                    foundation, puzzle_blueprint, max_lives
+                    foundation,
+                    puzzle_blueprint,
+                    max_lives,
+                    creative_context=creative_context,
                 ),
                 REQUEST_SEQUENCE[2],
             ),
@@ -1922,7 +1974,7 @@ def generate_modular_case(
         raise ModularGenerationError("puzzle_review_rejected")
 
     editor_review = request(
-        _story_editor_prompt(case),
+        _story_editor_prompt(case, creative_context=creative_context),
         REQUEST_SEQUENCE[4],
     )
     editor_diagnostics = _validate_story_editor_review(editor_review)

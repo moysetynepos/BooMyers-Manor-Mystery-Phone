@@ -7,7 +7,9 @@ The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.doc
 The authoritative owner-reported physical rehearsal and revised next-phase
 requirements are recorded in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
 The installation guide records the verified PAP2 configuration and current
-safe playtest guidance.
+safe playtest guidance. The selectable catalogue now contains 25 adventure
+themes plus Random Surprise, each with five difficulty choices; the complete
+dial-code directory is in [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md).
 
 ## What is included
 
@@ -22,6 +24,7 @@ safe playtest guidance.
 - [`DEPLOYMENT_READINESS.md`](DEPLOYMENT_READINESS.md): Assignment 15's repository audit, safe `0.1.6` upgrade checklist and attended Wednesday telephone rehearsal.
 - [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md): Assignment 18's ordinary-call journal, caller-disconnect limits, event meanings, retry policy, and coordinated deployment/rollback checklist.
 - [`PUZZLE_QUALITY.md`](PUZZLE_QUALITY.md): adult difficulty standards, validated calibration examples, mechanism and reasoning-pattern taxonomies, deterministic checks, bounded review design, benchmark, and known limits.
+- [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md): Assignment 21's reconciled theme catalogue, creative-resource rules, character/voice selection, private-profile updates, and deferred sound metadata.
 
 For a new installation, `0001` is the prerecorded first-test code and does not need an internet connection or Gemini key. The current owner's physical test is complete; the STP1960/PAP2 remain disconnected, so use Linphone for initial private playtests. After a separately approved test, add a Gemini API key to the add-on options and start a theme with its existing theme/difficulty code. The game retains its themes, characters, Easter eggs, lives, hints and endings; household-specific details are optional and private.
 
@@ -61,7 +64,9 @@ Home Assistant accepting the ready webhook does not prove that the telephone ran
 
 The add-on can read an optional `private_profile.json` from its persistent `/data` directory. Use the fictional template in [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json) as a schema guide; create the real file directly in the add-on's persistent data directory, never in the repository. The template contains only invented placeholder details.
 
-The profile is validated and bounded before use. If it is missing or malformed, the game continues with generic fictional defaults. Only story-relevant fields are sent in a Gemini prompt; profile contents are not logged or returned by the HTTP API. Do not put addresses, neighbours' identities, credentials, or sensitive personal histories in the profile. It is not populated from external sources.
+The profile is validated and bounded before use. If it is missing or malformed, the game continues without personalization rather than inventing household details. Only theme-approved, story-relevant fields are sent in a Gemini prompt; profile contents are not logged or returned by the HTTP API. Do not put addresses, neighbours' identities, credentials, or sensitive personal histories in the profile. It is not populated from external sources.
+
+Schema version 1 remains supported; version 2 adds stable private-cat identifiers, optional age descriptions/relationships, and owner-controlled voice assignments. The loader also accepts the legacy `boomyers_private_profile.json` filename when `private_profile.json` is absent. See [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md) for private migration guidance and theme-specific projection rules; keep both real profile files in `/data`, never in the repository.
 
 Existing saved cases remain playable without conversion. New cases use speaker-tagged dialogue and store their selected voice assignments in the private case save. Stage cache keys include the case, stage, dialogue, voice profiles, and (for the Operator) the exact current line.
 
