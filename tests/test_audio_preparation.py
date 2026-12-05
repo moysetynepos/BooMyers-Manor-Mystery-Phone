@@ -1092,16 +1092,14 @@ class AudioPreparationTests(unittest.TestCase):
             continue_processing.wait()
             return process_item(job_id, item_index)
 
-        with (
-            patch(
-                "mystery_phone.audio_preparation.collection_manifest",
-                return_value={collection["id"]: collection},
-            ),
-            patch.object(manager, "_process_item", side_effect=pause_before_processing),
+        manager._process_item = pause_before_processing
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
         ):
             started = manager.start_collection(collection["id"])
         try:
-            self.assertTrue(processing.wait(10))
+            self.assertTrue(processing.wait(10), manager.get_job(started["id"]))
             active = manager.get_job(started["id"])
             self.assertEqual(active["status"], "running")
             self.assertIn("Preparing recording 1 of 1:", active["message"])
