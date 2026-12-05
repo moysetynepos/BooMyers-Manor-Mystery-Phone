@@ -191,7 +191,26 @@ class AudioPreparationTests(unittest.TestCase):
             if job["status"] not in {"queued", "running"}:
                 return job
             time.sleep(0.02)
-        raise AssertionError("Audio preparation job did not finish in time.")
+        job = manager.get_job(job_id)
+        if job["status"] not in {"queued", "running"}:
+            return job
+        active_item = next(
+            (
+                item
+                for item in job.get("items", [])
+                if item.get("status") == "running"
+            ),
+            None,
+        )
+        active_asset_id = active_item.get("asset_id") if active_item else None
+        active_stage = active_item.get("processing_stage") if active_item else None
+        raise AssertionError(
+            "Audio preparation job did not finish within "
+            f"{timeout}s: job_status={job.get('status')!r}, "
+            f"message={job.get('message')!r}, "
+            f"active_asset_id={active_asset_id!r}, "
+            f"active_stage={active_stage!r}."
+        )
 
     @staticmethod
     def _single_knock_collection():
@@ -838,10 +857,14 @@ class AudioPreparationTests(unittest.TestCase):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(request, timeout=3) as response:
+                with urllib.request.urlopen(request, timeout=15) as response:
                     self.assertEqual(response.status, 202)
                     started = json.loads(response.read())
-                completed = self._wait_for_job(manager, started["id"])
+                completed = self._wait_for_job(
+                    manager,
+                    started["id"],
+                    timeout=30,
+                )
         finally:
             server.shutdown()
             thread.join()
@@ -1074,6 +1097,75 @@ class AudioPreparationTests(unittest.TestCase):
             original_existing["content_sha256"],
         )
         self.assertEqual(paid_source.opener.requests, [])
+
+    def test_free_collection_preserves_unrelated_saved_paid_response(self):
+        procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
+        paid = copy.deepcopy(self._single_lyria_collection()["assets"][0])
+        collection = {
+            "id": "test_free_with_unrelated_saved_paid_response",
+            "name": "Free recovery isolation",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": [procedural],
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        paid_source = GoogleLyriaMusicSource(
+            opener=FakeOpener([]),
+            timeout=1,
+        )
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=paid_source,
+            request_interval=0,
+        )
+        previous_job_id = "f" * 32
+        previous_item = {
+            "asset_id": paid["id"],
+            "status": "failed",
+            "paid_request_attempt_count": 1,
+            "spec": paid,
+        }
+        manager._jobs[previous_job_id] = {
+            "id": previous_job_id,
+            "status": "completed_with_errors",
+            "updated_at": manager._now(),
+            "items": [previous_item],
+        }
+        manager._save_paid_response(
+            previous_job_id,
+            0,
+            {"totalTokenCount": 17},
+            b"saved paid response fixture",
+        )
+        response_path = manager._response_path(previous_item)
+        self.assertIsNotNone(response_path)
+
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            started = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=0,
+                confirm_paid_music=False,
+            )
+        completed = self._wait_for_job(manager, started["id"])
+
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["installed_recordings"], 1)
+        self.assertEqual(completed["actual_attempted_paid_requests"], 0)
+        self.assertEqual(self.engine.provider_requests, 0)
+        self.assertEqual(paid_source.opener.requests, [])
+        self.assertTrue(response_path.is_file())
+        self.assertEqual(
+            manager._response_path(
+                manager._jobs[previous_job_id]["items"][0]
+            ),
+            response_path,
+        )
 
     def test_collection_progress_reports_the_current_recording(self):
         collection = self._single_knock_collection()
@@ -2292,6 +2384,86 @@ class AudioPreparationTests(unittest.TestCase):
             metadata["suggested_duration_limits"]["maximum_seconds"], 35.0
         )
         self.assertEqual(metadata["default_playback_duration_seconds"], 8)
+
+    def test_unrepaired_telephone_quality_failure_keeps_measurements_and_master_reference(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        response_audio = make_wav(seconds=2.0)
+
+        class FixedMusicSource:
+            def generate(self, _asset, _engine, before_request, after_response):
+                before_request()
+                after_response({}, response_audio)
+                return {
+                    "content": response_audio,
+                    "filename": "retained-master.wav",
+                    "source": "Controlled offline fixture",
+                }
+
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=FixedMusicSource(),
+            request_interval=0,
+        )
+        initial_technical = {
+            "duration_seconds": 2.0,
+            "quality": {
+                "status": "high_level_review",
+                "peak_dbfs": -2.0,
+                "rms_dbfs": -10.0,
+                "clipped_fraction": 0.0,
+                "sample_count": 48000,
+            },
+        }
+        recovered_technical = {
+            "duration_seconds": 2.0,
+            "quality": {
+                "status": "clipping",
+                "peak_dbfs": -2.0,
+                "rms_dbfs": -10.0,
+                "clipped_fraction": 0.002,
+                "sample_count": 48000,
+            },
+        }
+        with (
+            patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ),
+            patch.object(
+                self.library,
+                "validate_audio_candidate",
+                side_effect=[initial_technical, recovered_technical],
+            ) as validate_audio,
+        ):
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+                selected_asset_ids=[spec["id"]],
+            )
+            failed = self._wait_for_job(manager, job["id"])
+
+        item = failed["items"][0]
+        diagnostic = item["source_diagnostics"]
+        self.assertEqual(item["status"], "needs_review")
+        self.assertEqual(item["processing_stage"], "telephone_quality_validation")
+        self.assertEqual(diagnostic["failed_quality_check"], "clipping")
+        self.assertEqual(diagnostic["measured"]["clipped_fraction"], 0.002)
+        self.assertEqual(
+            diagnostic["expected"]["clipped_fraction"], "at most 0.001"
+        )
+        self.assertTrue(diagnostic["local_gain_recovery_attempted"])
+        self.assertFalse(diagnostic["deterministic_local_recovery_possible"])
+        self.assertTrue(diagnostic["human_listening_review_required"])
+        self.assertFalse(diagnostic["provider_request_made_for_recovery"])
+        self.assertTrue(
+            (manager.root / diagnostic["master_reference"]).is_file()
+        )
+        self.assertEqual(validate_audio.call_count, 2)
+        self.assertEqual(failed["actual_attempted_paid_requests"], 1)
 
     def test_interrupted_lyria_request_is_not_replayed_after_restart(self):
         collection = self._single_lyria_collection()

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 from datetime import datetime
@@ -23,6 +24,11 @@ PIPELINE_REQUEST_BUDGETS = {
     "production": MAX_API_REQUESTS,
     "modular_experimental": engine.modular_generation.MAX_REQUESTS,
 }
+PIPELINE_RECOVERY_REQUEST_BUDGETS = {
+    "production": 4,
+    "modular_experimental": 7,
+}
+REQUEST_POLICIES = ("strict", "recovery-enabled")
 REVIEW_CHECKS = {
     "answer_follows",
     "sufficient_information",
@@ -59,6 +65,7 @@ TEXT_OUTPUT_PRICE_USD_PER_MILLION = 3.75
 TEXT_PRICING_VERIFIED_DATE = "2026-12-05"
 TEXT_PRICING_VALID_THROUGH_DATE = "2026-12-31"
 TEXT_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
+PROGRESS_INTERVAL_SECONDS = 10
 
 
 def _desktop_directory():
@@ -164,28 +171,146 @@ def _sanitized_error(error):
     if isinstance(
         error, (engine.GeminiRequestError, engine.GeminiGenerationError)
     ):
-        sanitized = {"category": error.category}
+        sanitized = {
+            "category": error.category,
+            "exception_type": type(error).__name__,
+        }
         if (
             isinstance(error, engine.GeminiRequestError)
             and error.status_code is not None
         ):
             sanitized["status_code"] = error.status_code
+            if error.provider_reason:
+                sanitized["provider_reason"] = error.provider_reason
+            sanitized["billing_status_uncertain"] = (
+                engine._billing_status_uncertain(error)
+            )
+        if isinstance(error, engine.GeminiGenerationError):
+            for name in (
+                "processing_stage",
+                "request_count",
+                "request_ceiling",
+                "recovery_attempted",
+                "report_reference",
+            ):
+                value = getattr(error, name, None)
+                if value is not None:
+                    sanitized[name] = value
         return sanitized
     if isinstance(error, urllib.error.HTTPError):
-        return {"category": "http_error", "status_code": error.code}
+        return {
+            "category": "http_error",
+            "exception_type": type(error).__name__,
+            "status_code": error.code,
+        }
     if isinstance(error, urllib.error.URLError):
-        return {"category": "network_error"}
+        reason = getattr(error, "reason", None)
+        sanitized = {
+            "category": "network_error",
+            "exception_type": type(error).__name__,
+        }
+        if reason is not None:
+            sanitized["reason_type"] = type(reason).__name__
+        return sanitized
     if isinstance(error, TimeoutError):
-        return {"category": "timeout"}
+        return {"category": "timeout", "exception_type": type(error).__name__}
     if isinstance(error, json.JSONDecodeError):
-        return {"category": "response_json_invalid"}
+        return {
+            "category": "response_json_invalid",
+            "exception_type": type(error).__name__,
+            "line": error.lineno,
+            "column": error.colno,
+        }
     if isinstance(error, ValueError):
-        return {"category": _validation_category(error)}
+        return {
+            "category": _validation_category(error),
+            "exception_type": type(error).__name__,
+        }
     if isinstance(error, RuntimeError):
-        return {"category": "generation_failed"}
+        return {
+            "category": "generation_failed",
+            "exception_type": type(error).__name__,
+        }
+    if isinstance(error, OSError):
+        sanitized = {
+            "category": "filesystem_or_process_error",
+            "exception_type": type(error).__name__,
+        }
+        if isinstance(error.errno, int):
+            sanitized["errno"] = error.errno
+        return sanitized
     if isinstance(error, (KeyError, IndexError, TypeError)):
-        return {"category": "response_shape_invalid"}
-    return {"category": "unexpected_error"}
+        return {
+            "category": "response_shape_invalid",
+            "exception_type": type(error).__name__,
+        }
+    return {
+        "category": "unexpected_error",
+        "exception_type": type(error).__name__,
+    }
+
+
+def _provider_failure_progress(error):
+    status_code = (
+        error.code
+        if isinstance(error, urllib.error.HTTPError)
+        else getattr(error, "status_code", None)
+    )
+    if status_code in {400, 401, 403}:
+        return {
+            "provider_request_active": False,
+            "provider_request_status": "permanent_rejection",
+            "billing_status": "provider_error_response_received_unverified",
+            "outcome": "provider_permanently_rejected_request",
+            "next_action": (
+                "Correct the rejected request, credential, or model access; "
+                "do not retry it unchanged. Review provider usage before any "
+                "new explicitly authorized run."
+            ),
+        }
+    if status_code == 429:
+        return {
+            "provider_request_active": False,
+            "provider_request_status": "rate_limited_or_quota_rejected",
+            "billing_status": "provider_error_response_received_unverified",
+            "outcome": "provider_returned_rate_limit_or_quota_rejection",
+            "next_action": (
+                "Wait for quota or rate limits to reset and review provider "
+                "usage. Do not retry automatically or increase the request ceiling."
+            ),
+        }
+    if status_code in {408, 504}:
+        return {
+            "provider_request_active": False,
+            "provider_request_status": "timeout_response_billing_uncertain",
+            "billing_status": "uncertain_after_timeout_response",
+            "outcome": "provider_timeout_response_received_billing_uncertain",
+            "next_action": (
+                "Check provider usage and the saved request journal before "
+                "authorizing another run; do not repeat this request automatically."
+            ),
+        }
+    if status_code is not None:
+        return {
+            "provider_request_active": False,
+            "provider_request_status": "provider_error_response_received",
+            "billing_status": "provider_error_response_received_unverified",
+            "outcome": "provider_error_response_received",
+            "next_action": (
+                "Review the provider error and usage before any new explicitly "
+                "authorized run; automatic retries are disabled."
+            ),
+        }
+    return {
+        "provider_request_active": None,
+        "provider_request_status": "uncertain_until_response",
+        "billing_status": "uncertain_until_response",
+        "outcome": "provider_request_failed_or_response_not_observed",
+        "next_action": (
+            "Review the request journal and saved responses. Do not retry an "
+            "attempt whose provider response or billing status is uncertain."
+        ),
+    }
 
 
 def _empty_metrics():
@@ -212,6 +337,55 @@ def _write_json_atomically(path, value):
         encoding="utf-8",
     )
     os.replace(temporary_path, path)
+
+
+def _print_progress_update(progress):
+    status = progress.get("status")
+    stage = " ".join(
+        str(progress.get("current_stage") or "setup")
+        .replace("_", " ")
+        .split()
+    )
+    elapsed = progress.get("elapsed_seconds", 0)
+    if status == "provider_request_in_progress":
+        active_elapsed = progress.get("active_request_elapsed_seconds", 0)
+        print(
+            f"Progress: {stage}; provider request "
+            f"{progress.get('step_number')}/{progress.get('maximum_authorized_requests')} "
+            f"is active ({active_elapsed:.0f}s waiting, {elapsed:.0f}s total).",
+            flush=True,
+        )
+    elif status == "provider_response_received":
+        print(
+            f"Progress: {stage}; provider response received, local validation "
+            f"is in progress ({elapsed:.0f}s total).",
+            flush=True,
+        )
+    elif status == "saved_response_replayed":
+        print(
+            f"Progress: {stage}; saved response replayed locally, no provider "
+            f"request made ({elapsed:.0f}s total).",
+            flush=True,
+        )
+    elif status == "completed":
+        print(
+            f"Progress: generation, validation, and required reviews passed "
+            f"({elapsed:.0f}s total).",
+            flush=True,
+        )
+    elif status in {
+        "failed",
+        "cancelled",
+        "provider_request_failed",
+        "local_validation_rejected",
+    }:
+        category = progress.get("error_category") or status
+        outcome = progress.get("outcome") or "operation did not complete"
+        print(
+            f"Progress: {stage}; {outcome} ({category}; {elapsed:.0f}s total). "
+            f"{progress.get('next_action') or ''}".strip(),
+            flush=True,
+        )
 
 
 def _token_cost_estimate(token_usage):
@@ -365,6 +539,7 @@ def run_confirmed_live_test(
     confirmation=None,
     request_timeout_seconds=None,
     generation_path="production",
+    request_policy="strict",
     theme_code="11",
     difficulty=1,
     creative_context=None,
@@ -372,6 +547,7 @@ def run_confirmed_live_test(
     audio_library=None,
     artifact_directory=None,
     saved_responses=None,
+    progress_callback=None,
 ):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required")
@@ -380,6 +556,8 @@ def run_confirmed_live_test(
         or generation_path not in PIPELINE_REQUEST_BUDGETS
     ):
         raise ValueError("Unsupported generation pipeline.")
+    if request_policy not in REQUEST_POLICIES:
+        raise ValueError("Unsupported request ceiling policy.")
     if (
         not isinstance(theme_code, str)
         or theme_code != "50" and theme_code not in engine.THEMES
@@ -387,7 +565,14 @@ def run_confirmed_live_test(
         raise ValueError("Unsupported ordinary adventure theme.")
     if type(difficulty) is not int or difficulty not in engine.DIFFICULTY_PROFILES:
         raise ValueError("Unsupported adventure difficulty.")
-    maximum_request_count = PIPELINE_REQUEST_BUDGETS[generation_path]
+    if progress_callback is not None and not callable(progress_callback):
+        raise ValueError("Progress callback must be callable.")
+    request_limits = (
+        PIPELINE_REQUEST_BUDGETS
+        if request_policy == "strict"
+        else PIPELINE_RECOVERY_REQUEST_BUDGETS
+    )
+    maximum_request_count = request_limits[generation_path]
 
     base_config = engine.GEMINI_TEXT_CONFIG
     config = engine.GeminiTextConfig(
@@ -420,8 +605,49 @@ def run_confirmed_live_test(
     )
     runtime_directory.mkdir(mode=0o700, exist_ok=True)
     journal_path = artifact_directory / "request-journal.json"
+    progress_path = artifact_directory / "progress.json"
     metrics = _empty_metrics()
     started_at = time.monotonic()
+    progress_lock = threading.Lock()
+
+    def update_progress(
+        status,
+        *,
+        current_stage,
+        step_number,
+        request_number,
+        provider_request_active,
+        provider_request_status,
+        active_request_elapsed_seconds=None,
+        outcome,
+        error_category=None,
+        next_action=None,
+    ):
+        snapshot = {
+            "schema_version": 1,
+            "status": status,
+            "generation_path": generation_path,
+            "current_stage": current_stage,
+            "step_number": step_number,
+            "request_number": request_number,
+            "maximum_authorized_requests": maximum_request_count,
+            "provider_request_active": provider_request_active,
+            "provider_request_status": provider_request_status,
+            "active_request_elapsed_seconds": (
+                round(active_request_elapsed_seconds, 1)
+                if active_request_elapsed_seconds is not None
+                else None
+            ),
+            "elapsed_seconds": round(time.monotonic() - started_at, 1),
+            "outcome": outcome,
+            "error_category": error_category,
+            "next_action": next_action,
+        }
+        with progress_lock:
+            _write_json_atomically(progress_path, snapshot)
+        if progress_callback is not None:
+            progress_callback(copy.deepcopy(snapshot))
+
     generation_duration = None
     failure = None
     state = None
@@ -445,6 +671,7 @@ def run_confirmed_live_test(
             {
                 "schema_version": 1,
                 "pipeline": generation_path,
+                "request_policy": request_policy,
                 "model": config.model,
                 "maximum_authorized_requests": maximum_request_count,
                 "attempted_provider_requests": metrics["request_count"],
@@ -507,21 +734,88 @@ def run_confirmed_live_test(
         metrics["request_attempts"].append(attempt)
         save_request_journal()
         request_started_at = time.monotonic()
+        step_number = metrics["request_count"]
+        update_progress(
+            "provider_request_in_progress",
+            current_stage=purpose,
+            step_number=step_number,
+            request_number=metrics["request_count"],
+            provider_request_active=True,
+            provider_request_status="active",
+            active_request_elapsed_seconds=0,
+            outcome="provider_request_started",
+            next_action="Wait for this response; do not start a duplicate request.",
+        )
+        stop_progress = threading.Event()
+
+        def report_active_provider_request():
+            while not stop_progress.wait(PROGRESS_INTERVAL_SECONDS):
+                elapsed = time.monotonic() - request_started_at
+                update_progress(
+                    "provider_request_in_progress",
+                    current_stage=purpose,
+                    step_number=step_number,
+                    request_number=metrics["request_count"],
+                    provider_request_active=True,
+                    provider_request_status="active",
+                    active_request_elapsed_seconds=elapsed,
+                    outcome="provider_request_still_active",
+                    next_action=(
+                        "Wait for this response; do not start a duplicate request."
+                    ),
+                )
+
+        progress_thread = threading.Thread(
+            target=report_active_provider_request,
+            name="mystery-provider-progress",
+            daemon=True,
+        )
+        progress_thread.start()
+        provider_error = None
         try:
             response = real_api_post(model, payload, request_key, timeout=timeout)
         except Exception as error:
+            provider_error = error
+        finally:
+            stop_progress.set()
+            progress_thread.join(timeout=PROGRESS_INTERVAL_SECONDS + 1)
+
+        if provider_error is not None:
             elapsed = round(time.monotonic() - request_started_at, 3)
             metrics["request_durations_seconds"].append(elapsed)
             metrics["failed_request_count"] += 1
-            sanitized = _sanitized_error(error)
+            sanitized = _sanitized_error(provider_error)
+            provider_failure = _provider_failure_progress(provider_error)
             attempt.update({
                 "status": "failed",
+                "billing_status": provider_failure["billing_status"],
+                "provider_request_status": provider_failure[
+                    "provider_request_status"
+                ],
+                "outcome": provider_failure["outcome"],
+                "next_action": provider_failure["next_action"],
                 "duration_seconds": elapsed,
                 "error": sanitized,
             })
             metrics["errors"].append(sanitized)
             save_request_journal()
-            raise
+            update_progress(
+                "provider_request_failed",
+                current_stage=purpose,
+                step_number=step_number,
+                request_number=metrics["request_count"],
+                provider_request_active=provider_failure[
+                    "provider_request_active"
+                ],
+                provider_request_status=provider_failure[
+                    "provider_request_status"
+                ],
+                active_request_elapsed_seconds=elapsed,
+                outcome=provider_failure["outcome"],
+                error_category=sanitized.get("category"),
+                next_action=provider_failure["next_action"],
+            )
+            raise provider_error
 
         elapsed = round(time.monotonic() - request_started_at, 3)
         metrics["request_durations_seconds"].append(elapsed)
@@ -538,9 +832,23 @@ def run_confirmed_live_test(
                 else None
             ),
         })
-        save_request_journal()
         _preserve_candidate(
             spoiler_directory, metrics["request_count"], response
+        )
+        save_request_journal()
+        update_progress(
+            "provider_response_received",
+            current_stage=purpose,
+            step_number=step_number,
+            request_number=metrics["request_count"],
+            provider_request_active=False,
+            provider_request_status="response_received",
+            active_request_elapsed_seconds=elapsed,
+            outcome="provider_response_saved_local_validation_pending",
+            next_action=(
+                "Wait for local validation; the saved response will be reused "
+                "for any authorized offline recovery."
+            ),
         )
         return response
 
@@ -554,16 +862,61 @@ def run_confirmed_live_test(
         if replay_queue is not None:
             if not replay_queue:
                 raise RuntimeError("saved_response_sequence_exhausted")
+            step_number = len(saved_responses) - len(replay_queue) + 1
             response = replay_queue.pop(0)
             _record_response_metadata(metrics, response)
-            return _replay_json_response(response)
+            try:
+                parsed = _replay_json_response(response)
+            except (KeyError, IndexError, TypeError, ValueError) as error:
+                _record_validation_failure(metrics, error)
+                update_progress(
+                    "local_validation_rejected",
+                    current_stage=request_purpose,
+                    step_number=step_number,
+                    request_number=metrics["request_count"],
+                    provider_request_active=False,
+                    provider_request_status="not_used_saved_response",
+                    outcome="saved_response_rejected_during_local_processing",
+                    error_category=_validation_category(error),
+                    next_action=(
+                        "Keep the original response and correct the local "
+                        "validation cause before authorizing any new request."
+                    ),
+                )
+                raise
+            update_progress(
+                "saved_response_replayed",
+                current_stage=request_purpose,
+                step_number=step_number,
+                request_number=metrics["request_count"],
+                provider_request_active=False,
+                provider_request_status="not_used_saved_response",
+                outcome="saved_response_loaded_for_local_processing",
+                next_action="Continue local validation; no provider request was made.",
+            )
+            return parsed
         try:
-            return real_gemini_text_json(
+            parsed = real_gemini_text_json(
                 prompt, request_key, request_purpose=request_purpose
             )
         except (KeyError, IndexError, TypeError, ValueError) as error:
             _record_validation_failure(metrics, error)
+            update_progress(
+                "local_validation_rejected",
+                current_stage=request_purpose,
+                step_number=metrics["request_count"],
+                request_number=metrics["request_count"],
+                provider_request_active=False,
+                provider_request_status="response_received",
+                outcome="provider_response_received_local_validation_rejected",
+                error_category=_validation_category(error),
+                next_action=(
+                    "Use the saved response for offline recovery; do not repeat "
+                    "the successful provider request."
+                ),
+            )
             raise
+        return parsed
 
     def measured_validate_case_data(*args, **kwargs):
         try:
@@ -584,7 +937,18 @@ def run_confirmed_live_test(
         return result
 
     isolated_media_directory = artifact_directory / "media"
+    generation_started_at = started_at
     try:
+        update_progress(
+            "preparing",
+            current_stage="isolated_setup",
+            step_number=0,
+            request_number=0,
+            provider_request_active=False,
+            provider_request_status="not_started",
+            outcome="preparing_isolated_run",
+            next_action="No provider request is active.",
+        )
         engine_config = {
             "BASE_DIR": str(runtime_directory),
             "STATE_FILE": str(runtime_directory / "case_state.json"),
@@ -647,6 +1011,7 @@ def run_confirmed_live_test(
                 generation_path=generation_path,
                 creative_context=creative_context,
                 private_profile=private_profile,
+                max_text_requests=maximum_request_count,
             )
             generation_duration = round(
                 time.monotonic() - generation_started_at, 3
@@ -658,22 +1023,149 @@ def run_confirmed_live_test(
             if not saved_state or saved_state.get("case_id") != state.get("case_id"):
                 raise RuntimeError("The isolated game state could not be reloaded")
             validation_status["isolated_game_state_saved"] = True
+    except KeyboardInterrupt:
+        failure = {"category": "cancelled"}
     except Exception as error:
         failure = _sanitized_error(error)
     if generation_duration is None:
         generation_duration = round(time.monotonic() - generation_started_at, 3)
 
     errors = list(metrics["errors"])
-    if failure and failure not in errors:
-        errors.append(failure)
+    if failure:
+        matching_error = next(
+            (
+                error
+                for error in reversed(errors)
+                if error.get("category") == failure.get("category")
+            ),
+            None,
+        )
+        if matching_error is None:
+            errors.append(failure)
+        elif matching_error != failure:
+            matching_error["generation_failure"] = failure
     error_category = (
         metrics["validation_failures"][0]
         if metrics["validation_failures"]
         else failure.get("category") if failure else None
     )
+    last_attempt = (
+        metrics["request_attempts"][-1]
+        if metrics["request_attempts"]
+        else None
+    )
+    current_stage = (
+        "complete"
+        if failure is None
+        else last_attempt.get("purpose")
+        if isinstance(last_attempt, dict)
+        else metrics["request_purposes"][-1]
+        if metrics["request_purposes"]
+        else "isolated_setup"
+    )
+    if failure is None:
+        final_progress = {
+            "status": "completed",
+            "provider_request_active": False,
+            "provider_request_status": "response_received"
+            if metrics["successful_request_count"]
+            else "not_used_saved_responses",
+            "outcome": "generation_validation_and_required_reviews_passed",
+            "next_action": "The validated case was saved in the isolated runtime.",
+        }
+    elif failure.get("category") == "cancelled":
+        final_progress = {
+            "status": "cancelled",
+            "provider_request_active": None
+            if last_attempt and last_attempt.get("status") == "in_progress"
+            else False,
+            "provider_request_status": "uncertain_after_interruption"
+            if last_attempt and last_attempt.get("status") == "in_progress"
+            else "not_active",
+            "outcome": "owner_cancelled_the_run",
+            "next_action": (
+                "Check the request journal and saved responses. Treat an "
+                "interrupted request as billing-uncertain and do not repeat it."
+            ),
+        }
+    elif last_attempt and last_attempt.get("status") == "succeeded":
+        final_progress = {
+            "status": "failed",
+            "provider_request_active": False,
+            "provider_request_status": "response_received",
+            "outcome": "provider_succeeded_but_local_processing_rejected_or_failed",
+            "next_action": (
+                "Use the saved response for offline validation or local recovery "
+                "before authorizing another provider request."
+            ),
+        }
+    elif last_attempt and last_attempt.get("status") == "failed":
+        final_progress = {
+            "status": "failed",
+            "provider_request_active": (
+                None
+                if last_attempt.get("billing_status") == "uncertain_until_response"
+                else False
+            ),
+            "provider_request_status": last_attempt.get(
+                "provider_request_status",
+                "uncertain_until_response",
+            ),
+            "outcome": last_attempt.get(
+                "outcome",
+                "provider_request_failed_or_response_not_observed",
+            ),
+            "next_action": last_attempt.get(
+                "next_action",
+                "Review the request journal before authorizing a new run.",
+            ),
+        }
+    elif replay_queue is not None and metrics["request_purposes"]:
+        final_progress = {
+            "status": "failed",
+            "provider_request_active": False,
+            "provider_request_status": "not_used_saved_response",
+            "outcome": "saved_response_local_processing_failed",
+            "next_action": (
+                "Keep the original response and correct the local validation "
+                "cause before authorizing any new request."
+            ),
+        }
+    else:
+        final_progress = {
+            "status": "failed",
+            "provider_request_active": False,
+            "provider_request_status": "not_started",
+            "outcome": "run_failed_before_provider_response",
+            "next_action": (
+                "Review the safe error category and processing stage; no "
+                "provider response is available for this stage."
+            ),
+        }
+    update_progress(
+        final_progress["status"],
+        current_stage=current_stage,
+        step_number=(
+            len(saved_responses) - len(replay_queue)
+            if replay_queue is not None
+            else metrics["request_count"]
+        ),
+        request_number=metrics["request_count"],
+        provider_request_active=final_progress["provider_request_active"],
+        provider_request_status=final_progress["provider_request_status"],
+        active_request_elapsed_seconds=None,
+        outcome=final_progress["outcome"],
+        error_category=error_category,
+        next_action=final_progress["next_action"],
+    )
     report = {
-        "status": "passed" if failure is None else "failed",
+        "status": "passed"
+        if failure is None
+        else "cancelled"
+        if failure.get("category") == "cancelled"
+        else "failed",
         "generation_path": generation_path,
+        "request_policy": request_policy,
         "theme_code": theme_code,
         "difficulty": difficulty,
         "creative_selection": (
@@ -686,6 +1178,9 @@ def run_confirmed_live_test(
         "thinking_level": config.thinking_level,
         "request_timeout_seconds": config.request_timeout_seconds,
         "maximum_request_count": maximum_request_count,
+        "recovery_request_allowance": (
+            maximum_request_count - PIPELINE_REQUEST_BUDGETS[generation_path]
+        ),
         "actual_request_count": metrics["request_count"],
         "successful_request_count": metrics["successful_request_count"],
         "failed_request_count": metrics["failed_request_count"],
@@ -715,6 +1210,12 @@ def run_confirmed_live_test(
         },
         "candidate_finish_reasons": metrics["candidate_finish_reasons"],
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
+        "processing_stage": current_stage,
+        "provider_request_active": final_progress["provider_request_active"],
+        "provider_request_status": final_progress["provider_request_status"],
+        "local_outcome": final_progress["outcome"],
+        "next_action": final_progress["next_action"],
+        "progress_file": "progress.json",
         "tts_request_count": 0,
         "case_structure_validated": validation_status["case_structure_validated"],
         "puzzle_review_passed": validation_status["puzzle_review_passed"],
@@ -755,8 +1256,16 @@ def main(argv=None):
         choices=tuple(PIPELINE_REQUEST_BUDGETS),
         default="production",
         help=(
-            "select production (2-request default) or the explicitly experimental "
-            "modular path (up to 5 requests)"
+            "select production or the modular experimental path"
+        ),
+    )
+    parser.add_argument(
+        "--request-policy",
+        choices=REQUEST_POLICIES,
+        default="strict",
+        help=(
+            "strict keeps the existing 2/5-request ceiling; recovery-enabled "
+            "allows up to 4/7 requests for targeted recovery"
         ),
     )
     args = parser.parse_args([] if argv is None else argv)
@@ -784,11 +1293,26 @@ def main(argv=None):
     print(f"Model: {request_config.model}")
     print(f"Thinking level: {request_config.thinking_level}")
     print(f"Request timeout: {request_config.request_timeout_seconds} seconds")
-    maximum_request_count = PIPELINE_REQUEST_BUDGETS[args.pipeline]
+    request_limits = (
+        PIPELINE_REQUEST_BUDGETS
+        if args.request_policy == "strict"
+        else PIPELINE_RECOVERY_REQUEST_BUDGETS
+    )
+    maximum_request_count = request_limits[args.pipeline]
     print(f"Generation pipeline: {args.pipeline}")
+    print(f"Request policy: {args.request_policy}")
     print(
         f"Maximum requests: {maximum_request_count} Gemini text requests "
-        "(one request per pipeline step; no retries or model fallback)."
+        "including failed and billing-uncertain submitted attempts."
+    )
+    print(
+        "Targeted recovery allowance: "
+        f"{maximum_request_count - PIPELINE_REQUEST_BUDGETS[args.pipeline]}"
+    )
+    print(
+        "Eligible confirmed HTTP 500/502/503 failures may receive one retry "
+        "within this ceiling; billing-uncertain requests and unchanged "
+        "validation failures are never repeated."
     )
     print("No TTS, Home Assistant, Asterisk, or telephone actions are used.")
     print(
@@ -814,6 +1338,8 @@ def main(argv=None):
         confirmation="RUN",
         request_timeout_seconds=request_config.request_timeout_seconds,
         generation_path=args.pipeline,
+        request_policy=args.request_policy,
+        progress_callback=_print_progress_update,
     )
     print("Spoiler-free live validation report:")
     print(json.dumps(report, indent=2))

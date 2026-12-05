@@ -14,26 +14,110 @@ condition:
       {% set job_id = trigger.json.job_id | default('') | string %}
       {{ job_id | length == 12 and job_id.isdigit() }}
 action:
-  - choose:
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.json.christmas | default(false) }}"
-          - condition: template
-            value_template: "{{ trigger.json.rehearsal | default(false) }}"
-        sequence:
-          - action: script.christmas_rehearsal_window
-            data:
-              job_id: "{{ trigger.json.job_id }}"
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.json.christmas | default(false) }}"
-        sequence:
-          - action: script.christmas_call_window
-            data:
-              job_id: "{{ trigger.json.job_id }}"
-    default:
-      - action: script.ring_mystery_phone
+  - if:
+      - condition: template
+        value_template: "{{ trigger.json.operational_failure | default(false) }}"
+    then:
+      - action: persistent_notification.create
+        continue_on_error: true
         data:
-          job_id: "{{ trigger.json.job_id }}"
-          attempt_id: "{{ trigger.json.attempt_id }}"
-          transition_id: "{{ trigger.json.transition_id | default('') }}"
+          notification_id: boomyers_operational_failure
+          title: BooMyers Mystery Phone needs attention
+          message: >-
+            BooMyers reported an operational failure at stage
+            {{ trigger.json.failure_stage | default('not recorded') }}
+            ({{ trigger.json.failure_category | default('unknown') }}).
+            Automatic recovery was
+            {% if trigger.json.recovery_attempted | default(false) %}attempted{% else %}not attempted{% endif %}.
+            {% if trigger.json.failure_stage | default('') == 'callback_delivery' %}
+            The telephone callback failed or expired. Prepared audio and
+            gameplay state remain available; no automatic callback was retried.
+            Dial 0202 to replay the last recording or 0505 to repeat the
+            current stage when appropriate.
+            {% elif trigger.json.callback_requested | default(true) %}
+            The caller's callback is pending and carries the offline recovery
+            message. No adventure state was advanced.
+            {% else %}
+            No telephone callback is pending. No adventure state was advanced.
+            Resolve the cause, then retry the same dial code manually.
+            {% endif %}
+            Unchanged uncertain or permanently rejected provider requests are
+            not repeated. Bounded targeted corrections may use the approved
+            recovery allowance.
+            Diagnostic report: {{ trigger.json.diagnostic_reference | default('preparation-progress/not-recorded.json') }}
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger.json.mobile_notification_service | default('') | string | length > 0 }}
+    then:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ trigger.json.mobile_notification_target | default('') | string | length > 0 }}
+            sequence:
+              - action: "{{ trigger.json.mobile_notification_service }}"
+                continue_on_error: true
+                data:
+                  title: BooMyers Mystery Phone needs attention
+                  message: >-
+                    Preparation failed at
+                    {{ trigger.json.failure_stage | default('not recorded') }}
+                    ({{ trigger.json.failure_category | default('unknown') }}).
+                    Automatic recovery was
+                    {% if trigger.json.recovery_attempted | default(false) %}attempted{% else %}not attempted{% endif %}.
+                    {% if trigger.json.callback_requested | default(true) %}
+                    A spoiler-free offline callback is pending.
+                    {% else %}
+                    No telephone callback is pending; owner action is required.
+                    {% endif %}
+                    Diagnostics: {{ trigger.json.diagnostic_reference | default('preparation-progress/not-recorded.json') }}
+                  target: "{{ trigger.json.mobile_notification_target }}"
+                  data:
+                    tag: boomyers_operational_failure
+        default:
+          - action: "{{ trigger.json.mobile_notification_service }}"
+            continue_on_error: true
+            data:
+              title: BooMyers Mystery Phone needs attention
+              message: >-
+                Preparation failed at
+                {{ trigger.json.failure_stage | default('not recorded') }}
+                ({{ trigger.json.failure_category | default('unknown') }}).
+                Automatic recovery was
+                {% if trigger.json.recovery_attempted | default(false) %}attempted{% else %}not attempted{% endif %}.
+                {% if trigger.json.callback_requested | default(true) %}
+                A spoiler-free offline callback is pending.
+                {% else %}
+                No telephone callback is pending; owner action is required.
+                {% endif %}
+                Diagnostics: {{ trigger.json.diagnostic_reference | default('preparation-progress/not-recorded.json') }}
+              data:
+                tag: boomyers_operational_failure
+  - if:
+      - condition: template
+        value_template: "{{ trigger.json.callback_requested | default(true) }}"
+    then:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.christmas | default(false) }}"
+              - condition: template
+                value_template: "{{ trigger.json.rehearsal | default(false) }}"
+            sequence:
+              - action: script.christmas_rehearsal_window
+                data:
+                  job_id: "{{ trigger.json.job_id }}"
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.christmas | default(false) }}"
+            sequence:
+              - action: script.christmas_call_window
+                data:
+                  job_id: "{{ trigger.json.job_id }}"
+        default:
+          - action: script.ring_mystery_phone
+            data:
+              job_id: "{{ trigger.json.job_id }}"
+              attempt_id: "{{ trigger.json.attempt_id }}"
+              transition_id: "{{ trigger.json.transition_id | default('') }}"

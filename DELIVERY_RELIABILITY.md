@@ -157,6 +157,45 @@ unverified; no live Home Assistant or Asterisk system was accessed.
   failures. A 2xx response only means Home Assistant accepted the webhook; it
   is not a delivery acknowledgement.
 
+## Optional owner-facing failure handoff
+
+`owner_failure_notifications_enabled` defaults to `false`. When an owner
+explicitly enables it after installing the matching Home Assistant automation,
+the existing local-only webhook can also create one persistent Home Assistant
+notification when adventure/audio preparation needs the offline fallback or
+cannot produce a callback, and when Asterisk reports a failed, busy,
+unanswered, unavailable, or timed-out callback. The notice contains only a safe
+processing-stage identifier, a normalized failure category, whether the
+callback is pending or failed, and a manual next action; it contains no answer,
+story text, profile data, credential, or provider response. A stable
+notification ID updates the same notice on duplicate/repeated handoffs. A
+failure-only handoff sets `callback_requested: false`, so it cannot start a
+telephone call. Successful preparation and playback send no failure notice,
+and no paid request or callback is retried by this feature. Failure handoffs
+include whether generation recovery was attempted and a local progress-report
+reference; the message does not include story content, answers, or provider
+response bodies.
+
+An optional Home Assistant Companion App route is also available and defaults
+off. The owner must first identify the actual `notify.mobile_app_*` service
+created by their Companion App device and enter that exact service in the
+add-on's `owner_mobile_notification_service` option; an optional owner-chosen
+target can be entered in `owner_mobile_notification_target`. Do not guess or
+copy a service name from another Home Assistant installation. Enabling
+`owner_mobile_notifications_enabled` also requires the persistent failure
+handoff to be enabled. The automation sends the same spoiler-free outcome,
+uses a stable notification tag for deduplication, and marks notification
+actions `continue_on_error` so a mobile-service failure cannot block the
+callback action or alter gameplay. Both routes remain disabled until the owner
+reviews and approves the deployment configuration.
+
+If Home Assistant is unavailable, the handoff itself can fail; the delivery
+journal retains the audio-preparation or webhook-failure outcome, but a
+Home-Assistant notification cannot be guaranteed while that service is
+unreachable. Keep the option disabled unless the matching automation has been
+reviewed and the owner has approved deployment. This feature was tested only
+with a mocked webhook and was not enabled or exercised against Home Assistant.
+
 Legacy Asterisk dial requests without `origin_channel_id` now fail closed with
 HTTP 409. Do not upgrade the add-on alone while leaving the old dialplan or
 Home Assistant script in place: the callback will be withheld, rather than
@@ -178,7 +217,12 @@ approving the pull request:
    secret, Asterisk `MYSTERY_PHONE_TOKEN`, and separate webhook ID. They must
    continue to match their current consumers; do not copy real values into the
    repository. Add or retain `handset_safety_delay_seconds: 5` in add-on
-   options (valid range: 5–120 seconds).
+   options (valid range: 5–120 seconds). Leave
+   `owner_failure_notifications_enabled: false` unless the owner separately
+   approves the persistent Home Assistant notification handoff and its matching
+   automation. Keep `owner_mobile_notifications_enabled: false` unless the
+   owner has also configured and verified their own Companion App service and
+   optional target.
 3. Merge the `mystery_phone_delivery_claim` and
    `mystery_phone_delivery_event` REST commands from
    `configuration_snippet.yaml` into Home Assistant's existing

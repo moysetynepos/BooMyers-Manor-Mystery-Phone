@@ -272,6 +272,7 @@ class DeliveryJournal:
         context,
         recording_type,
         fallback,
+        operational_failure=None,
     ):
         if not isinstance(context, dict):
             raise ValueError("Invalid delivery context.")
@@ -326,6 +327,47 @@ class DeliveryJournal:
         }
         if recording_type not in allowed_recording_types:
             raise ValueError("Invalid delivery recording type.")
+        if operational_failure is not None and (
+            not isinstance(operational_failure, dict)
+            or set(operational_failure) not in (
+                {"processing_stage", "failure_category"},
+                {
+                    "processing_stage",
+                    "failure_category",
+                    "recovery_attempted",
+                    "diagnostic_reference",
+                },
+            )
+            or not isinstance(operational_failure.get("processing_stage"), str)
+            or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}",
+                operational_failure.get("processing_stage", ""),
+            )
+            or not isinstance(operational_failure.get("failure_category"), str)
+            or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}",
+                operational_failure.get("failure_category", ""),
+            )
+            or (
+                "recovery_attempted" in operational_failure
+                and type(operational_failure["recovery_attempted"]) is not bool
+            )
+            or (
+                "diagnostic_reference" in operational_failure
+                and (
+                    not isinstance(
+                        operational_failure["diagnostic_reference"], str
+                    )
+                    or not re.fullmatch(
+                        r"(?:generation-recovery|preparation-progress)/"
+                        r"[A-Za-z0-9._-]{1,120}\.json",
+                        operational_failure["diagnostic_reference"],
+                    )
+                )
+            )
+            or not fallback
+        ):
+            raise ValueError("Invalid operational failure context.")
 
         with self._lock:
             attempt = self._data["attempts"].get(job_id)
@@ -347,6 +389,10 @@ class DeliveryJournal:
                 fallback=bool(fallback),
                 status="audio_prepared",
             )
+            if operational_failure is not None:
+                attempt["operational_failure"] = copy.deepcopy(
+                    operational_failure
+                )
             attempt["recording_file"] = f"{job_id}.wav"
             self._append_event(attempt, "audio_prepared")
             self._write()

@@ -48,6 +48,27 @@ schedules. Keep this directory private: its `SPOILERS` folder contains answers
 and may contain generated personalisation. The ordinary `BLIND` exports redact
 private profile names where they can be identified.
 
+The creative selection shown in the preview is the selection used by both
+pipelines and saved in the run manifest; it is not selected again after
+approval. Each comparison also stores a validated, per-run copy of the enabled
+audio catalogue under that run's `resources/audio-library` folder. This keeps
+both pipelines and later offline resume on the same asset revisions even if
+the reusable source library is edited. The source library is not changed, but
+the private results folder uses additional disk space for the snapshot.
+
+During text generation, the current stage and active provider wait are shown
+periodically and saved in each pipeline's `progress.json`. A received provider
+response is preserved before local validation. If a run is interrupted, first
+choose **Resume interrupted text-response validation offline** and select its
+comparison folder. This revalidates saved responses against the saved creative
+context and audio snapshot; it makes no provider request and does not retry an
+attempt whose response or billing status is uncertain.
+Provider failures are distinguished as request rejections, rate limits,
+received provider-error responses, or failures with no observed response.
+Reports include only safe error categories, exception types, HTTP status codes
+and a recommended next action; raw exception text is omitted. A returned error
+status does not establish whether the provider billed the request.
+
 ## Offline recovery checks
 
 The focused automated regression checks do not make paid provider requests:
@@ -55,6 +76,8 @@ The focused automated regression checks do not make paid provider requests:
 ```text
 py -3 -m unittest discover -s tests -p test_audio_preparation.py -v
 py -3 -m unittest discover -s tests -p test_comparative_test.py -v
+py -3 -m unittest discover -s tests -p test_production_live_test.py -v
+py -3 -m unittest discover -s tests -p test_modular_generation.py -v
 ```
 
 They simulate a received Lyria response, a local conversion/validation failure,
@@ -104,12 +127,27 @@ interpretation, cast, voice compatibility, profile selection, model
 configuration and audio-catalogue revision. The two adventures remain
 independent. Randomness is not claimed to be reproducible.
 
-**Recommended first owner test:** prepare and freeze the relevant free audio
-first, then run only Save Santa / Level 1 as one paired comparison. Stop after
-that pair and inspect provider-reported usage and the actual project billing
-before approving any other comparison. The Windows menu requires `AUDIO FROZEN`
-after showing the shared catalogue revision. Both pipelines then receive that
-same catalogue; changing the catalogue requires a new comparison.
+**Assignment 23G retest priority:** start with the existing saved comparison
+responses, not new generation or audio preparation. Use **Resume interrupted
+text-response validation offline** on run
+`a23-20261205-183322-8daaed` to exercise the corrected hint validation and
+local modular recovery without another provider request. Keep the saved
+responses and frozen 16-asset catalogue unchanged. Run
+`a23-20261205-183042-7e3a94` contains a Puzzle Designer request interrupted
+while active; its response and billing are uncertain, so do not repeat or count
+it as unbilled. Check actual provider usage before considering any new
+request.
+
+If the saved responses cannot produce a complete case, reconcile both runs'
+usage first. Only with separate owner authorization, run Save Santa / Level 1
+as **Production only**, using the existing two-request production ceiling and
+the reviewed creative context. Freeze and reuse the available audio catalogue;
+do not regenerate accepted recordings or add Commons, Lyria, or TTS requests
+for this first case. Review the complete case and its required puzzle/story
+reviews, then verify ordinary gameplay only in an owner-approved environment.
+After that first case is playable, proceed to a paired comparison. The menu
+requires `AUDIO FROZEN` before generation and shares that catalogue across both
+pipelines.
 
 Before each paid text comparison, the menu shows the selected actions,
 per-pipeline and pair request ceilings, model, thinking level and a maximum
@@ -132,11 +170,46 @@ Current planning prices are dated and shown in the menu and machine-readable
 reports. They are only used through their displayed validity date; recheck the
 official [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
 before any later paid test. Each text run requires you to type `RUN`. There are
-no automatic retries. If a provider attempt is interrupted, its billing may be
-uncertain; do not start a replacement automatically. A failed pipeline is
-recorded and the menu asks separately whether to continue the independent
-other pipeline. Saved responses can be reopened or revalidated offline without
-regenerating them.
+no automatic repeat of an uncertain or permanently rejected request. One
+confirmed transient HTTP 500/502/503 failure may receive one retry when the
+selected ceiling has room; that attempt is included in the ceiling.
+
+## Assignment 23G-A recovery and preparation deadline
+
+The comparison menu defaults to **Strict standard ceilings** and separately
+offers **Recovery-enabled ceilings**. Before `RUN`, it displays the selected
+per-pipeline and combined submitted-request ceilings:
+
+| Policy | Production | Modular | Paired comparison |
+| --- | ---: | ---: | ---: |
+| Strict standard | 2 | 5 | 7 |
+| Recovery-enabled | 4 | 7 | 11 |
+
+Failed, rejected, and billing-uncertain submitted attempts count. Recovery
+requests are reserved for a specific correctable defect, not routine
+generation. The pipelines preserve valid earlier stages, revalidate corrected
+content, and complete both required independent reviews before accepting an
+adventure. A review rejection that cannot safely be corrected within the
+remaining ceiling is a final failure; the tool does not silently change
+pipelines or start another adventure under a fresh budget. Interrupted
+billing-uncertain requests are never retried automatically. Existing
+comparison manifests and authorizations are not retrospectively expanded.
+
+Home Assistant's default overall preparation deadline is **30 minutes**
+(`preparation_deadline_seconds: 1800`; configurable from 15 to 60 minutes).
+This bounds generation, mandatory reviews, approved corrections, speech
+preparation, local audio processing, and callback readiness as one operation.
+Thirty minutes allows the five-stage modular pipeline and speech/audio work to
+finish without combining unbounded provider waits. Progress and the final
+failure stage are saved locally. If the deadline expires, the operation stops;
+a telephone callback can still use the validated offline message only if that
+fallback is ready. Mobile or persistent owner notices remain inactive until
+the owner configures and approves them during deployment.
+
+If a provider attempt is interrupted, its billing may be uncertain; do not start
+a replacement automatically. A failed pipeline is recorded and the menu asks
+separately whether to continue the independent other pipeline. Saved responses
+can be reopened or revalidated offline without regenerating them.
 
 ## Review without spoilers
 
@@ -285,27 +358,23 @@ generation and audio mixing do not originate a call or webhook.
   separately identified validated telephone asset. FFmpeg is required. This is
   local-only and never replaces the master.
 
-## Exact first comparison workflow
+## Comparative testing after the first playable adventure
 
-1. In the Windows menu, prepare `Christmas Essentials` free/procedural audio
-   and attempt the relevant free Commons acquisition; review its report.
-2. If useful, separately approve one Clip music generation. Verify the existing
-   project, model and current rate first. Review the resulting recording; only
-   consider one Pro test where an extended composition is needed.
-3. Freeze the available audio catalogue, then choose **Run one approved text
-   comparison** → **Save Santa / Level 1** → **Both**. Keep the selected
-   interpretation and shared character/cast settings. Authorize only that
-   pair. This requests at most two production and five modular text calls;
-   no TTS is automatically generated.
-4. Transfer `Case-A-ANSWER-BLIND.zip` and `Case-B-ANSWER-BLIND.zip` to Android.
+1. After the first complete adventure has been reviewed and is playable, freeze
+   the existing audio catalogue and choose **Run one approved text comparison**
+   → **Save Santa / Level 1** → **Both**. Keep the approved interpretation and
+   shared character/cast settings. Authorize the existing per-pipeline ceilings
+   only after reviewing earlier provider usage: at most two production and five
+   modular text calls. No TTS is automatically generated.
+2. Transfer `Case-A-ANSWER-BLIND.zip` and `Case-B-ANSWER-BLIND.zip` to Android.
    Upload each Markdown evidence file and scorecard to ChatGPT before opening
    any editorial package. ChatGPT and Copilot can independently solve and
    assess the written adventures.
-5. After written review, selectively synthesize the recommended core scene for
+3. After written review, selectively synthesize the recommended core scene for
    each case only when speech approval is appropriate. Listen privately to the
    telephone-quality mixes and record the scorecard. Add samples only to cover
    an unassessed dimension.
-6. Stop and compare actual provider usage and project billing before approving
+4. Stop and compare actual provider usage and project billing before approving
    another pair, more TTS, Operator preparation, music generation or retry.
 
 ## Resume and reports

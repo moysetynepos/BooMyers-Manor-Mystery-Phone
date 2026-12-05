@@ -376,6 +376,17 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertIn("Level 5 actual difficulty", prompt)
                 self.assertIn("contradictory constraints", prompt)
                 self.assertIn("complexity must never come at the expense of correctness", prompt)
+                normalized_prompt = " ".join(prompt.split())
+                self.assertIn(
+                    "Even after the third hint, the player must perform one "
+                    "meaningful final inference or action",
+                    normalized_prompt,
+                )
+                self.assertIn(
+                    "Earlier-stage answers may be recalled when needed to "
+                    "recover a clue",
+                    normalized_prompt,
+                )
                 self.assertIn("current stage's player-visible clue or recap", prompt)
                 self.assertIn("recent_reasoning_patterns", prompt)
                 self.assertIn("linked_numeric_relations", prompt)
@@ -859,6 +870,36 @@ class MysteryEngineTests(unittest.TestCase):
 
         self.assertTrue(engine.GEMINI_REQUEST_SLOT.acquire(timeout=1))
         engine.GEMINI_REQUEST_SLOT.release()
+
+    def test_provider_error_reason_is_bounded_and_raw_body_is_not_retained(self):
+        body = json.dumps({
+            "error": {
+                "status": "private-user@example.invalid",
+                "message": "Synthetic private provider detail.",
+            }
+        }).encode("utf-8")
+        provider_error = engine.urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/test",
+            400,
+            "Bad Request",
+            None,
+            io.BytesIO(body),
+        )
+        with patch.object(
+            engine.urllib.request, "urlopen", side_effect=provider_error
+        ):
+            with self.assertRaises(engine.GeminiRequestError) as raised:
+                engine._api_post_once(
+                    "gemini-3.8-flash",
+                    {},
+                    "private-api-key",
+                    timeout=45,
+                )
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIsNone(raised.exception.provider_reason)
+        self.assertNotIn("private-user", repr(raised.exception.__dict__))
+        self.assertNotIn("Synthetic private", repr(raised.exception.__dict__))
 
     def test_gemini_text_json_reports_sanitized_response_failures(self):
         cases = (
@@ -1486,7 +1527,13 @@ class MysteryEngineTests(unittest.TestCase):
                     with self.assertRaises(
                         engine.GeminiGenerationError
                     ) as raised:
-                        engine.generate_full_case("11", 1, "test-key", stage_count=5)
+                        engine.generate_full_case(
+                            "11",
+                            1,
+                            "test-key",
+                            stage_count=5,
+                            max_text_requests=2,
+                        )
                     saved_case = engine.load_state()
                 self.assertEqual(generator.call_count, 1)
                 self.assertEqual(raised.exception.category, "case_stage_count_invalid")
@@ -1496,6 +1543,268 @@ class MysteryEngineTests(unittest.TestCase):
                     (saved_case["current_stage"], saved_case["lives_left"], saved_case["hint_index"]),
                     (3, 2, 1),
                 )
+
+    def test_answer_revealing_hint_recovers_within_four_requests_and_preserves_responses(self):
+        rejected_case = valid_case()
+        answer = rejected_case["stages"][0]["answer"]
+        rejected_case["stages"][0]["hints"][2] = (
+            f"The answer is {answer}; dial it now."
+        )
+        corrected_case = valid_case()
+        review = valid_review(corrected_case)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "STATE_FILE", str(Path(directory) / "case_state.json")
+                ),
+                patch.object(
+                    engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
+                ),
+                patch.object(
+                    engine.random,
+                    "choices",
+                    return_value=[engine.THEMES["11"]["villains"][0]],
+                ),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[
+                        rejected_case,
+                        rejected_case,
+                        corrected_case,
+                        review,
+                    ],
+                ) as generator,
+            ):
+                state = engine.generate_full_case(
+                    "11", 1, "test-key", stage_count=5, persist_active=False
+                )
+            report_path = Path(directory) / state["generation_recovery_report"]
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(generator.call_count, 4)
+        self.assertEqual(state["generation_request_count"], 4)
+        self.assertEqual(state["generation_request_ceiling"], 4)
+        self.assertTrue(state["generation_recovery_attempted"])
+        self.assertEqual(
+            [attempt["request_purpose"] for attempt in report["attempts"]],
+            [
+                "story_generation",
+                "story_generation",
+                "story_generation",
+                "puzzle_review",
+            ],
+        )
+        self.assertEqual(report["recovery_request_count"], 2)
+        self.assertEqual(report["attempts"][0]["response"], rejected_case)
+        self.assertEqual(report["attempts"][2]["response"], corrected_case)
+        self.assertEqual(
+            state["case"]["stages"][0]["hints"][2],
+            corrected_case["stages"][0]["hints"][2],
+        )
+
+    def test_production_recovery_exhaustion_stops_before_review_and_never_exceeds_four(self):
+        rejected_case = valid_case()
+        answer = rejected_case["stages"][0]["answer"]
+        rejected_case["stages"][0]["hints"][2] = (
+            f"The answer is {answer}; dial it now."
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "STATE_FILE", str(Path(directory) / "case_state.json")
+                ),
+                patch.object(
+                    engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
+                ),
+                patch.object(
+                    engine.random,
+                    "choices",
+                    return_value=[engine.THEMES["11"]["villains"][0]],
+                ),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[
+                        rejected_case,
+                        rejected_case,
+                        rejected_case,
+                    ],
+                ) as generator,
+            ):
+                with self.assertRaises(engine.GeminiGenerationError) as raised:
+                    engine.generate_full_case(
+                        "11", 1, "test-key", stage_count=5, persist_active=False
+                    )
+                report = json.loads(
+                    (
+                        Path(directory) / raised.exception.report_reference
+                    ).read_text(encoding="utf-8")
+                )
+
+        self.assertEqual(generator.call_count, 3)
+        self.assertEqual(raised.exception.category, "stage_hint_answer_revealed")
+        self.assertEqual(raised.exception.request_count, 3)
+        self.assertEqual(raised.exception.request_ceiling, 4)
+        self.assertTrue(raised.exception.recovery_attempted)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["recovery_request_count"], 2)
+        self.assertEqual(len(report["attempts"]), 3)
+        self.assertNotIn(
+            "puzzle_review",
+            [attempt["request_purpose"] for attempt in report["attempts"]],
+        )
+
+    def test_request_budget_retries_only_one_transient_submitted_provider_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[
+                        engine.GeminiRequestError(
+                            "provider_error",
+                            status_code=503,
+                            provider_reason="UNAVAILABLE",
+                        ),
+                        {"ok": True},
+                    ],
+                ) as generator,
+            ):
+                budget = engine.GenerationRequestBudget(
+                    "production", maximum_requests=4
+                )
+                self.assertEqual(
+                    budget.request(
+                        "offline prompt",
+                        "test-key",
+                        "story_generation",
+                        reserve_after=1,
+                    ),
+                    {"ok": True},
+                )
+                budget.finish(final_stage="production_generation")
+                report = json.loads(
+                    Path(directory, budget.report_reference).read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+        self.assertEqual(generator.call_count, 2)
+        self.assertEqual(budget.request_count, 2)
+        self.assertEqual(budget.recovery_count, 1)
+        self.assertEqual(report["attempts"][0]["status"], "failed")
+        self.assertEqual(report["attempts"][0]["status_code"], 503)
+        self.assertEqual(
+            report["attempts"][0]["billing_status_uncertain"], False
+        )
+        self.assertEqual(report["attempts"][1]["request_kind"], "recovery")
+
+    def test_request_budget_never_retries_uncertain_or_permanent_provider_failures(self):
+        scenarios = (
+            (
+                "uncertain timeout",
+                engine.GeminiRequestError("timeout", request_submitted=True),
+                True,
+            ),
+            (
+                "permanent rejection",
+                engine.GeminiRequestError(
+                    "provider_error",
+                    status_code=400,
+                    provider_reason="INVALID_ARGUMENT",
+                ),
+                False,
+            ),
+            (
+                "gateway timeout response",
+                engine.GeminiRequestError(
+                    "provider_error", status_code=504
+                ),
+                True,
+            ),
+        )
+        for label, failure, billing_uncertain in scenarios:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                with (
+                    patch.object(engine, "BASE_DIR", directory),
+                    patch.object(
+                        engine,
+                        "gemini_text_json",
+                        side_effect=failure,
+                    ) as generator,
+                ):
+                    budget = engine.GenerationRequestBudget(
+                        "production", maximum_requests=4
+                    )
+                    with self.assertRaises(engine.GeminiRequestError):
+                        budget.request(
+                            "offline prompt",
+                            "test-key",
+                            "story_generation",
+                            reserve_after=1,
+                        )
+                    report = json.loads(
+                        Path(directory, budget.report_reference).read_text(
+                            encoding="utf-8"
+                        )
+                    )
+
+                self.assertEqual(generator.call_count, 1)
+                self.assertEqual(budget.request_count, 1)
+                self.assertEqual(len(report["attempts"]), 1)
+                self.assertEqual(
+                    report["attempts"][0]["billing_status_uncertain"],
+                    billing_uncertain,
+                )
+
+    def test_preparation_deadline_exhaustion_is_reported_at_the_current_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            progress = []
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "gemini_text_json") as generator,
+            ):
+                with self.assertRaises(engine.GeminiGenerationError) as raised:
+                    with engine.preparation_operation(
+                        "offline-deadline-test",
+                        900,
+                        progress_callback=progress.append,
+                    ):
+                        with patch.object(
+                            engine,
+                            "operation_remaining_seconds",
+                            return_value=0,
+                        ):
+                            engine._require_preparation_time(
+                                "local_audio_processing"
+                            )
+                report = json.loads(
+                    (
+                        Path(directory)
+                        / "preparation-progress"
+                        / "offline-deadline-test.json"
+                    ).read_text(encoding="utf-8")
+                )
+
+        self.assertEqual(
+            raised.exception.category, "preparation_deadline_exhausted"
+        )
+        self.assertEqual(
+            raised.exception.processing_stage, "local_audio_processing"
+        )
+        generator.assert_not_called()
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["stage"], "local_audio_processing")
+        self.assertEqual(
+            report["failure_category"], "preparation_deadline_exhausted"
+        )
+        self.assertEqual(progress[-1]["status"], "failed")
 
     def test_failed_puzzle_review_does_not_regenerate_or_log_review_text(self):
         case = valid_case()
@@ -1526,7 +1835,11 @@ class MysteryEngineTests(unittest.TestCase):
             ):
                 with self.assertRaises(engine.GeminiGenerationError) as raised:
                     engine.generate_full_case(
-                        "11", 1, "test-key", stage_count=5
+                        "11",
+                        1,
+                        "test-key",
+                        stage_count=5,
+                        max_text_requests=2,
                     )
 
         self.assertEqual(

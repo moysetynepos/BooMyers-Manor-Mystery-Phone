@@ -219,6 +219,39 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
             "The witness gave 4, then 8; the second report mentions 3 and 1.", "4831"
         ))
 
+    def test_production_hints_reject_current_answer_but_allow_prior_stage_code(self):
+        fixture = next(
+            item for item in BENCHMARK["puzzles"]
+            if item["id"].startswith("adult-level-1")
+        )
+        stage = copy.deepcopy(fixture["stage"])
+        answer = stage["answer"]
+        stage["hints"][2] = f"The answer is {answer}; dial it now."
+
+        diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+            {"stages": [stage]},
+            difficulty=fixture["difficulty"],
+            reserved_codes=engine.RESERVED_CODES,
+            check_variety=False,
+        )
+
+        self.assertIn("stage_hint_answer_revealed", diagnostics)
+
+        earlier_answer = next(
+            code for code in ("7315", "8426") if code != answer
+        )
+        stage["hints"][2] = (
+            f"Recall the earlier stage's code {earlier_answer} before "
+            "comparing the current clues."
+        )
+        diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+            {"stages": [stage]},
+            difficulty=fixture["difficulty"],
+            reserved_codes=engine.RESERVED_CODES,
+            check_variety=False,
+        )
+        self.assertNotIn("stage_hint_answer_revealed", diagnostics)
+
     def test_cross_stage_dependencies_and_christmas_difficulty_cap(self):
         stages = []
         for index, fixture in enumerate(

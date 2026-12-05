@@ -25,7 +25,13 @@ async function request(path, options = {}) {
   const type = response.headers.get("content-type") || "";
   const body = type.includes("application/json") ? await response.json() : await response.text();
   if (!response.ok) {
-    const message = body && body.error ? body.error : `Request failed (${response.status}).`;
+    const message = body && body.error
+      ? [
+        body.error,
+        body.stage ? `Stage: ${body.stage}.` : "",
+        body.next_action ? `Next action: ${body.next_action}` : "",
+      ].filter(Boolean).join(" ")
+      : `Request failed (${response.status}).`;
     throw new Error(message);
   }
   return body;
@@ -679,6 +685,46 @@ async function refreshJobs() {
     showStatus(error.message, true);
   }
 }
+
+byId("audio-bundle-input").addEventListener("change", (event) => {
+  byId("audio-bundle-import-button").disabled =
+    !event.currentTarget.files?.length;
+});
+
+byId("audio-bundle-import-button").addEventListener("click", async () => {
+  const input = byId("audio-bundle-input");
+  const file = input.files?.[0];
+  if (!file) return;
+  if (!window.confirm(
+    "Import and validate this BooMyers audio-library ZIP? Existing destination assets will not be replaced and review states will not be changed.",
+  )) {
+    return;
+  }
+  const button = byId("audio-bundle-import-button");
+  button.disabled = true;
+  showStatus(
+    `Uploading ${file.size} bytes. Keep this panel open while the bundle is validated and imported.`,
+  );
+  try {
+    const result = await request("api/library/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: file,
+    });
+    await Promise.all([refreshAssets(), refreshCollectionPlan()]);
+    input.value = "";
+    showStatus(
+      `${result.imported_asset_count} new assets imported; ` +
+      `${result.already_present_asset_count} already present; ` +
+      `${result.imported_revision_count} recording revisions added. ` +
+      "Review and eligibility states were preserved; no recordings were approved or replaced.",
+    );
+  } catch (error) {
+    showStatus(error.message, true);
+  } finally {
+    button.disabled = !input.files?.length;
+  }
+});
 
 byId("collection-select").addEventListener("change", refreshCollectionPlan);
 byId("collection-preview-button").addEventListener("click", refreshCollectionPlan);

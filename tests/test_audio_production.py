@@ -19,8 +19,13 @@ from mystery_phone.audio_library import (
     AudioLibraryConflict,
     AudioLibraryError,
     AudioStorageLow,
+    export_audio_library_bundle,
     reusable_speech_text_sha256,
     validate_cue_specification,
+)
+from mystery_phone.audio_preparation import (
+    _audio_is_usable,
+    _audio_review_reason,
 )
 from mystery_phone import engine
 from mystery_phone.audio_management import create_server
@@ -87,6 +92,25 @@ class AudioLibraryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_local_telephone_gain_adjustment_recovers_high_level_master(self):
+        master = make_wav(amplitude=30000)
+
+        original = self.library.validate_audio_candidate(master, "master.wav")
+        recovered = self.library.validate_audio_candidate(
+            master,
+            "master.wav",
+            telephone_gain_db=-8.0,
+        )
+
+        self.assertEqual(original["quality"]["status"], "high_level_review")
+        quality = recovered["quality"]
+        self.assertEqual(quality["status"], "valid")
+        self.assertGreaterEqual(quality["peak_dbfs"], -54.19)
+        self.assertLess(quality["peak_dbfs"], -0.46)
+        self.assertGreaterEqual(quality["rms_dbfs"], -66.23)
+        self.assertLess(quality["rms_dbfs"], -6.23)
+        self.assertLessEqual(quality["clipped_fraction"], 0.001)
 
     def test_default_seeded_library_contains_playable_save_santa_signature(self):
         library = AudioLibrary(
@@ -160,6 +184,21 @@ class AudioLibraryTests(unittest.TestCase):
                 {"description": "A stale edit."},
                 expected_metadata_revision=asset["metadata_revision"],
             )
+
+    def test_owner_review_required_recording_is_not_playable_or_catalogue_eligible(self):
+        asset = make_asset(
+            self.library,
+            "save_santa.review_required",
+            themes=["save_santa"],
+        )
+        asset["technical_metadata"]["approval_status"] = "needs_review"
+        asset["technical_metadata"]["quality_review_reason"] = ""
+
+        self.assertFalse(self.library._has_valid_recording(asset))
+        self.assertFalse(_audio_is_usable(asset, self.library))
+        self.assertIn("owner approval", _audio_review_reason(asset, self.library))
+        with patch.object(self.library, "list_assets", return_value=[asset]):
+            self.assertEqual(self.library.prompt_catalog("save_santa"), [])
 
     def test_local_selection_respects_theme_character_interpretation_and_enabled(self):
         make_asset(
@@ -828,6 +867,113 @@ class AudioManagementTests(unittest.TestCase):
         )
         self.assertEqual(self.server.trusted_proxy_ip, "127.0.0.1")
         self.assertEqual(SUPERVISOR_INGRESS_IP, "172.30.32.2")
+
+    def test_bulk_bundle_import_preserves_unreviewed_puzzle_eligibility(self):
+        source = AudioLibrary(
+            Path(self.temporary_directory.name) / "source-library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        incoming = make_asset(
+            source,
+            "shared.puzzle_sound.unreviewed",
+            category="puzzle_sound",
+            puzzle_safety="not_verified",
+        )
+        existing = make_asset(
+            self.library,
+            "shared.weather.existing",
+            description="Keep this destination recording.",
+        )
+        existing_audio = self.library.read_audio(existing["id"])
+        original_existing_revision = existing["revision"]
+        bundle_path = Path(self.temporary_directory.name) / "audio-library.zip"
+        manifest = export_audio_library_bundle(source, bundle_path)
+
+        response = self.request(
+            "/api/library/import",
+            method="POST",
+            body=bundle_path.read_bytes(),
+            headers=self.ingress_headers({
+                "Content-Type": "application/zip",
+            }),
+        )
+
+        result = json.loads(response.read())
+        imported = self.library.get_asset(incoming["id"])
+        preserved = self.library.get_asset(existing["id"])
+        self.assertEqual(response.code, 200)
+        self.assertEqual(manifest["asset_count"], 1)
+        self.assertEqual(result["imported_asset_count"], 1)
+        self.assertEqual(result["imported_revision_count"], 1)
+        self.assertFalse(result["approval_state_changed"])
+        self.assertEqual(imported["puzzle_safety"], "not_verified")
+        self.assertEqual(imported["enabled"], incoming["enabled"])
+        self.assertEqual(preserved["revision"], original_existing_revision)
+        self.assertEqual(
+            preserved["description"],
+            "Keep this destination recording.",
+        )
+        self.assertEqual(
+            self.library.read_audio(existing["id"]),
+            existing_audio,
+        )
+
+    def test_bulk_bundle_import_rejects_conflicting_ids_and_invalid_archives(self):
+        source = AudioLibrary(
+            Path(self.temporary_directory.name) / "conflicting-source",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        destination_asset = make_asset(
+            self.library,
+            "shared.weather.conflict",
+            description="Destination description remains authoritative.",
+        )
+        make_asset(
+            source,
+            destination_asset["id"],
+            description="Different source description.",
+        )
+        bundle_path = Path(self.temporary_directory.name) / "conflict.zip"
+        export_audio_library_bundle(source, bundle_path)
+
+        conflict = self.request(
+            "/api/library/import",
+            method="POST",
+            body=bundle_path.read_bytes(),
+            headers=self.ingress_headers({
+                "Content-Type": "application/zip",
+            }),
+        )
+        invalid = self.request(
+            "/api/library/import",
+            method="POST",
+            body=b"not a zip bundle",
+            headers=self.ingress_headers({
+                "Content-Type": "application/zip",
+            }),
+        )
+
+        self.assertEqual(conflict.code, 409)
+        self.assertEqual(invalid.code, 400)
+        self.assertEqual(
+            self.library.get_asset(destination_asset["id"])["description"],
+            "Destination description remains authoritative.",
+        )
+        self.assertEqual(
+            [asset["id"] for asset in self.library.list_assets()],
+            [destination_asset["id"]],
+        )
+        self.assertTrue(
+            json.loads(conflict.read())["error"].startswith(
+                "An imported stable asset ID conflicts"
+            )
+        )
+        self.assertEqual(
+            json.loads(invalid.read())["stage"],
+            "bundle_validation_or_install",
+        )
 
     def test_upload_search_metadata_edit_preview_and_safe_replace(self):
         body, content_type = self.multipart(

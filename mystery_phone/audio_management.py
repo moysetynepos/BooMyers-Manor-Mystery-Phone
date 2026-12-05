@@ -8,8 +8,10 @@ import io
 import json
 import logging
 import mimetypes
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import urllib.parse
 import wave
@@ -26,6 +28,7 @@ if __package__:
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         REUSABLE_SPEECH_KEYS,
+        import_audio_library_bundle,
         reusable_speech_text_sha256,
     )
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
@@ -40,6 +43,7 @@ else:
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         REUSABLE_SPEECH_KEYS,
+        import_audio_library_bundle,
         reusable_speech_text_sha256,
     )
     from audio_preparation import AudioPreparationError, AudioPreparationManager
@@ -723,6 +727,181 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
         path = self._path()
+        if path == "/api/library/import":
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type not in {
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/octet-stream",
+            }:
+                return self._send_json(415, {
+                    "error": "Choose the existing BooMyers audio-library ZIP bundle.",
+                    "stage": "upload_validation",
+                    "next_action": (
+                        "Export a validated ZIP with the Windows BooMyers "
+                        "diagnostic, then select that file here."
+                    ),
+                })
+            try:
+                expected_bytes = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self._send_json(400, {
+                    "error": "The bundle upload length is invalid.",
+                    "stage": "upload_validation",
+                    "next_action": "Select the ZIP again and retry the import.",
+                })
+            maximum_bytes = self.server.library.soft_limit_bytes
+            if expected_bytes <= 0 or expected_bytes > maximum_bytes:
+                return self._send_json(413, {
+                    "error": (
+                        f"The bundle size is {expected_bytes} bytes; the "
+                        f"destination accepts at most {maximum_bytes} bytes."
+                    ),
+                    "stage": "upload_validation",
+                    "expected_bytes": expected_bytes,
+                    "maximum_bytes": maximum_bytes,
+                    "next_action": (
+                        "Check destination storage and export a smaller "
+                        "validated collection if necessary."
+                    ),
+                })
+
+            temporary_path = None
+            received_bytes = 0
+            imported = None
+            import_failure = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    prefix=".audio-bundle-upload-",
+                    suffix=".zip",
+                    dir=self.server.library.root,
+                    delete=False,
+                ) as bundle_file:
+                    temporary_path = Path(bundle_file.name)
+                    remaining = expected_bytes
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError(
+                                "The bundle upload ended early: expected "
+                                f"{expected_bytes} bytes and received "
+                                f"{received_bytes}."
+                            )
+                        bundle_file.write(chunk)
+                        received_bytes += len(chunk)
+                        remaining -= len(chunk)
+                    bundle_file.flush()
+                    os.fsync(bundle_file.fileno())
+                imported = import_audio_library_bundle(
+                    self.server.library,
+                    temporary_path,
+                )
+            except AudioStorageLow as error:
+                import_failure = (
+                    507,
+                    "destination_storage",
+                    str(error),
+                    "Free or expand the configured audio-library storage before retrying.",
+                )
+            except AudioLibraryConflict as error:
+                import_failure = (
+                    409,
+                    "destination_conflict",
+                    str(error),
+                    "Resolve the stable-ID conflict before importing; no existing asset was replaced.",
+                )
+            except AudioLibraryError as error:
+                import_failure = (
+                    400,
+                    "bundle_validation_or_install",
+                    str(error),
+                    "Keep the source bundle unchanged, review this message, then retry only after correcting the reported cause.",
+                )
+            except ValueError as error:
+                import_failure = (
+                    400,
+                    "bundle_transfer",
+                    str(error),
+                    "Check the selected file and repeat the upload with the same validated bundle.",
+                )
+            except OSError as error:
+                LOG.error(
+                    "Audio bundle import failed stage=transfer_or_install "
+                    "errno=%s category=%s.",
+                    error.errno,
+                    type(error).__name__,
+                )
+                import_failure = (
+                    507 if error.errno == errno.ENOSPC else 500,
+                    "transfer_or_install",
+                    (
+                        f"Audio bundle processing failed (OS error "
+                        f"{error.errno or 'unknown'}: "
+                        f"{error.strerror or type(error).__name__})."
+                    ),
+                    "Check add-on storage and file access; existing assets were not intentionally replaced.",
+                )
+            finally:
+                if temporary_path is not None:
+                    try:
+                        temporary_path.unlink()
+                    except FileNotFoundError:
+                        cleanup_failure = None
+                    except OSError as error:
+                        LOG.error(
+                            "Audio bundle temporary cleanup failed "
+                            "stage=temporary_file_cleanup category=%s.",
+                            type(error).__name__,
+                        )
+                        cleanup_failure = error
+                    else:
+                        cleanup_failure = None
+                else:
+                    cleanup_failure = None
+
+            if cleanup_failure is not None:
+                response = {
+                    "error": (
+                        "The temporary bundle could not be removed after "
+                        "processing; do not repeat the import until its result "
+                        "is checked."
+                    ),
+                    "stage": "temporary_file_cleanup",
+                    "temporary_file": temporary_path.name,
+                    "next_action": (
+                        "Check the import result and add-on storage before "
+                        "retrying; existing recordings remain preserved."
+                    ),
+                }
+                if imported is not None:
+                    response["import_result"] = imported
+                    response["import_status"] = "completed"
+                elif import_failure is not None:
+                    response["import_status"] = "failed"
+                    response["failure_stage"] = import_failure[1]
+                return self._send_json(500, response)
+            if import_failure is not None:
+                status, stage, message, next_action = import_failure
+                return self._send_json(status, {
+                    "error": message,
+                    "stage": stage,
+                    "expected_bytes": expected_bytes,
+                    "actual_bytes": received_bytes,
+                    "next_action": next_action,
+                    "approval_state_changed": False,
+                    "existing_assets_replaced": 0,
+                })
+            return self._send_json(200, {
+                **imported,
+                "stage": "validated_bundle_import",
+                "approval_state_changed": False,
+                "existing_assets_replaced": 0,
+                "message": (
+                    "The validated bundle was imported. Review and eligibility "
+                    "states were preserved; import does not approve recordings."
+                ),
+            })
         if path == "/api/speech/prepare":
             try:
                 asset = self._speech_metadata(self._json_body())

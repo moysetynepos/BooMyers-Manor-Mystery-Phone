@@ -190,6 +190,17 @@ these counts for successful and failed acquisitions. These larger bounded
 searches and query synonyms do not relax the CC0/public-domain/CC BY allowlist
 or semantic relevance rules.
 
+When a telephone derivative needs review, the item report records the actual
+processing stage, failed quality check, measured peak/RMS/clipping values,
+acceptable ranges, any deterministic gain-recovery attempt, and whether owner
+listening review remains necessary. A paid Lyria master is retained with a
+local recovery reference; retrying its local processing does not make another
+paid request. Recordings marked `needs_review` or `rejected` are not eligible
+for gameplay or prompt catalogues, and Operator assets without valid
+preparation/approval show an actionable review reason. The two owner-reported
+Lyria recordings are not present in the development library, so their exact
+measurements could not be reproduced; no accepted recording was regenerated.
+
 Openverse was investigated as a possible free search fallback. Its API can
 return per-item licence and attribution metadata, but the audio itself is
 hosted by multiple third parties; those download hosts and redirects need
@@ -242,6 +253,28 @@ recordings install successfully. Windows CI also exercises the diagnostic's
 menu workflows against mocked provider responses and isolated temporary
 storage; those checks make no paid API requests.
 
+### Bulk transfer from Windows to Home Assistant
+
+1. On Windows, run the existing BooMyers diagnostic and choose **Export
+   validated diagnostic audio assets for later transfer**. It creates
+   `transfer/audio-library-a23.zip` under the displayed results folder
+   (normally `Desktop/BooMyers-Test-Results/Assignment-23`).
+2. Transfer that ZIP to the computer used to open the Home Assistant
+   administrator panel. Do not unpack, rename, or edit the archive.
+3. Open **Audio Library**, select the ZIP under **Bulk transfer from Windows**,
+   and choose **Validate and import bundle**.
+4. Confirm the result in the panel. Browse and listen to imported recordings
+   as needed; the import does not change approval or puzzle-eligibility state.
+
+The existing export includes enabled, technically valid recordings with their
+full revision histories. The validated import preserves masters, telephone
+derivatives, stable IDs, themes, narrative descriptions, hashes, source and
+licence provenance, and current eligibility state. Matching assets are left
+alone; conflicting stable IDs are rejected without replacing the destination.
+Invalid archives and recordings are rejected, and import never approves an
+asset. The route uses the existing admin-only Home Assistant ingress and
+installs into `/data/audio_library/`; it does not expose a new network port.
+
 ### Optional original Christmas music
 
 The collection includes eight ready-made instrumental prompts for magical
@@ -267,6 +300,12 @@ the content-addressed internal library files are not renamed or edited.
 Future prompt selection now calls for the intended mood and characteristic
 instruments at the start, self-contained resolved signatures for short opening
 and closing cues, and gradual development for longer atmospheric passages.
+Future Christmas prompts specifically favor warm piano, orchestral strings,
+traditional Christmas and sleigh bells, celesta, glockenspiel, and nostalgic
+Christmas-film orchestration; festive instrumentation should appear early in
+short cues, with natural musical phrasing and endings. Avoid prominent
+panpipe-like leads and generic fantasy-game styling unless the selected scene
+specifically calls for them.
 Existing masters are preserved; use the local trim/fade derivative tools for
 practical edits rather than regenerating an accepted recording.
 

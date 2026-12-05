@@ -1,5 +1,6 @@
 """Bounded, provider-neutral experimental adventure generation contracts."""
 
+import copy
 import json
 import logging
 import random
@@ -107,6 +108,7 @@ _REVELATION_FIELDS = {
     "description",
     "supported_by_fact_ids",
 }
+_REVELATION_FIELDS_WITH_MOMENT = _REVELATION_FIELDS | {"reveal_moment"}
 _PROGRESSION_FIELDS = {
     "stage",
     "plot_beat",
@@ -212,8 +214,9 @@ _STAGE_DIRECTION_MARKERS = re.compile(
 class ModularGenerationError(ValueError):
     """A safe, spoiler-free modular-generation rejection category."""
 
-    def __init__(self, category):
+    def __init__(self, category, diagnostics=None):
         self.category = category
+        self.diagnostics = list(diagnostics or [])
         super().__init__(category)
 
 
@@ -263,6 +266,95 @@ def _reject(category):
 
 def _prompt_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _same_stage_revelation_timing_repair_candidate(foundation):
+    if not isinstance(foundation, dict):
+        return False
+    revelations = foundation.get("revelations")
+    facts = foundation.get("established_facts")
+    if (
+        not isinstance(revelations, list)
+        or not revelations
+        or len(revelations) > 5
+        or not isinstance(facts, list)
+    ):
+        return False
+    fact_by_id = {
+        fact.get("fact_id"): fact
+        for fact in facts
+        if isinstance(fact, dict) and isinstance(fact.get("fact_id"), str)
+    }
+    seen_ids = set()
+    repair_needed = False
+    for revelation in revelations:
+        if not isinstance(revelation, dict):
+            return False
+        fields = set(revelation)
+        if (
+            fields != _REVELATION_FIELDS
+            and fields != _REVELATION_FIELDS_WITH_MOMENT
+        ):
+            return False
+        revelation_id = revelation.get("revelation_id")
+        reveal_stage = revelation.get("reveal_stage")
+        supported = revelation.get("supported_by_fact_ids")
+        if (
+            not _is_text(revelation_id, 64)
+            or re.fullmatch(r"revelation_[A-Za-z0-9_]{1,48}", revelation_id) is None
+            or revelation_id in seen_ids
+            or type(reveal_stage) is not int
+            or not 2 <= reveal_stage <= STAGE_COUNT
+            or not _is_text(revelation.get("description"), 1200)
+            or not _unique_strings(supported, 1, 10)
+        ):
+            return False
+        seen_ids.add(revelation_id)
+        reveal_moment = revelation.get("reveal_moment")
+        if fields == _REVELATION_FIELDS_WITH_MOMENT and reveal_moment not in {
+            "investigation",
+            "after_correct_answer",
+        }:
+            return False
+        same_stage_support = False
+        for fact_id in supported:
+            fact = fact_by_id.get(fact_id)
+            if not isinstance(fact, dict):
+                return False
+            first_stage = fact.get("first_revealed_stage")
+            first_moment = fact.get("first_revealed_moment")
+            if type(first_stage) is not int or first_stage > reveal_stage:
+                return False
+            if first_stage == reveal_stage:
+                if first_moment != "investigation":
+                    return False
+                same_stage_support = True
+        if same_stage_support:
+            if reveal_moment == "after_correct_answer":
+                continue
+            if fields == _REVELATION_FIELDS:
+                repair_needed = True
+                continue
+            return False
+    return repair_needed
+
+
+def _repair_same_stage_revelation_timing(foundation):
+    if not _same_stage_revelation_timing_repair_candidate(foundation):
+        return None
+    repaired = copy.deepcopy(foundation)
+    fact_by_id = {
+        fact["fact_id"]: fact
+        for fact in repaired["established_facts"]
+    }
+    for revelation in repaired["revelations"]:
+        if set(revelation) == _REVELATION_FIELDS and any(
+            fact_by_id[fact_id]["first_revealed_stage"]
+            == revelation["reveal_stage"]
+            for fact_id in revelation["supported_by_fact_ids"]
+        ):
+            revelation["reveal_moment"] = "after_correct_answer"
+    return repaired
 
 
 def _bounded_audio_catalog(assets, *, puzzle_only=False, maximum=None):
@@ -420,8 +512,11 @@ Create:
   Operator is not a principal character and has no biography.
 - A chronological event record and a catalog of established facts, each with
   its first reveal scene/moment and the character who discloses it.
-- Optional revelations. Every twist must be supported by facts disclosed
-  before the reveal; an adventure need not contain a twist.
+- Optional revelations. Prefer a populated, meaningful revelation when the
+  story's established facts support one; never manufacture a twist. Every
+  supporting fact must be known before the moment of revelation. Same-stage
+  support is valid only when the fact is disclosed during investigation and
+  the revelation occurs after the player's correct answer.
 - Five distinct stages of narrative progression. Each stage changes the
   circumstances or understanding, not just the available puzzle. Vary the
   opening, relationships, complications, discoveries, and resolution across
@@ -510,6 +605,7 @@ Return ONLY JSON with this exact structure. Do not add fields:
     {{
       "revelation_id": "revelation_1",
       "reveal_stage": 4,
+      "reveal_moment": "after_correct_answer",
       "description": "A re-interpretation supported by earlier facts",
       "supported_by_fact_ids": ["fact_1"]
     }}
@@ -546,8 +642,14 @@ Use 5-20 established facts, 2-12 chronological events, exactly five ordered
 progression entries and exactly five ordered puzzle opportunities. A fact's
 first reveal moment is "before_case", "investigation", or
 "after_correct_answer"; stage 0 is reserved for "before_case". Every puzzle
-opportunity must refer only to facts available by its stage. Revelations may
-be empty. Never include a puzzle mechanism or a four-digit solution.
+opportunity must refer only to facts available by its stage. For each
+revelation, provide "reveal_moment" as "investigation" or
+"after_correct_answer". Same-stage support is valid only when the fact was
+first disclosed during investigation and the revelation occurs after the
+player's correct answer. A fact disclosed after the answer cannot support a
+revelation in that same stage. Include a meaningful populated revelation when
+the evidence supports one; use an empty array only when it genuinely does not.
+Never include a puzzle mechanism or a four-digit solution.
 """
 
 
@@ -652,8 +754,13 @@ earlier stage must be listed. The current clue or its recap must repeat any
 earlier fact needed to solve the puzzle.
 
 Return three progressive, answer-free hints: notice a relevant detail, then
-connect facts, then explain the method without giving the result. Do not let a
-hint, mechanism label, or proof replace an independent solve.
+connect facts, then identify the final operation without giving its result.
+Even the third hint must leave the player one meaningful final inference or
+action, such as deriving or selecting the answer. Do not give the answer in
+digits or words, or provide a solved chain that makes the result inevitable
+without further player thought. A prior-stage answer may be recalled only
+when needed to recover an earlier clue. Do not let a hint, mechanism label,
+or proof replace an independent solve.
 
 {creative_calibration_block("puzzle_designer")}
 
@@ -1086,9 +1193,15 @@ def _validate_foundation(foundation, theme, difficulty):
     for revelation in revelations:
         supported = revelation.get("supported_by_fact_ids") if isinstance(revelation, dict) else None
         reveal_stage = revelation.get("reveal_stage") if isinstance(revelation, dict) else None
+        fields = set(revelation) if isinstance(revelation, dict) else set()
+        reveal_moment = revelation.get("reveal_moment") if isinstance(revelation, dict) else None
         if (
-            not _exact_fields(revelation, _REVELATION_FIELDS)
-            or not _is_text(revelation.get("revelation_id"), 64)
+            fields != _REVELATION_FIELDS
+            and fields != _REVELATION_FIELDS_WITH_MOMENT
+        ):
+            _reject("foundation_revelations_invalid")
+        if (
+            not _is_text(revelation.get("revelation_id"), 64)
             or re.fullmatch(r"revelation_[A-Za-z0-9_]{1,48}", revelation["revelation_id"]) is None
             or revelation["revelation_id"] in revelation_ids
             or type(reveal_stage) is not int
@@ -1097,8 +1210,22 @@ def _validate_foundation(foundation, theme, difficulty):
             or not _unique_strings(supported, 1, 10)
             or any(
                 fact_id not in fact_by_id
-                or fact_by_id[fact_id]["first_revealed_stage"] >= reveal_stage
+                or fact_by_id[fact_id]["first_revealed_stage"] > reveal_stage
+                or (
+                    fact_by_id[fact_id]["first_revealed_stage"] == reveal_stage
+                    and (
+                        fields != _REVELATION_FIELDS_WITH_MOMENT
+                        or reveal_moment != "after_correct_answer"
+                        or fact_by_id[fact_id]["first_revealed_moment"]
+                        != "investigation"
+                    )
+                )
                 for fact_id in supported
+            )
+            or (
+                fields == _REVELATION_FIELDS_WITH_MOMENT
+                and reveal_moment
+                not in {"investigation", "after_correct_answer"}
             )
         ):
             _reject("foundation_revelations_invalid")
@@ -2241,6 +2368,68 @@ def _validate_puzzle_audio_snapshots(puzzle_blueprint, snapshots):
     return snapshots
 
 
+def _targeted_correction_prompt(stage, purpose, response, category, original_prompt):
+    if stage == "story_architect" and category == "foundation_revelations_invalid":
+        specific = (
+            "Correct only the revelation/fact references and reveal timing. "
+            "Do not invent facts or change established story events."
+        )
+    elif stage == "puzzle_designer":
+        specific = (
+            "Correct the exact structural or validation defect while preserving "
+            "the foundation, established evidence, intended answers, and all "
+            "valid puzzle dependencies."
+        )
+    elif stage == "radio_drama_writer":
+        specific = (
+            "Correct only the invalid story/script fields. Preserve puzzle "
+            "answers, clue meaning, fact chronology, character identities, and "
+            "all valid dialogue."
+        )
+    else:
+        specific = "Return the original schema as valid JSON without changing content."
+    return f"""
+You are making one targeted correction to a generated adventure stage.
+Return ONLY the complete corrected JSON object in the same schema.
+Stage: {stage}
+Request purpose: {purpose}
+Precise validation category: {category}
+Correction instructions: {specific}
+
+Original stage instructions:
+{original_prompt}
+
+Original response:
+{_prompt_json(response)}
+
+Do not silently remove required fields, invent missing evidence, alter the
+selected theme or cast, or weaken any validation requirement.
+""".strip()
+
+
+def _review_correction_prompt(case, diagnostics):
+    return f"""
+You are correcting a complete generated audio adventure after its independent
+answer-blind puzzle review found specific validation failures.
+Return ONLY the complete corrected case object, using exactly the same fields.
+Correct only these spoiler-free diagnostic codes:
+{_prompt_json(diagnostics)}
+
+Keep the accepted story_foundation, established facts, chronology, cast,
+character identities, creative contract, and frozen audio snapshots unchanged.
+Preserve all valid material and puzzle dependencies. Correct only the affected
+answers, clues, hints, fact references, or structured fields needed to resolve
+the listed defects. Any changed answer or clue must remain consistent across
+its proof, stage dependencies, clues, hints, and narrative fact references.
+Do not invent evidence, retcon story events, reveal answers in player-facing
+text, or weaken any validation requirement. All five stages must remain
+complete and independently reviewable.
+
+Current case:
+{_prompt_json(case)}
+""".strip()
+
+
 def generate_modular_case(
     *,
     theme,
@@ -2260,8 +2449,9 @@ def generate_modular_case(
     audio_catalog=None,
     puzzle_audio_catalog=None,
     validate_puzzle_audio=None,
+    generation_request_budget=None,
 ):
-    """Run the fixed five-request experimental pipeline; never repair or retry."""
+    """Run the fixed modular pipeline, reserving all five mandatory stages."""
     if (
         type(difficulty) is not int
         or difficulty not in puzzle_quality.DIFFICULTY_STANDARDS
@@ -2280,61 +2470,216 @@ def generate_modular_case(
 
     architect_audio_catalog = catalogue(audio_catalog, None)
     request_count = 0
+    maximum_requests = (
+        generation_request_budget.maximum_requests
+        if generation_request_budget is not None
+        else MAX_REQUESTS
+    )
     started_at = time.monotonic()
     request_durations = []
 
-    def request(prompt, purpose):
+    def request(prompt, purpose, reserve_after=0, recovery=False):
         nonlocal request_count
-        if request_count >= MAX_REQUESTS:
+        if request_count + 1 + reserve_after > maximum_requests:
             _reject("request_budget_exceeded")
-        request_count += 1
         request_started = time.monotonic()
         succeeded = False
         try:
-            response = request_json(
-                prompt,
-                api_key,
-                request_purpose=purpose,
-            )
+            if generation_request_budget is None:
+                request_count += 1
+                response = request_json(
+                    prompt,
+                    api_key,
+                    request_purpose=purpose,
+                )
+            else:
+                response = generation_request_budget.request(
+                    prompt,
+                    api_key,
+                    purpose,
+                    recovery=recovery,
+                    reserve_after=reserve_after,
+                )
+                request_count = generation_request_budget.request_count
             succeeded = True
             return response
+        except Exception as error:
+            response_text = getattr(error, "response_text", None)
+            if (
+                generation_request_budget is not None
+                and not recovery
+                and isinstance(response_text, str)
+                and generation_request_budget.can_request(reserve_after)
+            ):
+                return request(
+                    _targeted_correction_prompt(
+                        purpose,
+                        purpose,
+                        response_text,
+                        getattr(error, "category", "response_json_invalid"),
+                        prompt,
+                    ),
+                    purpose,
+                    reserve_after=reserve_after,
+                    recovery=True,
+                )
+            raise
         finally:
+            if generation_request_budget is not None:
+                request_count = generation_request_budget.request_count
             elapsed = time.monotonic() - request_started
             request_durations.append(elapsed)
             LOGGER.info(
                 "Modular generation request completed request=%d/%d "
                 "stage=%s status=%s duration_seconds=%.3f timeout_seconds=%d",
                 request_count,
-                MAX_REQUESTS,
+                maximum_requests,
                 purpose,
                 "success" if succeeded else "failed",
                 elapsed,
                 request_timeout_seconds,
             )
 
-    try:
-        foundation = _validate_foundation(
-            request(
-                story_architect_prompt(
-                    theme,
-                    difficulty,
-                    setting,
-                    creative_context=creative_context,
-                    personalization_context=personalization_context,
-                    audio_catalog=architect_audio_catalog,
+    def recover_validation(
+        original_response,
+        purpose,
+        stage,
+        original_prompt,
+        validator,
+        error,
+        reserve_after,
+    ):
+        if generation_request_budget is None:
+            raise error
+        category = getattr(error, "category", None)
+        if not isinstance(category, str):
+            category = case_validation_category(error)
+        last_error = error
+        response = original_response
+        while generation_request_budget.can_request(reserve_after):
+            corrected_response = request(
+                _targeted_correction_prompt(
+                    stage, purpose, response, category, original_prompt
                 ),
-                REQUEST_SEQUENCE[0],
-            ),
+                purpose,
+                reserve_after=reserve_after,
+                recovery=True,
+            )
+            try:
+                return validator(corrected_response)
+            except (ModularGenerationError, KeyError, IndexError, TypeError, ValueError) as correction_error:
+                last_error = correction_error
+                category = getattr(correction_error, "category", None)
+                if not isinstance(category, str):
+                    category = case_validation_category(correction_error)
+                response = corrected_response
+        raise last_error
+
+    def validate_review_correction(candidate, original_case):
+        if not isinstance(candidate, dict) or set(candidate) != set(original_case):
+            _reject("puzzle_review_correction_fields_invalid")
+        for field in (
+            "creative_contract_version",
+            "story_foundation",
+            "supporting_characters",
+            "character_profiles",
+        ):
+            if candidate.get(field) != original_case.get(field):
+                _reject("puzzle_review_correction_story_changed")
+        if (
+            not isinstance(candidate.get("stages"), list)
+            or len(candidate["stages"]) != len(original_case["stages"])
+        ):
+            _reject("puzzle_review_correction_stages_invalid")
+        for old_stage, new_stage in zip(
+            original_case["stages"], candidate["stages"]
+        ):
+            if not isinstance(new_stage, dict) or any(
+                new_stage.get(field) != old_stage.get(field)
+                for field in (
+                    "audio_evidence_snapshot",
+                    "audio_cue_snapshots",
+                )
+            ):
+                _reject("puzzle_review_correction_audio_changed")
+        _validate_player_text(candidate)
+        validate_case_data(
+            candidate,
+            max_lives,
+            expected_stage_count=STAGE_COUNT,
+            require_speaker_dialogue=True,
+            min_dialogue_words=1,
+            max_dialogue_words=MAX_INVESTIGATION_WORDS,
+            max_dialogue_turns=MAX_DIALOGUE_TURNS,
+            difficulty=difficulty,
+            christmas=False,
+            require_puzzle_metadata=True,
+        )
+        return candidate
+
+    try:
+        architect_prompt = story_architect_prompt(
             theme,
             difficulty,
+            setting,
+            creative_context=creative_context,
+            personalization_context=personalization_context,
+            audio_catalog=architect_audio_catalog,
         )
+        architect_response = request(
+            architect_prompt, REQUEST_SEQUENCE[0], reserve_after=4
+        )
+        try:
+            foundation = _validate_foundation(
+                architect_response,
+                theme,
+                difficulty,
+            )
+        except ModularGenerationError as error:
+            repaired = (
+                _repair_same_stage_revelation_timing(architect_response)
+                if error.category == "foundation_revelations_invalid"
+                else None
+            )
+            if repaired is None:
+                foundation = recover_validation(
+                    architect_response,
+                    REQUEST_SEQUENCE[0],
+                    "story_architect",
+                    architect_prompt,
+                    lambda value: _validate_foundation(
+                        value, theme, difficulty
+                    ),
+                    error,
+                    reserve_after=4,
+                )
+            else:
+                foundation = _validate_foundation(
+                    repaired,
+                    theme,
+                    difficulty,
+                )
+                if generation_request_budget is not None:
+                    generation_request_budget.record_local_correction(
+                        REQUEST_SEQUENCE[0],
+                        error.category,
+                        architect_response,
+                        repaired,
+                    )
+                LOGGER.warning(
+                    "Modular story foundation recovered locally "
+                    "stage=story_architect repair=same_stage_revelation_timing "
+                    "requests=%d/%d additional_requests=0",
+                    request_count,
+                    maximum_requests,
+                )
     except ModularGenerationError as error:
         LOGGER.warning(
             "Modular adventure rejected stage=story_architect "
             "category=%s requests=%d/%d",
             error.category,
             request_count,
-            MAX_REQUESTS,
+            maximum_requests,
         )
         raise
 
@@ -2343,21 +2688,37 @@ def generate_modular_case(
         puzzle_audio_catalog, foundation
     )
     try:
-        puzzle_blueprint = _validate_puzzle_blueprint(
-            request(
-                puzzle_designer_prompt(
-                    foundation,
-                    difficulty,
-                    reserved_codes,
-                    repetition_history=repetition_history,
-                    puzzle_audio_catalog=selected_puzzle_audio_catalog,
-                ),
-                REQUEST_SEQUENCE[1],
-            ),
+        puzzle_prompt = puzzle_designer_prompt(
             foundation,
+            difficulty,
             reserved_codes,
+            repetition_history=repetition_history,
             puzzle_audio_catalog=selected_puzzle_audio_catalog,
         )
+        puzzle_response = request(
+            puzzle_prompt, REQUEST_SEQUENCE[1], reserve_after=3
+        )
+
+        def validate_blueprint(value):
+            return _validate_puzzle_blueprint(
+                value,
+                foundation,
+                reserved_codes,
+                puzzle_audio_catalog=selected_puzzle_audio_catalog,
+            )
+
+        try:
+            puzzle_blueprint = validate_blueprint(puzzle_response)
+        except ModularGenerationError as error:
+            puzzle_blueprint = recover_validation(
+                puzzle_response,
+                REQUEST_SEQUENCE[1],
+                "puzzle_designer",
+                puzzle_prompt,
+                validate_blueprint,
+                error,
+                reserve_after=3,
+            )
         puzzle_audio_snapshots = {}
         if any(
             puzzle.get("sound_puzzle") is not None
@@ -2388,84 +2749,150 @@ def generate_modular_case(
             "category=%s requests=%d/%d",
             error.category,
             request_count,
-            MAX_REQUESTS,
+            maximum_requests,
         )
         raise
 
     try:
-        script = _validate_script(
-            request(
-                radio_drama_writer_prompt(
-                    foundation,
-                    puzzle_blueprint,
-                    max_lives,
-                    creative_context=creative_context,
-                    audio_catalog=scene_audio_catalog,
-                    puzzle_audio_catalog=selected_puzzle_audio_catalog,
-                ),
-                REQUEST_SEQUENCE[2],
-            ),
+        script_prompt = radio_drama_writer_prompt(
             foundation,
             puzzle_blueprint,
             max_lives,
+            creative_context=creative_context,
             audio_catalog=scene_audio_catalog,
-        )
-        case = _build_case(
-            foundation,
-            puzzle_blueprint,
-            script,
-            puzzle_audio_snapshots=puzzle_audio_snapshots,
             puzzle_audio_catalog=selected_puzzle_audio_catalog,
         )
-        _validate_player_text(case)
-        validate_case_data(
-            case,
-            max_lives,
-            expected_stage_count=STAGE_COUNT,
-            require_speaker_dialogue=True,
-            min_dialogue_words=1,
-            max_dialogue_words=MAX_INVESTIGATION_WORDS,
-            max_dialogue_turns=MAX_DIALOGUE_TURNS,
-            difficulty=difficulty,
-            christmas=False,
-            require_puzzle_metadata=True,
+        script_response = request(
+            script_prompt, REQUEST_SEQUENCE[2], reserve_after=2
         )
+
+        def validate_script_response(value):
+            script = _validate_script(
+                value,
+                foundation,
+                puzzle_blueprint,
+                max_lives,
+                audio_catalog=scene_audio_catalog,
+            )
+            case = _build_case(
+                foundation,
+                puzzle_blueprint,
+                script,
+                puzzle_audio_snapshots=puzzle_audio_snapshots,
+                puzzle_audio_catalog=selected_puzzle_audio_catalog,
+            )
+            _validate_player_text(case)
+            validate_case_data(
+                case,
+                max_lives,
+                expected_stage_count=STAGE_COUNT,
+                require_speaker_dialogue=True,
+                min_dialogue_words=1,
+                max_dialogue_words=MAX_INVESTIGATION_WORDS,
+                max_dialogue_turns=MAX_DIALOGUE_TURNS,
+                difficulty=difficulty,
+                christmas=False,
+                require_puzzle_metadata=True,
+            )
+            return case
+
+        try:
+            case = validate_script_response(script_response)
+        except (ModularGenerationError, KeyError, IndexError, TypeError, ValueError) as error:
+            if not isinstance(error, ModularGenerationError):
+                raise ModularGenerationError(
+                    case_validation_category(error)
+                ) from None
+            case = recover_validation(
+                script_response,
+                REQUEST_SEQUENCE[2],
+                "radio_drama_writer",
+                script_prompt,
+                validate_script_response,
+                error,
+                reserve_after=2,
+            )
     except ModularGenerationError as error:
         LOGGER.warning(
             "Modular adventure rejected stage=radio_drama_writer "
             "category=%s requests=%d/%d",
             error.category,
             request_count,
-            MAX_REQUESTS,
+            maximum_requests,
         )
         raise
-    except (KeyError, IndexError, TypeError, ValueError) as error:
-        category = case_validation_category(error)
-        LOGGER.warning(
-            "Modular adventure rejected stage=case_validation "
-            "category=%s requests=%d/%d",
-            category,
-            request_count,
-            MAX_REQUESTS,
-        )
-        raise ModularGenerationError(category) from None
 
     review = request(
         case_review_prompt(case, difficulty, christmas=False),
         REQUEST_SEQUENCE[3],
+        reserve_after=1,
     )
     review_diagnostics = puzzle_quality.review_diagnostics(
         review, case, difficulty=difficulty, christmas=False
     )
     if review_diagnostics:
-        LOGGER.warning(
-            "Modular adventure rejected stage=answer_blind_puzzle_review "
-            "category=%s requests=%d/%d",
-            ",".join(review_diagnostics),
-            request_count,
-            MAX_REQUESTS,
-        )
-        raise ModularGenerationError("puzzle_review_rejected")
+        if (
+            generation_request_budget is None
+            or not generation_request_budget.can_request(reserve_after=2)
+        ):
+            LOGGER.warning(
+                "Modular adventure rejected stage=answer_blind_puzzle_review "
+                "category=%s requests=%d/%d recovery_attempted=%s",
+                ",".join(review_diagnostics),
+                request_count,
+                maximum_requests,
+                (
+                    generation_request_budget.recovery_count > 0
+                    if generation_request_budget is not None
+                    else False
+                ),
+            )
+            raise ModularGenerationError(
+                "puzzle_review_rejected",
+                diagnostics=review_diagnostics,
+            )
+        try:
+            corrected_case = request(
+                _review_correction_prompt(case, review_diagnostics),
+                "modular_puzzle_review_correction",
+                reserve_after=2,
+                recovery=True,
+            )
+            case = validate_review_correction(corrected_case, case)
+            review = request(
+                case_review_prompt(case, difficulty, christmas=False),
+                REQUEST_SEQUENCE[3],
+                reserve_after=1,
+                recovery=True,
+            )
+            review_diagnostics = puzzle_quality.review_diagnostics(
+                review, case, difficulty=difficulty, christmas=False
+            )
+        except ModularGenerationError:
+            raise
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            correction_category = case_validation_category(error)
+            LOGGER.warning(
+                "Modular adventure correction rejected "
+                "stage=answer_blind_puzzle_review_correction category=%s",
+                correction_category,
+            )
+            raise ModularGenerationError(
+                "puzzle_review_correction_invalid",
+                diagnostics=[correction_category],
+            ) from None
+        if review_diagnostics:
+            LOGGER.warning(
+                "Modular adventure rejected stage=answer_blind_puzzle_review "
+                "category=%s requests=%d/%d recovery_attempted=true",
+                ",".join(review_diagnostics),
+                request_count,
+                maximum_requests,
+            )
+            raise ModularGenerationError(
+                "puzzle_review_rejected",
+                diagnostics=review_diagnostics,
+            )
 
     editor_review = request(
         _story_editor_prompt(
@@ -2482,7 +2909,7 @@ def generate_modular_case(
             "category=%s requests=%d/%d",
             ",".join(editor_diagnostics),
             request_count,
-            MAX_REQUESTS,
+            maximum_requests,
         )
         raise ModularGenerationError("story_editor_rejected")
 
@@ -2493,7 +2920,7 @@ def generate_modular_case(
         "estimated_primary_speech_minutes=%.1f optional_response_words=%d "
         "difficulty=%d level_1_target_minutes=%s",
         request_count,
-        MAX_REQUESTS,
+        maximum_requests,
         [round(value, 3) for value in request_durations],
         time.monotonic() - started_at,
         STAGE_COUNT,

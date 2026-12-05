@@ -378,7 +378,9 @@ class ComparativeTestTests(unittest.TestCase):
             with (
                 patch(
                     "builtins.input",
-                    side_effect=["1", "2", "", "1", "1", "AUDIO FROZEN", "RUN"],
+                    side_effect=[
+                        "1", "2", "", "1", "1", "1", "AUDIO FROZEN", "RUN"
+                    ],
                 ),
                 patch.object(
                     comparative_test,
@@ -408,7 +410,7 @@ class ComparativeTestTests(unittest.TestCase):
                     str(results_root),
                 ])
 
-            self.assertEqual(result, 0)
+            self.assertEqual(result, 0, output.getvalue())
             self.assertEqual(text_provider.call_count, 7)
             run_directories = list((results_root / "comparisons").iterdir())
             self.assertEqual(len(run_directories), 1)
@@ -1398,6 +1400,76 @@ class ComparativeTestTests(unittest.TestCase):
             "Random Surprise (one theme selected before the pair)",
         )
 
+    def test_text_comparison_passes_the_preview_selection_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            library = audio_library.AudioLibrary(
+                results_root / "resources" / "audio-libraries" / "default",
+                low_space_min_bytes=0,
+                seed=False,
+            )
+            theme_code, approved_context = comparative_test._creative_context(
+                "11", None, None
+            )
+            output = io.StringIO()
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["AUDIO FROZEN", "RUN"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "_ask_theme_and_difficulty",
+                    return_value=("11", 1),
+                ),
+                patch.object(
+                    comparative_test,
+                    "_choose_private_profile",
+                    return_value=None,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_choose_interpretation",
+                    return_value=(theme_code, approved_context),
+                ),
+                patch.object(comparative_test, "_choose", return_value=0),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    return_value=library,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_confirm_reverified_pricing",
+                    return_value=True,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="offline-test-key",
+                ),
+                patch.object(
+                    comparative_test,
+                    "run_comparison",
+                    return_value=(
+                        results_root / "comparisons" / "preview-context-test",
+                        {},
+                        {"status": "completed", "pipeline_results": {}},
+                    ),
+                ) as run_comparison,
+                redirect_stdout(output),
+            ):
+                result = comparative_test._run_text_comparison(results_root)
+
+            self.assertEqual(result["status"], "completed")
+            options = run_comparison.call_args.kwargs
+            self.assertIs(options["creative_context"], approved_context)
+            self.assertEqual(options["theme_code"], theme_code)
+            self.assertEqual(
+                options["interpretation_id"],
+                approved_context["selected_variant"]["interpretation_id"],
+            )
+
     def test_pair_requires_explicit_approval_and_shares_creative_context(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1407,6 +1479,32 @@ class ComparativeTestTests(unittest.TestCase):
                 low_space_min_bytes=0,
                 seed=False,
             )
+            original_audio = _wav_bytes()
+            original_asset = library.add_recording(
+                "test.snapshot.original",
+                original_audio,
+                "original.wav",
+                {
+                    "display_name": "Frozen original",
+                    "category": "ambience",
+                    "themes": [],
+                    "characters": [],
+                    "description": "Original frozen test audio.",
+                    "intended_use": "Verify run isolation.",
+                    "source": "Offline test",
+                    "attribution": "No external source",
+                    "licence": "Test fixture",
+                    "suggested_duration_limits": {
+                        "minimum_seconds": 0.1,
+                        "maximum_seconds": 10,
+                    },
+                },
+            )
+            approved_theme_code, approved_context = (
+                comparative_test._creative_context("11", None, None)
+            )
+            initial_catalogue = comparative_test._asset_catalogue_revision(library)
+            snapshot_libraries = []
             with patch.object(
                 comparative_test.production_live_test,
                 "run_confirmed_live_test",
@@ -1423,6 +1521,33 @@ class ComparativeTestTests(unittest.TestCase):
                 provider_run.assert_not_called()
 
                 def failed_offline_stub(api_key, **kwargs):
+                    frozen_library = kwargs["audio_library"]
+                    snapshot_libraries.append(frozen_library)
+                    self.assertEqual(
+                        comparative_test._asset_catalogue_revision(frozen_library),
+                        initial_catalogue,
+                    )
+                    if len(snapshot_libraries) == 1:
+                        library.add_recording(
+                            "test.snapshot.later",
+                            _wav_bytes(),
+                            "later.wav",
+                            {
+                                "display_name": "Added after freeze",
+                                "category": "ambience",
+                                "themes": [],
+                                "characters": [],
+                                "description": "Added after the run snapshot.",
+                                "intended_use": "Verify snapshot stability.",
+                                "source": "Offline test",
+                                "attribution": "No external source",
+                                "licence": "Test fixture",
+                                "suggested_duration_limits": {
+                                    "minimum_seconds": 0.1,
+                                    "maximum_seconds": 10,
+                                },
+                            },
+                        )
                     return ({
                         "status": "failed",
                         "actual_request_count": 0,
@@ -1434,23 +1559,65 @@ class ComparativeTestTests(unittest.TestCase):
                     }, None)
 
                 provider_run.side_effect = failed_offline_stub
-                run_directory, reports, manifest = comparative_test.run_comparison(
-                    theme_code="11",
-                    difficulty=1,
-                    pipelines=("production", "modular_experimental"),
-                    api_key="test-key",
-                    results_root=results_root,
-                    library=library,
-                    confirmation="RUN",
-                    continue_after_failure=lambda _reports: True,
-                    run_id="offline-parity-test",
-                )
+                with patch.object(
+                    comparative_test,
+                    "_creative_context",
+                    side_effect=AssertionError(
+                        "The approved preview selection must not be reselected."
+                    ),
+                ):
+                    run_directory, reports, manifest = (
+                        comparative_test.run_comparison(
+                            theme_code=approved_theme_code,
+                            difficulty=1,
+                            pipelines=("production", "modular_experimental"),
+                            api_key="test-key",
+                            results_root=results_root,
+                            library=library,
+                            interpretation_id=approved_context[
+                                "selected_variant"
+                            ]["interpretation_id"],
+                            creative_context=approved_context,
+                            confirmation="RUN",
+                            continue_after_failure=lambda _reports: True,
+                            run_id="offline-parity-test",
+                        )
+                    )
 
             self.assertEqual(len(reports), 2)
             self.assertEqual(provider_run.call_count, 2)
             calls = provider_run.call_args_list
             contexts = [call.kwargs["creative_context"] for call in calls]
+            self.assertEqual(contexts[0], approved_context)
             self.assertEqual(contexts[0], contexts[1])
+            self.assertEqual(len(snapshot_libraries), 2)
+            self.assertIs(snapshot_libraries[0], snapshot_libraries[1])
+            self.assertNotEqual(snapshot_libraries[0].root, library.root)
+            self.assertEqual(
+                snapshot_libraries[0].read_audio(
+                    original_asset["id"],
+                    kind="master",
+                    revision=original_asset["revision"],
+                ),
+                original_audio,
+            )
+            self.assertIsNone(
+                snapshot_libraries[0].get_asset("test.snapshot.later")
+            )
+            self.assertEqual(
+                manifest["creative_selection"],
+                comparative_test._creative_selection_record(approved_context),
+            )
+            snapshot_path = (
+                results_root / manifest["audio_library_relative_path"]
+            ).resolve()
+            self.assertEqual(snapshot_libraries[0].root, snapshot_path)
+            self.assertEqual(
+                comparative_test._asset_catalogue_revision(
+                    snapshot_libraries[0]
+                )["sha256"],
+                manifest["audio_catalogue_sha256"],
+            )
             self.assertIn(
                 contexts[0]["selected_antagonist"],
                 engine.THEMES["11"]["villains"],
@@ -1472,6 +1639,52 @@ class ComparativeTestTests(unittest.TestCase):
             self.assertEqual(manifest["authorization"]["tts_requests"], 0)
             self.assertEqual(manifest["authorization"]["telephone_calls"], 0)
             self.assertEqual(manifest["authorization"]["home_assistant_webhooks"], 0)
+
+            interrupted_pipeline = manifest["execution_order"][0]
+            interrupted_directory = run_directory / "pipelines" / interrupted_pipeline
+            (interrupted_directory / "SPOILERS").mkdir()
+            saved_response = '{"saved":"response"}'
+            (
+                interrupted_directory
+                / "SPOILERS"
+                / "model-response-01.txt"
+            ).write_text(saved_response, encoding="utf-8")
+            comparative_test._write_json(
+                interrupted_directory / "request-journal.json",
+                {"attempts": [{"request_number": 1, "status": "succeeded"}]},
+            )
+            replay_report = {
+                "status": "failed",
+                "actual_request_count": 1,
+                "maximum_request_count": 2,
+                "generation_duration_seconds": 0,
+                "estimated_text_cost_usd": None,
+                "puzzle_review_passed": False,
+                "validation_failures": [],
+                "generation_path": interrupted_pipeline,
+            }
+            with patch.object(
+                comparative_test.production_live_test,
+                "run_confirmed_live_test",
+                return_value=(replay_report, None),
+            ) as offline_replay:
+                _reports, resumed_manifest = (
+                    comparative_test.resume_saved_comparison(run_directory)
+                )
+            replay_options = offline_replay.call_args.kwargs
+            self.assertEqual(replay_options["creative_context"], approved_context)
+            self.assertEqual(
+                replay_options["audio_library"].root, snapshot_path
+            )
+            self.assertEqual(
+                replay_options["saved_responses"][0]["candidates"][0]["content"][
+                    "parts"
+                ][0]["text"],
+                saved_response,
+            )
+            self.assertEqual(
+                resumed_manifest["status"], "resumed_offline_no_paid_requests"
+            )
 
     def test_paired_antagonist_must_be_valid_for_interpretation_and_modular_output(self):
         _, context = comparative_test._creative_context("11", None, None)

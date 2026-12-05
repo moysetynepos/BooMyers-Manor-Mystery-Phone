@@ -1,6 +1,7 @@
 """Persistent, provider-independent audio asset catalogue."""
 
 import hashlib
+import copy
 import io
 import json
 import math
@@ -85,6 +86,14 @@ MAX_ASSET_TEXT = 300
 
 class AudioLibraryError(ValueError):
     """A safe audio library validation or persistence error."""
+
+    def __init__(self, message, diagnostics=None):
+        self.diagnostics = copy.deepcopy(diagnostics)
+        super().__init__(message)
+
+
+class AudioQualityError(AudioLibraryError):
+    """A telephone derivative failed a measured quality check."""
 
 
 class AudioStorageLow(AudioLibraryError):
@@ -777,9 +786,22 @@ class AudioLibrary:
     @staticmethod
     def _has_valid_recording(asset):
         technical = asset.get("technical_metadata") if isinstance(asset, dict) else None
+        quality_status = (
+            technical.get("quality", {}).get("status")
+            if isinstance(technical, dict)
+            and isinstance(technical.get("quality"), dict)
+            else None
+        )
+        approval_status = (
+            technical.get("approval_status")
+            if isinstance(technical, dict)
+            else None
+        )
         return (
             isinstance(technical, dict)
             and technical.get("validation_status") == "valid"
+            and quality_status in {None, "valid"}
+            and approval_status not in ("needs_review", "rejected")
             and isinstance(asset.get("telephone_file_reference"), str)
             and bool(asset["telephone_file_reference"])
         )
@@ -911,7 +933,8 @@ class AudioLibrary:
         }
 
     @staticmethod
-    def _wav_to_telephone(source, destination):
+    def _wav_to_telephone(source, destination, gain_db=0.0):
+        gain = 10 ** (float(gain_db) / 20)
         with wave.open(os.fspath(source), "rb") as wav_file:
             channels = wav_file.getnchannels()
             sample_width = wav_file.getsampwidth()
@@ -969,7 +992,8 @@ class AudioLibrary:
                                 value = current
                             else:
                                 value = previous * (1 - fraction) + current * fraction
-                            converted.append(max(-32768, min(32767, int(value))))
+                            scaled = int(value * gain)
+                            converted.append(max(-32768, min(32767, scaled)))
                             output_index += 1
                         previous = current
                     if converted:
@@ -980,7 +1004,14 @@ class AudioLibrary:
                     tail = [previous] * (output_count - output_index)
                     output_file.writeframes(struct.pack(f"<{len(tail)}h", *tail))
 
-    def _convert_telephone(self, source, destination):
+    def _convert_telephone(self, source, destination, gain_db=0.0):
+        if (
+            isinstance(gain_db, bool)
+            or not isinstance(gain_db, (int, float))
+            or not math.isfinite(gain_db)
+            or not -24 <= gain_db <= 24
+        ):
+            raise AudioLibraryError("Telephone derivative gain must be from -24 to 24 dB.")
         if self.ffmpeg_path:
             command = [
                 self.ffmpeg_path,
@@ -993,7 +1024,9 @@ class AudioLibrary:
                 "-vn",
                 "-ac", "1",
                 "-ar", str(TELEPHONE_FORMAT["sample_rate_hz"]),
-                "-af", "highpass=f=280,lowpass=f=3400",
+                "-af",
+                "highpass=f=280,lowpass=f=3400"
+                + (f",volume={gain_db:.3f}dB" if gain_db else ""),
                 "-c:a", "pcm_s16le",
                 os.fspath(destination),
             ]
@@ -1012,7 +1045,7 @@ class AudioLibrary:
             if result.returncode != 0:
                 raise AudioLibraryError("FFmpeg could not create the telephone derivative.")
         else:
-            self._wav_to_telephone(source, destination)
+            self._wav_to_telephone(source, destination, gain_db)
         with wave.open(os.fspath(destination), "rb") as telephone_file:
             if (
                 telephone_file.getnchannels() != 1
@@ -1075,7 +1108,7 @@ class AudioLibrary:
             "measurement": "Telephone derivative peak, RMS, digital silence, and full-scale sample ratio.",
         }
 
-    def validate_audio_candidate(self, content, filename):
+    def validate_audio_candidate(self, content, filename, telephone_gain_db=0.0):
         """Decode and inspect a candidate without registering it in the catalogue."""
         if not isinstance(content, bytes) or not content:
             raise AudioLibraryError("An audio file is required.")
@@ -1091,13 +1124,13 @@ class AudioLibrary:
             telephone = Path(directory) / "telephone.wav"
             source.write_bytes(content)
             technical = self._probe_audio(source, len(content))
-            self._convert_telephone(source, telephone)
+            self._convert_telephone(source, telephone, telephone_gain_db)
             quality = self._inspect_telephone(telephone)
             technical["telephone_file_size_bytes"] = telephone.stat().st_size
             technical["quality"] = quality
             return technical
 
-    def _store_upload(self, content, filename):
+    def _store_upload(self, content, filename, telephone_gain_db=0.0):
         if not isinstance(content, bytes) or not content:
             raise AudioLibraryError("An audio file is required.")
         if len(content) > self.max_upload_bytes:
@@ -1113,7 +1146,14 @@ class AudioLibrary:
         self._check_storage(len(content) + estimated_telephone_bytes)
         content_hash = _sha256(content)
         master_relative = f"masters/{content_hash[:2]}/{content_hash}{extension}"
-        telephone_hash = _sha256((content_hash + ":telephone-v1").encode("ascii"))
+        telephone_conversion_id = (
+            "telephone-v1"
+            if not telephone_gain_db
+            else f"telephone-gain-v1:{telephone_gain_db:.3f}"
+        )
+        telephone_hash = _sha256(
+            (content_hash + ":" + telephone_conversion_id).encode("ascii")
+        )
         telephone_relative = f"telephone/{telephone_hash[:2]}/{telephone_hash}.wav"
         master_path = self._safe_path(master_relative)
         telephone_path = self._safe_path(telephone_relative)
@@ -1138,7 +1178,9 @@ class AudioLibrary:
                     prefix=".telephone-", suffix=".wav", dir=telephone_path.parent
                 )
                 os.close(descriptor)
-                self._convert_telephone(temp_master, temp_telephone)
+                self._convert_telephone(
+                    temp_master, temp_telephone, telephone_gain_db
+                )
                 with open(temp_telephone, "r+b") as telephone_file:
                     os.fsync(telephone_file.fileno())
                 os.replace(temp_telephone, telephone_path)
@@ -1716,7 +1758,9 @@ class AudioLibrary:
         })
         return updated
 
-    def add_recording(self, asset_id, content, filename, metadata):
+    def add_recording(
+        self, asset_id, content, filename, metadata, telephone_gain_db=0.0
+    ):
         if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
             raise AudioLibraryError("Asset ID must use lowercase letters, numbers, dots, underscores, or hyphens.")
         with self._lock:
@@ -1726,8 +1770,20 @@ class AudioLibrary:
             if len(catalog["assets"]) >= MAX_ASSET_COUNT:
                 raise AudioLibraryError("The audio catalogue has reached its asset limit.")
             content_hash, master_ref, telephone_ref, technical = self._store_upload(
-                content, filename
+                content, filename, telephone_gain_db
             )
+            quality = technical.get("quality", {})
+            if quality.get("status") not in {None, "valid"}:
+                metadata = dict(metadata)
+                metadata["enabled"] = False
+                technical["approval_status"] = "needs_review"
+                technical["quality_review_reason"] = (
+                    "Telephone derivative quality status "
+                    f"{quality.get('status')}; peak {quality.get('peak_dbfs')} "
+                    "dBFS, RMS "
+                    f"{quality.get('rms_dbfs')} dBFS, clipped fraction "
+                    f"{quality.get('clipped_fraction')}."
+                )
             editable = self._validate_editable_metadata(metadata)
             if editable["suggested_duration_limits"]["maximum_seconds"] < technical["duration_seconds"]:
                 raise AudioLibraryError("The recording exceeds its suggested duration limit.")
@@ -2608,7 +2664,7 @@ def import_audio_library_bundle(library, bundle_path):
             if existing is None:
                 additions.append(asset)
             elif _audio_bundle_identity(existing) != _audio_bundle_identity(asset):
-                raise AudioLibraryError(
+                raise AudioLibraryConflict(
                     "An imported stable asset ID conflicts with the destination; "
                     "no existing recording was replaced."
                 )

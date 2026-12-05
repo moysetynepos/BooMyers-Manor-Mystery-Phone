@@ -81,6 +81,24 @@ class MysteryPhoneServerTests(unittest.TestCase):
             server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
         )
 
+    def test_preparation_deadline_defaults_to_thirty_minutes_and_is_bounded(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["preparation_deadline_seconds"], 1800)
+
+        for invalid in (899, 3601, True, "1800"):
+            with self.subTest(value=invalid):
+                configured_options["preparation_deadline_seconds"] = invalid
+                self.options_path.write_text(
+                    json.dumps(configured_options), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "from 900 to 3600 seconds"
+                ):
+                    server.load_options(str(self.options_path))
+
     def test_generation_pipeline_option_defaults_to_production_and_is_validated(self):
         configured_options = json.loads(
             self.options_path.read_text(encoding="utf-8")
@@ -113,6 +131,68 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "Generation pipeline must be"):
             server.load_options(str(self.options_path))
+
+    def test_owner_failure_notification_option_defaults_off_and_requires_boolean(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertFalse(options["owner_failure_notifications_enabled"])
+        self.assertFalse(options["owner_mobile_notifications_enabled"])
+        self.assertEqual(options["owner_mobile_notification_service"], "")
+        self.assertEqual(options["owner_mobile_notification_target"], "")
+
+        configured_options["owner_failure_notifications_enabled"] = "true"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "owner_failure_notifications_enabled must be enabled or disabled",
+        ):
+            server.load_options(str(self.options_path))
+
+    def test_mobile_notification_route_requires_an_owner_supplied_service(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options.update({
+            "owner_mobile_notifications_enabled": True,
+            "owner_failure_notifications_enabled": True,
+        })
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "configure the Companion App notify.mobile_app"
+        ):
+            server.load_options(str(self.options_path))
+
+        configured_options["owner_mobile_notification_service"] = (
+            "notify.invalid_service"
+        )
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "notify.mobile_app_\\* service"
+        ):
+            server.load_options(str(self.options_path))
+
+        configured_options["owner_mobile_notification_service"] = (
+            "notify.mobile_app_owner_phone"
+        )
+        configured_options["owner_mobile_notification_target"] = "owner_phone"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertTrue(options["owner_mobile_notifications_enabled"])
+        self.assertEqual(
+            options["owner_mobile_notification_service"],
+            "notify.mobile_app_owner_phone",
+        )
+        self.assertEqual(options["owner_mobile_notification_target"], "owner_phone")
 
     def test_handset_safety_delay_defaults_to_five_and_rejects_shorter_values(self):
         configured_options = json.loads(
@@ -205,7 +285,12 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         return server.DELIVERY_JOURNAL.get(job_id)
 
-    def run_one_audio_job(self, audio_writer, unavailable_audio=None):
+    def run_one_audio_job(
+        self,
+        audio_writer,
+        unavailable_audio=None,
+        dispatch_after_prepare=False,
+    ):
         job_id = "123456789012"
         with tempfile.TemporaryDirectory() as directory:
             media_directory = Path(directory) / "media"
@@ -229,6 +314,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
             audio_is_valid = False
             latest_is_preserved = False
             notification_is_valid = False
+            delivery_attempt = None
             with (
                 patch.object(server, "work_queue", worker_queue),
                 patch.object(server, "pending_job_ids", {job_id}),
@@ -266,6 +352,16 @@ class MysteryPhoneServerTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "stop"):
                     server.process_queue()
+                if dispatch_after_prepare:
+                    prepared_attempt = server.DELIVERY_JOURNAL.get(job_id)
+                    server.DELIVERY_JOURNAL.caller_hung_up(
+                        job_id,
+                        prepared_attempt["origin_channel_id"],
+                    )
+                    prepared_attempt = server.DELIVERY_JOURNAL.begin_webhook_dispatch(
+                        job_id, attempt_id
+                    )
+                    server.dispatch_ready_webhook(prepared_attempt)
                 notifications = ready_webhook.call_args_list
                 audio_is_valid = server.engine._validate_asterisk_wav(
                     str(audio_path)
@@ -278,11 +374,13 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 notification_is_valid = server.engine._validate_asterisk_wav(
                     str(notification_path)
                 )
+                delivery_attempt = server.DELIVERY_JOURNAL.get(job_id)
             return (
                 notifications,
                 audio_is_valid,
                 latest_is_preserved,
                 notification_is_valid,
+                delivery_attempt,
             )
 
     def test_dial_endpoint_requires_token_and_queues_valid_codes(self):
@@ -375,13 +473,14 @@ class MysteryPhoneServerTests(unittest.TestCase):
         def write_valid_audio(code, path):
             self.write_asterisk_wav(path)
 
-        notifications, audio_is_valid, latest_preserved, _ = self.run_one_audio_job(
-            write_valid_audio
+        notifications, audio_is_valid, latest_preserved, _, attempt = (
+            self.run_one_audio_job(write_valid_audio)
         )
 
         self.assertTrue(audio_is_valid)
         self.assertTrue(latest_preserved)
         self.assertEqual(notifications, [])
+        self.assertIsNone(attempt.get("operational_failure"))
 
     def test_worker_uses_validated_offline_audio_after_tts_quota_failure(self):
         def fail_for_quota(code, path):
@@ -390,9 +489,13 @@ class MysteryPhoneServerTests(unittest.TestCase):
             )
 
         with self.assertLogs(server.LOG, level="ERROR") as captured:
-            notifications, audio_is_valid, latest_preserved, notification_valid = self.run_one_audio_job(
-                fail_for_quota
-            )
+            (
+                notifications,
+                audio_is_valid,
+                latest_preserved,
+                notification_valid,
+                attempt,
+            ) = self.run_one_audio_job(fail_for_quota)
 
         self.assertTrue(audio_is_valid)
         self.assertTrue(latest_preserved)
@@ -400,13 +503,75 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertEqual(notifications, [])
         self.assertIn("quota_limit", "\n".join(captured.output))
         self.assertNotIn("api key", "\n".join(captured.output).casefold())
+        self.assertEqual(
+            attempt["operational_failure"],
+            {
+                "processing_stage": "adventure_preparation",
+                "failure_category": "quota_limit",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
+            },
+        )
+
+    def test_fallback_failure_handoff_keeps_the_callback_pending(self):
+        def fail_for_quota(code, path):
+            raise server.engine.GeminiRequestError(
+                "quota_limit", status_code=429
+            )
+
+        with patch.dict(
+            server.OPTIONS,
+            {"owner_failure_notifications_enabled": True},
+        ):
+            with (
+                patch.object(server.threading, "Timer"),
+                patch.object(server.engine, "record_gameplay_notification"),
+            ):
+                (
+                    notifications,
+                    audio_is_valid,
+                    latest_preserved,
+                    notification_valid,
+                    attempt,
+                ) = self.run_one_audio_job(
+                    fail_for_quota,
+                    dispatch_after_prepare=True,
+                )
+
+        self.assertTrue(audio_is_valid)
+        self.assertTrue(latest_preserved)
+        self.assertTrue(notification_valid)
+        self.assertEqual(len(notifications), 1)
+        self.assertTrue(
+            notifications[0].kwargs.get("callback_requested", True)
+        )
+        self.assertEqual(
+            notifications[0].kwargs["operational_failure"],
+            {
+                "processing_stage": "adventure_preparation",
+                "failure_category": "quota_limit",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
+            },
+        )
+        self.assertEqual(attempt["status"], "ready_webhook_accepted")
 
     def test_worker_does_not_notify_when_output_and_offline_audio_are_missing(self):
         def write_invalid_audio(code, path):
             Path(path).write_bytes(b"not a wav")
 
         with tempfile.TemporaryDirectory() as missing_assets:
-            notifications, audio_is_valid, latest_preserved, notification_valid = self.run_one_audio_job(
+            (
+                notifications,
+                audio_is_valid,
+                latest_preserved,
+                notification_valid,
+                attempt,
+            ) = self.run_one_audio_job(
                 write_invalid_audio,
                 unavailable_audio=Path(missing_assets) / "missing.wav",
             )
@@ -415,6 +580,155 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertTrue(latest_preserved)
         self.assertFalse(notification_valid)
         self.assertEqual(notifications, [])
+        self.assertEqual(attempt["status"], "audio_preparation_failed")
+
+    def test_exhausted_audio_fallback_hands_off_without_requesting_a_callback(self):
+        def write_invalid_audio(code, path):
+            Path(path).write_bytes(b"not a wav")
+
+        with tempfile.TemporaryDirectory() as missing_assets:
+            with patch.dict(
+                server.OPTIONS,
+                {"owner_failure_notifications_enabled": True},
+            ):
+                (
+                    notifications,
+                    audio_is_valid,
+                    latest_preserved,
+                    notification_valid,
+                    attempt,
+                ) = self.run_one_audio_job(
+                    write_invalid_audio,
+                    unavailable_audio=Path(missing_assets) / "missing.wav",
+                )
+
+        self.assertFalse(audio_is_valid)
+        self.assertTrue(latest_preserved)
+        self.assertFalse(notification_valid)
+        self.assertEqual(attempt["status"], "audio_preparation_failed")
+        self.assertEqual(len(notifications), 1)
+        self.assertFalse(notifications[0].kwargs["callback_requested"])
+        self.assertEqual(
+            notifications[0].kwargs["operational_failure"],
+            {
+                "processing_stage": "fallback_audio_preparation",
+                "failure_category": "offline_fallback_unavailable",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
+            },
+        )
+
+    def test_owner_failure_notice_is_opt_in_sanitized_and_non_calling(self):
+        class AcceptedResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, _exception_type, _exception, _traceback):
+                return False
+
+        payloads = []
+
+        def accept_webhook(request, timeout):
+            self.assertEqual(timeout, 8)
+            payloads.append(json.loads(request.data))
+            return AcceptedResponse()
+
+        failure = {
+            "processing_stage": "adventure_preparation",
+            "failure_category": "quota_limit",
+        }
+        with (
+            patch.object(server, "HA_URL", "http://homeassistant:8123"),
+            patch.object(server, "WEBHOOK_ID", self.webhook_id),
+            patch.dict(
+                server.OPTIONS,
+                {
+                    "owner_failure_notifications_enabled": False,
+                    "owner_mobile_notifications_enabled": False,
+                    "owner_mobile_notification_service": "",
+                    "owner_mobile_notification_target": "",
+                },
+            ),
+            patch.object(
+                server.urllib.request,
+                "urlopen",
+                side_effect=accept_webhook,
+            ),
+        ):
+            self.assertTrue(
+                server.send_ready_webhook(
+                    "123456789012",
+                    True,
+                    operational_failure=failure,
+                )
+            )
+            self.assertNotIn("operational_failure", payloads[-1])
+
+            server.OPTIONS["owner_failure_notifications_enabled"] = True
+            self.assertTrue(
+                server.send_ready_webhook(
+                    "123456789013",
+                    False,
+                    operational_failure=failure,
+                    callback_requested=False,
+                )
+            )
+            self.assertTrue(
+                server.send_ready_webhook(
+                    "123456789014",
+                    True,
+                    operational_failure=failure,
+                )
+            )
+            server.OPTIONS.update({
+                "owner_mobile_notifications_enabled": True,
+                "owner_mobile_notification_service": (
+                    "notify.mobile_app_owner_phone"
+                ),
+                "owner_mobile_notification_target": "owner_phone",
+            })
+            self.assertTrue(
+                server.send_ready_webhook(
+                    "123456789015",
+                    False,
+                    operational_failure=failure,
+                    callback_requested=False,
+                )
+            )
+
+        self.assertEqual(len(payloads), 4)
+        self.assertTrue(payloads[1]["operational_failure"])
+        self.assertFalse(payloads[1]["callback_requested"])
+        self.assertEqual(payloads[1]["failure_stage"], "adventure_preparation")
+        self.assertEqual(payloads[1]["failure_category"], "quota_limit")
+        self.assertTrue(payloads[2]["callback_requested"])
+        self.assertNotIn("mobile_notification_service", payloads[1])
+        self.assertEqual(
+            payloads[3]["mobile_notification_service"],
+            "notify.mobile_app_owner_phone",
+        )
+        self.assertEqual(payloads[3]["mobile_notification_target"], "owner_phone")
+        self.assertFalse(payloads[3]["callback_requested"])
+        self.assertNotIn(self.token, json.dumps(payloads))
+        self.assertNotIn(self.token, json.dumps(payloads))
+        automation = (ROOT / "mystery_phone_automation.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("persistent_notification.create", automation)
+        self.assertIn(
+            "notification_id: boomyers_operational_failure",
+            automation,
+        )
+        self.assertIn("continue_on_error: true", automation)
+        self.assertIn(
+            "trigger.json.callback_requested | default(true)",
+            automation,
+        )
+        self.assertIn("tag: boomyers_operational_failure", automation)
 
     def test_dial_endpoint_rejects_malformed_codes_without_queueing(self):
         response = self.post({"code": "0001;drop"}, self.token)
@@ -552,6 +866,126 @@ class MysteryPhoneServerTests(unittest.TestCase):
             ).status,
             409,
         )
+
+    def test_delivery_failure_handoff_is_deduplicated_and_success_is_suppressed(self):
+        success = self.create_ready_delivery(
+            "123456789012", "a" * 32, transition_id=None
+        )
+        failure = self.create_ready_delivery(
+            "123456789013", "b" * 32, transition_id=None
+        )
+        with (
+            patch.dict(
+                server.OPTIONS,
+                {"owner_failure_notifications_enabled": True},
+            ),
+            patch.object(
+                server.engine,
+                "gameplay_delivery_is_current",
+                return_value=True,
+            ),
+            patch.object(server, "send_ready_webhook") as failure_handoff,
+            patch.object(server.threading, "Timer"),
+            patch.object(
+                server.time,
+                "time",
+                return_value=max(
+                    success["origin_hung_up_at"],
+                    failure["origin_hung_up_at"],
+                ) + 5,
+            ),
+        ):
+            success_claim = {
+                "job_id": success["job_id"],
+                "attempt_id": success["attempt_id"],
+                "transition_id": "",
+            }
+            self.assertEqual(
+                self.post(
+                    success_claim, self.token, "/delivery/claim"
+                ).status,
+                200,
+            )
+            self.assertEqual(
+                self.post(
+                    {**success_claim, "event": "origination_requested"},
+                    self.token,
+                    "/delivery/event",
+                ).status,
+                200,
+            )
+
+            for event in ("answered", "playback_started", "playback_completed"):
+                self.assertEqual(
+                    self.post(
+                        {
+                            "job_id": success["job_id"],
+                            "attempt_id": success["attempt_id"],
+                            "transition_id": "",
+                            "event": event,
+                        },
+                        self.token,
+                        "/delivery/event",
+                    ).status,
+                    200,
+                )
+            self.assertEqual(failure_handoff.call_count, 0)
+
+            failure_claim = {
+                "job_id": failure["job_id"],
+                "attempt_id": failure["attempt_id"],
+                "transition_id": "",
+            }
+            self.assertEqual(
+                self.post(
+                    failure_claim, self.token, "/delivery/claim"
+                ).status,
+                200,
+            )
+            self.assertEqual(
+                self.post(
+                    {**failure_claim, "event": "origination_requested"},
+                    self.token,
+                    "/delivery/event",
+                ).status,
+                200,
+            )
+            failure_event = {
+                "job_id": failure["job_id"],
+                "attempt_id": failure["attempt_id"],
+                "transition_id": "",
+                "event": "unanswered",
+            }
+            self.assertEqual(
+                self.post(
+                    failure_event,
+                    self.token,
+                    "/delivery/event",
+                ).status,
+                200,
+            )
+            self.assertEqual(
+                self.post(
+                    failure_event,
+                    self.token,
+                    "/delivery/event",
+                ).status,
+                200,
+            )
+
+        self.assertEqual(failure_handoff.call_count, 1)
+        self.assertEqual(
+            failure_handoff.call_args.kwargs["operational_failure"],
+            {
+                "processing_stage": "callback_delivery",
+                "failure_category": "unanswered",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789013.json"
+                ),
+            },
+        )
+        self.assertFalse(failure_handoff.call_args.kwargs["callback_requested"])
 
     def test_superseded_gameplay_attempt_cannot_be_claimed_or_acknowledged(self):
         attempt = self.create_ready_delivery(

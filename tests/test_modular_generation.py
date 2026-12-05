@@ -1,6 +1,9 @@
 import copy
+import json
 import random
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from mystery_phone import engine, modular_generation, puzzle_quality
@@ -467,6 +470,160 @@ class ModularGenerationTests(unittest.TestCase):
             ANSWERS,
         )
 
+    def test_answer_blind_rejection_recovers_and_keeps_both_reviews_within_seven_requests(self):
+        rejected_puzzles = copy.deepcopy(self.puzzles)
+        rejected_puzzles["puzzles"][0]["hints"] = [
+            "Listen closely to the conversations.",
+            "Compare the sequence of events.",
+            "Consider what happened next.",
+        ]
+        rejected_case = modular_generation._build_case(
+            self.foundation, rejected_puzzles, self.script
+        )
+        corrected_case = modular_generation._build_case(
+            self.foundation, self.puzzles, self.script
+        )
+        rejected_review = valid_blind_review(rejected_case)
+        rejected_review["stages"][0]["hints_progressive"] = False
+        responses = [
+            self.foundation,
+            rejected_puzzles,
+            self.script,
+            rejected_review,
+            corrected_case,
+            valid_blind_review(corrected_case),
+            valid_story_editor_review(),
+        ]
+        purposes = []
+
+        def response_json(_prompt, _api_key, request_purpose):
+            purposes.append(request_purpose)
+            return copy.deepcopy(responses[len(purposes) - 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "gemini_text_json", side_effect=response_json
+                ),
+            ):
+                budget = engine.GenerationRequestBudget(
+                    "modular", maximum_requests=7
+                )
+                case = modular_generation.generate_modular_case(
+                    theme=THEME,
+                    setting=self.foundation["setting"],
+                    difficulty=1,
+                    max_lives=5,
+                    reserved_codes=engine.RESERVED_CODES,
+                    api_key="offline-test-key",
+                    request_json=response_json,
+                    validate_case_data=engine.validate_case_data,
+                    case_validation_category=engine._case_validation_failure_category,
+                    case_review_prompt=lambda data, level, christmas=False: (
+                        engine._case_review_prompt(
+                            data,
+                            level,
+                            christmas=christmas,
+                            rng=random.Random(93),
+                        )
+                    ),
+                    request_timeout_seconds=120,
+                    generation_request_budget=budget,
+                )
+                budget.finish(final_stage="modular_generation")
+                report = json.loads(
+                    Path(directory, budget.report_reference).read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+        self.assertEqual(len(case["stages"]), 5)
+        self.assertEqual(len(purposes), 7)
+        self.assertEqual(budget.request_count, 7)
+        self.assertEqual(budget.maximum_requests, 7)
+        self.assertEqual(budget.recovery_count, 2)
+        self.assertEqual(
+            purposes,
+            [
+                *modular_generation.REQUEST_SEQUENCE[:4],
+                "modular_puzzle_review_correction",
+                modular_generation.REQUEST_SEQUENCE[3],
+                modular_generation.REQUEST_SEQUENCE[4],
+            ],
+        )
+        self.assertEqual(
+            report["status"],
+            "completed",
+        )
+        self.assertEqual(report["attempts"][3]["response"], rejected_review)
+        self.assertEqual(report["attempts"][4]["response"], corrected_case)
+        self.assertEqual(
+            report["attempts"][5]["request_purpose"],
+            "modular_puzzle_review",
+        )
+
+    def test_modular_recovery_exhaustion_preserves_review_reservations_and_stops(self):
+        invalid_foundation = copy.deepcopy(self.foundation)
+        invalid_foundation.pop("progression")
+        responses = [invalid_foundation, invalid_foundation, invalid_foundation]
+        purposes = []
+
+        def response_json(_prompt, _api_key, request_purpose):
+            purposes.append(request_purpose)
+            return copy.deepcopy(responses[len(purposes) - 1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(
+                    engine, "gemini_text_json", side_effect=response_json
+                ),
+            ):
+                budget = engine.GenerationRequestBudget(
+                    "modular", maximum_requests=7
+                )
+                with self.assertRaises(
+                    modular_generation.ModularGenerationError
+                ) as raised:
+                    modular_generation.generate_modular_case(
+                        theme=THEME,
+                        setting=self.foundation["setting"],
+                        difficulty=1,
+                        max_lives=5,
+                        reserved_codes=engine.RESERVED_CODES,
+                        api_key="offline-test-key",
+                        request_json=response_json,
+                        validate_case_data=engine.validate_case_data,
+                        case_validation_category=engine._case_validation_failure_category,
+                        case_review_prompt=engine._case_review_prompt,
+                        request_timeout_seconds=120,
+                        generation_request_budget=budget,
+                    )
+                budget.finish(
+                    "failed",
+                    {"category": raised.exception.category},
+                    final_stage="story_architect",
+                )
+                report = json.loads(
+                    Path(directory, budget.report_reference).read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+        self.assertEqual(raised.exception.category, "foundation_fields_invalid")
+        self.assertEqual(len(purposes), 3)
+        self.assertEqual(budget.request_count, 3)
+        self.assertEqual(budget.recovery_count, 2)
+        self.assertEqual(budget.maximum_requests, 7)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["recovery_request_count"], 2)
+        self.assertEqual(len(report["attempts"]), 3)
+        self.assertEqual(
+            purposes,
+            [modular_generation.REQUEST_SEQUENCE[0]] * 3,
+        )
+
     def test_story_architect_contract_covers_story_before_mechanisms(self):
         prompt = modular_generation.story_architect_prompt(
             THEME,
@@ -489,6 +646,13 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertNotIn('"puzzle_style":', prompt)
         self.assertNotIn("Christmas Eve", prompt)
         self.assertIn('"theme_id": "test_theme"', prompt)
+        self.assertIn('"reveal_moment": "after_correct_answer"', prompt)
+        self.assertIn(
+            "Same-stage support is valid only when the fact was first disclosed "
+            "during investigation and the revelation occurs after the player's "
+            "correct answer",
+            " ".join(prompt.split()),
+        )
         self.assertIn(
             "rather than optional reference metadata",
             " ".join(prompt.split()),
@@ -545,7 +709,7 @@ class ModularGenerationTests(unittest.TestCase):
             "revelation_id": "revelation_1",
             "reveal_stage": 4,
             "description": "A newly introduced stranger caused the flood.",
-            "supported_by_fact_ids": ["fact_4"],
+            "supported_by_fact_ids": ["fact_99"],
         }]
         with self.assertRaisesRegex(
             modular_generation.ModularGenerationError,
@@ -562,6 +726,102 @@ class ModularGenerationTests(unittest.TestCase):
             "foundation_progression_invalid",
         ):
             modular_generation._validate_foundation(foundation, THEME, 1)
+
+    def test_story_foundation_accepts_supported_same_stage_revelation_after_answer(self):
+        foundation = copy.deepcopy(self.foundation)
+        revelation = {
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "reveal_moment": "after_correct_answer",
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }
+        foundation["revelations"] = [revelation]
+
+        validated = modular_generation._validate_foundation(
+            foundation, THEME, 1
+        )
+
+        self.assertEqual(validated["revelations"], [revelation])
+
+    def test_story_foundation_preserves_compatible_legacy_earlier_revelations(self):
+        foundation = copy.deepcopy(self.foundation)
+        revelation = {
+            "revelation_id": "revelation_1",
+            "reveal_stage": 4,
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }
+        foundation["revelations"] = [revelation]
+
+        validated = modular_generation._validate_foundation(
+            foundation, THEME, 1
+        )
+
+        self.assertEqual(validated["revelations"], [revelation])
+
+    def test_story_foundation_rejects_same_stage_post_answer_fact_as_support(self):
+        foundation = copy.deepcopy(self.foundation)
+        foundation["established_facts"][3]["first_revealed_moment"] = (
+            "after_correct_answer"
+        )
+        foundation["revelations"] = [{
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "reveal_moment": "after_correct_answer",
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_3"],
+        }]
+
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "foundation_revelations_invalid",
+        ):
+            modular_generation._validate_foundation(foundation, THEME, 1)
+
+    def test_legacy_same_stage_revelation_recovers_locally_without_extra_request(self):
+        responses = self._responses()
+        legacy_foundation = copy.deepcopy(responses[0])
+        legacy_foundation["revelations"] = [{
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }]
+        responses[0] = legacy_foundation
+        original_revelation = copy.deepcopy(
+            legacy_foundation["revelations"][0]
+        )
+
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "foundation_revelations_invalid",
+        ):
+            modular_generation._validate_foundation(
+                legacy_foundation, THEME, 1
+            )
+
+        repaired = modular_generation._repair_same_stage_revelation_timing(
+            legacy_foundation
+        )
+        self.assertEqual(
+            legacy_foundation["revelations"][0],
+            original_revelation,
+        )
+        self.assertEqual(
+            repaired["revelations"][0]["reveal_moment"],
+            "after_correct_answer",
+        )
+
+        case, prompts, purposes = self._run_pipeline(responses)
+
+        self.assertEqual(len(case["stages"]), 5)
+        self.assertEqual(len(prompts), modular_generation.MAX_REQUESTS)
+        self.assertEqual(purposes, list(modular_generation.REQUEST_SEQUENCE))
+        self.assertNotIn(
+            "reveal_moment",
+            legacy_foundation["revelations"][0],
+        )
 
     def test_puzzle_blueprint_rejects_story_mismatch_reserved_code_and_bad_prior_reference(self):
         invalid = copy.deepcopy(self.puzzles)
@@ -934,6 +1194,16 @@ class ModularGenerationTests(unittest.TestCase):
             ),
             " ".join(prompts[1].split()),
         )
+        self.assertIn(
+            "Even the third hint must leave the player one meaningful final "
+            "inference or action",
+            " ".join(prompts[1].split()),
+        )
+        self.assertIn(
+            "A prior-stage answer may be recalled only when needed to recover "
+            "an earlier clue",
+            " ".join(prompts[1].split()),
+        )
 
     def test_modular_engine_adds_active_case_patterns_to_existing_history(self):
         previous_case = modular_generation._build_case(
@@ -948,23 +1218,25 @@ class ModularGenerationTests(unittest.TestCase):
         returned_case = modular_generation._build_case(
             self.foundation, self.puzzles, self.script
         )
-        with (
-            patch.object(engine, "load_state", return_value=previous_state),
-            patch.object(engine, "_recent_case_history", return_value=[]),
-            patch.object(
-                engine.modular_generation,
-                "generate_modular_case",
-                return_value=returned_case,
-            ) as generate,
-        ):
-            engine._generate_modular_case_state(
-                "11",
-                engine.THEMES["11"],
-                1,
-                engine.DIFFICULTY_PROFILES[1],
-                "offline-test-key",
-                False,
-            )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "load_state", return_value=previous_state),
+                patch.object(engine, "_recent_case_history", return_value=[]),
+                patch.object(
+                    engine.modular_generation,
+                    "generate_modular_case",
+                    return_value=returned_case,
+                ) as generate,
+            ):
+                engine._generate_modular_case_state(
+                    "11",
+                    engine.THEMES["11"],
+                    1,
+                    engine.DIFFICULTY_PROFILES[1],
+                    "offline-test-key",
+                    False,
+                )
 
         repetition_history = generate.call_args.kwargs["repetition_history"]
         self.assertIn(

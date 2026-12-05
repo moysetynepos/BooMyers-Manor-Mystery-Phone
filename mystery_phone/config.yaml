@@ -24,6 +24,7 @@ options:
   gemini_api_key: ""
   gemini_request_timeout_seconds: 120
   generation_pipeline: production
+  preparation_deadline_seconds: 1800
   request_token: ""
   home_assistant_url: http://homeassistant:8123
   webhook_id: ""
@@ -38,10 +39,15 @@ options:
   audio_temporary_retention_days: 7
   audio_library_max_upload_mb: 25
   audio_library_management_enabled: true
+  owner_failure_notifications_enabled: false
+  owner_mobile_notifications_enabled: false
+  owner_mobile_notification_service: ""
+  owner_mobile_notification_target: ""
 schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
   generation_pipeline: str
+  preparation_deadline_seconds: int(900,3600)
   request_token: password
   home_assistant_url: str
   webhook_id: password
@@ -56,3 +62,7 @@ schema:
   audio_temporary_retention_days: int(1,90)
   audio_library_max_upload_mb: int(1,25)
   audio_library_management_enabled: bool
+  owner_failure_notifications_enabled: bool
+  owner_mobile_notifications_enabled: bool
+  owner_mobile_notification_service: str
+  owner_mobile_notification_target: str
