@@ -127,12 +127,27 @@ interpretation, cast, voice compatibility, profile selection, model
 configuration and audio-catalogue revision. The two adventures remain
 independent. Randomness is not claimed to be reproducible.
 
-**Recommended first owner test:** prepare and freeze the relevant free audio
-first, then run only Save Santa / Level 1 as one paired comparison. Stop after
-that pair and inspect provider-reported usage and the actual project billing
-before approving any other comparison. The Windows menu requires `AUDIO FROZEN`
-after showing the shared catalogue revision. Both pipelines then receive that
-same catalogue; changing the catalogue requires a new comparison.
+**Assignment 23G retest priority:** start with the existing saved comparison
+responses, not new generation or audio preparation. Use **Resume interrupted
+text-response validation offline** on run
+`a23-20261205-183322-8daaed` to exercise the corrected hint validation and
+local modular recovery without another provider request. Keep the saved
+responses and frozen 16-asset catalogue unchanged. Run
+`a23-20261205-183042-7e3a94` contains a Puzzle Designer request interrupted
+while active; its response and billing are uncertain, so do not repeat or count
+it as unbilled. Check actual provider usage before considering any new
+request.
+
+If the saved responses cannot produce a complete case, reconcile both runs'
+usage first. Only with separate owner authorization, run Save Santa / Level 1
+as **Production only**, using the existing two-request production ceiling and
+the reviewed creative context. Freeze and reuse the available audio catalogue;
+do not regenerate accepted recordings or add Commons, Lyria, or TTS requests
+for this first case. Review the complete case and its required puzzle/story
+reviews, then verify ordinary gameplay only in an owner-approved environment.
+After that first case is playable, proceed to a paired comparison. The menu
+requires `AUDIO FROZEN` before generation and shares that catalogue across both
+pipelines.
 
 Before each paid text comparison, the menu shows the selected actions,
 per-pipeline and pair request ceilings, model, thinking level and a maximum
@@ -308,27 +323,23 @@ generation and audio mixing do not originate a call or webhook.
   separately identified validated telephone asset. FFmpeg is required. This is
   local-only and never replaces the master.
 
-## Exact first comparison workflow
+## Comparative testing after the first playable adventure
 
-1. In the Windows menu, prepare `Christmas Essentials` free/procedural audio
-   and attempt the relevant free Commons acquisition; review its report.
-2. If useful, separately approve one Clip music generation. Verify the existing
-   project, model and current rate first. Review the resulting recording; only
-   consider one Pro test where an extended composition is needed.
-3. Freeze the available audio catalogue, then choose **Run one approved text
-   comparison** → **Save Santa / Level 1** → **Both**. Keep the selected
-   interpretation and shared character/cast settings. Authorize only that
-   pair. This requests at most two production and five modular text calls;
-   no TTS is automatically generated.
-4. Transfer `Case-A-ANSWER-BLIND.zip` and `Case-B-ANSWER-BLIND.zip` to Android.
+1. After the first complete adventure has been reviewed and is playable, freeze
+   the existing audio catalogue and choose **Run one approved text comparison**
+   → **Save Santa / Level 1** → **Both**. Keep the approved interpretation and
+   shared character/cast settings. Authorize the existing per-pipeline ceilings
+   only after reviewing earlier provider usage: at most two production and five
+   modular text calls. No TTS is automatically generated.
+2. Transfer `Case-A-ANSWER-BLIND.zip` and `Case-B-ANSWER-BLIND.zip` to Android.
    Upload each Markdown evidence file and scorecard to ChatGPT before opening
    any editorial package. ChatGPT and Copilot can independently solve and
    assess the written adventures.
-5. After written review, selectively synthesize the recommended core scene for
+3. After written review, selectively synthesize the recommended core scene for
    each case only when speech approval is appropriate. Listen privately to the
    telephone-quality mixes and record the scorecard. Add samples only to cover
    an unassessed dimension.
-6. Stop and compare actual provider usage and project billing before approving
+4. Stop and compare actual provider usage and project billing before approving
    another pair, more TTS, Operator preparation, music generation or retry.
 
 ## Resume and reports
