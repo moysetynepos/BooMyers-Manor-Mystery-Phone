@@ -597,6 +597,7 @@ class AudioPreparationTests(unittest.TestCase):
                 max_approved_music_requests=1,
                 confirm_paid_music=True,
                 model_overrides={spec["id"]: LYRIA_3_PRO_MODEL},
+                selected_asset_ids=[spec["id"]],
             )
         item = job["items"][0]
         self.assertEqual(item["model"], LYRIA_3_PRO_MODEL)
@@ -1091,16 +1092,14 @@ class AudioPreparationTests(unittest.TestCase):
             continue_processing.wait()
             return process_item(job_id, item_index)
 
-        with (
-            patch(
-                "mystery_phone.audio_preparation.collection_manifest",
-                return_value={collection["id"]: collection},
-            ),
-            patch.object(manager, "_process_item", side_effect=pause_before_processing),
+        manager._process_item = pause_before_processing
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
         ):
             started = manager.start_collection(collection["id"])
         try:
-            self.assertTrue(processing.wait(10))
+            self.assertTrue(processing.wait(10), manager.get_job(started["id"]))
             active = manager.get_job(started["id"])
             self.assertEqual(active["status"], "running")
             self.assertIn("Preparing recording 1 of 1:", active["message"])
@@ -1405,6 +1404,76 @@ class AudioPreparationTests(unittest.TestCase):
             )["gsrnamespace"],
             ["6"],
         )
+        self.assertIn(
+            "mediatype",
+            urllib.parse.parse_qs(
+                urllib.parse.urlparse(opener.requests[0].full_url).query
+            )["iiprop"][0],
+        )
+
+    def test_commons_audio_discovery_accepts_audio_mediatype_and_ogg_mime(self):
+        candidate = self._commons_page(
+            13,
+            "File:Winter wind in a pine forest.oga",
+            "A winter breeze moving through a pine forest.",
+            "https://upload.wikimedia.org/wikipedia/commons/3/3c/wind.oga",
+        )
+        candidate["imageinfo"][0]["mime"] = "application/ogg; codecs=opus"
+        candidate["imageinfo"][0]["mediatype"] = "AUDIO"
+        opener = FakeOpener([
+            self._search_results([candidate]),
+            make_wav(),
+        ])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+
+        result = source.acquire(self._wind_asset(), self.library)
+
+        self.assertEqual(result["filename"], "wind.ogg")
+        self.assertEqual(
+            result["acquisition_diagnostics"]["audio_candidates_found"], 1
+        )
+        self.assertEqual(
+            result["acquisition_diagnostics"][
+                "candidates_rejected_for_technical_reasons"
+            ],
+            0,
+        )
+        self.assertEqual(len(opener.requests), 2)
+
+    def test_commons_counts_results_without_audio_metadata_separately(self):
+        image = self._commons_page(
+            14,
+            "File:Winter wind artwork.jpg",
+            "A winter wind illustration.",
+            "https://upload.wikimedia.org/wikipedia/commons/3/3c/wind.jpg",
+        )
+        image["imageinfo"][0]["mime"] = "image/jpeg"
+        image["imageinfo"][0]["mediatype"] = "BITMAP"
+        unlicensed_audio = self._commons_page(
+            15,
+            "File:Winter wind through a forest.wav",
+            "A winter wind moving through a pine forest.",
+            "https://upload.wikimedia.org/wikipedia/commons/4/4c/wind.wav",
+            license_name="All rights reserved",
+        )
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([
+                self._search_results([image, unlicensed_audio]),
+            ]),
+            request_interval=0,
+        )
+
+        with self.assertRaises(SourceAcquisitionError) as raised:
+            source.acquire(self._wind_asset(), self.library)
+
+        diagnostics = raised.exception.diagnostics
+        self.assertEqual(diagnostics["search_results_returned"], 2)
+        self.assertEqual(
+            diagnostics["search_results_without_audio_metadata"], 1
+        )
+        self.assertEqual(diagnostics["audio_candidates_found"], 1)
+        self.assertEqual(diagnostics["candidates_rejected_for_licensing"], 1)
+        self.assertEqual(diagnostics["file_download_attempts"], 0)
 
     def test_commons_retries_rate_limits_honors_retry_after_and_caches_searches(self):
         limited = urllib.error.HTTPError(
@@ -1453,6 +1522,196 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(diagnostics["candidates_rejected_for_licensing"], 0)
         self.assertEqual(diagnostics["candidates_rejected_for_relevance"], 0)
         self.assertIn("technical rejections: 1", str(raised.exception))
+        rejection_details = diagnostics["technical_rejection_details"]
+        self.assertEqual(len(rejection_details), 1)
+        self.assertIn("Winter wind in a forest.wav", rejection_details[0])
+        self.assertTrue(
+            "not decodable audio" in rejection_details[0]
+            or "bundled FFmpeg decoder" in rejection_details[0]
+        )
+
+    def test_lyria_prompt_puts_signature_early_and_allows_longer_music_to_develop(self):
+        assets = {
+            asset["id"]: asset
+            for asset in collection_manifest()["christmas_essentials"]["assets"]
+            if asset.get("source_kind") == "google_lyria"
+        }
+        opening_prompt = assets["save_santa.music.lyria.magical_opening"][
+            "prompt"
+        ].casefold()
+        atmosphere_prompt = assets["save_santa.music.lyria.north_pole_wonder"][
+            "prompt"
+        ].casefold()
+
+        self.assertIn("opening seconds", opening_prompt)
+        self.assertIn("first eight seconds a self-contained musical phrase", opening_prompt)
+        self.assertIn("short, resolved signature", opening_prompt)
+        self.assertIn("opening seconds", atmosphere_prompt)
+        self.assertIn("gradual development", atmosphere_prompt)
+
+    def test_missing_local_lyria_credential_is_not_recorded_as_a_provider_attempt(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        opener = FakeOpener([])
+        unavailable_engine = EngineStub(api_key="")
+        manager = AudioPreparationManager(
+            self.library,
+            unavailable_engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            with self.assertRaisesRegex(
+                AudioPreparationError, "explicit Lyria asset selection"
+            ):
+                manager.start_collection(
+                    collection["id"],
+                    max_approved_music_requests=1,
+                    confirm_paid_music=True,
+                )
+            with self.assertRaisesRegex(
+                AudioPreparationError, "no paid request was sent"
+            ):
+                manager.start_collection(
+                    collection["id"],
+                    max_approved_music_requests=1,
+                    confirm_paid_music=True,
+                    selected_asset_ids=[spec["id"]],
+                )
+        self.assertEqual(manager.list_jobs(), [])
+        self.assertEqual(opener.requests, [])
+
+    def test_collection_resume_requires_explicit_selection_of_waiting_music(self):
+        collection = self._single_lyria_collection()
+        first_spec = collection["assets"][0]
+        second_spec = dict(first_spec, id="test.music.lyria.second")
+        collection["assets"] = [*collection["assets"], second_spec]
+        unavailable_engine = EngineStub(api_key="")
+        provider_error = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            400,
+            "Bad Request",
+            {},
+            None,
+        )
+        opener = FakeOpener([provider_error])
+        manager = AudioPreparationManager(
+            self.library,
+            unavailable_engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        manager._launch = lambda _job_id: None
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            job = manager.start_collection(collection["id"])
+            with self.assertRaisesRegex(
+                AudioPreparationError, "explicitly selected Lyria clips"
+            ):
+                manager.resume_job(
+                    job["id"],
+                    additional_max_music_requests=1,
+                    confirm_paid_music=True,
+                )
+            with self.assertRaisesRegex(
+                AudioPreparationError, "no paid request was sent"
+            ):
+                manager.resume_job(
+                    job["id"],
+                    additional_max_music_requests=1,
+                    confirm_paid_music=True,
+                    selected_asset_ids=[first_spec["id"]],
+                )
+            self.assertEqual(
+                manager.get_job(job["id"])["approved_paid_music_requests"], 0
+            )
+            unavailable_engine.api_key = "test-key"
+            resumed = manager.resume_job(
+                job["id"],
+                additional_max_music_requests=1,
+                confirm_paid_music=True,
+                selected_asset_ids=[first_spec["id"]],
+            )
+
+        statuses = {
+            item["asset_id"]: item["status"] for item in resumed["items"]
+        }
+        self.assertEqual(statuses[first_spec["id"]], "pending")
+        self.assertEqual(statuses[second_spec["id"]], "awaiting_approval")
+        self.assertEqual(resumed["approved_paid_music_requests"], 1)
+        self.assertEqual(resumed["actual_attempted_paid_requests"], 0)
+        self.assertEqual(manager.engine.provider_requests, 0)
+        manager._run_job(job["id"])
+        completed = manager.get_job(job["id"])
+        completed_statuses = {
+            item["asset_id"]: item["status"] for item in completed["items"]
+        }
+        self.assertEqual(completed_statuses[second_spec["id"]], "awaiting_approval")
+        self.assertLessEqual(completed["actual_attempted_paid_requests"], 1)
+        self.assertEqual(
+            len(opener.requests), completed["actual_attempted_paid_requests"]
+        )
+
+    def test_paid_retry_requires_local_credentials_before_adding_retry_authorization(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        self.library.ffmpeg_path = "ffmpeg"
+        self.library.ffprobe_path = "ffprobe"
+        provider_error = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            400,
+            "Bad Request",
+            {},
+            None,
+        )
+        opener = FakeOpener([provider_error])
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            started = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+                selected_asset_ids=[spec["id"]],
+            )
+        failed = self._wait_for_job(manager, started["id"])
+        self.assertEqual(failed["items"][0]["status"], "failed")
+        self.assertEqual(failed["actual_attempted_paid_requests"], 1, failed)
+
+        self.engine.api_key = ""
+        with self.assertRaisesRegex(
+            AudioPreparationError, "no paid request was sent"
+        ):
+            manager.retry_job_item(
+                started["id"],
+                spec["id"],
+                additional_max_music_requests=1,
+                confirm_paid_music=True,
+            )
+
+        unchanged = manager.get_job(started["id"])
+        self.assertEqual(unchanged["approved_paid_music_requests"], 1)
+        self.assertEqual(unchanged["reserved_paid_music_retries"], 0)
+        self.assertEqual(
+            unchanged["items"][0]["retry_paid_request_budget"], 0
+        )
+        self.assertEqual(unchanged["actual_attempted_paid_requests"], 1)
+        self.assertEqual(len(opener.requests), 1)
 
     def test_commons_caps_file_download_attempts_across_candidates(self):
         pages = [
@@ -1865,6 +2124,7 @@ class AudioPreparationTests(unittest.TestCase):
                 max_approved_music_requests=1,
                 confirm_paid_music=True,
                 model_overrides={spec["id"]: LYRIA_3_PRO_MODEL},
+                selected_asset_ids=[spec["id"]],
             )
             uncertain = self._wait_for_job(manager, job["id"])
             self.assertEqual(uncertain["items"][0]["status"], "uncertain")
@@ -1989,6 +2249,7 @@ class AudioPreparationTests(unittest.TestCase):
                 collection["id"],
                 max_approved_music_requests=1,
                 confirm_paid_music=True,
+                selected_asset_ids=[spec["id"]],
             )
             failed = self._wait_for_job(manager, job["id"])
             self.assertEqual(failed["items"][0]["status"], "failed")
@@ -2055,6 +2316,7 @@ class AudioPreparationTests(unittest.TestCase):
                 collection["id"],
                 max_approved_music_requests=1,
                 confirm_paid_music=True,
+                selected_asset_ids=[spec["id"]],
             )
         with manager._lock:
             interrupted = manager._jobs[job["id"]]
@@ -2317,6 +2579,68 @@ class AudioPreparationTests(unittest.TestCase):
                 with urllib.request.urlopen(request, timeout=3) as response:
                     self.assertEqual(response.status, 200)
                     json.loads(response.read())
+
+            collection_options = {
+                "max_approved_music_requests": 1,
+                "confirm_paid_music": True,
+                "selected_asset_ids": ["test.music.lyria"],
+            }
+            with patch.object(
+                server.preparation,
+                "start_collection",
+                return_value={"id": "paid-job"},
+            ) as start_collection:
+                request = urllib.request.Request(
+                    base_url + "/api/preparations/collections/test_collection",
+                    data=json.dumps(collection_options).encode("utf-8"),
+                    headers={
+                        **headers,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 202)
+                    self.assertEqual(json.loads(response.read()), {"id": "paid-job"})
+                start_collection.assert_called_once_with(
+                    "test_collection",
+                    max_approved_music_requests=1,
+                    confirm_paid_music=True,
+                    selected_asset_ids=["test.music.lyria"],
+                )
+
+            resume_options = {
+                "additional_max_music_requests": 1,
+                "confirm_paid_music": True,
+                "selected_asset_ids": ["test.music.lyria"],
+            }
+            with patch.object(
+                server.preparation,
+                "resume_job",
+                return_value={"id": "resumed-job"},
+            ) as resume_job:
+                request = urllib.request.Request(
+                    base_url + f"/api/preparations/jobs/{'a' * 32}/resume",
+                    data=json.dumps(resume_options).encode("utf-8"),
+                    headers={
+                        **headers,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 202)
+                    self.assertEqual(
+                        json.loads(response.read()), {"id": "resumed-job"}
+                    )
+                resume_job.assert_called_once_with(
+                    "a" * 32,
+                    additional_max_requests=0,
+                    confirm_paid_synthesis=False,
+                    additional_max_music_requests=1,
+                    confirm_paid_music=True,
+                    selected_asset_ids=["test.music.lyria"],
+                )
 
             attribution_request = urllib.request.Request(
                 base_url + "/api/attributions.csv",

@@ -243,18 +243,18 @@
       </form>
       <hr>
       <h2>Prepare audio collections</h2>
-      <p class="muted">Collections are prepared only when you start a batch. Original procedural assets can be prepared offline. Commons recordings are candidates until source metadata, licence, duration and telephone quality pass validation. Optional Christmas Lyria music uses the configured Gemini API key, costs US$0.04 per 30-second clip at the published list price, and is never requested during preview. The bounded request approval is not a guaranteed billing cap.</p>
+      <p class="muted">Collections are prepared only when you start a batch. Original procedural assets can be prepared offline. Commons recordings are candidates until source metadata, licence, duration and telephone quality pass validation. Free/procedural and Commons preparation is separate from paid music. To generate Lyria music, check the specific clips below and approve exactly that many requests. A paid job contains only those clips. Optional Christmas Lyria music uses the configured Gemini API key, costs US$0.04 per 30-second clip at the published list price, and is never requested during preview. The bounded request approval is not a guaranteed billing cap.</p>
       <div class="filters">
         <label>Collection
           <select id="collection-select"></select>
         </label>
         <button id="collection-preview-button" type="button">Preview collection</button>
       </div>
-      <label>Maximum optional Lyria clips to generate (0 means none)
+      <label>Maximum optional Lyria clips to generate (must equal checked clips; 0 means none)
         <input id="music-max-requests" type="number" min="0" max="20" step="1" value="0">
       </label>
-      <label><input id="music-paid-confirm" type="checkbox"> I approve this maximum number of paid 30-second music-generation requests.</label>
-      <button id="collection-prepare-button" type="button" disabled>Prepare this collection</button>
+      <label><input id="music-paid-confirm" type="checkbox"> I approve paid requests for exactly these selected 30-second music clips.</label>
+      <button id="collection-prepare-button" type="button" disabled>Prepare selected assets</button>
       <p id="collection-summary" class="muted" role="status"></p>
       <details>
         <summary>Collection asset and source details</summary>
@@ -266,7 +266,7 @@
         <a href="api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
       </details>
       <h3>Preparation jobs</h3>
-      <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Paid request attempts are journalled before provider calls. If a paid result is interrupted or lost, it is marked uncertain and is never repeated automatically; retries require separate approval.</p>
+      <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Check each waiting Lyria clip you want before resuming; unselected clips remain untouched. Paid request attempts are journalled before provider calls. If a paid result is interrupted or lost, it is marked uncertain and is never repeated automatically; retries require separate approval.</p>
       <div class="filters">
         <label>Additional approved Lyria music requests
           <input id="music-additional-requests" type="number" min="1" max="20" step="1" value="1">

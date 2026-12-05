@@ -750,6 +750,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 if set(body) - {
                     "max_approved_music_requests",
                     "confirm_paid_music",
+                    "selected_asset_ids",
                 }:
                     raise AudioPreparationError(
                         "Unknown collection preparation options were supplied."
@@ -760,6 +761,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                         "max_approved_music_requests", 0
                     ),
                     confirm_paid_music=body.get("confirm_paid_music") is True,
+                    selected_asset_ids=body.get("selected_asset_ids"),
                 )
             except AudioPreparationError as error:
                 return self._send_error(400, str(error))
@@ -809,6 +811,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "confirm_paid_synthesis",
                     "additional_max_music_requests",
                     "confirm_paid_music",
+                    "selected_asset_ids",
                 }
                 if unknown:
                     raise AudioPreparationError("Unknown resume options were supplied.")
@@ -824,6 +827,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                         "additional_max_music_requests", 0
                     ),
                     confirm_paid_music=body.get("confirm_paid_music") is True,
+                    selected_asset_ids=body.get("selected_asset_ids"),
                 )
             except AudioPreparationError as error:
                 return self._send_error(400, str(error))

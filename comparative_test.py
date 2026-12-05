@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import subprocess
+import tempfile
 import time
 import uuid
 import wave
@@ -232,6 +233,11 @@ def _write_diagnostic_report(
             "approved_paid_music_requests",
             "actual_attempted_requests",
             "approved_request_budget",
+            "successful_recordings",
+            "installed_recordings",
+            "already_available_recordings",
+            "failed_recordings",
+            "skipped_recordings",
         ):
             if field in result:
                 lines.append(
@@ -241,12 +247,23 @@ def _write_diagnostic_report(
         message = result.get("message")
         if message:
             lines.append(f"Details: {_safe_diagnostic_text(message)}")
+        for copy_error in result.get("listening_copy_errors", []):
+            lines.append(
+                f"Listening-copy issue: {_safe_diagnostic_text(copy_error)}"
+            )
         items = result.get("items")
         if isinstance(items, list):
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                if item.get("status") in {
+                if item.get("status") == "completed":
+                    lines.extend((
+                        "",
+                        f"Successful recording: {_safe_diagnostic_text(item.get('asset_id', 'unknown'))}",
+                        f"  Source kind: {_safe_diagnostic_text(item.get('source_kind', 'not recorded'))}",
+                        "  Status: completed",
+                    ))
+                elif item.get("status") in {
                     "failed",
                     "needs_review",
                     "uncertain",
@@ -260,24 +277,36 @@ def _write_diagnostic_report(
                         f"  Status: {_safe_diagnostic_text(item.get('status'))}",
                         f"  Failure: {_safe_diagnostic_text(item.get('error', 'No failure detail was recorded.'))}",
                     ))
-                    for field, label in (
-                        ("duration_diagnostics", "Duration measurements"),
-                        ("source_diagnostics", "Provider diagnostics"),
-                    ):
-                        details = item.get(field)
-                        if isinstance(details, dict):
-                            lines.append(f"  {label}:")
-                            for key, value in details.items():
-                                if key == "network_or_api_error_details":
-                                    for detail in value if isinstance(value, list) else []:
-                                        lines.append(
-                                            f"    Provider error: {_safe_diagnostic_text(detail)}"
-                                        )
-                                elif isinstance(value, (str, int, float, bool)):
-                                    lines.append(
-                                        f"    {key.replace('_', ' ')}: "
-                                        f"{_safe_diagnostic_text(value)}"
-                                    )
+                else:
+                    continue
+                for field, label in (
+                    ("duration_diagnostics", "Duration measurements"),
+                    ("source_diagnostics", "Provider diagnostics"),
+                ):
+                    details = item.get(field)
+                    if not isinstance(details, dict):
+                        continue
+                    lines.append(f"  {label}:")
+                    for key, value in details.items():
+                        if key in {
+                            "network_or_api_error_details",
+                            "technical_rejection_details",
+                        } and isinstance(value, list):
+                            detail_label = (
+                                "Provider error"
+                                if key == "network_or_api_error_details"
+                                else "Technical rejection"
+                            )
+                            for detail in value:
+                                lines.append(
+                                    f"    {detail_label}: "
+                                    f"{_safe_diagnostic_text(detail)}"
+                                )
+                        elif isinstance(value, (str, int, float, bool)):
+                            lines.append(
+                                f"    {key.replace('_', ' ')}: "
+                                f"{_safe_diagnostic_text(value)}"
+                            )
     if error is not None:
         lines.extend((
             "",
@@ -3142,6 +3171,125 @@ def _wait_for_preparation_job(manager, job_id):
             time.sleep(0.5)
 
 
+def _create_music_listening_copies(library, results_root, items):
+    successful = [
+        item for item in items
+        if isinstance(item, dict)
+        and item.get("status") == "completed"
+        and item.get("source_kind") == "google_lyria"
+    ]
+    if not successful:
+        return [], []
+    results_directory = Path(results_root).resolve()
+    destination_directory = results_directory / "listening-copies"
+    try:
+        destination_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(destination_directory, 0o700)
+        if not destination_directory.resolve().is_relative_to(results_directory):
+            raise OSError("Listening copies must remain inside the results folder.")
+    except OSError as error:
+        return [], [
+            "Could not create the listening-copies folder "
+            f"({_sanitized_local_error(error)}); the installed library masters "
+            "remain unchanged."
+        ]
+
+    copies = []
+    errors = []
+    for item in successful:
+        asset_id = item.get("asset_id", "")
+        asset = library.get_asset(asset_id)
+        if not asset:
+            errors.append(
+                f"Installed asset {asset_id} could not be opened for listening copies; "
+                "the preparation job remains saved."
+            )
+            continue
+        display_slug = re.sub(
+            r"[^A-Za-z0-9]+", "-", asset.get("display_name", "")
+        ).strip("-")[:48] or "Audio"
+        asset_slug = re.sub(
+            r"[^A-Za-z0-9]+", "-", asset_id
+        ).strip("-")[:48] or "Asset"
+        for kind, label, reference_field, default_suffix in (
+            ("master", "original-master", "file_reference", ".mp3"),
+            (
+                "telephone",
+                "telephone-recording",
+                "telephone_file_reference",
+                ".wav",
+            ),
+        ):
+            suffix = Path(asset.get(reference_field, "")).suffix.lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+                suffix = default_suffix
+            destination = destination_directory / (
+                f"{display_slug}--{asset_slug}--{label}{suffix}"
+            )
+            temporary_name = None
+            try:
+                content = library.read_audio(asset_id, kind=kind)
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=".listening-copy-",
+                    suffix=suffix,
+                    dir=destination_directory,
+                )
+                with os.fdopen(descriptor, "wb") as audio_file:
+                    audio_file.write(content)
+                    audio_file.flush()
+                    os.fsync(audio_file.fileno())
+                os.replace(temporary_name, destination)
+                temporary_name = None
+                copies.append(destination)
+            except (OSError, audio_library.AudioLibraryError) as error:
+                errors.append(
+                    f"Could not create {destination.name} "
+                    f"({_sanitized_local_error(error)}); the hash-named library "
+                    "recording remains unchanged."
+                )
+            finally:
+                if temporary_name:
+                    try:
+                        os.remove(temporary_name)
+                    except FileNotFoundError:
+                        pass
+    return copies, errors
+
+
+def _print_audio_failure_details(item, label="Previous failure"):
+    error = item.get("error")
+    if error:
+        print(f"{label}: {_safe_diagnostic_text(error)}")
+    stage = item.get("processing_stage")
+    if stage:
+        print(f"  Processing stage: {_safe_diagnostic_text(stage)}")
+    diagnostics = item.get("source_diagnostics")
+    if not isinstance(diagnostics, dict):
+        return
+    counts = (
+        ("search_results_returned", "search results"),
+        ("search_results_without_audio_metadata", "results without audio metadata"),
+        ("audio_candidates_found", "audio candidates"),
+        ("candidates_rejected_for_licensing", "licence rejections"),
+        ("candidates_rejected_for_relevance", "relevance rejections"),
+        ("candidates_rejected_for_technical_reasons", "technical rejections"),
+        ("network_or_api_failures", "network/API failures"),
+        ("rate_limit_retries", "rate-limit retries"),
+    )
+    details = [
+        f"{name}: {diagnostics.get(field, 0)}"
+        for field, name in counts
+        if field in diagnostics
+    ]
+    if details:
+        print("  Source diagnostics: " + "; ".join(details))
+    for detail in diagnostics.get("technical_rejection_details", [])[:5]:
+        print(f"  Technical rejection: {_safe_diagnostic_text(detail)}")
+    for detail in diagnostics.get("network_or_api_error_details", [])[:3]:
+        print(f"  Network/API detail: {_safe_diagnostic_text(detail)}")
+
+
 def _prepare_free_audio(results_root):
     library = diagnostic_audio_library(results_root)
     manager = audio_preparation.AudioPreparationManager(library, engine)
@@ -3199,11 +3347,11 @@ def _prepare_free_audio(results_root):
         f"uncertain {result.get('uncertain_results', 0)}."
     )
     for item in result.get("items", []):
-        if item.get("status") in {"failed", "needs_review", "uncertain"}:
-            print(
-                f"  {item['asset_id']}: {item['status']} — "
-                f"{item.get('error') or 'No additional failure details were recorded.'}"
-            )
+        if item.get("status") == "completed":
+            print(f"  Successfully installed: {item['asset_id']}")
+        elif item.get("status") in {"failed", "needs_review", "uncertain"}:
+            print(f"  {item['asset_id']}: {item['status']}")
+            _print_audio_failure_details(item)
     return result
 
 
@@ -3242,7 +3390,6 @@ def _prepare_paid_music(results_root):
         ],
     )
     plan = manager.collection_plan(plans[selected]["id"])
-    missing_clips = plan["counts"]["optional_paid_music_clips"]
     prices = plan["music_prices_usd_per_generation"]
     if not prices:
         print(
@@ -3262,7 +3409,7 @@ def _prepare_paid_music(results_root):
         "Current model assignment, duration and price estimate for missing assets:"
     )
     existing_specs = [
-        item for item in plan["assets"] if item["state"] == "existing"
+        item for item in plan["assets"] if item["state"] == "already_present"
     ]
     print(f"Existing valid recordings: {len(existing_specs)}")
     for asset in existing_specs:
@@ -3271,6 +3418,12 @@ def _prepare_paid_music(results_root):
         item for item in plan["assets"]
         if item["state"] == "optional_paid_generation"
     ]
+    if not missing_specs:
+        print("No missing optional Lyria clips are available to prepare.")
+        return {
+            "status": "not_needed",
+            "message": "No missing optional Lyria clips are available.",
+        }
     for index, asset in enumerate(missing_specs, start=1):
         model = asset["model"]
         print(
@@ -3287,14 +3440,26 @@ def _prepare_paid_music(results_root):
         "current official model/pricing documentation and current billing "
         "before each request. No project, billing, or credentials are changed."
     )
-    count_text = input(
-        f"How many specific missing music assets to authorize (1-{missing_clips})? "
+    selection_text = input(
+        "Enter the numbers of the specific missing music assets to authorize "
+        "(comma-separated, for example 1,3): "
     ).strip()
-    if not count_text.isdigit() or not 1 <= int(count_text) <= missing_clips:
+    selection_parts = [
+        part.strip() for part in selection_text.split(",")
+    ] if selection_text else []
+    if (
+        not selection_parts
+        or any(not part.isdigit() for part in selection_parts)
+        or len(set(selection_parts)) != len(selection_parts)
+        or any(not 1 <= int(part) <= len(missing_specs) for part in selection_parts)
+    ):
         print("No provider request was made.")
-        return {"status": "cancelled", "message": "No valid music request count was selected."}
-    request_count = int(count_text)
-    selected_specs = missing_specs[:request_count]
+        return {
+            "status": "cancelled",
+            "message": "No valid, explicit music asset selection was entered.",
+        }
+    selected_specs = [missing_specs[int(part) - 1] for part in selection_parts]
+    request_count = len(selected_specs)
     print("This batch will attempt each selected asset at most once:")
     for index, asset in enumerate(selected_specs, start=1):
         print(
@@ -3352,6 +3517,7 @@ def _prepare_paid_music(results_root):
             max_approved_music_requests=request_count,
             confirm_paid_music=True,
             model_overrides=model_overrides,
+            selected_asset_ids=[asset["id"] for asset in selected_specs],
         )
         print(f"Optional music preparation job: {job['id']}")
         result = _wait_for_preparation_job(manager, job["id"])
@@ -3366,6 +3532,40 @@ def _prepare_paid_music(results_root):
         "attempts recorded. Successful masters remain in the isolated "
         "diagnostic library; failed attempts require separate approval."
     )
+    print(
+        "Recordings: "
+        f"successfully installed {result.get('successful_recordings', result.get('installed_recordings', 0))}; "
+        f"already available {result.get('already_available_recordings', 0)}; "
+        f"failed {result.get('failed_recordings', 0)}; "
+        f"awaiting approval {result.get('awaiting_paid_approval_recordings', 0)}; "
+        f"uncertain {result.get('uncertain_results', 0)}."
+    )
+    display_names = {
+        asset["id"]: asset["display_name"] for asset in plan["assets"]
+    }
+    for item in result.get("items", []):
+        if item.get("status") == "completed":
+            print(
+                f"  Successfully installed: "
+                f"{display_names.get(item['asset_id'], item['asset_id'])} "
+                f"({item['asset_id']})"
+            )
+        elif item.get("status") in {"failed", "needs_review", "uncertain"}:
+            print(f"  {item['asset_id']}: {item['status']}")
+            _print_audio_failure_details(item)
+    listening_copies, copy_errors = _create_music_listening_copies(
+        library, results_root, result.get("items", [])
+    )
+    result["listening_copies"] = [str(path) for path in listening_copies]
+    result["listening_copy_errors"] = copy_errors
+    for path in listening_copies:
+        print(f"  Listening copy: {path}")
+    for copy_error in copy_errors:
+        print(f"Listening-copy issue: {copy_error}")
+        print(
+            "The installed hash-named library recording remains intact; "
+            "use the Audio Library preview or retry the local copy operation."
+        )
     usage_records = [
         item["provider_usage"]
         for item in result.get("items", [])
@@ -3492,6 +3692,7 @@ def _retry_audio_preparation_item(results_root):
         ],
     )
     item = items[item_index]
+    _print_audio_failure_details(item)
     recover_saved_response = (
         item.get("source_kind") == "google_lyria"
         and item.get("recovery_available") is True
@@ -3582,6 +3783,7 @@ def _retry_audio_preparation_item(results_root):
             retried_job = manager.retry_job_item(
                 job["id"], item["asset_id"], **kwargs
             )
+            result = _wait_for_preparation_job(manager, retried_job["id"])
         finally:
             if prior_key is None:
                 os.environ.pop("GEMINI_API_KEY", None)
@@ -3591,7 +3793,7 @@ def _retry_audio_preparation_item(results_root):
         retried_job = manager.retry_job_item(
             job["id"], item["asset_id"]
         )
-    result = _wait_for_preparation_job(manager, retried_job["id"])
+        result = _wait_for_preparation_job(manager, retried_job["id"])
     print(
         f"Retry batch finished: {result['status']}; "
         f"{result.get('actual_attempted_requests', result.get('actual_attempted_paid_requests', 0))} "

@@ -232,25 +232,40 @@ def _lyria_music_asset(
     *,
     intended_duration_seconds=8,
     model_override=None,
+    short_signature=False,
 ):
     model = select_lyria_model(
         intended_duration_seconds, model_override=model_override
     )
+    opening_direction = (
+        "Establish the described Christmas mood and characteristic instruments "
+        "in the opening seconds."
+    )
+    if short_signature:
+        closing_direction = (
+            "Make the first eight seconds a self-contained musical phrase, then "
+            "end the full clip with a short, resolved signature rather than an "
+            "abrupt cutoff."
+        )
+    else:
+        closing_direction = (
+            "After that early theme, allow gradual development and finish "
+            "naturally rather than cutting off abruptly."
+        )
     if model == LYRIA_3_CLIP_MODEL:
         playback_prompt = (
-            f"{prompt} Create a complete, well-resolved miniature within the first "
-            "eight seconds for telephone playback; continue the original composition "
-            "naturally to the full 30-second clip."
+            f"{opening_direction} {prompt} {closing_direction} Continue the "
+            "original composition naturally through the full 30-second clip."
         )
         maximum_duration = 30.0
         price = LYRIA_MODEL_PRICES_USD[model]
         provider_name = "Google Gemini API — Lyria 3 Clip Preview"
     else:
         playback_prompt = (
-            f"{prompt} Create a coherent, original full composition suitable for "
-            f"an intended usable passage of about {intended_duration_seconds} "
-            "seconds. Include a natural musical arc and ending; do not imitate "
-            "protected music."
+            f"{opening_direction} {prompt} {closing_direction} Create a coherent, "
+            "original full composition suitable for an intended usable passage "
+            f"of about {intended_duration_seconds} seconds. Include a natural "
+            "musical arc and ending; do not imitate protected music."
         )
         maximum_duration = 180.0
         price = LYRIA_MODEL_PRICES_USD[model]
@@ -311,6 +326,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "telephone signature.",
         "Optional owner-generated instrumental with a bright celesta and strings.",
         "A short, selective opening signature for a magical Christmas story.",
+        short_signature=True,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.north_pole_wonder",
@@ -373,6 +389,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "No lyrics, vocals, carol quotation, or protected soundtrack imitation.",
         "Optional warm orchestral ending with a clear triumphant cadence.",
         "A short successful ending when earned by the story.",
+        short_signature=True,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.emotional_closing",
@@ -383,6 +400,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "recognizable Christmas melodies, or soundtrack imitation.",
         "Optional intimate piano-and-strings ending.",
         "A warm, short closing after a meaningful resolution.",
+        short_signature=True,
     ),
 )
 
