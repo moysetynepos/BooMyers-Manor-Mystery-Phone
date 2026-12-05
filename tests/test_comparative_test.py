@@ -1,9 +1,14 @@
+import base64
 import copy
 import io
 import json
+import math
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
+import urllib.error
 import wave
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,7 +17,105 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from mystery_phone import audio_library, creative_resources, engine
+from mystery_phone.audio_collections import (
+    LYRIA_3_CLIP_MODEL,
+    LYRIA_3_PRO_MODEL,
+    SHARED_PROCEDURAL_ASSETS,
+    collection_manifest,
+    operator_phrase_manifest,
+)
+from mystery_phone.audio_preparation import (
+    GoogleLyriaMusicSource,
+    WikimediaCommonsSource,
+)
 import comparative_test
+from test_engine import tts_response, valid_case, valid_review
+from test_modular_generation import (
+    valid_blind_review,
+    valid_foundation,
+    valid_puzzle_blueprint,
+    valid_script,
+    valid_story_editor_review,
+)
+from test_production_live_test import model_response
+
+
+class MockProviderResponse(io.BytesIO):
+    def __init__(self, content, url, status=200):
+        super().__init__(content)
+        self.url = url
+        self.status = status
+
+    def geturl(self):
+        return self.url
+
+    def getcode(self):
+        return self.status
+
+
+class MockProviderOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError("Unexpected provider request.")
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return MockProviderResponse(response, request.full_url)
+
+
+def _wav_bytes(seconds=0.25, sample_rate=24000):
+    sample_count = round(seconds * sample_rate)
+    samples = (
+        int(4000 * math.sin(2 * math.pi * 440 * index / sample_rate))
+        for index in range(sample_count)
+    )
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(sample_rate)
+        stream.writeframes(struct.pack(f"<{sample_count}h", *samples))
+    return audio.getvalue()
+
+
+def _commons_search_response(audio_content):
+    return json.dumps({
+        "query": {
+            "pages": [{
+                "pageid": 23,
+                "title": "File:Snow in a forest.wav",
+                "categories": [{"title": "Category:Snow"}],
+                "imageinfo": [{
+                    "url": "https://upload.wikimedia.org/wikipedia/commons/2/23/snow.wav",
+                    "mime": "audio/wav",
+                    "size": len(audio_content),
+                    "extmetadata": {
+                        "LicenseShortName": {"value": "CC0"},
+                        "LicenseUrl": {
+                            "value": "https://creativecommons.org/publicdomain/zero/1.0/"
+                        },
+                        "Artist": {"value": "Simulated Commons contributor"},
+                        "ImageDescription": {
+                            "value": "Snow falling gently in a forest."
+                        },
+                    },
+                }],
+            }],
+        },
+    }).encode("utf-8")
+
+
+def _isolated_library(results_root, library_id="default"):
+    return audio_library.AudioLibrary(
+        Path(results_root) / "resources" / "audio-libraries" / library_id,
+        seed=False,
+        low_space_min_bytes=0,
+    )
 
 
 class ComparativeTestTests(unittest.TestCase):
@@ -30,6 +133,737 @@ class ComparativeTestTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("Select a curated audio collection", output.getvalue())
         self.assertIn("No audio preparation was started.", output.getvalue())
+
+    def test_paid_music_menu_fetches_asset_details_from_selected_collection(self):
+        summary = {
+            "id": "christmas_essentials",
+            "name": "Christmas Essentials",
+            "counts": {"optional_paid_music_clips": 1},
+        }
+        details = {
+            **summary,
+            "music_prices_usd_per_generation": {
+                LYRIA_3_CLIP_MODEL: 0.04,
+                LYRIA_3_PRO_MODEL: 0.08,
+            },
+            "music_pricing_verified_date": "2026-11-27",
+            "assets": [{
+                "id": "test.music.lyria.clip",
+                "display_name": "Test selected Clip",
+                "state": "optional_paid_generation",
+                "model": LYRIA_3_CLIP_MODEL,
+                "intended_duration_seconds": 8,
+                "intended_use": "Validate one selected music attempt.",
+                "model_selection_policy": "Use Clip for durations below 20 seconds.",
+            }],
+        }
+        manager = Mock()
+        manager.collection_plans.return_value = [summary]
+        manager.collection_plan.return_value = details
+        manager.start_collection.return_value = {"id": "test-job"}
+        manager.get_job.return_value = {
+            "id": "test-job",
+            "status": "completed",
+            "actual_attempted_paid_requests": 1,
+        }
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temporary_directory,
+            patch(
+                "builtins.input",
+                side_effect=["5", "1", "1", "", "PRICES VERIFIED", "RUN MUSIC"],
+            ),
+            patch.object(
+                comparative_test,
+                "diagnostic_audio_library",
+                return_value=SimpleNamespace(
+                    ffmpeg_path="ffmpeg", ffprobe_path="ffprobe"
+                ),
+            ),
+            patch.object(
+                comparative_test.audio_preparation,
+                "AudioPreparationManager",
+                return_value=manager,
+            ),
+            patch.object(
+                comparative_test,
+                "_owner_api_key",
+                return_value="simulated-key",
+            ),
+            redirect_stdout(output),
+        ):
+            result = comparative_test.main([
+                "--results-root",
+                str(Path(temporary_directory) / "results"),
+            ])
+
+        self.assertEqual(result, 0)
+        manager.collection_plans.assert_called_once_with()
+        manager.collection_plan.assert_called_once_with("christmas_essentials")
+        manager.start_collection.assert_called_once_with(
+            "christmas_essentials",
+            max_approved_music_requests=1,
+            confirm_paid_music=True,
+            model_overrides={},
+        )
+        self.assertIn("Maximum authorized generation requests: 1", output.getvalue())
+        self.assertIn("1 paid provider attempts recorded", output.getvalue())
+
+    def test_paired_comparison_and_scene_audio_run_through_menu_with_mocked_providers(self):
+        production_case = valid_case()
+        production_review = valid_review(production_case)
+        for stage in production_review["stages"]:
+            stage["reviewed_difficulty"] = 2
+        foundation = valid_foundation(
+            theme=engine.THEMES["32"]["name"],
+            difficulty=2,
+        )
+        foundation["opposing_force"]["name"] = (
+            engine.THEMES["32"]["villains"][0]["name"]
+        )
+        puzzles = valid_puzzle_blueprint(foundation)
+        script = valid_script(foundation, puzzles)
+        modular_case = engine.modular_generation._build_case(
+            foundation, puzzles, script
+        )
+        responses = [
+            model_response(production_case, (10, 20, 5)),
+            model_response(production_review, (8, 12, 3)),
+            model_response(foundation, (10, 20, 5)),
+            model_response(puzzles, (10, 20, 5)),
+            model_response(script, (10, 20, 5)),
+            model_response(valid_blind_review(modular_case, difficulty=2), (10, 20, 5)),
+            model_response(valid_story_editor_review(), (10, 20, 5)),
+        ]
+        output = io.StringIO()
+
+        class NoShuffle:
+            @staticmethod
+            def shuffle(_items):
+                return None
+
+            @staticmethod
+            def choices(items, weights=None, k=1):
+                return [items[0]] * k
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["1", "2", "", "1", "1", "AUDIO FROZEN", "RUN"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_pricing_is_current",
+                    return_value=True,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="simulated-key",
+                ),
+                patch.object(
+                    comparative_test.random,
+                    "SystemRandom",
+                    return_value=NoShuffle(),
+                ),
+                patch.object(engine, "api_post", side_effect=responses) as text_provider,
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            self.assertEqual(text_provider.call_count, 7)
+            run_directories = list((results_root / "comparisons").iterdir())
+            self.assertEqual(len(run_directories), 1)
+            run_directory = run_directories[0]
+            manifest = json.loads(
+                (run_directory / "run-manifest.json").read_text(encoding="utf-8")
+            )
+            modular_report = json.loads(
+                (
+                    run_directory
+                    / "pipelines"
+                    / "modular_experimental"
+                    / "report.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                manifest["status"],
+                "completed",
+                f"Pipeline results: {manifest['pipeline_results']}; "
+                f"modular failures: {modular_report.get('validation_failures')}; "
+                f"modular error: {modular_report.get('error_category')}; "
+                f"menu output: {output.getvalue()}",
+            )
+            self.assertEqual(manifest["pipeline_results"], {
+                "production": "passed",
+                "modular_experimental": "passed",
+            })
+            self.assertEqual(manifest["maximum_authorized_text_requests"], 7)
+            self.assertTrue(
+                (
+                    run_directory
+                    / "pipelines"
+                    / "production"
+                    / ".runtime"
+                    / "case_state.json"
+                ).is_file()
+            )
+
+            saved_case = json.loads(
+                (
+                    run_directory
+                    / "pipelines"
+                    / "production"
+                    / ".runtime"
+                    / "case_state.json"
+                ).read_text(encoding="utf-8")
+            )["case"]
+            scene = comparative_test.recommended_listening_shortlist(saved_case)[0]
+            scene_id = scene["scene_id"]
+            stage_index = int(scene_id.partition("-")[2]) - 1
+            turns = engine._stage_dialogue_turns(saved_case["stages"][stage_index])
+            request_limit = comparative_test._scene_tts_request_limit(
+                turns, scene.get("listening_puzzle", False)
+            )
+            tts_response_body = tts_response(engine.synth_tone_pcm24k(440, 0.12))
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=[
+                        "3",
+                        str(run_directory),
+                        "1",
+                        "1",
+                        "",
+                        str(request_limit),
+                        "REVIEWED",
+                        "RUN AUDIO",
+                    ],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_pricing_is_current",
+                    return_value=True,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="simulated-key",
+                ),
+                patch.object(
+                    engine, "api_post", return_value=tts_response_body
+                ) as speech_provider,
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            audio_report = json.loads(
+                (
+                    run_directory
+                    / "pipelines"
+                    / "production"
+                    / "AUDIO"
+                    / scene_id
+                    / "attempt-01"
+                    / "audio-report.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(audio_report["status"], "passed")
+            self.assertGreater(audio_report["actual_tts_request_count"], 0)
+            self.assertLessEqual(
+                audio_report["actual_tts_request_count"], request_limit
+            )
+            self.assertEqual(
+                speech_provider.call_count, audio_report["actual_tts_request_count"]
+            )
+            self.assertEqual(
+                len(audio_report["output_files"]),
+                3,
+            )
+
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["8", str(run_directory)],
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+            self.assertEqual(result, 0)
+            packages = list(run_directory.rglob("*.zip"))
+            self.assertGreaterEqual(len(packages), 3)
+            self.assertIn("Created three separate portable packages", output.getvalue())
+
+    def test_free_audio_menu_and_failed_item_retry_install_mocked_commons_response(self):
+        procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
+        commons = {
+            "id": "test.commons.snow",
+            "display_name": "Snow in a forest",
+            "category": "ambience",
+            "source_kind": "wikimedia_commons",
+            "description": "A quiet snowfall.",
+            "intended_use": "Validate isolated Commons response installation.",
+            "source_query": "snow in a forest",
+            "source_relevance": {
+                "required_concepts": ["snow"],
+                "preferred_concepts": [],
+                "incompatible_concepts": [],
+                "minimum_score": 0.65,
+            },
+            "suggested_duration_limits": {
+                "minimum_seconds": 0.1,
+                "maximum_seconds": 60,
+            },
+        }
+        collection = {
+            "id": "assignment23d_free_test",
+            "name": "Assignment 23D Free Test",
+            "description": "Isolated procedural and Commons integration fixture.",
+            "manifest_version": 1,
+            "assets": (procedural, commons),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        provider_error = urllib.error.HTTPError(
+            "https://commons.wikimedia.org/w/api.php",
+            429,
+            "Too Many Requests",
+            {},
+            None,
+        )
+        failed_source = WikimediaCommonsSource(
+            opener=MockProviderOpener([provider_error]),
+            request_interval=0,
+        )
+        wav_content = _wav_bytes()
+        retry_opener = MockProviderOpener([
+            _commons_search_response(wav_content),
+            wav_content,
+        ])
+        retry_source = WikimediaCommonsSource(
+            opener=retry_opener,
+            request_interval=0,
+        )
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            with (
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "collection_manifest",
+                    return_value={collection["id"]: collection},
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "WikimediaCommonsSource",
+                    return_value=failed_source,
+                ),
+                patch(
+                    "builtins.input",
+                    side_effect=["4", "1", "PREPARE"],
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            self.assertIn("installed 1", output.getvalue())
+            self.assertIn("failed 1", output.getvalue())
+            library = _isolated_library(results_root)
+            self.assertIsNotNone(library.get_asset(procedural["id"]))
+            self.assertIsNone(library.get_asset(commons["id"]))
+            saved_jobs = json.loads(
+                (
+                    library.root / "preparation" / "jobs.v1.json"
+                ).read_text(encoding="utf-8")
+            )["jobs"]
+            original_job = saved_jobs[0]
+            self.assertEqual(original_job["actual_attempted_paid_requests"], 0)
+            failed_item = next(
+                item for item in original_job["items"]
+                if item["asset_id"] == commons["id"]
+            )
+            self.assertEqual(failed_item["status"], "failed")
+            self.assertIn("HTTP 429", failed_item["error"])
+
+            with (
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "WikimediaCommonsSource",
+                    return_value=retry_source,
+                ),
+                patch(
+                    "builtins.input",
+                    side_effect=["7", "1", "1", "RETRY FREE"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    side_effect=AssertionError("Free retries must not read credentials."),
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            self.assertIn("Retry batch finished: completed", output.getvalue())
+            self.assertEqual(len(retry_opener.requests), 2)
+            installed = library.get_asset(commons["id"])
+            self.assertIsNotNone(installed)
+            self.assertEqual(installed["source_relevance"]["status"], "metadata_match")
+            self.assertTrue(
+                library._safe_path(installed["file_reference"]).is_file()
+            )
+            saved_jobs = json.loads(
+                (
+                    library.root / "preparation" / "jobs.v1.json"
+                ).read_text(encoding="utf-8")
+            )["jobs"]
+            retried_job = next(
+                job for job in saved_jobs if job["id"] == original_job["id"]
+            )
+            retried_item = next(
+                item for item in retried_job["items"]
+                if item["asset_id"] == commons["id"]
+            )
+            self.assertEqual(retried_item["status"], "completed")
+            self.assertEqual(retried_item["attempt_count"], 2)
+            self.assertEqual(retried_job["actual_attempted_paid_requests"], 0)
+
+    def test_operator_menu_synthesizes_and_registers_one_mocked_phrase(self):
+        phrase = operator_phrase_manifest()[0]
+        pcm = engine.synth_tone_pcm24k(440, 0.12)
+        provider_calls = []
+
+        def fake_tts(
+            text,
+            voice,
+            style,
+            api_key,
+            max_attempts=4,
+            before_provider_request=None,
+        ):
+            provider_calls.append((text, voice, style, api_key, max_attempts))
+            if before_provider_request is not None:
+                before_provider_request()
+            return pcm
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["6", "1", "RUN OPERATOR"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_pricing_is_current",
+                    return_value=True,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="simulated-key",
+                ),
+                patch.object(
+                    engine, "gemini_tts_pcm24k", side_effect=fake_tts
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            self.assertEqual(len(provider_calls), 1)
+            self.assertEqual(provider_calls[0][0], phrase["text"])
+            self.assertEqual(provider_calls[0][3:], ("simulated-key", 1))
+            library = _isolated_library(results_root)
+            asset = library.get_asset(phrase["id"])
+            self.assertIsNotNone(asset)
+            self.assertEqual(asset["category"], "reusable_speech")
+            self.assertEqual(
+                asset["speech_text_sha256"],
+                audio_library.reusable_speech_text_sha256(phrase["text"]),
+            )
+            self.assertTrue(
+                library._safe_path(asset["file_reference"]).is_file()
+            )
+            saved_jobs = json.loads(
+                (
+                    library.root / "preparation" / "jobs.v1.json"
+                ).read_text(encoding="utf-8")
+            )["jobs"]
+            self.assertEqual(saved_jobs[0]["status"], "completed")
+            self.assertEqual(saved_jobs[0]["actual_attempted_requests"], 1)
+            self.assertIn("1 provider attempts recorded", output.getvalue())
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "The Lyria and derivative menu integration needs FFmpeg and ffprobe.",
+    )
+    def test_one_clip_menu_preparation_and_audio_bundle_transfer_on_windows_tools(self):
+        clip = copy.deepcopy(next(
+            asset
+            for asset in collection_manifest()["christmas_essentials"]["assets"]
+            if asset.get("source_kind") == "google_lyria"
+            and asset.get("model") == LYRIA_3_CLIP_MODEL
+        ))
+        clip["id"] = "test.music.lyria.clip"
+        clip["display_name"] = "Simulated Lyria Clip"
+        clip["intended_duration_seconds"] = 8
+        collection = {
+            "id": "christmas_essentials",
+            "name": "Christmas Essentials",
+            "description": "One selected Clip for isolated menu integration.",
+            "manifest_version": 1,
+            "assets": (clip,),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            fixture_directory = Path(temporary_directory) / "provider-fixture"
+            fixture_directory.mkdir()
+            wav_path = fixture_directory / "simulated-provider.wav"
+            mp3_path = fixture_directory / "simulated-provider.mp3"
+            wav_path.write_bytes(_wav_bytes(seconds=10))
+            ffmpeg = shutil.which("ffmpeg")
+            generated = subprocess.run(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-i",
+                    str(wav_path),
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-b:a",
+                    "128k",
+                    str(mp3_path),
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stderr.decode(
+                "utf-8", errors="replace"
+            ))
+            simulated_mp3 = mp3_path.read_bytes()
+            provider_payload = json.dumps({
+                "output_audio": {
+                    "data": base64.b64encode(simulated_mp3).decode("ascii"),
+                    "mime_type": "audio/mpeg",
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 8,
+                    "candidatesTokensDetails": [
+                        {"modality": "AUDIO", "tokenCount": 80}
+                    ],
+                },
+            }).encode("utf-8")
+            opener = MockProviderOpener([provider_payload])
+            music_source = GoogleLyriaMusicSource(opener=opener, timeout=1)
+            results_root = Path(temporary_directory) / "results"
+            output = io.StringIO()
+
+            with (
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "collection_manifest",
+                    return_value={collection["id"]: collection},
+                ),
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "LYRIA_PRICING_VALID_THROUGH_DATE",
+                    "9999-12-31",
+                ),
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "GoogleLyriaMusicSource",
+                    return_value=music_source,
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_pricing_is_current",
+                    return_value=True,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="simulated-key",
+                ),
+                patch(
+                    "builtins.input",
+                    side_effect=[
+                        "5",
+                        "1",
+                        "1",
+                        "",
+                        "PRICES VERIFIED",
+                        "RUN MUSIC",
+                    ],
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            self.assertEqual(result, 0)
+            self.assertEqual(len(opener.requests), 1)
+            request = opener.requests[0]
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(
+                json.loads(request.data)["model"],
+                LYRIA_3_CLIP_MODEL,
+            )
+            library = _isolated_library(results_root)
+            music_asset = library.get_asset(clip["id"])
+            self.assertIsNotNone(music_asset)
+            self.assertEqual(music_asset["category"], "music")
+            self.assertEqual(
+                music_asset["technical_metadata"]["validation_status"],
+                "valid",
+            )
+            self.assertEqual(
+                library.read_audio(clip["id"], kind="master"),
+                simulated_mp3,
+            )
+            jobs_path = library.root / "preparation" / "jobs.v1.json"
+            jobs = json.loads(jobs_path.read_text(encoding="utf-8"))["jobs"]
+            self.assertEqual(jobs[0]["status"], "completed")
+            self.assertEqual(jobs[0]["approved_paid_music_requests"], 1)
+            self.assertEqual(jobs[0]["actual_attempted_paid_requests"], 1)
+            self.assertEqual(
+                jobs[0]["items"][0]["paid_request_attempt_count"],
+                1,
+            )
+            self.assertIn(
+                "Maximum authorized generation requests: 1",
+                output.getvalue(),
+            )
+            self.assertIn("1 paid provider attempts recorded", output.getvalue())
+
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["9", "1", "1", "0", "opening"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+            self.assertEqual(result, 0)
+            derivative_id = f"{clip['id']}.edit.opening"
+            derivative = library.get_asset(derivative_id)
+            self.assertIsNotNone(derivative)
+            self.assertIn(clip["id"], derivative["source_description"])
+            self.assertEqual(library.get_asset(clip["id"])["revision"], 1)
+
+            with (
+                patch("builtins.input", return_value="10"),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    side_effect=_isolated_library,
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+            self.assertEqual(result, 0)
+            bundle_path = results_root / "transfer" / "audio-library-a23.zip"
+            self.assertTrue(bundle_path.is_file())
+            with zipfile.ZipFile(bundle_path) as bundle:
+                self.assertIsNone(bundle.testzip())
+
+            import_target = audio_library.AudioLibrary(
+                Path(temporary_directory) / "isolated-import-target",
+                seed=False,
+                low_space_min_bytes=0,
+            )
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["11", str(bundle_path), "IMPORT"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    return_value=import_target,
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+            self.assertEqual(result, 0)
+            self.assertIsNotNone(import_target.get_asset(clip["id"]))
+            self.assertIsNotNone(import_target.get_asset(derivative_id))
+            self.assertIn("Imported 2 assets", output.getvalue())
 
     def test_main_oserror_diagnostic_shows_reason_without_private_path(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -262,7 +1096,7 @@ class ComparativeTestTests(unittest.TestCase):
                 {call.kwargs["generation_path"] for call in calls},
                 {"production", "modular_experimental"},
             )
-            self.assertTrue(run_directory.is_relative_to(results_root))
+            self.assertTrue(run_directory.is_relative_to(results_root.resolve()))
             self.assertEqual(
                 manifest["maximum_authorized_text_requests"], 7
             )

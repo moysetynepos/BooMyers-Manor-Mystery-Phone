@@ -1307,7 +1307,7 @@ def run_comparison(
     )
     theme_id = context["theme_id"]
     plan = comparison_plan(resolved_theme_code, difficulty, pipelines)
-    results_root = Path(results_root).expanduser()
+    results_root = Path(results_root).expanduser().resolve()
     run_id = run_id or _new_run_id()
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", run_id):
         raise ComparativeTestError("The comparison identifier is invalid.")
@@ -3014,7 +3014,7 @@ def _prepare_paid_music(results_root):
             for plan in plans
         ],
     )
-    plan = plans[selected]
+    plan = manager.collection_plan(plans[selected]["id"])
     missing_clips = plan["counts"]["optional_paid_music_clips"]
     prices = plan["music_prices_usd_per_generation"]
     if not prices:
