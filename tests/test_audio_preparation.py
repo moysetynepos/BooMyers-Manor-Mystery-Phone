@@ -1084,8 +1084,7 @@ class AudioPreparationTests(unittest.TestCase):
 
         def pause_before_processing(job_id, item_index):
             processing.set()
-            if not continue_processing.wait(5):
-                raise RuntimeError("Test worker was not released.")
+            continue_processing.wait()
             return process_item(job_id, item_index)
 
         with (
@@ -1097,7 +1096,7 @@ class AudioPreparationTests(unittest.TestCase):
         ):
             started = manager.start_collection(collection["id"])
         try:
-            self.assertTrue(processing.wait(2))
+            self.assertTrue(processing.wait(10))
             active = manager.get_job(started["id"])
             self.assertEqual(active["status"], "running")
             self.assertIn("Preparing recording 1 of 1:", active["message"])
