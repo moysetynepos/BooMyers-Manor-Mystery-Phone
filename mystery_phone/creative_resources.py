@@ -4121,7 +4121,7 @@ def generation_prompt_context(context):
         selected_characters[-1]["speaking_status"] = (
             "non_speaking" if casting["non_speaking"] else "speaking"
         )
-    return {
+    result = {
         "creative_bible_version": CREATIVE_BIBLE_VERSION,
         "theme": {
             "theme_id": profile["theme_id"],
@@ -4146,6 +4146,10 @@ def generation_prompt_context(context):
         "accent_guidance": GLOBAL_CREATIVE_RULES["accent_guidance"],
         "performance_direction_rule": GLOBAL_CREATIVE_RULES["performance_direction"],
     }
+    selected_antagonist = context.get("selected_antagonist")
+    if isinstance(selected_antagonist, dict):
+        result["selected_antagonist"] = copy.deepcopy(selected_antagonist)
+    return result
 
 
 def serialize_generation_context(context):

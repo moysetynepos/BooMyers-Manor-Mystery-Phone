@@ -1,6 +1,7 @@
 """Persistent, provider-independent audio asset catalogue."""
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import wave
+import zipfile
 
 if __package__:
     from . import creative_resources
@@ -702,11 +704,12 @@ class AudioLibrary:
                 catalog_file.flush()
                 os.fsync(catalog_file.fileno())
             os.replace(temporary_name, self.catalog_path)
-            directory_fd = os.open(self.root, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            if os.name != "nt":
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
             try:
                 os.remove(temporary_name)
@@ -2364,6 +2367,324 @@ class AudioLibrary:
         ]
 
 
+def export_audio_library_bundle(library, destination):
+    """Write enabled, technically valid recordings with their full revision history."""
+    with library._lock:
+        catalog = library._catalog()
+        assets = [
+            asset for asset in catalog["assets"]
+            if asset.get("enabled") is True
+            and asset.get("technical_metadata", {}).get("validation_status") == "valid"
+        ]
+        exported_catalog = {
+            "schema_version": CATALOG_SCHEMA_VERSION,
+            "assets": assets,
+        }
+        files = {}
+        for asset in assets:
+            for revision in asset["revisions"]:
+                content_hash = revision["content_sha256"]
+                for field in ("file_reference", "telephone_file_reference"):
+                    reference = revision[field]
+                    expected_reference = (
+                        f"masters/{content_hash[:2]}/{content_hash}"
+                        f"{Path(reference).suffix.lower()}"
+                        if field == "file_reference"
+                        else (
+                            "telephone/"
+                            + hashlib.sha256(
+                                (content_hash + ":telephone-v1").encode("ascii")
+                            ).hexdigest()[:2]
+                            + "/"
+                            + hashlib.sha256(
+                                (content_hash + ":telephone-v1").encode("ascii")
+                            ).hexdigest()
+                            + ".wav"
+                        )
+                    )
+                    if reference != expected_reference:
+                        raise AudioLibraryError(
+                            "An audio revision has an unexpected content-addressed path."
+                        )
+                    path = library._safe_path(reference)
+                    try:
+                        content = path.read_bytes()
+                    except OSError as error:
+                        raise AudioLibraryError(
+                            "A validated audio revision is unavailable for export."
+                        ) from error
+                    if field == "file_reference" and _sha256(content) != content_hash:
+                        raise AudioLibraryError(
+                            "An audio master failed its content-hash check."
+                        )
+                    files[reference] = content
+
+    catalog_bytes = (
+        json.dumps(
+            exported_catalog,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = destination.with_name(destination.name + ".tmp")
+    manifest = {
+        "format": "boomyers-audio-library",
+        "format_version": 1,
+        "catalog_sha256": _sha256(catalog_bytes),
+        "asset_count": len(assets),
+        "recording_count": sum(len(asset["revisions"]) for asset in assets),
+        "contains_game_state": False,
+        "contains_generation_responses": False,
+    }
+    try:
+        with zipfile.ZipFile(
+            temporary_path, "w", compression=zipfile.ZIP_DEFLATED
+        ) as archive:
+            archive.writestr(
+                "bundle-manifest.json",
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            )
+            archive.writestr("catalog.v1.json", catalog_bytes)
+            for reference, content in sorted(files.items()):
+                archive.writestr(reference, content)
+        os.replace(temporary_path, destination)
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+    return manifest
+
+
+def _audio_bundle_identity(asset):
+    identity = json.loads(json.dumps(asset))
+    identity.pop("created_at", None)
+    identity.pop("updated_at", None)
+    for revision in identity.get("revisions", []):
+        revision.pop("created_at", None)
+    return identity
+
+
+def import_audio_library_bundle(library, bundle_path):
+    """Import validated bundle assets without replacing existing IDs or revisions."""
+    bundle_path = Path(bundle_path)
+    try:
+        with zipfile.ZipFile(bundle_path, "r") as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise AudioLibraryError("The audio bundle contains duplicate paths.")
+            if any(
+                not name
+                or "\\" in name
+                or Path(name).is_absolute()
+                or any(part in {"", ".", ".."} for part in name.split("/"))
+                for name in names
+            ):
+                raise AudioLibraryError("The audio bundle contains an unsafe path.")
+            if "bundle-manifest.json" not in names or "catalog.v1.json" not in names:
+                raise AudioLibraryError("The audio bundle is missing its manifest.")
+            manifest = json.loads(archive.read("bundle-manifest.json"))
+            catalog_bytes = archive.read("catalog.v1.json")
+            catalog = json.loads(catalog_bytes)
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("format") != "boomyers-audio-library"
+                or manifest.get("format_version") != 1
+                or manifest.get("catalog_sha256") != _sha256(catalog_bytes)
+                or not isinstance(catalog, dict)
+                or catalog.get("schema_version") != CATALOG_SCHEMA_VERSION
+                or not isinstance(catalog.get("assets"), list)
+                or len(catalog["assets"]) > MAX_ASSET_COUNT
+            ):
+                raise AudioLibraryError("The audio bundle manifest is invalid.")
+            if (
+                manifest.get("asset_count") != len(catalog["assets"])
+                or manifest.get("recording_count")
+                != sum(len(asset.get("revisions", [])) for asset in catalog["assets"])
+                or len({asset.get("id") for asset in catalog["assets"]})
+                != len(catalog["assets"])
+            ):
+                raise AudioLibraryError("The audio bundle manifest counts are invalid.")
+            referenced = {"bundle-manifest.json", "catalog.v1.json"}
+            revisions = {}
+            for asset in catalog["assets"]:
+                library._validate_catalog_asset(asset)
+                for revision in asset["revisions"]:
+                    for field in ("file_reference", "telephone_file_reference"):
+                        reference = revision[field]
+                        content_hash = revision["content_sha256"]
+                        expected_reference = (
+                            f"masters/{content_hash[:2]}/{content_hash}"
+                            f"{Path(reference).suffix.lower()}"
+                            if field == "file_reference"
+                            else (
+                                "telephone/"
+                                + hashlib.sha256(
+                                    (content_hash + ":telephone-v1").encode("ascii")
+                                ).hexdigest()[:2]
+                                + "/"
+                                + hashlib.sha256(
+                                    (content_hash + ":telephone-v1").encode("ascii")
+                                ).hexdigest()
+                                + ".wav"
+                            )
+                        )
+                        if (
+                            reference != expected_reference
+                            or field == "file_reference"
+                            and Path(reference).suffix.lower() not in SUPPORTED_EXTENSIONS
+                        ):
+                            raise AudioLibraryError(
+                                "An audio bundle revision has an invalid content path."
+                            )
+                        referenced.add(reference)
+                        revisions.setdefault(reference, []).append(
+                            (asset, revision, field)
+                        )
+            if set(names) != referenced:
+                raise AudioLibraryError(
+                    "The audio bundle has missing or unreferenced files."
+                )
+            total_uncompressed = sum(
+                archive.getinfo(name).file_size for name in names
+            )
+            if total_uncompressed > library.soft_limit_bytes:
+                raise AudioLibraryError(
+                    "The audio bundle exceeds the destination storage limit."
+                )
+            for reference, entries in revisions.items():
+                info = archive.getinfo(reference)
+                maximum = (
+                    library.max_upload_bytes
+                    if reference.startswith("masters/")
+                    else library.max_duration_seconds
+                    * TELEPHONE_FORMAT["sample_rate_hz"]
+                    * TELEPHONE_FORMAT["sample_width_bytes"]
+                    + 4096
+                )
+                if info.file_size < 1 or info.file_size > maximum:
+                    raise AudioLibraryError(
+                        "An audio bundle recording exceeds its safe size limit."
+                    )
+                content = archive.read(reference)
+                for _asset, revision, field in entries:
+                    if field == "file_reference":
+                        if _sha256(content) != revision["content_sha256"]:
+                            raise AudioLibraryError(
+                                "An audio bundle master failed its content-hash check."
+                            )
+                    else:
+                        try:
+                            with wave.open(io.BytesIO(content), "rb") as wav_file:
+                                if (
+                                    wav_file.getnchannels() != 1
+                                    or wav_file.getsampwidth() != 2
+                                    or wav_file.getframerate()
+                                    != TELEPHONE_FORMAT["sample_rate_hz"]
+                                    or wav_file.getnframes() <= 0
+                                ):
+                                    raise AudioLibraryError(
+                                        "An audio bundle telephone recording is invalid."
+                                    )
+                        except (OSError, EOFError, wave.Error) as error:
+                            raise AudioLibraryError(
+                                "An audio bundle telephone recording is invalid."
+                            ) from error
+    except AudioLibraryError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+        raise AudioLibraryError("The audio bundle cannot be read.") from error
+
+    with library._lock:
+        current = library._catalog()
+        current_by_id = {asset["id"]: asset for asset in current["assets"]}
+        additions = []
+        for asset in catalog["assets"]:
+            existing = current_by_id.get(asset["id"])
+            if existing is None:
+                additions.append(asset)
+            elif _audio_bundle_identity(existing) != _audio_bundle_identity(asset):
+                raise AudioLibraryError(
+                    "An imported stable asset ID conflicts with the destination; "
+                    "no existing recording was replaced."
+                )
+        if len(current["assets"]) + len(additions) > MAX_ASSET_COUNT:
+            raise AudioLibraryError("The destination audio catalogue is full.")
+
+        references_to_import = set()
+        for asset in catalog["assets"]:
+            for revision in asset["revisions"]:
+                references_to_import.update((
+                    revision["file_reference"],
+                    revision["telephone_file_reference"],
+                ))
+        with zipfile.ZipFile(bundle_path, "r") as archive:
+            additional_bytes = sum(
+                archive.getinfo(reference).file_size
+                for reference in references_to_import
+                if not library._safe_path(reference).exists()
+            )
+        library._check_storage(additional_bytes)
+        try:
+            with zipfile.ZipFile(bundle_path, "r") as archive:
+                for reference in references_to_import:
+                    path = library._safe_path(reference)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    descriptor, temporary_name = tempfile.mkstemp(
+                        prefix=".bundle-import-", dir=path.parent
+                    )
+                    digest = hashlib.sha256()
+                    try:
+                        with archive.open(reference, "r") as source, os.fdopen(
+                            descriptor, "wb"
+                        ) as target:
+                            while True:
+                                chunk = source.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                digest.update(chunk)
+                                target.write(chunk)
+                            target.flush()
+                            os.fsync(target.fileno())
+                        if reference.startswith("masters/"):
+                            expected_hash = Path(reference).stem
+                            if digest.hexdigest() != expected_hash:
+                                raise AudioLibraryError(
+                                    "An audio bundle master changed during import."
+                                )
+                        if path.exists():
+                            if path.read_bytes() != Path(temporary_name).read_bytes():
+                                raise AudioLibraryError(
+                                    "An existing audio file conflicts with the bundle."
+                                )
+                        else:
+                            os.replace(temporary_name, path)
+                    finally:
+                        try:
+                            os.remove(temporary_name)
+                        except FileNotFoundError:
+                            pass
+        except AudioLibraryError:
+            raise
+        except (OSError, zipfile.BadZipFile) as error:
+            raise AudioLibraryError("The audio bundle could not be installed.") from error
+
+        current["assets"].extend(additions)
+        if additions:
+            library._write_catalog(current)
+    return {
+        "imported_asset_count": len(additions),
+        "already_present_asset_count": len(catalog["assets"]) - len(additions),
+        "imported_revision_count": sum(
+            len(asset["revisions"]) for asset in additions
+        ),
+    }
+
+
 __all__ = [
     "ASSET_ID_PATTERN",
     "AudioLibrary",
@@ -2377,6 +2698,8 @@ __all__ = [
     "MAX_UPLOAD_BYTES",
     "REUSABLE_SPEECH_KEYS",
     "reusable_speech_text_sha256",
+    "export_audio_library_bundle",
+    "import_audio_library_bundle",
     "SUPPORTED_EXTENSIONS",
     "TELEPHONE_FORMAT",
     "validate_cue_specification",

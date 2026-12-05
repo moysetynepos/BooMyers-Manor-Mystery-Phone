@@ -5883,7 +5883,8 @@ def _recent_case_history(limit=8):
 
 
 def choose_villain(
-    theme, theme_code, recent_history=None, interpretation_id=None
+    theme, theme_code, recent_history=None, interpretation_id=None,
+    selected_name=None,
 ):
     recent_history = recent_history if recent_history is not None else _recent_case_history()
     recent_names = [
@@ -5954,6 +5955,16 @@ def choose_villain(
             raise ValueError(
                 "The selected interpretation has no compatible antagonist or opposing force."
             )
+        if selected_name is not None:
+            selected = [
+                villain for villain in candidates
+                if villain["name"] == selected_name
+            ]
+            if len(selected) != 1:
+                raise ValueError(
+                    "The selected antagonist is incompatible with the interpretation."
+                )
+            return selected[0]
         weights = [
             preference
             / (1 + recent_names.count(villain["name"]) * 3)
@@ -6573,14 +6584,23 @@ def _configured_generation_path(generation_path, christmas):
 
 
 def _generate_modular_case_state(
-    theme_code, theme, difficulty, diff, api_key, persist_active
+    theme_code, theme, difficulty, diff, api_key, persist_active,
+    selected_creative_context=None, selected_private_profile=None
 ):
-    private_profile = load_private_profile()
-    creative_context = creative_resources.select_theme_context(
-        theme_code,
-        available_private_character_ids=_private_profile_character_ids(
-            private_profile
-        ),
+    private_profile = (
+        validate_private_profile(selected_private_profile)
+        if selected_private_profile is not None
+        else load_private_profile()
+    )
+    creative_context = (
+        _validate_comparison_creative_context(theme_code, selected_creative_context)
+        if selected_creative_context is not None
+        else creative_resources.select_theme_context(
+            theme_code,
+            available_private_character_ids=_private_profile_character_ids(
+                private_profile
+            ),
+        )
     )
     audio_selection = creative_resources.selection_metadata(creative_context)
 
@@ -6704,6 +6724,7 @@ def _generate_modular_case_state(
 
     opposition = case_data["story_foundation"]["opposing_force"]
     villain_name = opposition["name"]
+    _validate_comparison_antagonist(creative_context, opposition)
     case_data["creative_selection"] = creative_resources.selection_metadata(
         creative_context
     )
@@ -6746,12 +6767,91 @@ def _generate_modular_case_state(
     return state
 
 
+def _validate_comparison_antagonist(creative_context, opposition):
+    selected_antagonist = creative_context.get("selected_antagonist")
+    if (
+        isinstance(selected_antagonist, dict)
+        and isinstance(opposition, dict)
+        and opposition.get("name") != selected_antagonist.get("name")
+    ):
+        raise GeminiGenerationError("comparison_antagonist_mismatch")
+
+
+def _validate_comparison_creative_context(theme_code, context):
+    if not isinstance(context, dict):
+        raise ValueError("The paired creative selection is invalid.")
+    try:
+        metadata = creative_resources.selection_metadata(context)
+        profile = creative_resources.get_theme_profile(theme_code)
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("The paired creative selection is invalid.") from None
+    expected_theme_id = creative_resources.resolve_theme_id(theme_code)
+    variants = profile.get("variants", [])
+    selected_variant = next(
+        (
+            variant for variant in variants
+            if variant.get("interpretation_id")
+            == metadata["interpretation_id"]
+        ),
+        None,
+    )
+    character_ids = metadata["character_ids"]
+    characters = context.get("characters")
+    if (
+        metadata["theme_id"] != expected_theme_id
+        or metadata["dial_code"] != str(theme_code)
+        or not isinstance(selected_variant, dict)
+        or context.get("selected_variant") != selected_variant
+        or context.get("continuity_id") != selected_variant.get("continuity_id")
+        or not isinstance(character_ids, list)
+        or not character_ids
+        or len(character_ids) != len(set(character_ids))
+        or not isinstance(characters, list)
+        or [item.get("character_id") for item in characters
+            if isinstance(item, dict)] != character_ids
+        or any(
+            character_id not in profile["character_ids"]
+            or character != creative_resources.CHARACTER_PROFILES.get(character_id)
+            for character_id, character in zip(character_ids, characters)
+        )
+        or not set(selected_variant.get("required_character_ids", ())).issubset(
+            character_ids
+        )
+    ):
+        raise ValueError("The paired creative selection is invalid.")
+    selected_antagonist = context.get("selected_antagonist")
+    if not isinstance(selected_antagonist, dict):
+        raise ValueError("The paired creative selection is invalid.")
+    try:
+        expected_antagonist = choose_villain(
+            THEMES[theme_code],
+            theme_code,
+            recent_history=[],
+            interpretation_id=metadata["interpretation_id"],
+            selected_name=selected_antagonist.get("name"),
+        )
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("The paired creative selection is invalid.") from None
+    if selected_antagonist != expected_antagonist:
+        raise ValueError("The paired creative selection is invalid.")
+    return copy.deepcopy(context)
+
+
 def generate_full_case(
     theme_code, difficulty, api_key, stage_count=None, persist_active=True,
-    christmas=False, generation_path=None
+    christmas=False, generation_path=None, creative_context=None,
+    private_profile=None
 ):
-    if theme_code == "50":
+    if theme_code == "50" and creative_context is not None:
+        theme_code = creative_context.get("dial_code")
+        if not isinstance(theme_code, str) or theme_code not in THEMES:
+            raise ValueError("The selected Random Surprise theme is invalid.")
+    elif theme_code == "50":
         theme_code = random.choice(list(THEMES.keys()))
+    if creative_context is not None:
+        creative_context = _validate_comparison_creative_context(
+            theme_code, creative_context
+        )
     theme = THEMES[theme_code]
     diff = DIFFICULTY_PROFILES[difficulty]
     generation_path = _configured_generation_path(generation_path, christmas)
@@ -6770,6 +6870,8 @@ def generate_full_case(
             diff,
             api_key,
             persist_active,
+            selected_creative_context=creative_context,
+            selected_private_profile=private_profile,
         )
     if stage_count is None:
         stage_count = choose_stage_count(difficulty)
@@ -6804,22 +6906,47 @@ def generate_full_case(
             }
         )
         recent_history = recent_history[-8:]
-    selected_variant = creative_resources.select_theme_variant(theme_code)
-    villain = choose_villain(
-        theme,
-        theme_code,
-        recent_history,
-        interpretation_id=selected_variant["interpretation_id"],
+    selected_variant = (
+        next(
+            (
+                variant
+                for variant in creative_resources.get_theme_profile(
+                    theme_code
+                )["variants"]
+                if variant["interpretation_id"]
+                == creative_context["interpretation_id"]
+            ),
+            None,
+        )
+        if creative_context is not None
+        else creative_resources.select_theme_variant(theme_code)
     )
-    private_profile = load_private_profile()
-    creative_context = creative_resources.select_theme_context(
-        theme_code,
-        villain_name=villain["name"],
-        interpretation_id=selected_variant["interpretation_id"],
-        available_private_character_ids=_private_profile_character_ids(
-            private_profile
-        ),
+    if selected_variant is None:
+        raise ValueError("The selected theme interpretation is invalid.")
+    villain = (
+        copy.deepcopy(creative_context["selected_antagonist"])
+        if creative_context is not None
+        else choose_villain(
+            theme,
+            theme_code,
+            recent_history,
+            interpretation_id=selected_variant["interpretation_id"],
+        )
     )
+    private_profile = (
+        validate_private_profile(private_profile)
+        if private_profile is not None
+        else load_private_profile()
+    )
+    if creative_context is None:
+        creative_context = creative_resources.select_theme_context(
+            theme_code,
+            villain_name=villain["name"],
+            interpretation_id=selected_variant["interpretation_id"],
+            available_private_character_ids=_private_profile_character_ids(
+                private_profile
+            ),
+        )
     max_lives = diff["lives"]
     style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
     calibration_levels = (1, 2) if christmas else range(1, 6)

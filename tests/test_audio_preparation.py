@@ -22,7 +22,12 @@ from mystery_phone.audio_collections import (
     collection_manifest,
     operator_phrase_manifest,
 )
-from mystery_phone.audio_library import AudioLibrary, reusable_speech_text_sha256
+from mystery_phone.audio_library import (
+    AudioLibrary,
+    export_audio_library_bundle,
+    import_audio_library_bundle,
+    reusable_speech_text_sha256,
+)
 from mystery_phone.audio_management import (
     _attribution_csv,
     _technical_failure_audio,
@@ -320,6 +325,17 @@ class AudioPreparationTests(unittest.TestCase):
                         ).decode("ascii"),
                     }],
                 }],
+                "usageMetadata": {
+                    "promptTokenCount": 17,
+                    "candidatesTokenCount": 50,
+                    "totalTokenCount": 67,
+                    "promptTokensDetails": [
+                        {"modality": "TEXT", "tokenCount": 17}
+                    ],
+                    "candidatesTokensDetails": [
+                        {"modality": "AUDIO", "tokenCount": 50}
+                    ],
+                },
             }
         ).encode("utf-8")
 
@@ -886,6 +902,40 @@ class AudioPreparationTests(unittest.TestCase):
         )
         self.assertEqual(by_revision["2"]["is_current_revision"], "True")
 
+    def test_audio_library_bundle_preserves_revisions_and_does_not_replace_ids(self):
+        self.library.add_recording(
+            "test.transferable.audio",
+            make_wav(),
+            "transferable.wav",
+            {
+                "display_name": "Transferable test recording",
+                "category": "sound_effect",
+                "themes": ["save_santa"],
+                "characters": [],
+                "description": "A synthetic test sound.",
+                "intended_use": "Validate diagnostic bundle transfer.",
+                "source": "Synthetic test fixture",
+                "attribution": "Synthetic test fixture",
+            },
+        )
+        bundle_path = Path(self.temporary_directory.name) / "bundle.zip"
+        export_audio_library_bundle(self.library, bundle_path)
+
+        destination = AudioLibrary(
+            Path(self.temporary_directory.name) / "destination",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        imported = import_audio_library_bundle(destination, bundle_path)
+        self.assertEqual(imported["imported_asset_count"], 1)
+        self.assertEqual(imported["imported_revision_count"], 1)
+        self.assertEqual(
+            destination.get_asset("test.transferable.audio")["revision"], 1
+        )
+        duplicate = import_audio_library_bundle(destination, bundle_path)
+        self.assertEqual(duplicate["imported_asset_count"], 0)
+        self.assertEqual(duplicate["already_present_asset_count"], 1)
+
     def test_generated_music_prompt_is_preserved_in_revision_attribution_export(self):
         prompt = "An original instrumental Christmas transition."
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
@@ -1068,6 +1118,13 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(completed["approved_paid_music_requests"], 2)
         self.assertEqual(completed["actual_attempted_paid_requests"], 2)
         self.assertEqual(completed["items"][0]["paid_request_attempt_count"], 2)
+        self.assertEqual(
+            completed["items"][0]["provider_usage"]["promptTokenCount"], 17
+        )
+        self.assertEqual(
+            completed["items"][0]["provider_usage"]["candidatesTokensDetails"],
+            [{"modality": "AUDIO", "tokenCount": 50}],
+        )
         self.assertEqual(completed["reserved_paid_music_retries"], 0)
         self.assertEqual(len(opener.requests), 2)
         self.assertEqual(
@@ -1227,6 +1284,31 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertTrue(
             all(item["status"] == "pending" for item in completed["items"][3:])
         )
+
+    def test_speech_batch_can_select_a_small_operator_phrase_subset(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        plan = manager.speech_batch_plan()
+        selected_ids = [plan["items"][1]["id"], plan["items"][3]["id"]]
+        job = manager.start_speech_batch(
+            2,
+            confirm_paid_synthesis=True,
+            phrase_ids=selected_ids,
+        )
+        completed = self._wait_for_job(manager, job["id"])
+        self.assertEqual(completed["actual_attempted_requests"], 2)
+        self.assertEqual(
+            [item["asset_id"] for item in completed["items"]],
+            selected_ids,
+        )
+        self.assertTrue(
+            all(item["status"] == "completed" for item in completed["items"])
+        )
+        self.assertEqual(self.engine.provider_requests, 2)
 
     def test_speech_batch_retries_only_an_authorised_failed_phrase(self):
         phrase = operator_phrase_manifest()[0]

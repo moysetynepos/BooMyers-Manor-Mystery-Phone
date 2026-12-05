@@ -62,6 +62,8 @@ LYRIA_DOCUMENTATION_URL = "https://ai.google.dev/gemini-api/docs/music-generatio
 LYRIA_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
 LYRIA_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 LYRIA_PRICE_PER_CLIP_USD = 0.04
+LYRIA_PRICING_VERIFIED_DATE = "2026-12-05"
+LYRIA_PRICING_VALID_THROUGH_DATE = "2026-12-31"
 SOURCE_USER_AGENT = (
     "BooMyersManorMysteryPhone/1.0 "
     "(owner-initiated local audio preparation; Wikimedia Commons API)"
@@ -70,12 +72,51 @@ WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIMEDIA_API_HOST = "commons.wikimedia.org"
 WIKIMEDIA_FILE_HOST = "upload.wikimedia.org"
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
+_USAGE_TOKEN_FIELDS = frozenset({
+    "promptTokenCount",
+    "candidatesTokenCount",
+    "totalTokenCount",
+    "cachedContentTokenCount",
+    "thoughtsTokenCount",
+})
 _UNSUPPORTED_MEDIA_TERMS = re.compile(
     r"\b(?:soundtrack|official\s+theme|theme\s+song|ost|resident\s+evil|"
     r"silent\s+hill|murdoch\s+mysteries|save\s+santa|commercial\s+theme|"
     r"game\s+audio|film\s+audio|movie\s+audio|television\s+theme)\b",
     re.IGNORECASE,
 )
+
+
+def _provider_usage_summary(response_data):
+    if not isinstance(response_data, dict):
+        return None
+    usage = response_data.get("usageMetadata")
+    if not isinstance(usage, dict):
+        usage = response_data.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    summary = {
+        key: value
+        for key, value in usage.items()
+        if key in _USAGE_TOKEN_FIELDS
+        and type(value) is int
+        and value >= 0
+    }
+    for field in ("promptTokensDetails", "candidatesTokensDetails"):
+        details = usage.get(field)
+        if not isinstance(details, list):
+            continue
+        safe_details = [
+            {"modality": item["modality"], "tokenCount": item["tokenCount"]}
+            for item in details
+            if isinstance(item, dict)
+            and isinstance(item.get("modality"), str)
+            and type(item.get("tokenCount")) is int
+            and item["tokenCount"] >= 0
+        ]
+        if safe_details:
+            summary[field] = safe_details
+    return summary or None
 
 
 class AudioPreparationError(ValueError):
@@ -701,7 +742,8 @@ class GoogleLyriaMusicSource:
             )
         if len(audio_data) > MAX_UPLOAD_BYTES:
             raise SourceAcquisitionError("The generated music exceeds the audio size limit.")
-        after_response()
+        provider_usage = _provider_usage_summary(data)
+        after_response(provider_usage)
 
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         return {
@@ -1044,11 +1086,12 @@ class AudioPreparationManager:
                 job_file.flush()
                 os.fsync(job_file.fileno())
             os.replace(temporary_name, self.jobs_path)
-            directory_fd = os.open(self.root, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            if os.name != "nt":
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
             try:
                 os.remove(temporary_name)
@@ -1067,6 +1110,10 @@ class AudioPreparationManager:
         collection = collections.get(collection_id)
         if not collection:
             raise AudioPreparationError("The requested audio collection does not exist.")
+        lyria_pricing_current = (
+            time.strftime("%Y-%m-%d", time.gmtime())
+            <= LYRIA_PRICING_VALID_THROUGH_DATE
+        )
         existing = self._valid_existing_ids(self.library)
         items = []
         for spec in collection.get("assets", []):
@@ -1121,7 +1168,7 @@ class AudioPreparationManager:
                     "prompt": spec.get("prompt", ""),
                     "estimated_cost_usd_per_request": spec.get(
                         "estimated_cost_usd_per_request"
-                    ),
+                    ) if lyria_pricing_current else None,
                     "themes": spec.get("themes", []),
                     "characters": spec.get("characters", []),
                     "installed_origin": (
@@ -1197,13 +1244,17 @@ class AudioPreparationManager:
             "optional_paid_music_clips": sum(
                 item["state"] == "optional_paid_generation" for item in items
             ),
-            "estimated_optional_music_cost_usd": round(
-                sum(
-                    float(item.get("estimated_cost_usd_per_request") or 0)
-                    for item in items
-                    if item["state"] == "optional_paid_generation"
-                ),
-                2,
+            "estimated_optional_music_cost_usd": (
+                round(
+                    sum(
+                        float(item.get("estimated_cost_usd_per_request") or 0)
+                        for item in items
+                        if item["state"] == "optional_paid_generation"
+                    ),
+                    2,
+                )
+                if lyria_pricing_current
+                else None
             ),
             "local_offline_preparable": sum(
                 item["state"] == "ready_procedural" for item in items
@@ -1235,13 +1286,30 @@ class AudioPreparationManager:
             "description": collection["description"],
             "manifest_version": collection.get("manifest_version", 1),
             "counts": counts,
-            "music_price_per_clip_usd": LYRIA_PRICE_PER_CLIP_USD,
+            "music_price_per_clip_usd": (
+                LYRIA_PRICE_PER_CLIP_USD if lyria_pricing_current else None
+            ),
+            "music_pricing_verified_date": LYRIA_PRICING_VERIFIED_DATE,
+            "music_pricing_valid_through_date": (
+                LYRIA_PRICING_VALID_THROUGH_DATE
+            ),
             "music_pricing_source": LYRIA_PRICING_URL,
             "music_cost_note": (
-                "Current list pricing for one 30-second Lyria 3 Clip preview is "
-                "US$0.04 per generated clip, before tax. Provider errors, billing "
-                "eligibility, and final charges can differ; the application request "
-                "cap is not a guaranteed billing cap."
+                (
+                    "The listed price for one 30-second Lyria 3 Clip preview is "
+                    "US$0.04 per clip, before tax. Pricing was checked "
+                    f"{LYRIA_PRICING_VERIFIED_DATE} and is treated as valid through "
+                    f"{LYRIA_PRICING_VALID_THROUGH_DATE}. The preview requires an "
+                    "eligible paid project; availability and billing are account-"
+                    "specific. Provider errors and final charges can differ; the "
+                    "application request cap is not a guaranteed billing cap."
+                )
+                if lyria_pricing_current
+                else (
+                    "The recorded Lyria price validity date has passed. Reverify "
+                    "model availability, project eligibility, and current pricing "
+                    "before any paid request; this estimate is intentionally hidden."
+                )
             ),
             "eligible_existing_recordings": eligible_existing,
             "assets": items,
@@ -1264,6 +1332,12 @@ class AudioPreparationManager:
                     "manifest_version": plan["manifest_version"],
                     "counts": plan["counts"],
                     "music_price_per_clip_usd": plan["music_price_per_clip_usd"],
+                    "music_pricing_verified_date": plan[
+                        "music_pricing_verified_date"
+                    ],
+                    "music_pricing_valid_through_date": plan[
+                        "music_pricing_valid_through_date"
+                    ],
                     "music_pricing_source": plan["music_pricing_source"],
                     "music_cost_note": plan["music_cost_note"],
                     "priority": collection.get("priority", 99),
@@ -1585,7 +1659,10 @@ class AudioPreparationManager:
         return self.get_job(job_id)
 
     def start_speech_batch(
-        self, max_approved_requests, confirm_paid_synthesis=False
+        self,
+        max_approved_requests,
+        confirm_paid_synthesis=False,
+        phrase_ids=None,
     ):
         if confirm_paid_synthesis is not True:
             raise AudioPreparationError(
@@ -1601,7 +1678,28 @@ class AudioPreparationManager:
                 f"{MAX_SPEECH_REQUEST_BUDGET} maximum provider attempts."
             )
         plan = self.speech_batch_plan()
-        if not plan["missing"]:
+        if phrase_ids is None:
+            selected_phrase_ids = {
+                item["id"] for item in plan["items"]
+                if item["state"] == "missing"
+            }
+        elif (
+            not isinstance(phrase_ids, (list, tuple, set, frozenset))
+            or not phrase_ids
+            or any(not isinstance(item, str) for item in phrase_ids)
+            or len(set(phrase_ids)) != len(phrase_ids)
+        ):
+            raise AudioPreparationError("The selected Operator phrase list is invalid.")
+        else:
+            available_ids = {item["id"] for item in plan["items"]}
+            if not set(phrase_ids).issubset(available_ids):
+                raise AudioPreparationError("An Operator phrase is not in the approved manifest.")
+            missing_ids = {
+                item["id"] for item in plan["items"]
+                if item["state"] == "missing"
+            }
+            selected_phrase_ids = set(phrase_ids).intersection(missing_ids)
+        if not selected_phrase_ids:
             raise AudioPreparationError("All enabled built-in Operator phrases are already available.")
         try:
             api_key = self.engine.get_api_key()
@@ -1611,7 +1709,11 @@ class AudioPreparationManager:
             raise AudioPreparationError("The configured Gemini API key is unavailable.") from error
         items = []
         for phrase in plan["items"]:
-            state = "pending" if phrase["state"] == "missing" else phrase["state"]
+            if phrase["id"] not in selected_phrase_ids:
+                continue
+            if phrase["state"] != "missing":
+                continue
+            state = "pending"
             items.append(
                 {
                     "asset_id": phrase["id"],
@@ -1980,12 +2082,14 @@ class AudioPreparationManager:
             job["updated_at"] = self._now()
             self._save_jobs()
 
-    def _journal_music_response(self, job_id, item_index):
+    def _journal_music_response(self, job_id, item_index, provider_usage=None):
         with self._lock:
             job = self._jobs[job_id]
             item = job["items"][item_index]
             item["paid_response_received"] = True
             item["paid_request_state"] = "response_received"
+            if isinstance(provider_usage, dict):
+                item["provider_usage"] = copy.deepcopy(provider_usage)
             job["updated_at"] = self._now()
             self._save_jobs()
 
@@ -2013,8 +2117,10 @@ class AudioPreparationManager:
                 before_paid_request=lambda: self._journal_music_request(
                     job_id, item_index
                 ),
-                after_paid_response=lambda: self._journal_music_response(
-                    job_id, item_index
+                after_paid_response=lambda provider_usage=None: (
+                    self._journal_music_response(
+                        job_id, item_index, provider_usage
+                    )
                 ),
             )
         return "completed" if _audio_is_usable(asset, self.library) else "needs_review"

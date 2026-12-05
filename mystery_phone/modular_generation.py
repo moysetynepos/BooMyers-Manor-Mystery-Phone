@@ -445,6 +445,9 @@ dialogue is English, but accents and vocabulary must fit character background
 and period; do not default every character to British English or use
 exaggerated accents. Performance direction is not spoken dialogue. Do not
 imitate an actor or reuse the Operator's Kore voice.
+When selected_antagonist is supplied, use that exact established opposing
+force, name, motivation, escalation, and bad-ending direction. Do not replace
+it with another antagonist or an unrelated circumstance.
 When selected_characters are supplied, treat them as the preselected cast rather
 than optional reference metadata. Use them meaningfully in roles consistent
 with their profiles; do not replace them with interchangeable original

@@ -1,0 +1,2829 @@
+#!/usr/bin/env python3
+"""Owner-controlled comparative testing through the production game engine."""
+
+import copy
+from contextlib import ExitStack
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import sys
+import time
+import uuid
+import wave
+from unittest.mock import patch
+
+from mystery_phone import (
+    audio_library,
+    audio_mixer,
+    audio_preparation,
+    audio_puzzles,
+    creative_resources,
+    engine,
+)
+import production_live_test
+
+
+INITIAL_MATRIX = (
+    ("save_santa", 1),
+    ("murdoch_mysteries", 2),
+    ("silent_hill", 3),
+)
+PIPELINE_BUDGETS = {
+    "production": production_live_test.PIPELINE_REQUEST_BUDGETS["production"],
+    "modular_experimental": production_live_test.PIPELINE_REQUEST_BUDGETS[
+        "modular_experimental"
+    ],
+}
+TEXT_PRICING = {
+    "verified_date": production_live_test.TEXT_PRICING_VERIFIED_DATE,
+    "valid_through_date": production_live_test.TEXT_PRICING_VALID_THROUGH_DATE,
+    "source": production_live_test.TEXT_PRICING_URL,
+    "input_usd_per_million_tokens": (
+        production_live_test.TEXT_INPUT_PRICE_USD_PER_MILLION
+    ),
+    "output_usd_per_million_tokens": (
+        production_live_test.TEXT_OUTPUT_PRICE_USD_PER_MILLION
+    ),
+}
+TTS_PRICING = {
+    "verified_date": "2026-11-27",
+    "valid_through_date": "2026-12-31",
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "text_input_usd_per_million_tokens": 0.50,
+    "audio_output_usd_per_million_tokens": {
+        engine.TTS_PRIMARY_MODEL: 9.00,
+        engine.TTS_FALLBACK_MODEL: 6.00,
+    },
+    "audio_tokens_per_second": 25,
+    "billing_tier_note": (
+        "Verify this model's current availability, the existing AI Studio "
+        "project's billing tier, and its available balance before approval."
+    ),
+}
+RUBRIC = (
+    ("Puzzle correctness and fairness", 20),
+    ("Appropriate puzzle difficulty", 15),
+    ("Story engagement", 20),
+    ("Character authenticity", 15),
+    ("Dialogue and character interaction", 10),
+    ("Audio direction and atmosphere", 10),
+    ("Ending quality", 5),
+    ("Variety and originality", 5),
+)
+PRIVATE_MARKER = "[PRIVATE DETAIL]"
+
+
+class ComparativeTestError(ValueError):
+    """A safe, owner-visible diagnostic workflow error."""
+
+
+def _pricing_is_current(pricing):
+    return (
+        time.strftime("%Y-%m-%d", time.gmtime())
+        <= pricing["valid_through_date"]
+    )
+
+
+def _confirm_reverified_pricing(pricing, label):
+    if _pricing_is_current(pricing):
+        return True
+    print(
+        f"The {label} price validity date has passed. Check the linked official "
+        "pricing and model availability before continuing."
+    )
+    return input("After that check, type PRICES VERIFIED: ").strip() == "PRICES VERIFIED"
+
+
+def _write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, path)
+
+
+def _read_json(path):
+    try:
+        with Path(path).open("r", encoding="utf-8") as source:
+            return json.load(source)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ComparativeTestError(
+            "The saved diagnostic file cannot be read."
+        ) from error
+
+
+def default_results_root():
+    return Path.home() / "Documents" / "BooMyers-Test-Results" / "Assignment-23"
+
+
+def diagnostic_audio_library(results_root, library_id="default"):
+    root = Path(results_root) / "resources" / "audio-libraries" / library_id
+    return audio_library.AudioLibrary(root)
+
+
+def _theme_code_for_id(theme_id):
+    for dial_code, registered_id in creative_resources.THEME_ID_BY_DIAL_CODE.items():
+        if registered_id == theme_id:
+            return dial_code
+    raise ComparativeTestError("The selected theme is not selectable.")
+
+
+def _available_asset_revisions(library):
+    return [
+        {
+            "asset_id": asset["id"],
+            "revision": asset["revision"],
+            "metadata_revision": asset["metadata_revision"],
+            "category": asset["category"],
+        }
+        for asset in library.list_assets(include_disabled=False)
+        if asset.get("enabled") is True
+    ]
+
+
+def _asset_catalogue_revision(library):
+    entries = _available_asset_revisions(library)
+    encoded = json.dumps(
+        entries, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return {
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "available_asset_count": len(entries),
+        "assets": entries,
+    }
+
+
+def load_private_profile(path=None):
+    if not path:
+        return None
+    path = Path(path).expanduser()
+    try:
+        if path.stat().st_size > engine.PRIVATE_PROFILE_MAX_BYTES:
+            raise ComparativeTestError("The selected private profile is too large.")
+        return engine.validate_private_profile(_read_json(path))
+    except ComparativeTestError:
+        raise
+    except (OSError, TypeError, ValueError) as error:
+        raise ComparativeTestError(
+            "The selected private profile is invalid or unreadable."
+        ) from error
+
+
+def _creative_context(theme_code, interpretation_id, private_profile):
+    theme_id = creative_resources.resolve_theme_id(theme_code)
+    if theme_id == creative_resources.RANDOM_SURPRISE_ID:
+        candidates = creative_resources.random_theme_candidates(
+            engine.THEMES.keys()
+        )
+        if not candidates:
+            raise ComparativeTestError("Random Surprise has no selectable themes.")
+        theme_code = random.SystemRandom().choice(candidates)
+        theme_id = creative_resources.resolve_theme_id(theme_code)
+    if theme_id not in creative_resources.THEME_PROFILES:
+        raise ComparativeTestError("The selected theme is not selectable.")
+    if interpretation_id is not None:
+        variants = creative_resources.THEME_PROFILES[theme_id]["variants"]
+        if interpretation_id not in {
+            variant["interpretation_id"] for variant in variants
+        }:
+            raise ComparativeTestError(
+                "The selected interpretation is not available for this theme."
+            )
+    private_ids = engine._private_profile_character_ids(
+        private_profile or engine.DEFAULT_PRIVATE_PROFILE
+    )
+    selected_variant = (
+        next(
+            variant for variant in creative_resources.THEME_PROFILES[theme_id][
+                "variants"
+            ]
+            if variant["interpretation_id"] == interpretation_id
+        )
+        if interpretation_id is not None
+        else creative_resources.select_theme_variant(theme_code)
+    )
+    villain = engine.choose_villain(
+        engine.THEMES[theme_code],
+        theme_code,
+        recent_history=[],
+        interpretation_id=selected_variant["interpretation_id"],
+    )
+    context = creative_resources.select_theme_context(
+        theme_code,
+        villain_name=villain["name"],
+        interpretation_id=selected_variant["interpretation_id"],
+        available_private_character_ids=private_ids,
+    )
+    context["selected_antagonist"] = copy.deepcopy(villain)
+    return theme_code, context
+
+
+def _creative_selection_record(context):
+    selection = creative_resources.selection_metadata(context)
+    antagonist = context.get("selected_antagonist")
+    if isinstance(antagonist, dict) and isinstance(antagonist.get("name"), str):
+        selection["selected_antagonist_name"] = antagonist["name"]
+    return selection
+
+
+def creative_context_from_selection(selection):
+    if not isinstance(selection, dict):
+        raise ComparativeTestError("The saved creative selection is invalid.")
+    theme_id = selection.get("theme_id")
+    profile = creative_resources.THEME_PROFILES.get(theme_id)
+    if not isinstance(profile, dict):
+        raise ComparativeTestError("The saved theme selection is unavailable.")
+    variant = next(
+        (
+            item for item in profile["variants"]
+            if item["interpretation_id"] == selection.get("interpretation_id")
+        ),
+        None,
+    )
+    character_ids = selection.get("character_ids")
+    if (
+        not isinstance(variant, dict)
+        or not isinstance(character_ids, list)
+        or not character_ids
+        or len(character_ids) != len(set(character_ids))
+        or any(character_id not in profile["character_ids"]
+               for character_id in character_ids)
+        or not set(variant["required_character_ids"]).issubset(character_ids)
+    ):
+        raise ComparativeTestError("The saved creative selection is invalid.")
+    context = {
+        "creative_bible_version": creative_resources.CREATIVE_BIBLE_VERSION,
+        "schema_version": creative_resources.CREATIVE_BIBLE_SCHEMA_VERSION,
+        "theme_id": theme_id,
+        "dial_code": profile["dial_code"],
+        "display_name": profile["display_name"],
+        "interpretation_id": variant["interpretation_id"],
+        "continuity_id": variant["continuity_id"],
+        "selected_variant": copy.deepcopy(variant),
+        "character_ids": list(character_ids),
+        "characters": [
+            copy.deepcopy(creative_resources.CHARACTER_PROFILES[character_id])
+            for character_id in character_ids
+        ],
+    }
+    antagonist_name = selection.get("selected_antagonist_name")
+    try:
+        context["selected_antagonist"] = engine.choose_villain(
+            engine.THEMES[profile["dial_code"]],
+            profile["dial_code"],
+            recent_history=[],
+            interpretation_id=variant["interpretation_id"],
+            selected_name=antagonist_name,
+        )
+    except (KeyError, TypeError, ValueError):
+        raise ComparativeTestError(
+            "The saved creative selection is invalid."
+        ) from None
+    return context
+
+
+def comparison_plan(theme_code, difficulty, pipelines=("production", "modular_experimental")):
+    if theme_code == "50":
+        theme_name = "Random Surprise (one theme selected before the pair)"
+    else:
+        theme_name = engine.THEMES.get(theme_code, {}).get("name")
+    if not theme_name:
+        raise ComparativeTestError("The selected theme code is invalid.")
+    if type(difficulty) is not int or difficulty not in engine.DIFFICULTY_PROFILES:
+        raise ComparativeTestError("Select an adventure difficulty from 1 to 5.")
+    if not pipelines or any(pipeline not in PIPELINE_BUDGETS for pipeline in pipelines):
+        raise ComparativeTestError("The selected pipeline set is invalid.")
+    requests = sum(PIPELINE_BUDGETS[pipeline] for pipeline in pipelines)
+    output_tokens = requests * engine.GEMINI_TEXT_CONFIG.max_output_tokens
+    pricing_current = _pricing_is_current(TEXT_PRICING)
+    output_token_cost = (
+        round(
+            output_tokens
+            * TEXT_PRICING["output_usd_per_million_tokens"]
+            / 1_000_000,
+            4,
+        )
+        if pricing_current
+        else None
+    )
+    return {
+        "theme": theme_name,
+        "difficulty": difficulty,
+        "pipelines": list(pipelines),
+        "planned_generation_actions": [
+            {
+                "pipeline": pipeline,
+                "maximum_text_requests": PIPELINE_BUDGETS[pipeline],
+                "automatic_retries": 0,
+            }
+            for pipeline in pipelines
+        ],
+        "expected_text_requests": requests,
+        "maximum_authorized_text_requests": requests,
+        "model": engine.GEMINI_TEXT_CONFIG.model,
+        "thinking_level": engine.GEMINI_TEXT_CONFIG.thinking_level,
+        "max_output_tokens_per_request": engine.GEMINI_TEXT_CONFIG.max_output_tokens,
+        "maximum_output_token_exposure_usd": output_token_cost,
+        "pricing_current": pricing_current,
+        "input_token_estimate_usd": None,
+        "estimated_total_cost_usd": None,
+        "pricing": TEXT_PRICING,
+        "cost_note": (
+            "The output-token figure is a list-price exposure estimate using the "
+            "configured per-request output-token limit. Prompt/input cost is "
+            "variable and is not included; it is measured from provider usage "
+            "metadata after a response. This request ceiling is not an exact "
+            "provider-billing cap. Tax, account tier, free-tier eligibility, and "
+            "other project use are not controlled by this tool. Reverify rates "
+            "after the pricing validity date."
+        ),
+        "automatic_retries": 0,
+        "tts_requests": 0,
+        "telephone_or_home_assistant_actions": 0,
+    }
+
+
+def _redact_private_names(value, profile):
+    names = []
+    if not isinstance(profile, dict):
+        return copy.deepcopy(value)
+    home = profile.get("home", {})
+    if isinstance(home, dict) and isinstance(home.get("name"), str):
+        names.append(home["name"])
+    for field in ("residents", "cats"):
+        entries = profile.get(field, [])
+        if isinstance(entries, list):
+            names.extend(
+                item["name"] for item in entries
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            )
+    patterns = [
+        re.compile(re.escape(name), re.IGNORECASE)
+        for name in sorted(set(names), key=len, reverse=True)
+        if name.strip()
+    ]
+
+    def redact(item):
+        if isinstance(item, str):
+            for pattern in patterns:
+                item = pattern.sub(PRIVATE_MARKER, item)
+            return item
+        if isinstance(item, list):
+            return [redact(child) for child in item]
+        if isinstance(item, dict):
+            return {key: redact(child) for key, child in item.items()}
+        return copy.deepcopy(item)
+
+    return redact(value)
+
+
+def _public_player_clues(stage):
+    clues = {
+        "dialogue_turns": [
+            {"speaker": turn.get("speaker"), "text": turn.get("text")}
+            for turn in engine._stage_dialogue_turns(stage)
+            if isinstance(turn, dict)
+        ],
+        "recap": stage.get("recap", "") if isinstance(stage.get("recap"), str) else "",
+    }
+    specification = stage.get("sound_puzzle") or stage.get(
+        "countable_audio_clue"
+    )
+    if isinstance(specification, dict):
+        clues["listening_evidence"] = {
+            "scheduled": True,
+            "sound_description": stage.get("audio_evidence_description"),
+            "scheduled_sequence": (
+                "The production renderer constructs the countable sound "
+                "sequence from the saved puzzle specification. Its counts are "
+                "not included in this answer-blind text export."
+            ),
+            "human_audibility": (
+                "Not independently verified. Listen to the selected rendered "
+                "scene after separate audio approval."
+            ),
+            "spoken_recovery": (
+                "Not included: it is conditional accessibility recovery, not "
+                "spoken in the ordinary successful sound-render path."
+            ),
+        }
+    return clues
+
+
+def build_answer_blind_export(case, theme_id, difficulty, label, profile=None):
+    stages = case.get("stages", []) if isinstance(case, dict) else []
+    exported_stages = []
+    for stage_index, stage in enumerate(stages, start=1):
+        evidence = [
+            {
+                "stage": earlier_index,
+                "player_available_evidence": _public_player_clues(earlier),
+            }
+            for earlier_index, earlier in enumerate(stages[:stage_index], start=1)
+        ]
+        exported_stages.append({
+            "stage": stage_index,
+            "intended_difficulty": difficulty,
+            "player_available_evidence": evidence,
+        })
+    output = {
+        "export_kind": "answer_blind_independent_puzzle_review",
+        "pipeline_label": label,
+        "theme_id": theme_id,
+        "intended_difficulty": difficulty,
+        "telephone_conventions": [
+            "Derive and submit a four-digit dial code when prompted.",
+            "Treat leading zeroes as significant.",
+            "Use only dialogue, recoverable earlier evidence, and the listed "
+            "scheduled listening evidence available by that stage.",
+        ],
+        "stages": exported_stages,
+        "hints_file": "SPOILERS/HINTS-OPEN-AFTER-FIRST-SOLVE.json",
+        "solution_file": "SPOILERS/SPOILERS-answers-and-proofs.json",
+        "review_instruction": (
+            "Record an independent answer and proof before opening the separate "
+            "solution file. Judge uniqueness, evidence sufficiency, fairness, "
+            "difficulty, and hint progression. Do not treat generated validation "
+            "as independent human confirmation."
+        ),
+    }
+    return _redact_private_names(output, profile)
+
+
+def build_solution_export(case):
+    return {
+        "export_kind": "spoilers_answers_and_proofs",
+        "stages": [
+            {
+                "stage": stage.get("stage"),
+                "answer": stage.get("answer"),
+                "solvability_proof": stage.get("solvability_proof"),
+                "puzzle_style": stage.get("puzzle_style"),
+                "reasoning_pattern": stage.get("reasoning_pattern"),
+                "reasoning_mechanism": stage.get("reasoning_mechanism"),
+                "earlier_clue_dependencies": stage.get(
+                    "earlier_clue_dependencies"
+                ),
+                "sound_puzzle": stage.get("sound_puzzle"),
+                "countable_audio_clue": stage.get("countable_audio_clue"),
+            }
+            for stage in case.get("stages", [])
+            if isinstance(stage, dict)
+        ],
+    }
+
+
+def build_hints_export(case):
+    return {
+        "export_kind": "spoilers_progressive_hints",
+        "stages": [
+            {"stage": stage.get("stage"), "hints": stage.get("hints", [])}
+            for stage in case.get("stages", [])
+            if isinstance(stage, dict)
+        ],
+    }
+
+
+def _editorial_references(selection):
+    theme = creative_resources.THEME_PROFILES[selection["theme_id"]]
+    return {
+        "creative_bible_version": creative_resources.CREATIVE_BIBLE_VERSION,
+        "theme_profile": {
+            key: copy.deepcopy(theme.get(key))
+            for key in (
+                "theme_id",
+                "display_name",
+                "primary_influences",
+                "secondary_influences",
+                "preferred_historical_periods",
+                "geographical_settings",
+                "variants",
+                "atmosphere",
+                "dramatic_pacing",
+                "humour_boundaries",
+                "horror_boundaries",
+                "explicit_exclusions",
+                "character_continuity_rules",
+                "sound_design",
+            )
+        },
+        "selected_character_profiles": [
+            copy.deepcopy(creative_resources.CHARACTER_PROFILES[character_id])
+            for character_id in selection["character_ids"]
+            if not creative_resources.CHARACTER_PROFILES[character_id][
+                "voice_casting"
+            ]["private_profile_required"]
+        ],
+        "private_profile_note": (
+            "Private household profile data is not included in this reference."
+        ),
+    }
+
+
+def build_editorial_export(case, report, selection, profile=None):
+    return {
+        "export_kind": "complete_spoiler_editorial_review",
+        "warning": (
+            "Contains complete story spoilers, intended answers, proofs, hints, "
+            "endings, and validation information. Keep local."
+        ),
+        "case": copy.deepcopy(case),
+        "authoritative_references": _editorial_references(selection),
+        "validation_outcomes": {
+            "deterministic_case_validation": report.get(
+                "case_structure_validated"
+            ),
+            "pipeline_answer_blind_puzzle_review": report.get(
+                "puzzle_review_passed"
+            ),
+            "pipeline_independent_editor": report.get("story_editor_passed"),
+            "validation_failures": report.get("validation_failures", []),
+            "generation_error_category": report.get("error_category"),
+        },
+        "quality_rubric": {
+            "scores_require_human_review": True,
+            "puzzle_correctness_is_mandatory": True,
+            "weights_percent": dict(RUBRIC),
+        },
+        "private_personalisation": (
+            "This private owner export may contain generated household details."
+            if profile is not None
+            else "No private household profile was selected."
+        ),
+    }
+
+
+def build_review_scorecard(label):
+    review_dimensions = (
+        "Adult-appropriate difficulty",
+        "Logical uniqueness",
+        "Evidence sufficiency",
+        "Natural clue integration",
+        "Progressive hints",
+        "Mechanism variety",
+        "Story depth",
+        "Character interaction",
+        "Meaningful twists",
+        "Narrative consistency",
+        "Theme fidelity",
+        "Character and interpretation fidelity",
+        "Appropriate personalisation",
+        "Distinct endings",
+        "Appropriate sound direction",
+    )
+    rehearsal_regressions = (
+        "Puzzles far too easy for adults",
+        "Exact answer repeatedly stated",
+        "Excessively explicit instructions",
+        "Boring or shallow storytelling",
+        "Insufficient character interaction",
+        "Similar-sounding character voices",
+        "Missing Christmas atmosphere",
+        "Unnatural or inaccurate cat personalisation",
+        "Repetitive administrative success announcements",
+        "Poor technical fallback voice",
+        "Potentially confusing recovery after a failed recording",
+    )
+    return {
+        "pipeline_label": label,
+        "scale": "1-5, with written evidence; leave unassessed items null.",
+        "scores": [
+            {"criterion": criterion, "weight_percent": weight, "score": None, "evidence": ""}
+            for criterion, weight in RUBRIC
+        ],
+        "assessment_checklist": [
+            {"criterion": criterion, "finding": "not_assessed", "evidence": ""}
+            for criterion in review_dimensions
+        ],
+        "rehearsal_regression_assessment": {
+            "authoritative_record": "DEVELOPMENT_BASELINE.md",
+            "historical_cause_note": (
+                "Assess observed outcomes. Do not treat suspected historical "
+                "causes as confirmed facts."
+            ),
+            "criteria": [
+                {"shortcoming": item, "finding": "not_assessed", "evidence": ""}
+                for item in rehearsal_regressions
+            ],
+        },
+        "validation_interpretation": {
+            "deterministic_validation_is_not_editorial_acceptance": True,
+            "pipeline_self_review_is_not_independent_confirmation": True,
+            "puzzle_correctness_and_fair_solvability_are_mandatory": True,
+        },
+        "puzzle_correctness_gate": {
+            "deterministic_validation_passed": None,
+            "independent_reviewer_solved_each_stage": None,
+            "unique_solution_and_sufficient_evidence": None,
+            "mandatory_acceptance": True,
+        },
+        "overall_recommendation": None,
+        "reviewer": "",
+    }
+
+
+def _case_measurements(case, report):
+    stages = case.get("stages", []) if isinstance(case, dict) else []
+    words = sum(
+        len(engine._stage_spoken_text(stage).split())
+        for stage in stages if isinstance(stage, dict)
+    )
+    turn_count = sum(
+        len(engine._stage_dialogue_turns(stage))
+        for stage in stages if isinstance(stage, dict)
+    )
+    speakers = sorted({
+        turn.get("speaker")
+        for stage in stages if isinstance(stage, dict)
+        for turn in engine._stage_dialogue_turns(stage)
+        if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+    })
+    cues = [
+        cue
+        for stage in stages if isinstance(stage, dict)
+        for cue in (
+            stage.get("audio_cue_snapshots")
+            if isinstance(stage.get("audio_cue_snapshots"), list)
+            else stage.get("audio_cues", [])
+        )
+        if isinstance(cue, dict)
+    ]
+    cue_types = sorted({
+        cue.get("category") or cue.get("cue_id", "unspecified")
+        for cue in cues
+        if isinstance(cue.get("category") or cue.get("cue_id", "unspecified"), str)
+    })
+    return {
+        "generation_pipeline": report.get("generation_path"),
+        "theme_code": report.get("theme_code"),
+        "difficulty": report.get("difficulty"),
+        "model": report.get("model"),
+        "total_generation_duration_seconds": report.get(
+            "generation_duration_seconds"
+        ),
+        "provider_request_durations_seconds": report.get(
+            "request_durations_seconds", []
+        ),
+        "request_purposes": report.get("request_purposes", []),
+        "attempted_provider_requests": report.get("actual_request_count", 0),
+        "successful_provider_requests": report.get(
+            "successful_request_count", 0
+        ),
+        "failed_provider_requests": report.get("failed_request_count", 0),
+        "input_tokens": report.get("token_usage", {}).get("prompt"),
+        "output_tokens": report.get("token_usage", {}).get("candidate"),
+        "reasoning_tokens": report.get("token_usage", {}).get("thoughts"),
+        "estimated_text_cost_usd": report.get("estimated_text_cost_usd"),
+        "validation_failures": report.get("validation_failures", []),
+        "pipeline_review_passed": report.get("puzzle_review_passed"),
+        "spoken_word_count": words,
+        "dialogue_turn_count": turn_count,
+        "speaking_characters": speakers,
+        "puzzle_mechanisms": [
+            {
+                "stage": stage.get("stage"),
+                "style": stage.get("puzzle_style"),
+                "reasoning_pattern": stage.get("reasoning_pattern"),
+            }
+            for stage in stages if isinstance(stage, dict)
+        ],
+        "audio_cue_count": len(cues),
+        "audio_cue_types": cue_types,
+        "listening_puzzle_count": sum(
+            bool(stage.get("sound_puzzle") or stage.get("countable_audio_clue"))
+            for stage in stages if isinstance(stage, dict)
+        ),
+        "estimated_spoken_duration_seconds": round(words / 150 * 60, 1),
+        "ordinary_return_call_latency_seconds": None,
+        "return_call_note": (
+            "No telephone call or Home Assistant callback was performed; "
+            "generation duration is not return-call latency."
+        ),
+    }
+
+
+def _owner_comparison_report(run_manifest, reports):
+    lines = [
+        "# Assignment 23 owner comparison report",
+        "",
+        "No pipeline is recommended from synthetic fixtures or self-review alone.",
+        "Complete the independent scorecards and assess real audio and gameplay.",
+        "",
+        f"- Theme: {run_manifest['theme_name']}",
+        f"- Difficulty: {run_manifest['difficulty']}",
+        f"- Interpretation: {run_manifest['creative_selection']['interpretation_id']}",
+        f"- Maximum authorized text requests: {run_manifest['maximum_authorized_text_requests']}",
+        f"- Model: {run_manifest['model']}",
+        f"- Text pricing verified: {TEXT_PRICING['verified_date']} (USD list price)",
+        "",
+        "| Blind label | Pipeline | Status | Requests attempted | Generation seconds | Estimated USD | Puzzle gate |",
+        "| --- | --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    for label, pipeline in sorted(
+        run_manifest["blind_labels"].items(), key=lambda item: item[0]
+    ):
+        report = reports.get(pipeline, {})
+        lines.append(
+            "| "
+            + " | ".join(str(value) for value in (
+                label,
+                pipeline,
+                report.get("status", "not run"),
+                report.get("actual_request_count", 0),
+                report.get("generation_duration_seconds", ""),
+                report.get("estimated_text_cost_usd", ""),
+                report.get("puzzle_review_passed", ""),
+            ))
+            + " |"
+        )
+    lines.extend((
+        "",
+        "Text cost is a token-based estimate, not the provider invoice. Missing usage",
+        "metadata means cost is unknown. The application request ceiling does not",
+        "guarantee an exact monetary billing cap.",
+        "",
+        "## Deterministic validation versus editorial judgement",
+        "",
+        "Structural and puzzle-quality validators are deterministic checks. The",
+        "pipeline's own answer-blind review and editor are recorded separately, but",
+        "they are not independent human acceptance. Fill out the blind scorecards;",
+        "puzzle correctness and fair solvability are mandatory regardless of total score.",
+        "",
+        "## Weighted review rubric",
+        "",
+    ))
+    lines.extend(
+        f"- {criterion}: {weight}%"
+        for criterion, weight in RUBRIC
+    )
+    return "\n".join(lines) + "\n"
+
+
+def export_pipeline_artifacts(
+    pipeline_directory,
+    report,
+    selection,
+    label,
+    private_profile=None,
+):
+    pipeline_directory = Path(pipeline_directory)
+    runtime_state_paths = (
+        pipeline_directory / ".runtime" / "case_state.json",
+        pipeline_directory / ".replay-runtime" / "case_state.json",
+    )
+    state_path = next((path for path in runtime_state_paths if path.exists()), None)
+    if state_path is None:
+        return None
+    state = _read_json(state_path)
+    case = state.get("case")
+    if not isinstance(case, dict):
+        raise ComparativeTestError("The isolated generated case is invalid.")
+    spoilers = pipeline_directory / "SPOILERS"
+    spoilers.mkdir(parents=True, exist_ok=True)
+    _write_json(spoilers / "OWNER-PRIVATE-COMPLETE-ADVENTURE.json", case)
+    _write_json(
+        spoilers / "SPOILERS-answers-and-proofs.json",
+        build_solution_export(case),
+    )
+    _write_json(
+        spoilers / "HINTS-OPEN-AFTER-FIRST-SOLVE.json",
+        build_hints_export(case),
+    )
+    editorial = build_editorial_export(
+        case, report, selection, profile=private_profile
+    )
+    _write_json(spoilers / "OWNER-PRIVATE-EDITORIAL-REVIEW.json", editorial)
+    _write_json(
+        spoilers / "REDACTED-EDITORIAL-REVIEW.json",
+        _redact_private_names(editorial, private_profile),
+    )
+    _write_json(spoilers / f"BLIND-SCORECARD-{label.replace(' ', '-')}.json",
+                build_review_scorecard(label))
+
+    review_directory = pipeline_directory.parent.parent / "BLIND" / label.replace(" ", "-")
+    review_directory.mkdir(parents=True, exist_ok=True)
+    blind_export = build_answer_blind_export(
+        case,
+        selection["theme_id"],
+        report["difficulty"],
+        label,
+        private_profile,
+    )
+    _write_json(review_directory / "PLAYER-AVAILABLE-PUZZLE-EVIDENCE.json",
+                blind_export)
+    _write_json(review_directory / "SCORECARD.json",
+                build_review_scorecard(label))
+    spoiler_free_summary = {
+        "pipeline_label": label,
+        "theme": report["creative_selection"]["theme_id"],
+        "difficulty": report["difficulty"],
+        "stage_count": len(case.get("stages", [])),
+        "spoiler_free_summary": case.get("case_summary", ""),
+        "personalisation_profile_selected": report.get(
+            "personalisation_profile_selected", False
+        ),
+        "review_files": [
+            "PLAYER-AVAILABLE-PUZZLE-EVIDENCE.json",
+            "SCORECARD.json",
+        ],
+        "spoilers_are_separate": True,
+    }
+    _write_json(
+        review_directory / "OWNER-SPOILER-FREE-SUMMARY.json",
+        _redact_private_names(spoiler_free_summary, private_profile),
+    )
+    return state
+
+
+def _new_run_id():
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    return f"a23-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def run_comparison(
+    *,
+    theme_code,
+    difficulty,
+    pipelines,
+    api_key,
+    results_root,
+    library,
+    interpretation_id=None,
+    private_profile=None,
+    confirmation=None,
+    continue_after_failure=None,
+    run_id=None,
+    requested_theme_code=None,
+):
+    if confirmation != "RUN":
+        raise PermissionError("Explicit RUN confirmation is required.")
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ComparativeTestError("A Gemini API key is required.")
+    pipelines = tuple(pipelines)
+    if not pipelines or any(pipeline not in PIPELINE_BUDGETS for pipeline in pipelines):
+        raise ComparativeTestError("Select production, modular, or both pipelines.")
+    if len(set(pipelines)) != len(pipelines):
+        raise ComparativeTestError("The pipeline list contains duplicates.")
+    resolved_theme_code, context = _creative_context(
+        theme_code, interpretation_id, private_profile
+    )
+    theme_id = context["theme_id"]
+    plan = comparison_plan(resolved_theme_code, difficulty, pipelines)
+    results_root = Path(results_root).expanduser()
+    run_id = run_id or _new_run_id()
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", run_id):
+        raise ComparativeTestError("The comparison identifier is invalid.")
+    run_directory = results_root / "comparisons" / run_id
+    try:
+        run_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    except FileExistsError as error:
+        raise ComparativeTestError(
+            "That comparison already exists. Reopen or resume it; do not regenerate it."
+        ) from error
+    if os.name == "posix":
+        os.chmod(run_directory, 0o700)
+
+    execution_order = list(pipelines)
+    if len(execution_order) == 2:
+        random.SystemRandom().shuffle(execution_order)
+    labels = {
+        f"Case {chr(ord('A') + index)}": pipeline
+        for index, pipeline in enumerate(execution_order)
+    }
+    reverse_labels = {pipeline: label for label, pipeline in labels.items()}
+    selection = _creative_selection_record(context)
+    catalogue = _asset_catalogue_revision(library)
+    _write_json(run_directory / "audio-catalogue-revisions.json", catalogue)
+    audio_root = Path(library.root)
+    try:
+        audio_root_relative = audio_root.relative_to(results_root).as_posix()
+    except ValueError as error:
+        raise ComparativeTestError(
+            "The diagnostic audio library must be inside isolated test storage."
+        ) from error
+
+    run_manifest = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "status": "authorized",
+        "theme_name": creative_resources.THEME_PROFILES[theme_id]["display_name"],
+        "requested_theme_code": requested_theme_code or theme_code,
+        "resolved_theme_code": resolved_theme_code,
+        "difficulty": difficulty,
+        "creative_selection": selection,
+        "personalisation_selected": private_profile is not None,
+        "audio_catalogue_sha256": catalogue["sha256"],
+        "audio_catalogue_asset_count": catalogue["available_asset_count"],
+        "audio_library_relative_path": audio_root_relative,
+        "pipelines": list(pipelines),
+        "execution_order": execution_order,
+        "blind_labels": labels,
+        "model": engine.GEMINI_TEXT_CONFIG.model,
+        "thinking_level": engine.GEMINI_TEXT_CONFIG.thinking_level,
+        "planned_generation_actions": plan["planned_generation_actions"],
+        "expected_text_requests": plan["expected_text_requests"],
+        "maximum_authorized_text_requests": plan[
+            "maximum_authorized_text_requests"
+        ],
+        "text_pricing": TEXT_PRICING,
+        "output_token_exposure_estimate_usd": plan[
+            "maximum_output_token_exposure_usd"
+        ],
+        "estimated_total_cost_usd": None,
+        "authorization": {
+            "owner_confirmation": "RUN",
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "automatic_retries": 0,
+            "tts_requests": 0,
+            "telephone_calls": 0,
+            "home_assistant_webhooks": 0,
+        },
+        "pipeline_results": {pipeline: "not_started" for pipeline in pipelines},
+    }
+    _write_json(run_directory / "run-manifest.json", run_manifest)
+    _write_json(
+        run_directory / "SPOILERS" / "BLIND-KEY.json",
+        {
+            "warning": "Keep separate until blind written review is complete.",
+            "labels": labels,
+            "execution_order": execution_order,
+        },
+    )
+    reports = {}
+    for index, pipeline in enumerate(execution_order):
+        if index and any(
+            reports[item].get("status") != "passed"
+            for item in execution_order[:index]
+            if item in reports
+        ):
+            if not callable(continue_after_failure) or not continue_after_failure(
+                reports
+            ):
+                run_manifest["status"] = "stopped_after_failure"
+                _write_json(run_directory / "run-manifest.json", run_manifest)
+                break
+        pipeline_directory = run_directory / "pipelines" / pipeline
+        pipeline_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        run_manifest["pipeline_results"][pipeline] = "running"
+        _write_json(run_directory / "run-manifest.json", run_manifest)
+        report, _ = production_live_test.run_confirmed_live_test(
+            api_key,
+            confirmation="RUN",
+            generation_path=pipeline,
+            theme_code=resolved_theme_code,
+            difficulty=difficulty,
+            creative_context=context,
+            private_profile=private_profile,
+            audio_library=library,
+            artifact_directory=pipeline_directory,
+        )
+        reports[pipeline] = report
+        run_manifest["pipeline_results"][pipeline] = report["status"]
+        if report["status"] == "passed":
+            export_pipeline_artifacts(
+                pipeline_directory,
+                report,
+                selection,
+                reverse_labels[pipeline],
+                private_profile=private_profile,
+            )
+        _write_json(run_directory / "run-manifest.json", run_manifest)
+
+    run_manifest["status"] = (
+        "completed"
+        if reports and all(item.get("status") == "passed" for item in reports.values())
+        else run_manifest["status"]
+        if run_manifest["status"] == "stopped_after_failure"
+        else "completed_with_failures"
+    )
+    _write_json(run_directory / "run-manifest.json", run_manifest)
+    _write_json(
+        run_directory / "OWNER-COMPARISON-REPORT.json",
+        {
+            "run_id": run_id,
+            "theme": run_manifest["theme_name"],
+            "difficulty": difficulty,
+            "interpretation_id": selection["interpretation_id"],
+            "character_ids": selection["character_ids"],
+            "maximum_authorized_text_requests": run_manifest[
+                "maximum_authorized_text_requests"
+            ],
+            "pipeline_metrics": {
+                pipeline: _case_measurements(
+                    _read_json(
+                        run_directory / "pipelines" / pipeline
+                        / ".runtime" / "case_state.json"
+                    ).get("case", {}),
+                    report,
+                )
+                if (run_directory / "pipelines" / pipeline
+                    / ".runtime" / "case_state.json").exists()
+                else {"status": report.get("status"),
+                      "error_category": report.get("error_category")}
+                for pipeline, report in reports.items()
+            },
+            "quality_scores": "Not assigned; use blind scorecards.",
+            "cost_note": plan["cost_note"],
+        },
+    )
+    (run_directory / "OWNER-COMPARISON-REPORT.md").write_text(
+        _owner_comparison_report(run_manifest, reports),
+        encoding="utf-8",
+    )
+    return run_directory, reports, run_manifest
+
+
+def _saved_responses_for_replay(pipeline_directory, journal):
+    if not isinstance(journal, dict):
+        return []
+    responses = []
+    attempts = sorted(
+        journal.get("attempts", []),
+        key=lambda item: item.get("request_number", 0),
+    )
+    for attempt in attempts:
+        if attempt.get("status") != "succeeded":
+            continue
+        response_path = (
+            Path(pipeline_directory)
+            / "SPOILERS"
+            / f"model-response-{attempt['request_number']:02d}.txt"
+        )
+        if not response_path.is_file():
+            continue
+        response = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": response_path.read_text(encoding="utf-8")
+                    }]
+                }
+            }]
+        }
+        if isinstance(attempt.get("usage"), dict):
+            response["usageMetadata"] = attempt["usage"]
+        responses.append(response)
+    return responses
+
+
+def resume_saved_comparison(run_directory, private_profile=None):
+    """Revalidate received model responses offline; never retry a paid request."""
+    run_directory = Path(run_directory)
+    manifest_path = run_directory / "run-manifest.json"
+    manifest = _read_json(manifest_path)
+    context = creative_context_from_selection(manifest.get("creative_selection"))
+    audio_root = run_directory.parent.parent / manifest["audio_library_relative_path"]
+    library = audio_library.AudioLibrary(audio_root, seed=False)
+    reports = {}
+    for pipeline in manifest.get("execution_order", []):
+        pipeline_directory = run_directory / "pipelines" / pipeline
+        report_path = pipeline_directory / "report.json"
+        if report_path.exists():
+            reports[pipeline] = _read_json(report_path)
+            continue
+        journal_path = pipeline_directory / "request-journal.json"
+        if not journal_path.exists():
+            manifest["pipeline_results"][pipeline] = "not_started_no_retry"
+            continue
+        journal = _read_json(journal_path)
+        responses = _saved_responses_for_replay(pipeline_directory, journal)
+        if not responses:
+            manifest["pipeline_results"][pipeline] = (
+                "uncertain_no_saved_response_reused"
+            )
+            continue
+        if manifest.get("personalisation_selected") and private_profile is None:
+            raise ComparativeTestError(
+                "This interrupted run used a private profile. Select the same local "
+                "profile to revalidate its received responses; the profile was not saved."
+            )
+        report, _ = production_live_test.run_confirmed_live_test(
+            "",
+            confirmation="RUN",
+            generation_path=pipeline,
+            theme_code=manifest["resolved_theme_code"],
+            difficulty=manifest["difficulty"],
+            creative_context=context,
+            private_profile=private_profile,
+            audio_library=library,
+            artifact_directory=pipeline_directory,
+            saved_responses=responses,
+        )
+        reports[pipeline] = report
+        manifest["pipeline_results"][pipeline] = report["status"]
+        if report["status"] == "passed":
+            label = next(
+                key for key, value in manifest["blind_labels"].items()
+                if value == pipeline
+            )
+            export_pipeline_artifacts(
+                pipeline_directory,
+                report,
+                manifest["creative_selection"],
+                label,
+                private_profile=private_profile,
+            )
+    manifest["status"] = "resumed_offline_no_paid_requests"
+    _write_json(manifest_path, manifest)
+    _write_json(
+        run_directory / "OWNER-COMPARISON-REPORT.json",
+        {
+            "run_id": manifest["run_id"],
+            "pipeline_metrics": {
+                pipeline: report for pipeline, report in reports.items()
+            },
+            "resumption": "Saved responses revalidated offline; no API requests made.",
+        },
+    )
+    return reports, manifest
+
+
+def representative_scene_candidates(case):
+    scenes = []
+    theme_id = (case.get("creative_selection") or {}).get("theme_id")
+    for index, stage in enumerate(case.get("stages", []), start=1):
+        turns = engine._stage_dialogue_turns(stage)
+        speakers = sorted({
+            turn["speaker"] for turn in turns
+            if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+        })
+        purposes = []
+        folded = " ".join(speakers).casefold()
+        if theme_id == "save_santa" and "santa" in folded and "elf" in folded:
+            purposes.append("Christmas character interaction")
+        if theme_id == "murdoch_mysteries" and all(
+            name in folded for name in ("murdoch", "brackenreid", "crabtree")
+        ):
+            purposes.append("Murdoch, Brackenreid, and Crabtree")
+        if theme_id == "silent_hill":
+            purposes.append("Silent Hill suspense and atmosphere")
+        if stage.get("sound_puzzle") or stage.get("countable_audio_clue"):
+            purposes.append("Listening puzzle and spoken recovery")
+        scenes.append({
+            "scene_id": f"stage-{index:02d}",
+            "speakers": speakers,
+            "suggested_purposes": purposes,
+            "audio_cue_count": len(
+                stage.get("audio_cue_snapshots")
+                if isinstance(stage.get("audio_cue_snapshots"), list)
+                else stage.get("audio_cues", [])
+            ),
+            "listening_puzzle": bool(
+                stage.get("sound_puzzle") or stage.get("countable_audio_clue")
+            ),
+        })
+    if isinstance(case.get("success_ending_dialogue"), list):
+        scenes.append({
+            "scene_id": "successful-ending",
+            "speakers": sorted({
+                turn.get("speaker")
+                for turn in case["success_ending_dialogue"]
+                if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+            }),
+            "suggested_purposes": ["Multi-character resolution and closing music"],
+        })
+    return scenes
+
+
+def _load_state_for_pipeline(pipeline_directory):
+    for path in (
+        Path(pipeline_directory) / ".runtime" / "case_state.json",
+        Path(pipeline_directory) / ".replay-runtime" / "case_state.json",
+    ):
+        if path.exists():
+            return _read_json(path), path.parent
+    raise ComparativeTestError("The completed isolated adventure is unavailable.")
+
+
+def _scene_tts_request_limit(turns, has_listening_puzzle=False):
+    unique_speakers = {
+        turn.get("speaker") for turn in turns
+        if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
+    }
+    if not turns:
+        raise ComparativeTestError("The selected scene has no generated dialogue.")
+    request_limit = len(turns) * 4 + 8
+    if len(unique_speakers) == 2:
+        request_limit += 2
+    if has_listening_puzzle:
+        request_limit += 4
+    return request_limit
+
+
+def _write_audio_comparison_report(run_directory):
+    run_directory = Path(run_directory)
+    manifest_path = run_directory / "run-manifest.json"
+    manifest = _read_json(manifest_path)
+    label_for_pipeline = {
+        pipeline: label
+        for label, pipeline in manifest.get("blind_labels", {}).items()
+    }
+    reports = []
+    for path in sorted(run_directory.glob("pipelines/*/AUDIO/*/*/audio-report.json")):
+        report = _read_json(path)
+        pipeline = report.get("pipeline", "")
+        audio_root = path.parent
+        files = [
+            f"[{name}](pipelines/{pipeline}/AUDIO/{report['scene_id']}/"
+            f"{audio_root.name}/{details['filename']})"
+            for name, details in report.get("output_files", {}).items()
+        ]
+        reports.append({
+            "label": label_for_pipeline.get(pipeline, pipeline),
+            "pipeline": pipeline,
+            "scene_id": report.get("scene_id", ""),
+            "attempt": audio_root.name,
+            "status": (
+                f"{report.get('status', 'unknown')}: "
+                f"{report['error_category']}"
+                if report.get("error_category")
+                else report.get("status", "unknown")
+            ),
+            "tts_requests": report.get("actual_tts_request_count", ""),
+            "estimated_cost": report.get("cost_estimate_usd"),
+            "files": ", ".join(files),
+            "audibility": report.get("listening_puzzle_audibility") or "",
+        })
+    lines = [
+        "# Selective audio comparison",
+        "",
+        "Only owner-selected scenes appear here. Listening and subjective ratings",
+        "are intentionally left to the owner; generated files are not treated as",
+        "proof of speech clarity, character distinction, or clue audibility.",
+        "",
+        "| Blind label | Scene | Status / failure | TTS requests | Estimated USD | Recordings |",
+        "| --- | --- | --- | ---: | ---: | --- |",
+    ]
+    for item in reports:
+        lines.append(
+            "| "
+            + " | ".join(str(item[key] if item[key] is not None else "unknown")
+                         for key in (
+                             "label", "scene_id", "status", "tts_requests",
+                             "estimated_cost", "files",
+                         ))
+            + " |"
+        )
+    lines.extend((
+        "",
+        "Failed attempts are listed with a sanitized category and remain in the",
+        "journal; do not infer that a failed attempt was unbilled.",
+        "",
+        "## Owner listening notes",
+        "",
+        "| Blind label / scene | Clarity | Pace | Voice distinction | Character interaction |",
+        "| --- | --- | --- | --- | --- |",
+    ))
+    for item in reports:
+        lines.append(
+            f"| {item['label']} / {item['scene_id']} |  |  |  |  |"
+        )
+    lines.extend((
+        "",
+        "| Blind label / scene | Music and effects | Clue intelligibility |",
+        "| --- | --- | --- |",
+    ))
+    for item in reports:
+        lines.append(f"| {item['label']} / {item['scene_id']} |  |  |")
+    lines.extend((
+        "",
+        "A listening puzzle's sound order is shown in the answer-blind review",
+        "export. Its audibility is not verified unless the owner listens to the",
+        "speech-only and telephone-mixed recordings.",
+        "",
+        "Pricing uses provider-reported text/audio modality token counts and the",
+        "listed Gemini API preview rates. It is an estimate, not the provider invoice;",
+        "missing usage metadata, account tier, eligibility, and taxes can affect cost.",
+        "Verify rates and existing project billing eligibility before authorization.",
+        "",
+    ))
+    target = run_directory / "AUDIO-COMPARISON-REPORT.md"
+    target.write_text("\n".join(lines), encoding="utf-8")
+    return target
+
+
+def _record_audio_attempt(path, attempt):
+    attempts = attempt.setdefault("attempts", [])
+    attempts.append({
+        key: copy.deepcopy(value)
+        for key, value in attempt.items()
+        if key != "attempts"
+    })
+    _write_json(path, attempt)
+
+
+def _audio_usage_cost(journal):
+    attempts = journal.get("attempts", []) if isinstance(journal, dict) else []
+    current = _pricing_is_current(TTS_PRICING)
+    estimate = 0.0
+    priced_attempts = 0
+    unpriced_attempts = 0
+    for attempt in attempts if isinstance(attempts, list) else []:
+        if not isinstance(attempt, dict):
+            unpriced_attempts += 1
+            continue
+        usage = attempt.get("usage")
+        model = attempt.get("model")
+        if (
+            not current
+            or model not in TTS_PRICING["audio_output_usd_per_million_tokens"]
+            or not isinstance(usage, dict)
+        ):
+            unpriced_attempts += 1
+            continue
+
+        def modality_tokens(field, modality):
+            details = usage.get(field)
+            if not isinstance(details, list):
+                return None
+            matching = [
+                detail.get("tokenCount")
+                for detail in details
+                if isinstance(detail, dict) and detail.get("modality") == modality
+            ]
+            if not matching or any(
+                type(value) is not int or value < 0 for value in matching
+            ):
+                return None
+            return sum(matching)
+
+        text_input_tokens = modality_tokens("promptTokensDetails", "TEXT")
+        audio_output_tokens = modality_tokens("candidatesTokensDetails", "AUDIO")
+        if text_input_tokens is None or audio_output_tokens is None:
+            unpriced_attempts += 1
+            continue
+        estimate += (
+            text_input_tokens
+            * TTS_PRICING["text_input_usd_per_million_tokens"]
+            + audio_output_tokens
+            * TTS_PRICING["audio_output_usd_per_million_tokens"][model]
+        ) / 1_000_000
+        priced_attempts += 1
+    return {
+        "estimated_usd": (
+            round(estimate, 6)
+            if priced_attempts and unpriced_attempts == 0
+            else None
+        ),
+        "partial_estimate_usd": round(estimate, 6) if priced_attempts else None,
+        "priced_attempts": priced_attempts,
+        "unpriced_attempts": unpriced_attempts,
+        "pricing_current": current,
+    }
+
+
+def _saved_audio_report(audio_directory, scene, pipeline, manifest):
+    files = {
+        "dialogue_original_24khz": (
+            audio_directory / "dialogue-original-24khz.wav", 24000
+        ),
+        "telephone_speech_only": (
+            audio_directory / "telephone-speech-only.wav", 8000
+        ),
+        "telephone_mixed": (
+            audio_directory / "telephone-mixed.wav", 8000
+        ),
+    }
+    if not all(path.is_file() for path, _rate in files.values()):
+        raise ComparativeTestError(
+            "This audio attempt is incomplete and may have incurred charges. "
+            "Keep its files and journal; only a separately authorized attempt "
+            "may make further provider requests."
+        )
+    durations = {}
+    output_files = {}
+    for name, (path, sample_rate) in files.items():
+        try:
+            with wave.open(str(path), "rb") as wav_file:
+                if (
+                    wav_file.getnchannels() != 1
+                    or wav_file.getsampwidth() != 2
+                    or wav_file.getframerate() != sample_rate
+                    or wav_file.getnframes() <= 0
+                ):
+                    raise ComparativeTestError(
+                        "A saved audio recording failed format validation."
+                    )
+                durations[name] = round(
+                    wav_file.getnframes() / sample_rate, 3
+                )
+        except (OSError, EOFError, wave.Error) as error:
+            raise ComparativeTestError(
+                "A saved audio recording cannot be validated."
+            ) from error
+        output_files[name] = {
+            "filename": path.name,
+            "size_bytes": path.stat().st_size,
+        }
+    journal_path = audio_directory / "tts-request-journal.json"
+    journal = _read_json(journal_path) if journal_path.exists() else {}
+    attempts = journal.get("attempts", [])
+    attempts = attempts if isinstance(attempts, list) else []
+    cost = _audio_usage_cost(journal)
+    return {
+        "status": "passed",
+        "resumed_from_saved_recordings": True,
+        "scene_id": scene["scene_id"],
+        "pipeline": pipeline,
+        "maximum_authorized_requests": journal.get(
+            "maximum_authorized_requests"
+        ),
+        "actual_tts_request_count": len(attempts),
+        "successful_tts_requests": sum(
+            item.get("status") == "succeeded"
+            for item in attempts if isinstance(item, dict)
+        ),
+        "failed_tts_requests": sum(
+            item.get("status") == "failed"
+            for item in attempts if isinstance(item, dict)
+        ),
+        "uncertain_tts_requests": sum(
+            item.get("status") == "in_progress"
+            for item in attempts if isinstance(item, dict)
+        ),
+        "actual_audio_durations_seconds": durations,
+        "output_files": output_files,
+        "output_file_size_bytes": sum(
+            item["size_bytes"] for item in output_files.values()
+        ),
+        "audio_cue_count": scene.get("audio_cue_count", 0),
+        "listening_puzzle": scene.get("listening_puzzle", False),
+        "listening_puzzle_audibility": (
+            "Scheduled evidence was rendered but human audibility is not "
+            "independently verified."
+            if scene.get("listening_puzzle")
+            else None
+        ),
+        "cost_estimate_usd": cost["estimated_usd"],
+        "partial_cost_estimate_usd": cost["partial_estimate_usd"],
+        "cost_priced_attempts": cost["priced_attempts"],
+        "cost_unpriced_attempts": cost["unpriced_attempts"],
+        "tts_pricing": TTS_PRICING,
+        "cost_note": (
+            "Token-based estimate using the listed Gemini API preview rates and "
+            "provider-reported text/audio modality tokens. It is not the invoice; "
+            "billing tier, account eligibility, taxes, and other usage can differ. "
+            "An absent usage detail leaves that attempt unpriced."
+        ),
+        "audio_catalogue_sha256": manifest.get(
+            "audio_catalogue_sha256"
+        ),
+    }
+
+
+def synthesize_representative_scene(
+    *,
+    run_directory,
+    pipeline,
+    scene_id,
+    api_key,
+    results_root,
+    confirmation=None,
+    review_confirmation=None,
+    attempt_id="attempt-01",
+    maximum_authorized_requests=None,
+):
+    run_directory = Path(run_directory)
+    manifest = _read_json(run_directory / "run-manifest.json")
+    if pipeline not in manifest.get("pipelines", []):
+        raise ComparativeTestError("That pipeline is not part of this comparison.")
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    generation_report = _read_json(pipeline_directory / "report.json")
+    if generation_report.get("status") != "passed":
+        raise ComparativeTestError(
+            "Only a successfully generated and validated adventure can be synthesized."
+        )
+    state, runtime_directory = _load_state_for_pipeline(pipeline_directory)
+    case = state.get("case", {})
+    scene = next(
+        (
+            candidate for candidate in representative_scene_candidates(case)
+            if candidate["scene_id"] == scene_id
+        ),
+        None,
+    )
+    if scene is None:
+        raise ComparativeTestError("The selected representative scene is unavailable.")
+    stage_index = (
+        int(scene_id.partition("-")[2]) - 1
+        if scene_id.startswith("stage-")
+        else None
+    )
+    stage = (
+        case["stages"][stage_index]
+        if stage_index is not None and 0 <= stage_index < len(case["stages"])
+        else None
+    )
+    ending_options = (
+        engine._terminal_ending_dialogue_options(state, "success")
+        if stage is None
+        else {}
+    )
+    turns = (
+        engine._stage_dialogue_turns(stage, state.get("villain_name"))
+        if stage is not None
+        else ending_options.get("dialogue_turns")
+        or case.get("success_ending_dialogue", [])
+    )
+    if not isinstance(turns, list) or not turns:
+        if stage is None and isinstance(case.get("victory_caller"), str):
+            turns = [{
+                "speaker": case.get("villain_name", "The caller"),
+                "text": case["victory_caller"],
+            }]
+        else:
+            raise ComparativeTestError("The selected scene has no usable dialogue.")
+    has_listening_puzzle = bool(
+        stage and (stage.get("sound_puzzle") or stage.get("countable_audio_clue"))
+    )
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,48}", attempt_id):
+        raise ComparativeTestError("The audio attempt identifier is invalid.")
+    audio_directory = pipeline_directory / "AUDIO" / scene_id / attempt_id
+    saved_report = audio_directory / "audio-report.json"
+    if saved_report.exists():
+        existing = _read_json(saved_report)
+        if existing.get("status") == "passed":
+            existing.update(
+                _saved_audio_report(audio_directory, scene, pipeline, manifest)
+            )
+            _write_json(saved_report, existing)
+            _write_audio_comparison_report(run_directory)
+            return existing
+        raise ComparativeTestError(
+            "This audio attempt is incomplete and may have incurred charges. "
+            "Do not repeat it automatically; use a separately authorized attempt."
+        )
+    if audio_directory.exists():
+        recovered = _saved_audio_report(
+            audio_directory, scene, pipeline, manifest
+        )
+        _write_json(saved_report, recovered)
+        _write_audio_comparison_report(run_directory)
+        return recovered
+    if review_confirmation != "REVIEWED":
+        raise PermissionError(
+            "Review the written materials first and enter REVIEWED."
+        )
+    if confirmation != "RUN AUDIO":
+        raise PermissionError("Explicit RUN AUDIO confirmation is required.")
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ComparativeTestError("A Gemini API key is required.")
+    request_limit = _scene_tts_request_limit(turns, has_listening_puzzle)
+    if (
+        type(maximum_authorized_requests) is not int
+        or not 1 <= maximum_authorized_requests <= request_limit
+    ):
+        raise ComparativeTestError(
+            f"Review the scene plan and authorize between 1 and {request_limit} "
+            "provider attempts."
+        )
+    request_limit = maximum_authorized_requests
+    audio_directory.mkdir(mode=0o700, parents=True)
+    if os.name == "posix":
+        os.chmod(audio_directory, 0o700)
+    report_path = audio_directory / "audio-report.json"
+    journal_path = audio_directory / "tts-request-journal.json"
+    attempts = []
+    request_started = 0
+    request_succeeded = 0
+    request_failed = 0
+    request_durations = []
+    real_api_post = engine.api_post
+    real_apply_local_audio_mix = engine._apply_local_audio_mix
+    real_build_final_call_wav = engine.build_final_call_wav
+    library_root = Path(results_root) / manifest["audio_library_relative_path"]
+    library = audio_library.AudioLibrary(library_root, seed=False)
+    runtime_directory = audio_directory / "render-runtime"
+    media_directory = audio_directory / "render-media"
+    runtime_directory.mkdir(mode=0o700)
+    media_directory.mkdir(mode=0o700)
+    if os.name == "posix":
+        os.chmod(runtime_directory, 0o700)
+        os.chmod(media_directory, 0o700)
+
+    def measured_tts_api_post(model, payload, request_key, **kwargs):
+        nonlocal request_started, request_succeeded, request_failed
+        if model not in {engine.TTS_PRIMARY_MODEL, engine.TTS_FALLBACK_MODEL}:
+            raise RuntimeError("The representative scene selected an unexpected TTS model.")
+        if request_started >= request_limit:
+            raise RuntimeError("The approved representative scene request ceiling was reached.")
+        request_started += 1
+        attempt = {
+            "request_number": request_started,
+            "model": model,
+            "status": "in_progress",
+            "billing_status": "uncertain_until_response",
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        attempts.append(attempt)
+        _record_audio_attempt(journal_path, {
+            "schema_version": 1,
+            "maximum_authorized_requests": request_limit,
+            "attempts": attempts,
+        })
+        started = time.monotonic()
+        try:
+            response = real_api_post(model, payload, request_key, **kwargs)
+        except Exception as error:
+            duration = round(time.monotonic() - started, 3)
+            request_durations.append(duration)
+            request_failed += 1
+            attempt.update({
+                "status": "failed",
+                "duration_seconds": duration,
+                "error_category": production_live_test._sanitized_error(error).get(
+                    "category", "unexpected_error"
+                ),
+            })
+            _record_audio_attempt(journal_path, {
+                "schema_version": 1,
+                "maximum_authorized_requests": request_limit,
+                "attempts": attempts,
+            })
+            raise
+        duration = round(time.monotonic() - started, 3)
+        request_durations.append(duration)
+        request_succeeded += 1
+        usage = (
+            response.get("usageMetadata")
+            if isinstance(response, dict)
+            and isinstance(response.get("usageMetadata"), dict)
+            else None
+        )
+        attempt.update({
+            "status": "succeeded",
+            "billing_status": "provider_response_received",
+            "duration_seconds": duration,
+            "usage": usage,
+        })
+        _record_audio_attempt(journal_path, {
+            "schema_version": 1,
+            "maximum_authorized_requests": request_limit,
+            "attempts": attempts,
+        })
+        return response
+
+    speech_only_mix_durations = []
+    local_mix_durations = []
+    captured_segments = []
+    output_speech = audio_directory / "telephone-speech-only.wav"
+    output_mixed = audio_directory / "telephone-mixed.wav"
+    output_original = audio_directory / "dialogue-original-24khz.wav"
+    active_library = library
+
+    def capture_source_segments(segments, *args, **kwargs):
+        if not captured_segments:
+            captured_segments.extend(
+                (bytes(pcm), bool(add_patch))
+                for pcm, add_patch in segments
+            )
+        return real_build_final_call_wav(segments, *args, **kwargs)
+
+    def measured_local_mix(
+        output_wav,
+        audio_cues,
+        settings,
+        essential_sequence_pcm=None,
+        segment_boundaries=(),
+        segment_gaps=(),
+    ):
+        speech_wav = Path(output_wav).read_bytes()
+        speech_started = time.monotonic()
+        if essential_sequence_pcm is None and not audio_cues:
+            speech_only_wav = speech_wav
+        else:
+            speech_only_wav = audio_mixer.mix_telephone_wav(
+                speech_wav,
+                [],
+                active_library,
+                settings={**settings, "speech_only": True},
+                segment_boundaries=segment_boundaries,
+                segment_gaps=segment_gaps,
+                essential_sequence_pcm=essential_sequence_pcm,
+            )
+        output_speech.write_bytes(speech_only_wav)
+        speech_only_mix_durations.append(
+            round(time.monotonic() - speech_started, 3)
+        )
+
+        mix_started = time.monotonic()
+        result = real_apply_local_audio_mix(
+            output_wav,
+            audio_cues,
+            settings,
+            essential_sequence_pcm=essential_sequence_pcm,
+            segment_boundaries=segment_boundaries,
+            segment_gaps=segment_gaps,
+        )
+        local_mix_durations.append(round(time.monotonic() - mix_started, 3))
+        return result
+
+    def write_original_dialogue():
+        if not captured_segments:
+            raise ComparativeTestError(
+                "The production renderer did not retain the selected scene speech."
+            )
+        silence = lambda seconds: b"\x00\x00" * round(24000 * seconds)
+        pcm_parts = [silence(0.45)]
+        for index, (pcm, add_patch) in enumerate(captured_segments):
+            if index:
+                pcm_parts.append(
+                    engine.synth_switchboard_patch_pcm24k()
+                    if add_patch
+                    else silence(0.35)
+                )
+            pcm_parts.append(pcm)
+        engine.write_wav_24k(str(output_original), b"".join(pcm_parts))
+
+    def render_scene():
+        theme = engine.THEMES[state["theme_code"]]
+        mix_settings = {
+            "music_enabled": True,
+            "ambience_enabled": True,
+            "sound_effects_enabled": True,
+            "speech_only": False,
+            "overall_background_gain_db": 0.0,
+        }
+        if stage is not None:
+            scene_state = copy.deepcopy(state)
+            scene_state["current_stage"] = stage_index
+            operator_line = (
+                case.get("operator_intro")
+                if stage_index == 0
+                else (
+                    f"Clue {stage_index + 1} of {len(case.get('stages', []))}. "
+                    "Listen carefully, and take your time."
+                )
+            )
+            engine._render_case_stage(
+                scene_state,
+                api_key,
+                operator_line,
+                theme,
+                str(output_mixed),
+                update_latest=False,
+                write_fallback=False,
+                mix_settings=mix_settings,
+            )
+            return
+
+        cue_snapshots = engine._snapshot_ending_audio_cues(
+            state, "success", uuid.uuid4().hex
+        )
+        dialogue_options = {}
+        structured_options = engine._terminal_ending_dialogue_options(
+            state, "success"
+        )
+        if structured_options:
+            dialogue_options["dialogue_turns"] = structured_options[
+                "dialogue_turns"
+            ]
+            dialogue_options["speaker_profiles"] = structured_options[
+                "speaker_profiles"
+            ]
+        engine.render_call(
+            api_key,
+            op_text=case.get("victory_operator"),
+            caller_text=(
+                None if structured_options else case.get("victory_caller")
+            ),
+            caller_voice=theme["voice"],
+            caller_style=theme["voice_style"],
+            sfx_tag=theme.get("sfx_tag"),
+            output_wav=str(output_mixed),
+            update_latest=False,
+            write_fallback=False,
+            audio_cues=cue_snapshots,
+            performance_directions=case.get(
+                "success_ending_production_directions", []
+            ),
+            mix_settings=mix_settings,
+            **dialogue_options,
+        )
+
+    audio_started_at = time.monotonic()
+    failure = None
+    report = {
+        "status": "in_progress",
+        "scene_id": scene_id,
+        "pipeline": pipeline,
+        "maximum_authorized_requests": request_limit,
+        "tts_models": [engine.TTS_PRIMARY_MODEL, engine.TTS_FALLBACK_MODEL],
+        "cost_estimate_usd": None,
+        "cost_note": (
+            "No verified account-specific TTS price is available in this report; "
+            "provider request counts are not a monetary billing estimate."
+        ),
+    }
+
+    def record_journal():
+        _record_audio_attempt(
+            journal_path,
+            {
+                "schema_version": 1,
+                "run_id": manifest["run_id"],
+                "pipeline": pipeline,
+                "scene_id": scene_id,
+                "attempt_id": attempt_id,
+                "maximum_authorized_requests": request_limit,
+                "attempts": attempts,
+            },
+        )
+
+    record_journal()
+    engine_config = {
+        "BASE_DIR": str(runtime_directory),
+        "MEDIA_DIR": str(media_directory),
+        "OUTPUT_WAV": str(media_directory / "last_call.wav"),
+        "FALLBACK_TXT": str(media_directory / "last_fallback.txt"),
+        "AUDIO_LIBRARY": library,
+        "AUDIO_PRODUCTION_ENABLED": True,
+        "AUDIO_MIX_SETTINGS": {
+            "music_enabled": True,
+            "ambience_enabled": True,
+            "sound_effects_enabled": True,
+            "speech_only": False,
+            "overall_background_gain_db": 0.0,
+        },
+    }
+    try:
+        with ExitStack() as patch_stack:
+            patch_stack.enter_context(
+                patch.object(engine, "api_post", side_effect=measured_tts_api_post)
+            )
+            patch_stack.enter_context(
+                patch.object(
+                    engine, "_apply_local_audio_mix", side_effect=measured_local_mix
+                )
+            )
+            patch_stack.enter_context(
+                patch.object(
+                    engine,
+                    "build_final_call_wav",
+                    side_effect=capture_source_segments,
+                )
+            )
+            for name, value in engine_config.items():
+                patch_stack.enter_context(patch.object(engine, name, value))
+            render_scene()
+            write_original_dialogue()
+    except Exception as error:
+        failure = production_live_test._sanitized_error(error)
+    report.update({
+        "status": "failed" if failure else "passed",
+        "error_category": failure.get("category") if failure else None,
+        "actual_tts_request_count": request_started,
+        "successful_tts_requests": request_succeeded,
+        "failed_tts_requests": request_failed,
+        "tts_request_durations_seconds": request_durations,
+        "generation_and_render_duration_seconds": round(
+            time.monotonic() - audio_started_at, 3
+        ),
+        "speech_only_local_mix_duration_seconds": speech_only_mix_durations,
+        "local_mix_duration_seconds": local_mix_durations,
+        "actual_audio_durations_seconds": {},
+        "output_files": {},
+        "audio_cue_count": scene.get("audio_cue_count", 0),
+        "listening_puzzle": scene.get("listening_puzzle", False),
+        "listening_puzzle_audibility": (
+            "Scheduled evidence was rendered but human audibility is not "
+            "independently verified."
+            if scene.get("listening_puzzle")
+            else None
+        ),
+    })
+    if not failure:
+        for name, path in (
+            ("dialogue_original_24khz", output_original),
+            ("telephone_speech_only", output_speech),
+            ("telephone_mixed", output_mixed),
+        ):
+            if not path.is_file():
+                report["status"] = "failed"
+                report["error_category"] = "rendered_audio_missing"
+                break
+            with wave.open(str(path), "rb") as wav_file:
+                report["actual_audio_durations_seconds"][name] = round(
+                    wav_file.getnframes() / wav_file.getframerate(), 3
+                )
+            report["output_files"][name] = {
+                "filename": path.name,
+                "size_bytes": path.stat().st_size,
+            }
+    report["output_file_size_bytes"] = sum(
+        item["size_bytes"] for item in report["output_files"].values()
+    )
+    report["audio_catalogue_sha256"] = manifest.get(
+        "audio_catalogue_sha256"
+    )
+    cost = _audio_usage_cost({"attempts": attempts})
+    report.update({
+        "cost_estimate_usd": cost["estimated_usd"],
+        "partial_cost_estimate_usd": cost["partial_estimate_usd"],
+        "cost_priced_attempts": cost["priced_attempts"],
+        "cost_unpriced_attempts": cost["unpriced_attempts"],
+        "tts_pricing": TTS_PRICING,
+        "cost_note": (
+            "Token-based estimate using the listed Gemini API preview rates and "
+            "provider-reported text/audio modality tokens. It is not the invoice; "
+            "billing tier, account eligibility, taxes, and other usage can differ. "
+            "An absent usage detail leaves that attempt unpriced."
+        ),
+    })
+    report["generated_at"] = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+    )
+    _write_json(saved_report, report)
+    record_journal()
+    _write_audio_comparison_report(run_directory)
+    if report["status"] != "passed":
+        raise ComparativeTestError(
+            "Representative audio did not complete successfully "
+            f"({report.get('error_category') or 'audio_output_invalid'}). "
+            "The journal records the attempt; use a new separately approved "
+            "attempt identifier if another request is appropriate."
+        )
+    return report
+
+
+def _owner_api_key():
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        key = getpass.getpass("Gemini API key (hidden; not saved): ").strip()
+    if not key:
+        raise ComparativeTestError("No Gemini API key was supplied.")
+    return key
+
+
+def export_audio_library_bundle(library, destination):
+    return audio_library.export_audio_library_bundle(library, destination)
+
+
+def import_audio_library_bundle(library, source):
+    return audio_library.import_audio_library_bundle(library, source)
+
+
+def _choose(prompt, options):
+    print(prompt)
+    for index, option in enumerate(options, start=1):
+        print(f"  {index}. {option}")
+    while True:
+        response = input("Choose a number: ").strip()
+        if response.isdigit() and 1 <= int(response) <= len(options):
+            return int(response) - 1
+        print("Enter one of the listed numbers.")
+
+
+def _ask_theme_and_difficulty():
+    matrix = [
+        ("11", 1, "Save Santa — Level 1"),
+        ("32", 2, "Murdoch Mysteries — Level 2"),
+        ("28", 3, "Silent Hill — Level 3"),
+    ]
+    choices = [item[2] for item in matrix] + [
+        "Choose any theme and difficulty",
+        "Random Surprise and choose difficulty",
+    ]
+    selected = _choose("Select one independent comparison:", choices)
+    if selected < len(matrix):
+        return matrix[selected][0], matrix[selected][1]
+    if selected == len(matrix) + 1:
+        theme_code = "50"
+    else:
+        theme_codes = sorted(
+            engine.THEMES,
+            key=lambda code: creative_resources.THEME_ID_BY_DIAL_CODE.get(
+                code, ""
+            ),
+        )
+        theme_options = [
+            f"{creative_resources.THEME_PROFILES[creative_resources.THEME_ID_BY_DIAL_CODE[code]]['display_name']} "
+            f"(dial code {code})"
+            for code in theme_codes
+        ]
+        theme_options.append("Random Surprise")
+        theme_choice = _choose("Select one of the available themes:", theme_options)
+        theme_code = (
+            "50" if theme_choice == len(theme_codes) else theme_codes[theme_choice]
+        )
+    difficulty = _choose(
+        "Select adult puzzle difficulty:",
+        [
+            f"Level {level} — {profile['name']}"
+            for level, profile in engine.DIFFICULTY_PROFILES.items()
+        ],
+    ) + 1
+    return theme_code, difficulty
+
+
+def _choose_private_profile():
+    path = input(
+        "Private profile JSON path (Enter to use no private household details): "
+    ).strip()
+    if not path:
+        return None
+    return load_private_profile(path)
+
+
+def _choose_interpretation(theme_code, private_profile):
+    resolved_code, context = _creative_context(theme_code, None, private_profile)
+    theme_id = context["theme_id"]
+    variants = creative_resources.THEME_PROFILES[theme_id]["variants"]
+    options = [
+        f"{item['label']} [{item['interpretation_id']}]"
+        for item in variants
+    ]
+    options.insert(0, f"Keep selected: {context['selected_variant']['label']}")
+    selected = _choose("Select a fair shared interpretation:", options)
+    if selected:
+        interpretation_id = variants[selected - 1]["interpretation_id"]
+        resolved_code, context = _creative_context(
+            resolved_code, interpretation_id, private_profile
+        )
+    return resolved_code, context
+
+
+def _print_selected_creative_context(context, private_profile):
+    print(
+        "Shared interpretation: "
+        f"{context['selected_variant']['label']} "
+        f"({context['selected_variant']['interpretation_id']})"
+    )
+    print(
+        "Shared opposing force: "
+        f"{context['selected_antagonist']['name']}"
+    )
+    print("Selected character profiles:")
+    for character in context["characters"]:
+        speaker = character["display_name"]
+        voice = engine.voice_profile_for_character(
+            speaker, context, private_profile
+        )
+        print(f"  - {speaker}: {voice['voice']} — {voice['style']}")
+
+
+def _run_text_comparison(results_root):
+    requested_theme_code, difficulty = _ask_theme_and_difficulty()
+    private_profile = _choose_private_profile()
+    theme_code, context = _choose_interpretation(
+        requested_theme_code, private_profile
+    )
+    pipeline_choice = _choose(
+        "Select generation pipeline(s):",
+        [
+            "Both, as a fair blind comparison",
+            "Production only",
+            "Modular experimental only",
+        ],
+    )
+    pipelines = (
+        ("production", "modular_experimental"),
+        ("production",),
+        ("modular_experimental",),
+    )[pipeline_choice]
+    _print_selected_creative_context(context, private_profile)
+    plan = comparison_plan(theme_code, difficulty, pipelines)
+    print("\nPaid text-generation plan")
+    print(f"  Theme: {plan['theme']} (requested dial code {requested_theme_code})")
+    print(f"  Difficulty: {difficulty}")
+    print(f"  Model: {plan['model']} / thinking {plan['thinking_level']}")
+    for action in plan["planned_generation_actions"]:
+        print(
+            f"  {action['pipeline']}: maximum "
+            f"{action['maximum_text_requests']} requests"
+        )
+    print(f"  Total maximum: {plan['maximum_authorized_text_requests']} requests")
+    if plan["maximum_output_token_exposure_usd"] is None:
+        print(
+            "  Output-token list-price exposure estimate: unavailable; "
+            "the pricing validity date has passed and rates must be reverified."
+        )
+    else:
+        print(
+            "  Output-token list-price exposure estimate: "
+            f"US${plan['maximum_output_token_exposure_usd']:.4f}; prompt/input "
+            "cost is unknown until provider usage is returned."
+        )
+    print(f"  Pricing source: {TEXT_PRICING['source']}")
+    print(
+        f"  Pricing checked {TEXT_PRICING['verified_date']}; valid through "
+        f"{TEXT_PRICING['valid_through_date']}."
+    )
+    print("  Figures are USD, not converted to GBP; check the project's own billing.")
+    print(
+        "  No external project, billing, or API credential will be created or "
+        "enabled by this tool."
+    )
+    print(f"  {plan['cost_note']}")
+    if not _confirm_reverified_pricing(TEXT_PRICING, "text-generation"):
+        print("No provider request was made.")
+        return
+    if input(
+        "\nTo authorize only this selected comparison, type RUN: "
+    ).strip() != "RUN":
+        print("No provider request was made.")
+        return
+    api_key = _owner_api_key()
+    library = diagnostic_audio_library(results_root)
+
+    def continue_after_failure(reports):
+        failures = [
+            f"{pipeline}: {report.get('error_category') or 'failed'}"
+            for pipeline, report in reports.items()
+            if report.get("status") != "passed"
+        ]
+        print("A pipeline failed: " + "; ".join(failures))
+        return input(
+            "Continue with the independent other pipeline? Type CONTINUE: "
+        ).strip() == "CONTINUE"
+
+    run_directory, reports, manifest = run_comparison(
+        theme_code=theme_code,
+        requested_theme_code=requested_theme_code,
+        difficulty=difficulty,
+        pipelines=pipelines,
+        api_key=api_key,
+        results_root=results_root,
+        library=library,
+        interpretation_id=context["selected_variant"]["interpretation_id"],
+        private_profile=private_profile,
+        confirmation="RUN",
+        continue_after_failure=continue_after_failure,
+    )
+    print(f"\nComparison saved locally: {run_directory}")
+    for pipeline, report in reports.items():
+        print(
+            f"  {pipeline}: {report['status']}; "
+            f"{report['actual_request_count']} of "
+            f"{report['maximum_request_count']} text requests"
+        )
+    print(
+        "Spoiler-free summary and blind review exports are in the BLIND folder. "
+        "Complete answers and editorial materials are in SPOILERS."
+    )
+    print(
+        "Manifest status: "
+        f"{manifest['status']}. Reopening results does not regenerate responses."
+    )
+
+
+def _resume_text_comparison():
+    directory = Path(input("Comparison folder to resume: ").strip()).expanduser()
+    manifest = _read_json(directory / "run-manifest.json")
+    private_profile = None
+    if manifest.get("personalisation_selected"):
+        private_profile = _choose_private_profile()
+        if private_profile is None:
+            raise ComparativeTestError(
+                "Select the same local private profile before resuming this run."
+            )
+    reports, manifest = resume_saved_comparison(directory, private_profile)
+    print("Saved responses were revalidated offline; no API request was made.")
+    print(f"Comparison status: {manifest.get('status')}")
+    for pipeline, report in reports.items():
+        print(f"  {pipeline}: {report.get('status')}")
+
+
+def _select_scene(run_directory):
+    manifest = _read_json(Path(run_directory) / "run-manifest.json")
+    completed = []
+    for pipeline in manifest.get("pipelines", []):
+        report_path = (
+            Path(run_directory) / "pipelines" / pipeline / "report.json"
+        )
+        if report_path.is_file() and _read_json(report_path).get("status") == "passed":
+            completed.append(pipeline)
+    if not completed:
+        raise ComparativeTestError(
+            "This comparison has no successfully generated adventure."
+        )
+    pipeline = completed[_choose("Select a completed pipeline:", completed)]
+    state, _runtime = _load_state_for_pipeline(
+        Path(run_directory) / "pipelines" / pipeline
+    )
+    scenes = representative_scene_candidates(state.get("case", {}))
+    scene_index = _choose(
+        "Select only the scene you want to audition:",
+        [
+            f"{scene['scene_id']}: "
+            f"{', '.join(scene.get('suggested_purposes', [])) or 'story scene'} "
+            f"— {', '.join(scene.get('speakers', []))}"
+            for scene in scenes
+        ],
+    )
+    return manifest, pipeline, scenes[scene_index]
+
+
+def _run_audio_scene(results_root):
+    run_directory = Path(
+        input("Comparison folder containing the generated case: ").strip()
+    ).expanduser()
+    manifest, pipeline, scene = _select_scene(run_directory)
+    scene_directory = (
+        run_directory / "pipelines" / pipeline / "AUDIO" / scene["scene_id"]
+    )
+    existing_attempts = sorted(
+        (
+            path for path in scene_directory.iterdir()
+            if path.is_dir() and re.fullmatch(r"attempt-[0-9]{2,3}", path.name)
+        ),
+        key=lambda path: path.name,
+    ) if scene_directory.exists() else []
+    successful_attempts = [
+        path for path in existing_attempts
+        if (path / "audio-report.json").is_file()
+        and _read_json(path / "audio-report.json").get("status") == "passed"
+    ]
+    if successful_attempts:
+        selected_attempt = successful_attempts[
+            _choose(
+                "A successful recording already exists; choose one to reopen "
+                "without another provider request:",
+                [path.name for path in successful_attempts],
+            )
+        ]
+        report = synthesize_representative_scene(
+            run_directory=run_directory,
+            pipeline=pipeline,
+            scene_id=scene["scene_id"],
+            api_key="",
+            results_root=results_root,
+            attempt_id=selected_attempt.name,
+        )
+        print(
+            f"Reopened {selected_attempt.name}; no audio was regenerated."
+        )
+        for item in report["output_files"].values():
+            print(f"  {item['filename']} — {item['size_bytes']} bytes")
+        return
+    turns = []
+    state, _runtime = _load_state_for_pipeline(
+        run_directory / "pipelines" / pipeline
+    )
+    stage_index = (
+        int(scene["scene_id"].partition("-")[2]) - 1
+        if scene["scene_id"].startswith("stage-")
+        else None
+    )
+    case = state.get("case", {})
+    if stage_index is not None:
+        turns = engine._stage_dialogue_turns(case["stages"][stage_index])
+    else:
+        turns = case.get("success_ending_dialogue", [])
+    theoretical_maximum = _scene_tts_request_limit(
+        turns or [{"speaker": "The caller", "text": "The successful ending."}],
+        scene.get("listening_puzzle", False),
+    )
+    print(
+        f"Selected scene: {scene['scene_id']} ({pipeline}); up to "
+        f"{theoretical_maximum} TTS provider attempts may be needed."
+    )
+    print(
+        f"Gemini TTS rates checked {TTS_PRICING['verified_date']} (valid through "
+        f"{TTS_PRICING['valid_through_date']}): output-only list-price exposure "
+        f"per 10 seconds is about US${25 * 10 * 9 / 1_000_000:.5f} on "
+        f"{engine.TTS_PRIMARY_MODEL} or "
+        f"US${25 * 10 * 6 / 1_000_000:.5f} on {engine.TTS_FALLBACK_MODEL}, "
+        "plus unestimated text input."
+    )
+    print(
+        "This is not a monetary cap or an invoice. Confirm current model "
+        "availability, paid-tier eligibility, and project balance first. "
+        "The figures are USD, not GBP; speech-only and mixed playback reuse "
+        "the same synthesized speech."
+    )
+    if time.strftime("%Y-%m-%d", time.gmtime()) > TTS_PRICING["valid_through_date"]:
+        if not _confirm_reverified_pricing(TTS_PRICING, "TTS"):
+            print("No provider request was made.")
+            return
+    if existing_attempts:
+        print(
+            "Previous incomplete attempts: "
+            + ", ".join(path.name for path in existing_attempts)
+            + ". They are preserved and will not be retried."
+        )
+    next_attempt_number = max(
+        (
+            int(path.name.partition("-")[2])
+            for path in existing_attempts
+        ),
+        default=0,
+    ) + 1
+    attempt_id = f"attempt-{next_attempt_number:02d}"
+    requested_attempt_id = input(
+        f"New separately authorized attempt ID [{attempt_id}]: "
+    ).strip()
+    if requested_attempt_id:
+        attempt_id = requested_attempt_id
+    budget_text = input(
+        f"Maximum provider attempts to authorize (1-{theoretical_maximum}): "
+    ).strip()
+    if not budget_text.isdigit():
+        print("No provider request was made.")
+        return
+    budget = int(budget_text)
+    if not 1 <= budget <= theoretical_maximum:
+        print("No provider request was made; the approved count is out of range.")
+        return
+    print(
+        f"Authorizing at most {budget} TTS provider attempts for this scene. "
+        "This application-level count is not an exact monetary billing cap; "
+        "failed or interrupted attempts may still be billable."
+    )
+    if input(
+        "Confirm the written adventure was reviewed first; type REVIEWED: "
+    ).strip() != "REVIEWED":
+        print("No provider request was made.")
+        return
+    if input(
+        "To authorize this separate paid audio attempt, type RUN AUDIO: "
+    ).strip() != "RUN AUDIO":
+        print("No provider request was made.")
+        return
+    api_key = _owner_api_key()
+    report = synthesize_representative_scene(
+        run_directory=run_directory,
+        pipeline=pipeline,
+        scene_id=scene["scene_id"],
+        api_key=api_key,
+        results_root=results_root,
+        confirmation="RUN AUDIO",
+        review_confirmation="REVIEWED",
+        maximum_authorized_requests=budget,
+        attempt_id=attempt_id,
+    )
+    print("Audio files saved for playback:")
+    for item in report["output_files"].values():
+        print(f"  {item['filename']} — {item['size_bytes']} bytes")
+    print(
+        "The original 24 kHz dialogue, telephone speech-only mix, and telephone "
+        "full mix are in the selected pipeline's AUDIO folder."
+    )
+
+
+def _wait_for_preparation_job(manager, job_id):
+    try:
+        while True:
+            job = manager.get_job(job_id)
+            print(
+                f"\rPreparation: {job['status']} — "
+                f"{job.get('message', '')[:90]}",
+                end="",
+                flush=True,
+            )
+            if job["status"] not in {"created", "queued", "running"}:
+                print()
+                return job
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        manager.cancel_job(job_id)
+        print("\nCancellation requested. The job journal is retained.")
+        while True:
+            job = manager.get_job(job_id)
+            if job["status"] not in {"created", "queued", "running"}:
+                return job
+            time.sleep(0.5)
+
+
+def _prepare_free_audio(results_root):
+    library = diagnostic_audio_library(results_root)
+    manager = audio_preparation.AudioPreparationManager(library, engine)
+    if not library.ffmpeg_path or not library.ffprobe_path:
+        missing = [
+            name for name, path in (
+                ("ffmpeg", library.ffmpeg_path),
+                ("ffprobe", library.ffprobe_path),
+            )
+            if not path
+        ]
+        print(
+            "Audio-conversion tools missing from PATH: "
+            + ", ".join(missing)
+            + ". Procedural WAV preparation remains available; importing some "
+            "Commons formats may require these tools."
+        )
+    plans = manager.collection_plans()
+    selected = _choose(
+        "Select a curated audio collection (free/procedural and Commons only):",
+        [
+            f"{plan['name']} — {plan['counts']['missing_recordings']} missing "
+            f"({plan['counts']['local_offline_preparable']} procedural, "
+            f"{plan['counts']['automatically_obtainable_candidates']} Commons)"
+            for plan in plans
+        ],
+    )
+    plan = plans[selected]
+    print(
+        f"No paid music requests are approved. Manifest version "
+        f"{plan['manifest_version']}; existing assets will not be overwritten."
+    )
+    if input("Start this free/local preparation? Type PREPARE: ").strip() != "PREPARE":
+        print("No audio preparation was started.")
+        return
+    job = manager.start_collection(
+        plan["id"], max_approved_music_requests=0, confirm_paid_music=False
+    )
+    print(f"Preparation job: {job['id']}")
+    result = _wait_for_preparation_job(manager, job["id"])
+    print(
+        f"Preparation finished: {result['status']}. "
+        f"Assets remain in the isolated diagnostic library."
+    )
+
+
+def _prepare_paid_music(results_root):
+    library = diagnostic_audio_library(results_root)
+    if not library.ffmpeg_path or not library.ffprobe_path:
+        missing = [
+            name for name, path in (
+                ("ffmpeg", library.ffmpeg_path),
+                ("ffprobe", library.ffprobe_path),
+            )
+            if not path
+        ]
+        print(
+            "Paid Lyria preparation is unavailable because the MP3 validation "
+            "tools are missing from PATH: "
+            + ", ".join(missing)
+            + ". Install FFmpeg/ffprobe for your Windows user and restart this "
+            "tool. No provider request was made."
+        )
+        return
+    manager = audio_preparation.AudioPreparationManager(library, engine)
+    plans = [
+        plan for plan in manager.collection_plans()
+        if plan["counts"]["optional_paid_music_clips"] > 0
+    ]
+    if not plans:
+        print("No missing optional Lyria clips are available to prepare.")
+        return
+    selected = _choose(
+        "Select a curated collection for optional paid music preparation:",
+        [
+            f"{plan['name']} — "
+            f"{plan['counts']['optional_paid_music_clips']} missing clips"
+            for plan in plans
+        ],
+    )
+    plan = plans[selected]
+    missing_clips = plan["counts"]["optional_paid_music_clips"]
+    if not plan["music_price_per_clip_usd"]:
+        print(
+            "The verified price validity date has passed. Recheck current "
+            "model availability, project eligibility, and pricing first."
+        )
+        return
+    print(
+        f"Model: {audio_preparation.LYRIA_MODEL}; pricing checked "
+        f"{plan['music_pricing_verified_date']}, valid through "
+        f"{plan['music_pricing_valid_through_date']}."
+    )
+    print(
+        f"List-price estimate: US${plan['music_price_per_clip_usd']:.2f} per "
+        f"30-second clip; {missing_clips} currently missing, before tax."
+    )
+    print(
+        "Lyria 3 Clip preview requires an eligible paid project. Confirm current "
+        "availability, billing tier, and balance in the existing AI Studio "
+        "project. This tool will not create a project, enable billing, or "
+        "convert USD to GBP."
+    )
+    count_text = input(
+        f"How many missing clips to authorize (1-{missing_clips})? "
+    ).strip()
+    if not count_text.isdigit() or not 1 <= int(count_text) <= missing_clips:
+        print("No provider request was made.")
+        return
+    request_count = int(count_text)
+    print(
+        f"Maximum authorized requests: {request_count}; output list-price "
+        f"exposure: US${request_count * plan['music_price_per_clip_usd']:.2f} "
+        "before taxes or any uncertain failed attempts."
+    )
+    if input(
+        "After verifying the existing project's billing eligibility, type "
+        "RUN MUSIC to approve this batch: "
+    ).strip() != "RUN MUSIC":
+        print("No provider request was made.")
+        return
+    api_key = _owner_api_key()
+    prior_key = os.environ.get("GEMINI_API_KEY")
+    os.environ["GEMINI_API_KEY"] = api_key
+    try:
+        job = manager.start_collection(
+            plan["id"],
+            max_approved_music_requests=request_count,
+            confirm_paid_music=True,
+        )
+        print(f"Optional music preparation job: {job['id']}")
+        result = _wait_for_preparation_job(manager, job["id"])
+    finally:
+        if prior_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = prior_key
+    print(
+        f"Preparation finished: {result['status']}; "
+        f"{result.get('actual_attempted_paid_requests', 0)} paid provider "
+        "attempts recorded. "
+        "Successful clips remain in the isolated diagnostic library."
+    )
+    usage_records = [
+        item["provider_usage"]
+        for item in result.get("items", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("provider_usage"), dict)
+    ]
+    if usage_records:
+        print(
+            "Provider-reported usage metadata: "
+            + json.dumps(usage_records, sort_keys=True)
+        )
+    else:
+        print("The provider did not return token-usage metadata for this batch.")
+
+
+def _prepare_operator_sample(results_root):
+    library = diagnostic_audio_library(results_root)
+    manager = audio_preparation.AudioPreparationManager(library, engine)
+    plan = manager.speech_batch_plan()
+    missing = [
+        item for item in plan["items"] if item.get("state") == "missing"
+    ]
+    if not missing:
+        print("All built-in Operator phrases are already available.")
+        return
+    phrase_count = input(
+        f"How many of the {len(missing)} missing phrases to prepare? "
+    ).strip()
+    if not phrase_count.isdigit() or not 1 <= int(phrase_count) <= len(missing):
+        print("No provider request was made.")
+        return
+    selected = missing[:int(phrase_count)]
+    print(
+        f"Selected {len(selected)} missing Operator phrases. Maximum initial "
+        "requests equals the phrase count; retries require separate approval."
+    )
+    if _pricing_is_current(TTS_PRICING):
+        primary_per_10_seconds = (
+            10 * TTS_PRICING["audio_tokens_per_second"]
+            * TTS_PRICING["audio_output_usd_per_million_tokens"][
+                engine.TTS_PRIMARY_MODEL
+            ] / 1_000_000
+        )
+        fallback_per_10_seconds = (
+            10 * TTS_PRICING["audio_tokens_per_second"]
+            * TTS_PRICING["audio_output_usd_per_million_tokens"][
+                engine.TTS_FALLBACK_MODEL
+            ] / 1_000_000
+        )
+        print(
+            f"TTS output-only list-price exposure per 10 seconds is about "
+            f"US${primary_per_10_seconds:.5f} on the primary model and "
+            f"US${fallback_per_10_seconds:.5f} on fallback, plus text input. "
+            "The total cost cannot be estimated reliably before response usage."
+        )
+    elif not _confirm_reverified_pricing(TTS_PRICING, "TTS"):
+        print("No provider request was made.")
+        return
+    print(
+        f"Pricing source: {TTS_PRICING['source']}. Confirm current model "
+        "availability, paid-tier eligibility, and existing project balance."
+    )
+    if input(
+        "To approve this separate paid preparation batch, type RUN OPERATOR: "
+    ).strip() != "RUN OPERATOR":
+        print("No provider request was made.")
+        return
+    api_key = _owner_api_key()
+    prior_key = os.environ.get("GEMINI_API_KEY")
+    os.environ["GEMINI_API_KEY"] = api_key
+    try:
+        job = manager.start_speech_batch(
+            len(selected),
+            confirm_paid_synthesis=True,
+            phrase_ids=[item["id"] for item in selected],
+        )
+        print(f"Operator preparation job: {job['id']}")
+        result = _wait_for_preparation_job(manager, job["id"])
+    finally:
+        if prior_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = prior_key
+    print(
+        f"Operator batch finished: {result['status']}; "
+        f"{result.get('actual_attempted_requests', 0)} provider attempts recorded."
+    )
+
+
+def _retry_audio_preparation_item(results_root):
+    library = diagnostic_audio_library(results_root)
+    manager = audio_preparation.AudioPreparationManager(library, engine)
+    eligible_jobs = []
+    for job in manager.list_jobs():
+        if job.get("kind") not in {"operator_speech", "collection"}:
+            continue
+        eligible_items = [
+            item for item in job.get("items", [])
+            if item.get("status") in {"failed", "uncertain"}
+            and (
+                job.get("kind") == "operator_speech"
+                or item.get("source_kind") == "google_lyria"
+            )
+        ]
+        if eligible_items:
+            eligible_jobs.append((job, eligible_items))
+    if not eligible_jobs:
+        print("No failed or uncertain paid preparation items are available to retry.")
+        return
+    job_index = _choose(
+        "Select the paused preparation job containing an uncertain or failed item:",
+        [
+            f"{job['id']} — {job['kind']}, "
+            f"{len(items)} retryable item(s), status {job['status']}"
+            for job, items in eligible_jobs
+        ],
+    )
+    job, items = eligible_jobs[job_index]
+    item_index = _choose(
+        "Select exactly one item for a separately approved retry:",
+        [
+            f"{item['asset_id']} — {item['status']}, "
+            f"{item.get('attempt_count', item.get('provider_attempt_count', 0))} "
+            "previous attempt(s)"
+            for item in items
+        ],
+    )
+    item = items[item_index]
+    print(
+        "A previous failed or interrupted provider attempt may have incurred "
+        "charges. It is not repeated unless you explicitly authorize this new "
+        "single attempt."
+    )
+    if job["kind"] == "operator_speech":
+        if not _pricing_is_current(TTS_PRICING) and not _confirm_reverified_pricing(
+            TTS_PRICING, "TTS"
+        ):
+            print("No provider request was made.")
+            return
+        confirmation = "RUN OPERATOR RETRY"
+    else:
+        if not library.ffmpeg_path or not library.ffprobe_path:
+            print(
+                "Lyria retry is unavailable because ffmpeg/ffprobe are missing "
+                "from PATH. No provider request was made."
+            )
+            return
+        plan = audio_preparation.AudioPreparationManager(
+            library, engine
+        ).collection_plan(job["collection_id"])
+        if not plan["music_price_per_clip_usd"]:
+            print(
+                "The Lyria pricing validity date has passed. Reverify model "
+                "availability and pricing before retrying."
+            )
+            return
+        print(
+            f"One optional Lyria retry is estimated at "
+            f"US${plan['music_price_per_clip_usd']:.2f} before tax. Verify "
+            "the existing project's eligibility and balance."
+        )
+        confirmation = "RUN MUSIC RETRY"
+    if input(
+        f"To authorize this one separate paid attempt, type {confirmation}: "
+    ).strip() != confirmation:
+        print("No provider request was made.")
+        return
+    api_key = _owner_api_key()
+    prior_key = os.environ.get("GEMINI_API_KEY")
+    os.environ["GEMINI_API_KEY"] = api_key
+    try:
+        kwargs = (
+            {
+                "additional_max_requests": 1,
+                "confirm_paid_synthesis": True,
+            }
+            if job["kind"] == "operator_speech"
+            else {
+                "additional_max_music_requests": 1,
+                "confirm_paid_music": True,
+            }
+        )
+        retried_job = manager.retry_job_item(
+            job["id"], item["asset_id"], **kwargs
+        )
+        result = _wait_for_preparation_job(manager, retried_job["id"])
+    finally:
+        if prior_key is None:
+            os.environ.pop("GEMINI_API_KEY", None)
+        else:
+            os.environ["GEMINI_API_KEY"] = prior_key
+    print(
+        f"Retry batch finished: {result['status']}; "
+        f"{result.get('actual_attempted_requests', result.get('actual_attempted_paid_requests', 0))} "
+        "attempts recorded."
+    )
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Owner-controlled production/modular adventure comparison."
+    )
+    parser.add_argument(
+        "--results-root",
+        type=Path,
+        default=default_results_root(),
+        help="Isolated local results directory (default: Documents).",
+    )
+    arguments = parser.parse_args(argv)
+    results_root = arguments.results_root.expanduser()
+    results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(results_root, 0o700)
+    actions = (
+        "Run one approved text comparison",
+        "Resume interrupted text-response validation offline",
+        "Selectively synthesize a reviewed representative scene",
+        "Prepare a curated free/procedural or Commons audio collection",
+        "Prepare selected optional Lyria music clips",
+        "Prepare a small paid Kore Operator sample",
+        "Separately approve one failed/uncertain audio retry",
+        "Export validated diagnostic audio assets for later transfer",
+        "Import a validated audio bundle into isolated test storage",
+        "Exit",
+    )
+    try:
+        action = _choose("BooMyers Assignment 23 diagnostic:", actions)
+        if action == 0:
+            _run_text_comparison(results_root)
+        elif action == 1:
+            _resume_text_comparison()
+        elif action == 2:
+            _run_audio_scene(results_root)
+        elif action == 3:
+            _prepare_free_audio(results_root)
+        elif action == 4:
+            _prepare_paid_music(results_root)
+        elif action == 5:
+            _prepare_operator_sample(results_root)
+        elif action == 6:
+            _retry_audio_preparation_item(results_root)
+        elif action == 7:
+            library = diagnostic_audio_library(results_root, library_id="default")
+            destination = results_root / "transfer" / "audio-library-a23.zip"
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            bundle = export_audio_library_bundle(library, destination)
+            print(
+                f"Exported {bundle['asset_count']} validated assets and "
+                f"{bundle['recording_count']} recordings to {destination}."
+            )
+            print(
+                "The archive includes stable IDs, revisions, source rights, and "
+                "attribution; it contains no generated cases or game state."
+            )
+        elif action == 8:
+            library = diagnostic_audio_library(results_root, library_id="default")
+            source = Path(
+                input("Path to validated audio-library ZIP bundle: ").strip()
+            ).expanduser()
+            if not source.is_file():
+                raise ComparativeTestError(
+                    "The selected audio bundle does not exist."
+                )
+            if input(
+                "Import only into isolated Assignment 23 test storage? Type IMPORT: "
+            ).strip() != "IMPORT":
+                print("No bundle was imported.")
+                return 0
+            result = import_audio_library_bundle(library, source)
+            print(
+                f"Imported {result['imported_asset_count']} assets and "
+                f"{result['imported_revision_count']} recordings/revisions into "
+                "isolated test storage. Existing IDs were not overwritten."
+            )
+        return 0
+    except (ComparativeTestError, audio_preparation.AudioPreparationError) as error:
+        print(f"Assignment 23 diagnostic error: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(
+            "Assignment 23 could not complete the selected local action "
+            f"({type(error).__name__}).",
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

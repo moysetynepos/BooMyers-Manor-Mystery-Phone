@@ -246,12 +246,21 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertIsNone(report["error_category"])
             self.assertEqual(report["validation_failures"], [])
             self.assertEqual(post.call_count, 2)
-            self.assertTrue((Path(directory) / "case_state.json").exists())
-            self.assertTrue((Path(directory) / "model-response-01.txt").exists())
-            self.assertTrue((Path(directory) / "model-response-02.txt").exists())
+            self.assertTrue(
+                (Path(directory) / ".runtime" / "case_state.json").exists()
+            )
+            self.assertTrue(
+                (Path(directory) / "SPOILERS" / "model-response-01.txt").exists()
+            )
+            self.assertTrue(
+                (Path(directory) / "SPOILERS" / "model-response-02.txt").exists()
+            )
             self.assertEqual(
                 json.loads(
-                    (Path(directory) / "model-response-01.txt").read_text(
+                    (
+                        Path(directory) / "SPOILERS"
+                        / "model-response-01.txt"
+                    ).read_text(
                         encoding="utf-8"
                     )
                 ),
@@ -259,7 +268,10 @@ class ProductionLiveTestControls(unittest.TestCase):
             )
             self.assertNotIn(
                 "private model thought",
-                (Path(directory) / "model-response-01.txt").read_text(
+                (
+                    Path(directory) / "SPOILERS"
+                    / "model-response-01.txt"
+                ).read_text(
                     encoding="utf-8"
                 ),
             )
@@ -347,7 +359,9 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertFalse(report["case_structure_validated"])
             self.assertFalse(report["puzzle_review_passed"])
             self.assertEqual(post.call_count, 1)
-            self.assertTrue((Path(directory) / "model-response-01.txt").exists())
+            self.assertTrue(
+                (Path(directory) / "SPOILERS" / "model-response-01.txt").exists()
+            )
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("private generated text", saved_report)
             self.assertNotIn("private-test-key", saved_report)
