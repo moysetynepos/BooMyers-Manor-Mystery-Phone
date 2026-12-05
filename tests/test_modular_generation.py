@@ -1218,23 +1218,25 @@ class ModularGenerationTests(unittest.TestCase):
         returned_case = modular_generation._build_case(
             self.foundation, self.puzzles, self.script
         )
-        with (
-            patch.object(engine, "load_state", return_value=previous_state),
-            patch.object(engine, "_recent_case_history", return_value=[]),
-            patch.object(
-                engine.modular_generation,
-                "generate_modular_case",
-                return_value=returned_case,
-            ) as generate,
-        ):
-            engine._generate_modular_case_state(
-                "11",
-                engine.THEMES["11"],
-                1,
-                engine.DIFFICULTY_PROFILES[1],
-                "offline-test-key",
-                False,
-            )
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(engine, "BASE_DIR", directory),
+                patch.object(engine, "load_state", return_value=previous_state),
+                patch.object(engine, "_recent_case_history", return_value=[]),
+                patch.object(
+                    engine.modular_generation,
+                    "generate_modular_case",
+                    return_value=returned_case,
+                ) as generate,
+            ):
+                engine._generate_modular_case_state(
+                    "11",
+                    engine.THEMES["11"],
+                    1,
+                    engine.DIFFICULTY_PROFILES[1],
+                    "offline-test-key",
+                    False,
+                )
 
         repetition_history = generate.call_args.kwargs["repetition_history"]
         self.assertIn(
