@@ -14,26 +14,56 @@ condition:
       {% set job_id = trigger.json.job_id | default('') | string %}
       {{ job_id | length == 12 and job_id.isdigit() }}
 action:
-  - choose:
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.json.christmas | default(false) }}"
-          - condition: template
-            value_template: "{{ trigger.json.rehearsal | default(false) }}"
-        sequence:
-          - action: script.christmas_rehearsal_window
-            data:
-              job_id: "{{ trigger.json.job_id }}"
-      - conditions:
-          - condition: template
-            value_template: "{{ trigger.json.christmas | default(false) }}"
-        sequence:
-          - action: script.christmas_call_window
-            data:
-              job_id: "{{ trigger.json.job_id }}"
-    default:
-      - action: script.ring_mystery_phone
+  - if:
+      - condition: template
+        value_template: "{{ trigger.json.operational_failure | default(false) }}"
+    then:
+      - action: persistent_notification.create
+        continue_on_error: true
         data:
-          job_id: "{{ trigger.json.job_id }}"
-          attempt_id: "{{ trigger.json.attempt_id }}"
-          transition_id: "{{ trigger.json.transition_id | default('') }}"
+          notification_id: boomyers_operational_failure
+          title: BooMyers Mystery Phone needs attention
+          message: >-
+            BooMyers reported an operational failure at stage
+            {{ trigger.json.failure_stage | default('not recorded') }}
+            ({{ trigger.json.failure_category | default('unknown') }}).
+            {% if trigger.json.failure_stage | default('') == 'callback_delivery' %}
+            The telephone callback failed or expired. Prepared audio and
+            gameplay state remain available; no automatic callback was retried.
+            Dial 0202 to replay the last recording or 0505 to repeat the
+            current stage when appropriate.
+            {% elif trigger.json.callback_requested | default(true) %}
+            The caller's callback is pending and carries the offline recovery
+            message. No adventure state was advanced.
+            {% else %}
+            No telephone callback is pending. No adventure state was advanced.
+            Resolve the cause, then retry the same dial code manually.
+            {% endif %}
+            Paid provider requests are never repeated automatically.
+  - if:
+      - condition: template
+        value_template: "{{ trigger.json.callback_requested | default(true) }}"
+    then:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.christmas | default(false) }}"
+              - condition: template
+                value_template: "{{ trigger.json.rehearsal | default(false) }}"
+            sequence:
+              - action: script.christmas_rehearsal_window
+                data:
+                  job_id: "{{ trigger.json.job_id }}"
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.json.christmas | default(false) }}"
+            sequence:
+              - action: script.christmas_call_window
+                data:
+                  job_id: "{{ trigger.json.job_id }}"
+        default:
+          - action: script.ring_mystery_phone
+            data:
+              job_id: "{{ trigger.json.job_id }}"
+              attempt_id: "{{ trigger.json.attempt_id }}"
+              transition_id: "{{ trigger.json.transition_id | default('') }}"

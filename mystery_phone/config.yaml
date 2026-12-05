@@ -38,6 +38,7 @@ options:
   audio_temporary_retention_days: 7
   audio_library_max_upload_mb: 25
   audio_library_management_enabled: true
+  owner_failure_notifications_enabled: false
 schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
@@ -56,3 +57,4 @@ schema:
   audio_temporary_retention_days: int(1,90)
   audio_library_max_upload_mb: int(1,25)
   audio_library_management_enabled: bool
+  owner_failure_notifications_enabled: bool

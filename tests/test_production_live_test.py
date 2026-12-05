@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -129,6 +130,7 @@ class ProductionLiveTestControls(unittest.TestCase):
             confirmation="RUN",
             request_timeout_seconds=120,
             generation_path="production",
+            progress_callback=production_live_test._print_progress_update,
         )
 
     def test_modular_cli_shows_five_request_budget_before_owner_confirmation(self):
@@ -177,6 +179,7 @@ class ProductionLiveTestControls(unittest.TestCase):
             confirmation="RUN",
             request_timeout_seconds=120,
             generation_path="modular_experimental",
+            progress_callback=production_live_test._print_progress_update,
         )
 
     def test_confirmed_cli_displays_timeout_override_before_request_confirmation(self):
@@ -243,6 +246,9 @@ class ProductionLiveTestControls(unittest.TestCase):
             })
             self.assertEqual(report["stage_count"], 5)
             self.assertEqual(report["tts_request_count"], 0)
+            self.assertEqual(report["processing_stage"], "complete")
+            self.assertEqual(report["provider_request_status"], "response_received")
+            self.assertEqual(report["progress_file"], "progress.json")
             self.assertIsNone(report["error_category"])
             self.assertEqual(report["validation_failures"], [])
             self.assertEqual(post.call_count, 2)
@@ -280,6 +286,117 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertNotIn("3000", saved_report)
             self.assertNotIn("private-test-key", saved_report)
             self.assertNotIn(str(directory), saved_report)
+
+    def test_delayed_provider_response_reports_active_stage_and_elapsed_time(self):
+        case = valid_case()
+        review = valid_review(case)
+        responses = iter([
+            model_response(case, (10, 20, 5)),
+            model_response(review, (8, 12, 3)),
+        ])
+        progress_events = []
+
+        def delayed_response(*_args, **_kwargs):
+            time.sleep(0.15)
+            return next(responses)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
+                ),
+                patch.object(
+                    production_live_test,
+                    "PROGRESS_INTERVAL_SECONDS",
+                    0.02,
+                ),
+                patch.object(
+                    production_live_test.engine,
+                    "api_post",
+                    side_effect=delayed_response,
+                ) as post,
+            ):
+                report, _ = production_live_test.run_confirmed_live_test(
+                    "private-test-key",
+                    confirmation="RUN",
+                    progress_callback=progress_events.append,
+                )
+
+            active_updates = [
+                event
+                for event in progress_events
+                if event["status"] == "provider_request_in_progress"
+            ]
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(post.call_count, 2)
+            self.assertTrue(active_updates)
+            delayed_update = next(
+                event
+                for event in active_updates
+                if event["active_request_elapsed_seconds"] >= 0.1
+            )
+            self.assertEqual(delayed_update["current_stage"], "story_generation")
+            self.assertTrue(delayed_update["provider_request_active"])
+            self.assertGreaterEqual(
+                delayed_update["active_request_elapsed_seconds"],
+                0.1,
+            )
+            saved_progress = json.loads(
+                (Path(directory) / "progress.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_progress["status"], "completed")
+            self.assertFalse(saved_progress["provider_request_active"])
+
+    def test_interrupted_provider_request_keeps_uncertain_journal_and_report(self):
+        progress_events = []
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
+                ),
+                patch.object(
+                    production_live_test.engine,
+                    "api_post",
+                    side_effect=KeyboardInterrupt,
+                ) as post,
+            ):
+                report, report_path = production_live_test.run_confirmed_live_test(
+                    "private-test-key",
+                    confirmation="RUN",
+                    progress_callback=progress_events.append,
+                )
+
+            journal = json.loads(
+                (Path(directory) / "request-journal.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            saved_progress = json.loads(
+                (Path(directory) / "progress.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["status"], "cancelled")
+            self.assertEqual(report["error_category"], "cancelled")
+            self.assertEqual(report["actual_request_count"], 1)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(journal["attempts"][0]["status"], "in_progress")
+            self.assertEqual(
+                journal["attempts"][0]["billing_status"],
+                "uncertain_until_response",
+            )
+            self.assertEqual(
+                saved_progress["provider_request_status"],
+                "uncertain_after_interruption",
+            )
+            self.assertEqual(
+                json.loads(report_path.read_text(encoding="utf-8"))["status"],
+                "cancelled",
+            )
+            self.assertNotIn("private-test-key", json.dumps(saved_progress))
+            self.assertTrue(progress_events)
 
     def test_modular_comparison_harness_runs_five_mocked_requests(self):
         foundation = valid_foundation(
@@ -351,13 +468,30 @@ class ProductionLiveTestControls(unittest.TestCase):
 
             self.assertEqual(report["status"], "failed")
             self.assertEqual(report["actual_request_count"], 1)
-            self.assertEqual(report["errors"], [{"category": "case_response_not_object"}])
+            self.assertEqual(
+                report["errors"],
+                [
+                    {
+                        "category": "case_response_not_object",
+                        "exception_type": "GeminiGenerationError",
+                    }
+                ],
+            )
             self.assertEqual(report["error_category"], "case_response_not_object")
             self.assertEqual(
                 report["validation_failures"], ["case_response_not_object"]
             )
             self.assertFalse(report["case_structure_validated"])
             self.assertFalse(report["puzzle_review_passed"])
+            self.assertEqual(report["processing_stage"], "story_generation")
+            self.assertEqual(
+                report["provider_request_status"],
+                "response_received",
+            )
+            self.assertEqual(
+                report["local_outcome"],
+                "provider_succeeded_but_local_processing_rejected_or_failed",
+            )
             self.assertEqual(post.call_count, 1)
             self.assertTrue(
                 (Path(directory) / "SPOILERS" / "model-response-01.txt").exists()
@@ -368,16 +502,69 @@ class ProductionLiveTestControls(unittest.TestCase):
 
     def test_live_request_failures_are_sanitized_and_never_retried(self):
         failures = (
-            (production_live_test.engine.GeminiRequestError("timeout"), "timeout", None),
+            (
+                production_live_test.engine.GeminiRequestError("timeout"),
+                "timeout",
+                None,
+                "uncertain_until_response",
+                "uncertain_until_response",
+                None,
+                "provider_request_failed_or_response_not_observed",
+            ),
             (
                 production_live_test.engine.GeminiRequestError(
                     "provider_error", status_code=503
                 ),
                 "provider_error",
                 503,
+                "provider_error_response_received",
+                "provider_error_response_received_unverified",
+                False,
+                "provider_error_response_received",
+            ),
+            (
+                production_live_test.engine.GeminiRequestError(
+                    "provider_error", status_code=401
+                ),
+                "provider_error",
+                401,
+                "permanent_rejection",
+                "provider_error_response_received_unverified",
+                False,
+                "provider_permanently_rejected_request",
+            ),
+            (
+                production_live_test.engine.GeminiRequestError(
+                    "provider_error", status_code=429
+                ),
+                "provider_error",
+                429,
+                "rate_limited_or_quota_rejected",
+                "provider_error_response_received_unverified",
+                False,
+                "provider_returned_rate_limit_or_quota_rejection",
+            ),
+            (
+                production_live_test.engine.GeminiRequestError(
+                    "provider_error", status_code=504
+                ),
+                "provider_error",
+                504,
+                "timeout_response_billing_uncertain",
+                "uncertain_after_timeout_response",
+                False,
+                "provider_timeout_response_received_billing_uncertain",
             ),
         )
-        for error, category, status_code in failures:
+        for (
+            error,
+            category,
+            status_code,
+            provider_request_status,
+            billing_status,
+            provider_request_active,
+            outcome,
+        ) in failures:
             with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
                 with (
                     patch.object(
@@ -400,12 +587,37 @@ class ProductionLiveTestControls(unittest.TestCase):
                 self.assertEqual(report["status"], "failed")
                 self.assertEqual(report["actual_request_count"], 1)
                 self.assertEqual(report["error_category"], category)
-                expected_error = {"category": category}
+                expected_error = {
+                    "category": category,
+                    "exception_type": "GeminiRequestError",
+                }
                 if status_code is not None:
                     expected_error["status_code"] = status_code
                 self.assertEqual(report["errors"], [expected_error])
                 self.assertEqual(post.call_count, 1)
                 self.assertEqual(len(report["request_durations_seconds"]), 1)
+                self.assertEqual(
+                    report["provider_request_active"],
+                    provider_request_active,
+                )
+                self.assertEqual(
+                    report["provider_request_status"],
+                    provider_request_status,
+                )
+                self.assertEqual(report["local_outcome"], outcome)
+                self.assertTrue(report["next_action"])
+                request_journal = json.loads(
+                    (Path(directory) / "request-journal.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                attempt = request_journal["attempts"][0]
+                self.assertEqual(attempt["billing_status"], billing_status)
+                self.assertEqual(
+                    attempt["provider_request_status"],
+                    provider_request_status,
+                )
+                self.assertEqual(attempt["outcome"], outcome)
                 saved_report = report_path.read_text(encoding="utf-8")
                 self.assertNotIn("private-test-key", saved_report)
                 self.assertNotIn("private", saved_report)

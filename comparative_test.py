@@ -422,6 +422,31 @@ def _asset_catalogue_revision(library):
     }
 
 
+def _freeze_audio_library(library, run_directory):
+    resources_directory = run_directory / "resources"
+    snapshot_root = resources_directory / "audio-library"
+    bundle_path = resources_directory / "audio-library-snapshot.zip"
+    snapshot = audio_library.AudioLibrary(
+        snapshot_root,
+        soft_limit_bytes=library.soft_limit_bytes,
+        low_space_min_bytes=0,
+        max_upload_bytes=library.max_upload_bytes,
+        max_duration_seconds=library.max_duration_seconds,
+        ffmpeg_path=library.ffmpeg_path,
+        ffprobe_path=library.ffprobe_path,
+        seed=False,
+    )
+    try:
+        audio_library.export_audio_library_bundle(library, bundle_path)
+        audio_library.import_audio_library_bundle(snapshot, bundle_path)
+    finally:
+        try:
+            bundle_path.unlink()
+        except FileNotFoundError:
+            pass
+    return snapshot
+
+
 def load_private_profile(path=None):
     if not path:
         return None
@@ -1519,6 +1544,8 @@ def run_comparison(
     continue_after_failure=None,
     run_id=None,
     requested_theme_code=None,
+    progress_callback=None,
+    creative_context=None,
 ):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required.")
@@ -1529,9 +1556,56 @@ def run_comparison(
         raise ComparativeTestError("Select production, modular, or both pipelines.")
     if len(set(pipelines)) != len(pipelines):
         raise ComparativeTestError("The pipeline list contains duplicates.")
-    resolved_theme_code, context = _creative_context(
-        theme_code, interpretation_id, private_profile
-    )
+    if progress_callback is not None and not callable(progress_callback):
+        raise ComparativeTestError("Progress callback must be callable.")
+    if creative_context is None:
+        resolved_theme_code, context = _creative_context(
+            theme_code, interpretation_id, private_profile
+        )
+    else:
+        if not isinstance(creative_context, dict):
+            raise ComparativeTestError(
+                "The approved creative selection is invalid."
+            )
+        resolved_theme_code = creative_context.get("dial_code")
+        requested_theme_id = creative_resources.resolve_theme_id(theme_code)
+        if (
+            not isinstance(resolved_theme_code, str)
+            or (
+                str(theme_code) != resolved_theme_code
+                and requested_theme_id != creative_resources.RANDOM_SURPRISE_ID
+            )
+        ):
+            raise ComparativeTestError(
+                "The approved creative selection does not match the selected theme."
+            )
+        try:
+            context = engine._validate_comparison_creative_context(
+                resolved_theme_code, creative_context
+            )
+        except ValueError as error:
+            raise ComparativeTestError(
+                "The approved creative selection is invalid."
+            ) from error
+        selected_interpretation = context["selected_variant"]["interpretation_id"]
+        if (
+            interpretation_id is not None
+            and interpretation_id != selected_interpretation
+        ):
+            raise ComparativeTestError(
+                "The approved creative selection does not match the selected interpretation."
+            )
+        available_private_ids = engine._private_profile_character_ids(
+            private_profile or engine.DEFAULT_PRIVATE_PROFILE
+        )
+        if any(
+            character["voice_casting"]["private_profile_required"]
+            and character["character_id"] not in available_private_ids
+            for character in context["characters"]
+        ):
+            raise ComparativeTestError(
+                "The approved creative selection requires a different private profile."
+            )
     theme_id = context["theme_id"]
     plan = comparison_plan(resolved_theme_code, difficulty, pipelines)
     results_root = Path(results_root).expanduser().resolve()
@@ -1559,7 +1633,15 @@ def run_comparison(
     selection = _creative_selection_record(context)
     catalogue = _asset_catalogue_revision(library)
     _write_json(run_directory / "audio-catalogue-revisions.json", catalogue)
-    audio_root = Path(library.root)
+    frozen_library = _freeze_audio_library(library, run_directory)
+    frozen_catalogue = _asset_catalogue_revision(frozen_library)
+    if frozen_catalogue != catalogue:
+        raise ComparativeTestError(
+            "The audio catalogue changed while the comparison snapshot was being "
+            "created. No provider request was made; review the library and start "
+            "a new comparison."
+        )
+    audio_root = Path(frozen_library.root)
     try:
         audio_root_relative = Path(
             os.path.relpath(audio_root, results_root)
@@ -1634,16 +1716,21 @@ def run_comparison(
         pipeline_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         run_manifest["pipeline_results"][pipeline] = "running"
         _write_json(run_directory / "run-manifest.json", run_manifest)
+        live_test_options = {
+            "confirmation": "RUN",
+            "generation_path": pipeline,
+            "theme_code": resolved_theme_code,
+            "difficulty": difficulty,
+            "creative_context": context,
+            "private_profile": private_profile,
+            "audio_library": frozen_library,
+            "artifact_directory": pipeline_directory,
+        }
+        if progress_callback is not None:
+            live_test_options["progress_callback"] = progress_callback
         report, _ = production_live_test.run_confirmed_live_test(
             api_key,
-            confirmation="RUN",
-            generation_path=pipeline,
-            theme_code=resolved_theme_code,
-            difficulty=difficulty,
-            creative_context=context,
-            private_profile=private_profile,
-            audio_library=library,
-            artifact_directory=pipeline_directory,
+            **live_test_options,
         )
         reports[pipeline] = report
         run_manifest["pipeline_results"][pipeline] = report["status"]
@@ -1741,8 +1828,60 @@ def resume_saved_comparison(run_directory, private_profile=None):
     manifest_path = run_directory / "run-manifest.json"
     manifest = _read_json(manifest_path)
     context = creative_context_from_selection(manifest.get("creative_selection"))
-    audio_root = run_directory.parent.parent / manifest["audio_library_relative_path"]
+    try:
+        context = engine._validate_comparison_creative_context(
+            manifest.get("resolved_theme_code"), context
+        )
+    except ValueError as error:
+        raise ComparativeTestError(
+            "The saved creative selection is invalid; no provider request was made."
+        ) from error
+    if manifest.get("personalisation_selected") and private_profile is None:
+        raise ComparativeTestError(
+            "This interrupted run used a private profile. Select the same local "
+            "profile; no provider request was made."
+        )
+    available_private_ids = engine._private_profile_character_ids(
+        private_profile or engine.DEFAULT_PRIVATE_PROFILE
+    )
+    if any(
+        character["voice_casting"]["private_profile_required"]
+        and character["character_id"] not in available_private_ids
+        for character in context["characters"]
+    ):
+        raise ComparativeTestError(
+            "The saved creative selection requires a different private profile; "
+            "no provider request was made."
+        )
+    results_root = run_directory.parent.parent.resolve()
+    audio_library_relative_path = manifest.get("audio_library_relative_path")
+    if not isinstance(audio_library_relative_path, str) or not audio_library_relative_path:
+        raise ComparativeTestError(
+            "The frozen audio catalogue location is missing; no provider request was made."
+        )
+    audio_root = (results_root / audio_library_relative_path).resolve()
+    try:
+        audio_root.relative_to(results_root)
+    except ValueError as error:
+        raise ComparativeTestError(
+            "The frozen audio catalogue location is invalid; no provider request was made."
+        ) from error
+    if not (audio_root / "catalog.v1.json").is_file():
+        raise ComparativeTestError(
+            "The frozen audio catalogue is unavailable; no provider request was made."
+        )
     library = audio_library.AudioLibrary(audio_root, seed=False)
+    catalogue = _asset_catalogue_revision(library)
+    if (
+        catalogue["sha256"] != manifest.get("audio_catalogue_sha256")
+        or catalogue["available_asset_count"]
+        != manifest.get("audio_catalogue_asset_count")
+    ):
+        raise ComparativeTestError(
+            "The frozen audio catalogue changed or is incomplete; no saved response "
+            "was revalidated. Restore the saved run folder or its original audio "
+            "catalogue before resuming."
+        )
     reports = {}
     for pipeline in manifest.get("execution_order", []):
         pipeline_directory = run_directory / "pipelines" / pipeline
@@ -1761,11 +1900,6 @@ def resume_saved_comparison(run_directory, private_profile=None):
                 "uncertain_no_saved_response_reused"
             )
             continue
-        if manifest.get("personalisation_selected") and private_profile is None:
-            raise ComparativeTestError(
-                "This interrupted run used a private profile. Select the same local "
-                "profile to revalidate its received responses; the profile was not saved."
-            )
         report, _ = production_live_test.run_confirmed_live_test(
             "",
             confirmation="RUN",
@@ -2853,6 +2987,8 @@ def _run_text_comparison(results_root):
         private_profile=private_profile,
         confirmation="RUN",
         continue_after_failure=continue_after_failure,
+        progress_callback=production_live_test._print_progress_update,
+        creative_context=context,
     )
     print(f"\nComparison saved locally: {run_directory}")
     for pipeline, report in reports.items():

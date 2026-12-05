@@ -376,6 +376,17 @@ class MysteryEngineTests(unittest.TestCase):
                 self.assertIn("Level 5 actual difficulty", prompt)
                 self.assertIn("contradictory constraints", prompt)
                 self.assertIn("complexity must never come at the expense of correctness", prompt)
+                normalized_prompt = " ".join(prompt.split())
+                self.assertIn(
+                    "Even after the third hint, the player must perform one "
+                    "meaningful final inference or action",
+                    normalized_prompt,
+                )
+                self.assertIn(
+                    "Earlier-stage answers may be recalled when needed to "
+                    "recover a clue",
+                    normalized_prompt,
+                )
                 self.assertIn("current stage's player-visible clue or recap", prompt)
                 self.assertIn("recent_reasoning_patterns", prompt)
                 self.assertIn("linked_numeric_relations", prompt)

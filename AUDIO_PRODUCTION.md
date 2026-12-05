@@ -242,6 +242,28 @@ recordings install successfully. Windows CI also exercises the diagnostic's
 menu workflows against mocked provider responses and isolated temporary
 storage; those checks make no paid API requests.
 
+### Bulk transfer from Windows to Home Assistant
+
+1. On Windows, run the existing BooMyers diagnostic and choose **Export
+   validated diagnostic audio assets for later transfer**. It creates
+   `transfer/audio-library-a23.zip` under the displayed results folder
+   (normally `Desktop/BooMyers-Test-Results/Assignment-23`).
+2. Transfer that ZIP to the computer used to open the Home Assistant
+   administrator panel. Do not unpack, rename, or edit the archive.
+3. Open **Audio Library**, select the ZIP under **Bulk transfer from Windows**,
+   and choose **Validate and import bundle**.
+4. Confirm the result in the panel. Browse and listen to imported recordings
+   as needed; the import does not change approval or puzzle-eligibility state.
+
+The existing export includes enabled, technically valid recordings with their
+full revision histories. The validated import preserves masters, telephone
+derivatives, stable IDs, themes, narrative descriptions, hashes, source and
+licence provenance, and current eligibility state. Matching assets are left
+alone; conflicting stable IDs are rejected without replacing the destination.
+Invalid archives and recordings are rejected, and import never approves an
+asset. The route uses the existing admin-only Home Assistant ingress and
+installs into `/data/audio_library/`; it does not expose a new network port.
+
 ### Optional original Christmas music
 
 The collection includes eight ready-made instrumental prompts for magical

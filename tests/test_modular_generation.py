@@ -489,6 +489,13 @@ class ModularGenerationTests(unittest.TestCase):
         self.assertNotIn('"puzzle_style":', prompt)
         self.assertNotIn("Christmas Eve", prompt)
         self.assertIn('"theme_id": "test_theme"', prompt)
+        self.assertIn('"reveal_moment": "after_correct_answer"', prompt)
+        self.assertIn(
+            "Same-stage support is valid only when the fact was first disclosed "
+            "during investigation and the revelation occurs after the player's "
+            "correct answer",
+            " ".join(prompt.split()),
+        )
         self.assertIn(
             "rather than optional reference metadata",
             " ".join(prompt.split()),
@@ -545,7 +552,7 @@ class ModularGenerationTests(unittest.TestCase):
             "revelation_id": "revelation_1",
             "reveal_stage": 4,
             "description": "A newly introduced stranger caused the flood.",
-            "supported_by_fact_ids": ["fact_4"],
+            "supported_by_fact_ids": ["fact_99"],
         }]
         with self.assertRaisesRegex(
             modular_generation.ModularGenerationError,
@@ -562,6 +569,102 @@ class ModularGenerationTests(unittest.TestCase):
             "foundation_progression_invalid",
         ):
             modular_generation._validate_foundation(foundation, THEME, 1)
+
+    def test_story_foundation_accepts_supported_same_stage_revelation_after_answer(self):
+        foundation = copy.deepcopy(self.foundation)
+        revelation = {
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "reveal_moment": "after_correct_answer",
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }
+        foundation["revelations"] = [revelation]
+
+        validated = modular_generation._validate_foundation(
+            foundation, THEME, 1
+        )
+
+        self.assertEqual(validated["revelations"], [revelation])
+
+    def test_story_foundation_preserves_compatible_legacy_earlier_revelations(self):
+        foundation = copy.deepcopy(self.foundation)
+        revelation = {
+            "revelation_id": "revelation_1",
+            "reveal_stage": 4,
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }
+        foundation["revelations"] = [revelation]
+
+        validated = modular_generation._validate_foundation(
+            foundation, THEME, 1
+        )
+
+        self.assertEqual(validated["revelations"], [revelation])
+
+    def test_story_foundation_rejects_same_stage_post_answer_fact_as_support(self):
+        foundation = copy.deepcopy(self.foundation)
+        foundation["established_facts"][3]["first_revealed_moment"] = (
+            "after_correct_answer"
+        )
+        foundation["revelations"] = [{
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "reveal_moment": "after_correct_answer",
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_3"],
+        }]
+
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "foundation_revelations_invalid",
+        ):
+            modular_generation._validate_foundation(foundation, THEME, 1)
+
+    def test_legacy_same_stage_revelation_recovers_locally_without_extra_request(self):
+        responses = self._responses()
+        legacy_foundation = copy.deepcopy(responses[0])
+        legacy_foundation["revelations"] = [{
+            "revelation_id": "revelation_1",
+            "reveal_stage": 3,
+            "description": "The key was kept for the last safe passage.",
+            "supported_by_fact_ids": ["fact_2", "fact_3"],
+        }]
+        responses[0] = legacy_foundation
+        original_revelation = copy.deepcopy(
+            legacy_foundation["revelations"][0]
+        )
+
+        with self.assertRaisesRegex(
+            modular_generation.ModularGenerationError,
+            "foundation_revelations_invalid",
+        ):
+            modular_generation._validate_foundation(
+                legacy_foundation, THEME, 1
+            )
+
+        repaired = modular_generation._repair_same_stage_revelation_timing(
+            legacy_foundation
+        )
+        self.assertEqual(
+            legacy_foundation["revelations"][0],
+            original_revelation,
+        )
+        self.assertEqual(
+            repaired["revelations"][0]["reveal_moment"],
+            "after_correct_answer",
+        )
+
+        case, prompts, purposes = self._run_pipeline(responses)
+
+        self.assertEqual(len(case["stages"]), 5)
+        self.assertEqual(len(prompts), modular_generation.MAX_REQUESTS)
+        self.assertEqual(purposes, list(modular_generation.REQUEST_SEQUENCE))
+        self.assertNotIn(
+            "reveal_moment",
+            legacy_foundation["revelations"][0],
+        )
 
     def test_puzzle_blueprint_rejects_story_mismatch_reserved_code_and_bad_prior_reference(self):
         invalid = copy.deepcopy(self.puzzles)
@@ -932,6 +1035,16 @@ class ModularGenerationTests(unittest.TestCase):
                 "Do not disguise the same deduction by changing character "
                 "names, numbers, or setting.".split()
             ),
+            " ".join(prompts[1].split()),
+        )
+        self.assertIn(
+            "Even the third hint must leave the player one meaningful final "
+            "inference or action",
+            " ".join(prompts[1].split()),
+        )
+        self.assertIn(
+            "A prior-stage answer may be recalled only when needed to recover "
+            "an earlier clue",
             " ".join(prompts[1].split()),
         )
 

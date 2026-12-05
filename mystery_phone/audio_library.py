@@ -2608,7 +2608,7 @@ def import_audio_library_bundle(library, bundle_path):
             if existing is None:
                 additions.append(asset)
             elif _audio_bundle_identity(existing) != _audio_bundle_identity(asset):
-                raise AudioLibraryError(
+                raise AudioLibraryConflict(
                     "An imported stable asset ID conflicts with the destination; "
                     "no existing recording was replaced."
                 )

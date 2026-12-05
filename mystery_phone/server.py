@@ -47,6 +47,13 @@ CHRISTMAS_READY_GRACE_SECONDS = 1
 ORIGINATION_CLAIM_TIMEOUT_SECONDS = 30
 ORIGIN_CALL_TIMEOUT_SECONDS = 180
 JOB_AUDIO_RETENTION_SECONDS = 24 * 60 * 60
+CALLBACK_FAILURE_EVENTS = {
+    "origination_failed",
+    "busy",
+    "unanswered",
+    "unavailable",
+    "playback_failed",
+}
 LOG = logging.getLogger("boomyers_mystery_phone")
 
 
@@ -87,6 +94,7 @@ def load_options(options_path=OPTIONS_PATH):
         ("audio_ambience_enabled", True),
         ("audio_sound_effects_enabled", True),
         ("audio_library_management_enabled", True),
+        ("owner_failure_notifications_enabled", False),
     ):
         options.setdefault(name, default)
         if type(options[name]) is not bool:
@@ -288,6 +296,8 @@ def send_ready_webhook(
     rehearsal=False,
     attempt_id=None,
     transition_id=None,
+    operational_failure=None,
+    callback_requested=True,
 ):
     target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
     payload_data = {
@@ -296,11 +306,25 @@ def send_ready_webhook(
         "christmas": christmas,
         "rehearsal": rehearsal,
     }
+    failure_notice_enabled = (
+        OPTIONS.get("owner_failure_notifications_enabled") is True
+        and operational_failure is not None
+    )
     if not christmas and not rehearsal:
         payload_data.update(
             {
                 "attempt_id": attempt_id,
                 "transition_id": transition_id or "",
+            }
+        )
+    if failure_notice_enabled:
+        failure_context = _validated_operational_failure(operational_failure)
+        payload_data.update(
+            {
+                "operational_failure": True,
+                "failure_stage": failure_context["processing_stage"],
+                "failure_category": failure_context["failure_category"],
+                "callback_requested": callback_requested is True,
             }
         )
     payload = json.dumps(payload_data).encode("utf-8")
@@ -318,8 +342,85 @@ def send_ready_webhook(
         except (urllib.error.URLError, TimeoutError, OSError):
             if attempt < 2:
                 time.sleep(2**attempt)
-    LOG.error("Could not notify Home Assistant that call audio is ready.")
+    if failure_notice_enabled:
+        LOG.error(
+            "Home Assistant handoff failed job_id=%s callback_requested=%s.",
+            job_id,
+            callback_requested is True,
+        )
+    else:
+        LOG.error("Could not notify Home Assistant that call audio is ready.")
     return False
+
+
+def _validated_operational_failure(value):
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"processing_stage", "failure_category"}
+        or any(
+            not isinstance(item, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", item)
+            for item in value.values()
+        )
+    ):
+        raise ValueError("Invalid operational failure context.")
+    return value
+
+
+def _operational_failure_context(processing_stage, failure_category):
+    if not isinstance(processing_stage, str) or not re.fullmatch(
+        r"[a-z][a-z0-9_]{0,63}", processing_stage
+    ):
+        raise ValueError("Invalid operational processing stage.")
+    if not isinstance(failure_category, str):
+        failure_category = "processing_error"
+    failure_category = failure_category.casefold()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", failure_category):
+        failure_category = "processing_error"
+    return {
+        "processing_stage": processing_stage,
+        "failure_category": failure_category,
+    }
+
+
+def _handoff_operational_failure(
+    job_id,
+    failure_context,
+    *,
+    callback_pending,
+    used_fallback,
+):
+    if OPTIONS.get("owner_failure_notifications_enabled") is not True:
+        return False
+    accepted = send_ready_webhook(
+        job_id,
+        used_fallback,
+        operational_failure=failure_context,
+        callback_requested=callback_pending,
+    )
+    if accepted:
+        LOG.warning(
+            "Operational failure handoff accepted job_id=%s stage=%s "
+            "category=%s callback_pending=%s.",
+            job_id,
+            failure_context["processing_stage"],
+            failure_context["failure_category"],
+            callback_pending,
+        )
+    return accepted
+
+
+def _handoff_callback_failure(job_id, failure_category):
+    failure_context = _operational_failure_context(
+        "callback_delivery",
+        failure_category,
+    )
+    return _handoff_operational_failure(
+        job_id,
+        failure_context,
+        callback_pending=False,
+        used_fallback=False,
+    )
 
 
 def _recording_type_for(code, context, used_fallback):
@@ -390,6 +491,7 @@ def dispatch_ready_webhook(attempt):
         attempt.get("fallback", False),
         attempt_id=attempt["attempt_id"],
         transition_id=attempt.get("transition_id"),
+        operational_failure=attempt.get("operational_failure"),
     )
     event = "ready_webhook_accepted" if accepted else "ready_webhook_failed"
     try:
@@ -447,7 +549,8 @@ def _expire_delivery_claim(job_id, attempt_id, transition_id):
         )
         return
     if applied:
-        _record_engine_delivery_status(updated, "origination_failed")
+        if _record_engine_delivery_status(updated, "origination_failed"):
+            _handoff_callback_failure(job_id, "origination_claim_expired")
 
 
 def _expire_unclaimed_callback(job_id, attempt_id, transition_id):
@@ -463,7 +566,8 @@ def _expire_unclaimed_callback(job_id, attempt_id, transition_id):
         )
         return
     if attempt:
-        _record_engine_delivery_status(attempt, "expired")
+        if _record_engine_delivery_status(attempt, "expired"):
+            _handoff_callback_failure(job_id, "callback_expired")
 
 
 def _expire_ordinary_call(job_id, attempt_id, transition_id):
@@ -479,7 +583,8 @@ def _expire_ordinary_call(job_id, attempt_id, transition_id):
         )
         return
     if attempt:
-        _record_engine_delivery_status(attempt, "expired")
+        if _record_engine_delivery_status(attempt, "expired"):
+            _handoff_callback_failure(job_id, "callback_timed_out")
 
 
 def _expire_origin_wait(job_id, origin_channel_id):
@@ -664,6 +769,24 @@ def scheduled_call_is_queued(job_id):
     )
 
 
+def _record_audio_preparation_failure(job_id):
+    try:
+        recorded = DELIVERY_JOURNAL.fail_audio_preparation(job_id)
+    except (AttributeError, DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+        LOG.warning(
+            "Could not persist audio preparation failure job_id=%s category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return False
+    if not recorded:
+        LOG.warning(
+            "Audio preparation failure was stale or already terminal job_id=%s.",
+            job_id,
+        )
+    return recorded
+
+
 def process_queue():
     while True:
         job_id, code = work_queue.get()
@@ -671,6 +794,7 @@ def process_queue():
             os.path.join(engine.MEDIA_DIR, f"{job_id}.wav") if job_id else None
         )
         used_fallback = False
+        failure_context = None
         christmas = code == "SURPRISE_CHRISTMAS"
         rehearsal = code == "CHRISTMAS_REHEARSAL"
         try:
@@ -709,6 +833,10 @@ def process_queue():
                     (engine.GeminiRequestError, engine.GeminiGenerationError),
                 )
                 else type(err).__name__
+            )
+            failure_context = _operational_failure_context(
+                "adventure_preparation",
+                str(failure_category),
             )
             if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
                 LOG.error(
@@ -752,6 +880,17 @@ def process_queue():
                     "Could not prepare offline audio (%s); this call cannot be returned.",
                     type(fallback_error).__name__,
                 )
+                failure_context = _operational_failure_context(
+                    "fallback_audio_preparation",
+                    type(fallback_error).__name__,
+                )
+                _record_audio_preparation_failure(job_id)
+                _handoff_operational_failure(
+                    job_id,
+                    failure_context,
+                    callback_pending=False,
+                    used_fallback=False,
+                )
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue
@@ -760,23 +899,30 @@ def process_queue():
                 audio_path, used_fallback
             )
             if not audio_ready:
-                try:
-                    DELIVERY_JOURNAL.fail_audio_preparation(job_id)
-                except (
-                    DeliveryConflict,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                ) as error:
-                    LOG.warning(
-                        "Could not record audio preparation failure job_id=%s "
-                        "category=%s.",
-                        job_id,
-                        type(error).__name__,
-                    )
+                prior_failure = (
+                    f"_after_{failure_context['failure_category']}"
+                    if failure_context
+                    else ""
+                )
+                failure_context = _operational_failure_context(
+                    "fallback_audio_preparation",
+                    f"offline_fallback_unavailable{prior_failure}",
+                )
+                _record_audio_preparation_failure(job_id)
+                _handoff_operational_failure(
+                    job_id,
+                    failure_context,
+                    callback_pending=False,
+                    used_fallback=False,
+                )
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue
+            if used_fallback and failure_context is None:
+                failure_context = _operational_failure_context(
+                    "telephone_audio_validation",
+                    "prepared_audio_invalid",
+                )
         try:
             if christmas:
                 time.sleep(CHRISTMAS_READY_GRACE_SECONDS)
@@ -801,6 +947,9 @@ def process_queue():
                         context,
                         _recording_type_for(code, context, used_fallback),
                         used_fallback,
+                        operational_failure=(
+                            failure_context if used_fallback else None
+                        ),
                     )
                     if attempt.get("transition_id"):
                         registered = engine.register_gameplay_delivery_attempt(
@@ -1169,6 +1318,8 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         ):
             self.send_json(409, {"error": "origination request is stale"})
             return
+        if applied and event in CALLBACK_FAILURE_EVENTS:
+            _handoff_callback_failure(job_id, event)
         self.send_json(200, {"status": updated["status"]})
 
     def cancel_ordinary_delivery(self, body):

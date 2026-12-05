@@ -7039,7 +7039,10 @@ to make elementary or answer-revealing puzzles. Every stage must meet the adult 
 standard. The final puzzle may reach Level 2, but no puzzle may exceed Level 2. Make the
 final challenge satisfying for the story's climax while keeping all deductions fair,
 spoken, and solvable from information already available. Hints must progress from a
-subtle nudge to a mechanism cue to direct reasoning help without stating the answer.
+subtle nudge to a mechanism cue to the strongest permitted guidance. Even the third
+hint must leave the player one meaningful final inference or action; it must not state
+the answer or provide values or ordering that uniquely determine it. Earlier-stage
+answers may be recalled to recover a clue, but the current answer must remain unsaid.
 Use only permitted resident details from the private profile; do not require cats
 or invent household names or details. Do not penalise anyone for requesting hints.
 """ if christmas else ""
@@ -7194,8 +7197,13 @@ must not state the solution.
 9. {dialogue_guidance}
 10. Provide at least {max_lives - 1} distinct escalating wrong-guess reactions per stage.
 11. Provide exactly three progressively useful hints per stage: first a subtle nudge to relevant
- information, second the relationship or mechanism, third a more direct reasoning breakdown.
- No hint may state the complete answer, reveal future story information, or contradict the clues.
+ information, second the relationship or mechanism, third the strongest permitted guidance.
+ Even after the third hint, the player must perform one meaningful final inference or action to
+ derive and give the answer. The third hint may identify the last comparison or reasoning step,
+ but must not give the answer, spell it out in words, or disclose values or ordering that uniquely
+ determine it without further thought. Earlier-stage answers may be recalled when needed to
+ recover a clue, but no hint may reveal the current answer, future story information, or contradict
+ the clues.
 12. Use varied audio-compatible mechanisms suited to the theme and intended level. The primary
  style must accurately describe the actual reasoning. Use at least four distinct styles and four
  distinct reasoning patterns in this adventure; neither a style nor a reasoning pattern may appear

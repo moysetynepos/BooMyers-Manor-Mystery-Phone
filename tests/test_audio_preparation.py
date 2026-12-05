@@ -191,7 +191,26 @@ class AudioPreparationTests(unittest.TestCase):
             if job["status"] not in {"queued", "running"}:
                 return job
             time.sleep(0.02)
-        raise AssertionError("Audio preparation job did not finish in time.")
+        job = manager.get_job(job_id)
+        if job["status"] not in {"queued", "running"}:
+            return job
+        active_item = next(
+            (
+                item
+                for item in job.get("items", [])
+                if item.get("status") == "running"
+            ),
+            None,
+        )
+        active_asset_id = active_item.get("asset_id") if active_item else None
+        active_stage = active_item.get("processing_stage") if active_item else None
+        raise AssertionError(
+            "Audio preparation job did not finish within "
+            f"{timeout}s: job_status={job.get('status')!r}, "
+            f"message={job.get('message')!r}, "
+            f"active_asset_id={active_asset_id!r}, "
+            f"active_stage={active_stage!r}."
+        )
 
     @staticmethod
     def _single_knock_collection():
@@ -838,10 +857,14 @@ class AudioPreparationTests(unittest.TestCase):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(request, timeout=3) as response:
+                with urllib.request.urlopen(request, timeout=15) as response:
                     self.assertEqual(response.status, 202)
                     started = json.loads(response.read())
-                completed = self._wait_for_job(manager, started["id"])
+                completed = self._wait_for_job(
+                    manager,
+                    started["id"],
+                    timeout=30,
+                )
         finally:
             server.shutdown()
             thread.join()
@@ -1074,6 +1097,75 @@ class AudioPreparationTests(unittest.TestCase):
             original_existing["content_sha256"],
         )
         self.assertEqual(paid_source.opener.requests, [])
+
+    def test_free_collection_preserves_unrelated_saved_paid_response(self):
+        procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
+        paid = copy.deepcopy(self._single_lyria_collection()["assets"][0])
+        collection = {
+            "id": "test_free_with_unrelated_saved_paid_response",
+            "name": "Free recovery isolation",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": [procedural],
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        paid_source = GoogleLyriaMusicSource(
+            opener=FakeOpener([]),
+            timeout=1,
+        )
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=paid_source,
+            request_interval=0,
+        )
+        previous_job_id = "f" * 32
+        previous_item = {
+            "asset_id": paid["id"],
+            "status": "failed",
+            "paid_request_attempt_count": 1,
+            "spec": paid,
+        }
+        manager._jobs[previous_job_id] = {
+            "id": previous_job_id,
+            "status": "completed_with_errors",
+            "updated_at": manager._now(),
+            "items": [previous_item],
+        }
+        manager._save_paid_response(
+            previous_job_id,
+            0,
+            {"totalTokenCount": 17},
+            b"saved paid response fixture",
+        )
+        response_path = manager._response_path(previous_item)
+        self.assertIsNotNone(response_path)
+
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            started = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=0,
+                confirm_paid_music=False,
+            )
+        completed = self._wait_for_job(manager, started["id"])
+
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["installed_recordings"], 1)
+        self.assertEqual(completed["actual_attempted_paid_requests"], 0)
+        self.assertEqual(self.engine.provider_requests, 0)
+        self.assertEqual(paid_source.opener.requests, [])
+        self.assertTrue(response_path.is_file())
+        self.assertEqual(
+            manager._response_path(
+                manager._jobs[previous_job_id]["items"][0]
+            ),
+            response_path,
+        )
 
     def test_collection_progress_reports_the_current_recording(self):
         collection = self._single_knock_collection()

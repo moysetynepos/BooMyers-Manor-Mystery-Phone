@@ -48,6 +48,27 @@ schedules. Keep this directory private: its `SPOILERS` folder contains answers
 and may contain generated personalisation. The ordinary `BLIND` exports redact
 private profile names where they can be identified.
 
+The creative selection shown in the preview is the selection used by both
+pipelines and saved in the run manifest; it is not selected again after
+approval. Each comparison also stores a validated, per-run copy of the enabled
+audio catalogue under that run's `resources/audio-library` folder. This keeps
+both pipelines and later offline resume on the same asset revisions even if
+the reusable source library is edited. The source library is not changed, but
+the private results folder uses additional disk space for the snapshot.
+
+During text generation, the current stage and active provider wait are shown
+periodically and saved in each pipeline's `progress.json`. A received provider
+response is preserved before local validation. If a run is interrupted, first
+choose **Resume interrupted text-response validation offline** and select its
+comparison folder. This revalidates saved responses against the saved creative
+context and audio snapshot; it makes no provider request and does not retry an
+attempt whose response or billing status is uncertain.
+Provider failures are distinguished as request rejections, rate limits,
+received provider-error responses, or failures with no observed response.
+Reports include only safe error categories, exception types, HTTP status codes
+and a recommended next action; raw exception text is omitted. A returned error
+status does not establish whether the provider billed the request.
+
 ## Offline recovery checks
 
 The focused automated regression checks do not make paid provider requests:
@@ -55,6 +76,8 @@ The focused automated regression checks do not make paid provider requests:
 ```text
 py -3 -m unittest discover -s tests -p test_audio_preparation.py -v
 py -3 -m unittest discover -s tests -p test_comparative_test.py -v
+py -3 -m unittest discover -s tests -p test_production_live_test.py -v
+py -3 -m unittest discover -s tests -p test_modular_generation.py -v
 ```
 
 They simulate a received Lyria response, a local conversion/validation failure,

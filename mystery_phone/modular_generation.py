@@ -1,5 +1,6 @@
 """Bounded, provider-neutral experimental adventure generation contracts."""
 
+import copy
 import json
 import logging
 import random
@@ -107,6 +108,7 @@ _REVELATION_FIELDS = {
     "description",
     "supported_by_fact_ids",
 }
+_REVELATION_FIELDS_WITH_MOMENT = _REVELATION_FIELDS | {"reveal_moment"}
 _PROGRESSION_FIELDS = {
     "stage",
     "plot_beat",
@@ -265,6 +267,95 @@ def _prompt_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _same_stage_revelation_timing_repair_candidate(foundation):
+    if not isinstance(foundation, dict):
+        return False
+    revelations = foundation.get("revelations")
+    facts = foundation.get("established_facts")
+    if (
+        not isinstance(revelations, list)
+        or not revelations
+        or len(revelations) > 5
+        or not isinstance(facts, list)
+    ):
+        return False
+    fact_by_id = {
+        fact.get("fact_id"): fact
+        for fact in facts
+        if isinstance(fact, dict) and isinstance(fact.get("fact_id"), str)
+    }
+    seen_ids = set()
+    repair_needed = False
+    for revelation in revelations:
+        if not isinstance(revelation, dict):
+            return False
+        fields = set(revelation)
+        if (
+            fields != _REVELATION_FIELDS
+            and fields != _REVELATION_FIELDS_WITH_MOMENT
+        ):
+            return False
+        revelation_id = revelation.get("revelation_id")
+        reveal_stage = revelation.get("reveal_stage")
+        supported = revelation.get("supported_by_fact_ids")
+        if (
+            not _is_text(revelation_id, 64)
+            or re.fullmatch(r"revelation_[A-Za-z0-9_]{1,48}", revelation_id) is None
+            or revelation_id in seen_ids
+            or type(reveal_stage) is not int
+            or not 2 <= reveal_stage <= STAGE_COUNT
+            or not _is_text(revelation.get("description"), 1200)
+            or not _unique_strings(supported, 1, 10)
+        ):
+            return False
+        seen_ids.add(revelation_id)
+        reveal_moment = revelation.get("reveal_moment")
+        if fields == _REVELATION_FIELDS_WITH_MOMENT and reveal_moment not in {
+            "investigation",
+            "after_correct_answer",
+        }:
+            return False
+        same_stage_support = False
+        for fact_id in supported:
+            fact = fact_by_id.get(fact_id)
+            if not isinstance(fact, dict):
+                return False
+            first_stage = fact.get("first_revealed_stage")
+            first_moment = fact.get("first_revealed_moment")
+            if type(first_stage) is not int or first_stage > reveal_stage:
+                return False
+            if first_stage == reveal_stage:
+                if first_moment != "investigation":
+                    return False
+                same_stage_support = True
+        if same_stage_support:
+            if reveal_moment == "after_correct_answer":
+                continue
+            if fields == _REVELATION_FIELDS:
+                repair_needed = True
+                continue
+            return False
+    return repair_needed
+
+
+def _repair_same_stage_revelation_timing(foundation):
+    if not _same_stage_revelation_timing_repair_candidate(foundation):
+        return None
+    repaired = copy.deepcopy(foundation)
+    fact_by_id = {
+        fact["fact_id"]: fact
+        for fact in repaired["established_facts"]
+    }
+    for revelation in repaired["revelations"]:
+        if set(revelation) == _REVELATION_FIELDS and any(
+            fact_by_id[fact_id]["first_revealed_stage"]
+            == revelation["reveal_stage"]
+            for fact_id in revelation["supported_by_fact_ids"]
+        ):
+            revelation["reveal_moment"] = "after_correct_answer"
+    return repaired
+
+
 def _bounded_audio_catalog(assets, *, puzzle_only=False, maximum=None):
     maximum = maximum or (
         MAX_PROMPT_PUZZLE_ASSETS if puzzle_only else MAX_PROMPT_AUDIO_ASSETS
@@ -420,8 +511,11 @@ Create:
   Operator is not a principal character and has no biography.
 - A chronological event record and a catalog of established facts, each with
   its first reveal scene/moment and the character who discloses it.
-- Optional revelations. Every twist must be supported by facts disclosed
-  before the reveal; an adventure need not contain a twist.
+- Optional revelations. Prefer a populated, meaningful revelation when the
+  story's established facts support one; never manufacture a twist. Every
+  supporting fact must be known before the moment of revelation. Same-stage
+  support is valid only when the fact is disclosed during investigation and
+  the revelation occurs after the player's correct answer.
 - Five distinct stages of narrative progression. Each stage changes the
   circumstances or understanding, not just the available puzzle. Vary the
   opening, relationships, complications, discoveries, and resolution across
@@ -510,6 +604,7 @@ Return ONLY JSON with this exact structure. Do not add fields:
     {{
       "revelation_id": "revelation_1",
       "reveal_stage": 4,
+      "reveal_moment": "after_correct_answer",
       "description": "A re-interpretation supported by earlier facts",
       "supported_by_fact_ids": ["fact_1"]
     }}
@@ -546,8 +641,14 @@ Use 5-20 established facts, 2-12 chronological events, exactly five ordered
 progression entries and exactly five ordered puzzle opportunities. A fact's
 first reveal moment is "before_case", "investigation", or
 "after_correct_answer"; stage 0 is reserved for "before_case". Every puzzle
-opportunity must refer only to facts available by its stage. Revelations may
-be empty. Never include a puzzle mechanism or a four-digit solution.
+opportunity must refer only to facts available by its stage. For each
+revelation, provide "reveal_moment" as "investigation" or
+"after_correct_answer". Same-stage support is valid only when the fact was
+first disclosed during investigation and the revelation occurs after the
+player's correct answer. A fact disclosed after the answer cannot support a
+revelation in that same stage. Include a meaningful populated revelation when
+the evidence supports one; use an empty array only when it genuinely does not.
+Never include a puzzle mechanism or a four-digit solution.
 """
 
 
@@ -652,8 +753,13 @@ earlier stage must be listed. The current clue or its recap must repeat any
 earlier fact needed to solve the puzzle.
 
 Return three progressive, answer-free hints: notice a relevant detail, then
-connect facts, then explain the method without giving the result. Do not let a
-hint, mechanism label, or proof replace an independent solve.
+connect facts, then identify the final operation without giving its result.
+Even the third hint must leave the player one meaningful final inference or
+action, such as deriving or selecting the answer. Do not give the answer in
+digits or words, or provide a solved chain that makes the result inevitable
+without further player thought. A prior-stage answer may be recalled only
+when needed to recover an earlier clue. Do not let a hint, mechanism label,
+or proof replace an independent solve.
 
 {creative_calibration_block("puzzle_designer")}
 
@@ -1086,9 +1192,15 @@ def _validate_foundation(foundation, theme, difficulty):
     for revelation in revelations:
         supported = revelation.get("supported_by_fact_ids") if isinstance(revelation, dict) else None
         reveal_stage = revelation.get("reveal_stage") if isinstance(revelation, dict) else None
+        fields = set(revelation) if isinstance(revelation, dict) else set()
+        reveal_moment = revelation.get("reveal_moment") if isinstance(revelation, dict) else None
         if (
-            not _exact_fields(revelation, _REVELATION_FIELDS)
-            or not _is_text(revelation.get("revelation_id"), 64)
+            fields != _REVELATION_FIELDS
+            and fields != _REVELATION_FIELDS_WITH_MOMENT
+        ):
+            _reject("foundation_revelations_invalid")
+        if (
+            not _is_text(revelation.get("revelation_id"), 64)
             or re.fullmatch(r"revelation_[A-Za-z0-9_]{1,48}", revelation["revelation_id"]) is None
             or revelation["revelation_id"] in revelation_ids
             or type(reveal_stage) is not int
@@ -1097,8 +1209,22 @@ def _validate_foundation(foundation, theme, difficulty):
             or not _unique_strings(supported, 1, 10)
             or any(
                 fact_id not in fact_by_id
-                or fact_by_id[fact_id]["first_revealed_stage"] >= reveal_stage
+                or fact_by_id[fact_id]["first_revealed_stage"] > reveal_stage
+                or (
+                    fact_by_id[fact_id]["first_revealed_stage"] == reveal_stage
+                    and (
+                        fields != _REVELATION_FIELDS_WITH_MOMENT
+                        or reveal_moment != "after_correct_answer"
+                        or fact_by_id[fact_id]["first_revealed_moment"]
+                        != "investigation"
+                    )
+                )
                 for fact_id in supported
+            )
+            or (
+                fields == _REVELATION_FIELDS_WITH_MOMENT
+                and reveal_moment
+                not in {"investigation", "after_correct_answer"}
             )
         ):
             _reject("foundation_revelations_invalid")
@@ -2313,21 +2439,43 @@ def generate_modular_case(
             )
 
     try:
-        foundation = _validate_foundation(
-            request(
-                story_architect_prompt(
-                    theme,
-                    difficulty,
-                    setting,
-                    creative_context=creative_context,
-                    personalization_context=personalization_context,
-                    audio_catalog=architect_audio_catalog,
-                ),
-                REQUEST_SEQUENCE[0],
+        architect_response = request(
+            story_architect_prompt(
+                theme,
+                difficulty,
+                setting,
+                creative_context=creative_context,
+                personalization_context=personalization_context,
+                audio_catalog=architect_audio_catalog,
             ),
-            theme,
-            difficulty,
+            REQUEST_SEQUENCE[0],
         )
+        try:
+            foundation = _validate_foundation(
+                architect_response,
+                theme,
+                difficulty,
+            )
+        except ModularGenerationError as error:
+            repaired = (
+                _repair_same_stage_revelation_timing(architect_response)
+                if error.category == "foundation_revelations_invalid"
+                else None
+            )
+            if repaired is None:
+                raise
+            foundation = _validate_foundation(
+                repaired,
+                theme,
+                difficulty,
+            )
+            LOGGER.warning(
+                "Modular story foundation recovered locally "
+                "stage=story_architect repair=same_stage_revelation_timing "
+                "requests=%d/%d additional_requests=0",
+                request_count,
+                MAX_REQUESTS,
+            )
     except ModularGenerationError as error:
         LOGGER.warning(
             "Modular adventure rejected stage=story_architect "

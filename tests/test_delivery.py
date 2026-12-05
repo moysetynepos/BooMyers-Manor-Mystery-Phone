@@ -97,6 +97,51 @@ class DeliveryJournalTests(unittest.TestCase):
             "ready_webhook_accepted",
         )
 
+    def test_operational_failure_context_is_safe_and_persisted_with_fallback_audio(self):
+        job_id = "123456789012"
+        attempt_id = "c" * 32
+        attempt, created = self.journal.create(
+            job_id, attempt_id, "PJSIP-origin-failure"
+        )
+        self.assertTrue(created)
+        context = {
+            "transition_id": None,
+            "case_id": None,
+            "source_stage": None,
+            "current_transition_id": None,
+            "current_stage": None,
+            "action": None,
+        }
+        failure = {
+            "processing_stage": "adventure_preparation",
+            "failure_category": "quota_limit",
+        }
+
+        prepared = self.journal.prepare_audio(
+            job_id,
+            attempt_id,
+            context,
+            "technical_notification",
+            True,
+            operational_failure=failure,
+        )
+        reopened = DeliveryJournal(self.journal.path, clock=self.clock)
+
+        self.assertEqual(prepared["operational_failure"], failure)
+        self.assertEqual(
+            reopened.get(job_id)["operational_failure"],
+            failure,
+        )
+        with self.assertRaisesRegex(ValueError, "operational failure context"):
+            self.journal.prepare_audio(
+                job_id,
+                attempt_id,
+                context,
+                "technical_notification",
+                False,
+                operational_failure=failure,
+            )
+
     def test_audio_ready_before_hangup_waits_until_caller_disconnect(self):
         attempt = self.create_attempt()
         callbacks = []
