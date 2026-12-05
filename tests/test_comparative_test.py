@@ -133,13 +133,20 @@ class ComparativeTestTests(unittest.TestCase):
                 )
             report_files = list((results_root / "diagnostics").glob("*.txt"))
             self.assertEqual(len(report_files), 1)
-            report = report_files[0].read_text(encoding="utf-8")
+            diagnostic_lines = [
+                line.removeprefix("DIAGNOSTIC REPORT: ")
+                for line in output.getvalue().splitlines()
+                if line.startswith("DIAGNOSTIC REPORT: ")
+            ]
+            self.assertEqual(len(diagnostic_lines), 1)
+            displayed_report = Path(diagnostic_lines[0])
+            self.assertTrue(displayed_report.is_file())
+            report = displayed_report.read_text(encoding="utf-8")
         self.assertEqual(result, 0)
         self.assertIn("Select a curated audio collection", output.getvalue())
         self.assertIn("No audio preparation was started.", output.getvalue())
         self.assertIn("Operation: Prepare a curated free/procedural or Commons audio collection", report)
         self.assertIn("Status: cancelled", report)
-        self.assertIn(str(report_files[0]), output.getvalue())
 
     def test_default_results_root_uses_desktop_and_reuses_existing_documents_library(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
