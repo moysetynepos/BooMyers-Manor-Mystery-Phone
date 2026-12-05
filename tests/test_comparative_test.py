@@ -1,18 +1,173 @@
 import copy
+import io
 import json
 import struct
 import tempfile
 import unittest
 import wave
 import zipfile
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from mystery_phone import audio_library, creative_resources, engine
 import comparative_test
 
 
 class ComparativeTestTests(unittest.TestCase):
+    def test_main_menu_option_four_routes_to_free_audio_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            output = io.StringIO()
+            with (
+                patch("builtins.input", side_effect=["4", "1", "NO"]),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main(
+                    ["--results-root", str(results_root)]
+                )
+        self.assertEqual(result, 0)
+        self.assertIn("Select a curated audio collection", output.getvalue())
+        self.assertIn("No audio preparation was started.", output.getvalue())
+
+    def test_main_oserror_diagnostic_shows_reason_without_private_path(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            private_path = results_root / "private-user" / "audio-library"
+            stderr = io.StringIO()
+            with (
+                patch("builtins.input", return_value="1"),
+                patch.object(
+                    comparative_test,
+                    "_run_text_comparison",
+                    side_effect=PermissionError(
+                        13, "Permission denied", str(private_path)
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(stderr),
+            ):
+                result = comparative_test.main(
+                    ["--results-root", str(results_root)]
+                )
+        self.assertEqual(result, 1)
+        self.assertIn("PermissionError", stderr.getvalue())
+        self.assertIn("errno 13: Permission denied", stderr.getvalue())
+        self.assertNotIn("private-user", stderr.getvalue())
+        self.assertNotIn(str(results_root), stderr.getvalue())
+
+    def test_free_audio_menu_reports_counts_and_individual_failure_reasons(self):
+        plan = {
+            "id": "test_collection",
+            "name": "Test collection",
+            "manifest_version": 1,
+            "counts": {
+                "missing_recordings": 3,
+                "local_offline_preparable": 1,
+                "automatically_obtainable_candidates": 1,
+            },
+        }
+        result = {
+            "id": "job",
+            "status": "completed_with_errors",
+            "installed_recordings": 1,
+            "already_available_recordings": 0,
+            "failed_recordings": 1,
+            "skipped_recordings": 0,
+            "awaiting_paid_approval_recordings": 1,
+            "uncertain_results": 0,
+            "items": [{
+                "asset_id": "test.commons.wind",
+                "status": "failed",
+                "error": "The Commons source returned HTTP 503.",
+            }],
+        }
+        manager = Mock()
+        manager.collection_plans.return_value = [plan]
+        manager.start_collection.return_value = {"id": "job"}
+        manager.get_job.return_value = result
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["1", "PREPARE"]),
+            patch.object(
+                comparative_test,
+                "diagnostic_audio_library",
+                return_value=SimpleNamespace(
+                    ffmpeg_path="ffmpeg", ffprobe_path="ffprobe"
+                ),
+            ),
+            patch.object(
+                comparative_test.audio_preparation,
+                "AudioPreparationManager",
+                return_value=manager,
+            ),
+            redirect_stdout(output),
+        ):
+            comparative_test._prepare_free_audio(Path("isolated-results"))
+
+        manager.start_collection.assert_called_once_with(
+            "test_collection",
+            max_approved_music_requests=0,
+            confirm_paid_music=False,
+        )
+        self.assertIn("installed 1", output.getvalue())
+        self.assertIn("failed 1", output.getvalue())
+        self.assertIn("awaiting separate paid approval 1", output.getvalue())
+        self.assertIn(
+            "test.commons.wind: failed — The Commons source returned HTTP 503.",
+            output.getvalue(),
+        )
+
+    def test_free_audio_retry_needs_no_paid_approval_or_api_key(self):
+        manager = Mock()
+        manager.list_jobs.return_value = [{
+            "id": "failed-job",
+            "kind": "collection",
+            "collection_id": "test_collection",
+            "status": "completed_with_errors",
+            "items": [{
+                "asset_id": "test.commons.wind",
+                "source_kind": "wikimedia_commons",
+                "status": "failed",
+                "attempt_count": 1,
+            }],
+        }]
+        manager.retry_job_item.return_value = {"id": "retry-job"}
+        manager.get_job.return_value = {
+            "id": "retry-job",
+            "status": "completed",
+            "actual_attempted_paid_requests": 0,
+        }
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["1", "1", "RETRY FREE"]),
+            patch.object(
+                comparative_test,
+                "diagnostic_audio_library",
+                return_value=SimpleNamespace(
+                    ffmpeg_path=None, ffprobe_path=None
+                ),
+            ),
+            patch.object(
+                comparative_test.audio_preparation,
+                "AudioPreparationManager",
+                return_value=manager,
+            ),
+            patch.object(
+                comparative_test,
+                "_owner_api_key",
+                side_effect=AssertionError("Free retries must not request an API key."),
+            ),
+            redirect_stdout(output),
+        ):
+            comparative_test._retry_audio_preparation_item(Path("isolated-results"))
+
+        manager.retry_job_item.assert_called_once_with(
+            "failed-job", "test.commons.wind"
+        )
+        self.assertIn("makes no paid provider request", output.getvalue())
+
     def test_initial_matrix_supports_all_themes_and_difficulty_levels(self):
         theme_codes = set(creative_resources.THEME_ID_BY_DIAL_CODE) - {"50"}
         self.assertEqual(len(theme_codes), 25)

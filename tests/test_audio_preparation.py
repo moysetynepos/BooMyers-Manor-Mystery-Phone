@@ -1,4 +1,5 @@
 import base64
+import copy
 import csv
 import hashlib
 import io
@@ -767,6 +768,237 @@ class AudioPreparationTests(unittest.TestCase):
                 self.library, self.engine, source=source, request_interval=0
             )
             self.assertEqual(len(reopened.list_jobs()), 2)
+
+    def test_mixed_collection_prepares_free_items_without_paid_approval_and_retries_only_failures(self):
+        procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
+        commons = self._wind_asset()
+        paid = copy.deepcopy(next(
+            asset
+            for asset in collection_manifest()["christmas_essentials"]["assets"]
+            if asset.get("source_kind") == "google_lyria"
+        ))
+        existing = {
+            "id": "test.already.available",
+            "display_name": "Already available recording",
+            "category": "ambience",
+            "source_kind": "local_procedural",
+            "themes": [],
+            "characters": [],
+            "description": "An existing synthetic recording.",
+            "intended_use": "Validate preservation of an existing asset.",
+        }
+        blocked = {
+            "id": "test.rights.review",
+            "display_name": "Rights review recording",
+            "category": "music",
+            "source_kind": "manual_rights_review",
+        }
+        collection = {
+            "id": "test_mixed_free_paid",
+            "name": "Mixed Free and Paid",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": (procedural, commons, paid, existing, blocked),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        original_existing = self.library.add_recording(
+            existing["id"],
+            make_wav(),
+            "already-available.wav",
+            {
+                "display_name": existing["display_name"],
+                "category": existing["category"],
+                "themes": [],
+                "characters": [],
+                "description": existing["description"],
+                "intended_use": existing["intended_use"],
+                "source": "Existing test recording",
+                "attribution": "Synthetic test fixture",
+            },
+        )
+        commons_source = WikimediaCommonsSource(
+            opener=FakeOpener([
+                urllib.error.URLError("temporary Commons outage"),
+                self._api_response(),
+                make_wav(),
+            ]),
+            request_interval=0,
+        )
+        paid_source = GoogleLyriaMusicSource(
+            opener=FakeOpener([]),
+            timeout=1,
+        )
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=commons_source,
+            music_source=paid_source,
+            request_interval=0,
+        )
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            started = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=0,
+                confirm_paid_music=False,
+            )
+        failed = self._wait_for_job(manager, started["id"])
+        items = {item["asset_id"]: item for item in failed["items"]}
+
+        self.assertEqual(failed["status"], "completed_with_errors")
+        self.assertIn("awaiting separate paid approval", failed["message"])
+        self.assertEqual(failed["approved_paid_music_requests"], 0)
+        self.assertEqual(failed["installed_recordings"], 1)
+        self.assertEqual(failed["already_available_recordings"], 1)
+        self.assertEqual(failed["failed_recordings"], 1)
+        self.assertEqual(failed["skipped_recordings"], 1)
+        self.assertEqual(failed["awaiting_paid_approval_recordings"], 1)
+        self.assertEqual(items[procedural["id"]]["status"], "completed")
+        self.assertEqual(items[commons["id"]]["status"], "failed")
+        self.assertIn("temporary Commons outage", items[commons["id"]]["error"])
+        self.assertEqual(items[paid["id"]]["status"], "awaiting_approval")
+        self.assertEqual(items[existing["id"]]["status"], "existing")
+        self.assertEqual(items[blocked["id"]]["status"], "blocked")
+        self.assertEqual(
+            self.library.get_asset(existing["id"])["content_sha256"],
+            original_existing["content_sha256"],
+        )
+        self.assertEqual(paid_source.opener.requests, [])
+
+        retried = manager.retry_job_item(failed["id"], commons["id"])
+        completed = self._wait_for_job(manager, retried["id"])
+        items = {item["asset_id"]: item for item in completed["items"]}
+        self.assertEqual(completed["status"], "awaiting_approval")
+        self.assertEqual(completed["installed_recordings"], 2)
+        self.assertEqual(completed["already_available_recordings"], 1)
+        self.assertEqual(completed["failed_recordings"], 0)
+        self.assertEqual(completed["skipped_recordings"], 1)
+        self.assertEqual(completed["awaiting_paid_approval_recordings"], 1)
+        self.assertEqual(items[commons["id"]]["status"], "completed")
+        self.assertEqual(items[commons["id"]]["attempt_count"], 2)
+        self.assertEqual(items[procedural["id"]]["attempt_count"], 1)
+        self.assertEqual(items[existing["id"]]["attempt_count"], 0)
+        self.assertEqual(
+            self.library.get_asset(existing["id"])["content_sha256"],
+            original_existing["content_sha256"],
+        )
+        self.assertEqual(paid_source.opener.requests, [])
+
+    def test_collection_progress_reports_the_current_recording(self):
+        collection = self._single_knock_collection()
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        processing = threading.Event()
+        continue_processing = threading.Event()
+        process_item = manager._process_item
+
+        def pause_before_processing(job_id, item_index):
+            processing.set()
+            if not continue_processing.wait(5):
+                raise RuntimeError("Test worker was not released.")
+            return process_item(job_id, item_index)
+
+        with (
+            patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ),
+            patch.object(manager, "_process_item", side_effect=pause_before_processing),
+        ):
+            started = manager.start_collection(collection["id"])
+        try:
+            self.assertTrue(processing.wait(2))
+            active = manager.get_job(started["id"])
+            self.assertEqual(active["status"], "running")
+            self.assertIn("Preparing recording 1 of 1:", active["message"])
+        finally:
+            continue_processing.set()
+        completed = self._wait_for_job(manager, started["id"])
+        self.assertEqual(completed["status"], "completed")
+
+    def test_home_assistant_collection_api_exposes_unpaid_mixed_job_results(self):
+        procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
+        paid = copy.deepcopy(next(
+            asset
+            for asset in collection_manifest()["christmas_essentials"]["assets"]
+            if asset.get("source_kind") == "google_lyria"
+        ))
+        collection = {
+            "id": "test_hass_mixed",
+            "name": "Home Assistant Mixed Collection",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": (procedural, paid),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        paid_source = GoogleLyriaMusicSource(opener=FakeOpener([]), timeout=1)
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=paid_source,
+            request_interval=0,
+        )
+        server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            self.engine,
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+            preparation_manager=manager,
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        headers = {
+            "X-Ingress-Path": "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        }
+        try:
+            with patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ):
+                request = urllib.request.Request(
+                    base_url + f"/api/preparations/collections/{collection['id']}",
+                    data=json.dumps({
+                        "max_approved_music_requests": 0,
+                        "confirm_paid_music": False,
+                    }).encode("utf-8"),
+                    headers={
+                        **headers,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 202)
+                    started = json.loads(response.read())
+            completed = self._wait_for_job(manager, started["id"])
+            request = urllib.request.Request(
+                base_url + "/api/preparations/jobs",
+                headers=headers,
+            )
+            with urllib.request.urlopen(request, timeout=3) as response:
+                api_jobs = json.loads(response.read())
+            job = next(item for item in api_jobs if item["id"] == completed["id"])
+            self.assertEqual(job["approved_paid_music_requests"], 0)
+            self.assertEqual(job["actual_attempted_paid_requests"], 0)
+            self.assertEqual(job["installed_recordings"], 1)
+            self.assertEqual(job["awaiting_paid_approval_recordings"], 1)
+            self.assertEqual(job["items"][0]["status"], "completed")
+            self.assertEqual(paid_source.opener.requests, [])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
     def test_interrupted_collection_item_is_paused_and_resumes_after_restart(self):
         collection = self._single_knock_collection()

@@ -154,6 +154,35 @@ class PaidRequestUncertain(SourceAcquisitionError):
     """A paid provider request may have completed but its recording was not retained."""
 
 
+def _sanitized_error_message(error, maximum=300):
+    detail = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(detail, OSError):
+        error_code = getattr(detail, "winerror", None)
+        code_label = "Windows error" if error_code is not None else "errno"
+        if error_code is None:
+            error_code = detail.errno
+        message = detail.strerror or str(detail) or type(detail).__name__
+        if error_code is not None:
+            message = f"{code_label} {error_code}: {message}"
+    else:
+        message = str(detail) or type(error).__name__
+    home = str(Path.home())
+    if home:
+        message = message.replace(home, "[home]")
+    message = re.sub(
+        r"(?i)(?:[a-z]:[\\/]|\\\\)[^\s\"'<>|]+",
+        "[path]",
+        message,
+    )
+    message = re.sub(
+        r"(?<![\w:])/(?:[^\s/]+/)*[^\s/,;\"']+",
+        "[path]",
+        message,
+    )
+    message = re.sub(r"[\r\n\t]+", " ", message).strip()
+    return message[:maximum]
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
@@ -246,8 +275,10 @@ class WikimediaCommonsSource:
                 self._validate_url(current_url, allowed_host)
                 continue
             except (OSError, urllib.error.URLError, TimeoutError) as error:
+                detail = _sanitized_error_message(error, maximum=120)
                 raise SourceAcquisitionError(
-                    f"The audio source could not be reached ({type(error).__name__})."
+                    "The audio source could not be reached "
+                    f"({detail or type(error).__name__})."
                 ) from None
             try:
                 self._validate_url(response.geturl(), allowed_host)
@@ -1710,12 +1741,27 @@ class AudioPreparationManager:
     def _public_job(job):
         result = copy.deepcopy(job)
         items = result.get("items", [])
+        result["installed_recordings"] = sum(
+            item.get("status") == "completed" for item in items
+        )
+        result["already_available_recordings"] = sum(
+            item.get("status") in {"existing", "already_present"}
+            for item in items
+        )
         result["successful_recordings"] = sum(
             item.get("status") == "completed"
             for item in items
         )
         result["failed_recordings"] = sum(
             item.get("status") in {"failed", "needs_review"}
+            for item in items
+        )
+        result["skipped_recordings"] = sum(
+            item.get("status") in {"blocked", "skipped"} for item in items
+        )
+        result["awaiting_paid_approval_recordings"] = sum(
+            item.get("status") == "awaiting_approval"
+            and item.get("spec", {}).get("source_kind") == "google_lyria"
             for item in items
         )
         result["uncertain_results"] = sum(
@@ -1949,6 +1995,9 @@ class AudioPreparationManager:
             "reserved_paid_music_retries": 0,
             "uncertain_paid_requests": 0,
             "items": items,
+            "eligible_item_count": sum(
+                item["status"] == "pending" for item in items
+            ),
         }
         with self._lock:
             has_pending = any(item["status"] == "pending" for item in items)
@@ -2546,6 +2595,31 @@ class AudioPreparationManager:
                     item["attempt_count"] = item.get("attempt_count", 0) + 1
                     item["error"] = None
                     job["status"] = "running"
+                    if job.get("kind") == "collection":
+                        eligible_count = sum(
+                            current.get("status")
+                            not in {"blocked", "skipped", "awaiting_approval"}
+                            for current in job["items"]
+                        )
+                        processed_count = sum(
+                            current.get("status")
+                            in {
+                                "already_present",
+                                "completed",
+                                "failed",
+                                "needs_review",
+                                "uncertain",
+                            }
+                            for current in job["items"]
+                        )
+                        display_name = item.get("spec", {}).get(
+                            "display_name", item["asset_id"]
+                        )
+                        job["message"] = (
+                            f"Preparing recording {processed_count + 1} of "
+                            f"{job.get('eligible_item_count', eligible_count)}: "
+                            f"{display_name}."
+                        )
                     job["updated_at"] = self._now()
                     self._save_jobs()
                 try:
@@ -2554,7 +2628,7 @@ class AudioPreparationManager:
                     error_message = None
                 except PaidRequestUncertain as error:
                     status = "uncertain"
-                    error_message = str(error)[:300] or (
+                    error_message = _sanitized_error_message(error) or (
                         "The paid request result and billing are uncertain."
                     )
                 except (
@@ -2583,7 +2657,9 @@ class AudioPreparationManager:
                                     f"provider request ({type(error).__name__})."
                                 )
                     else:
-                        error_message = str(error)[:300] or type(error).__name__
+                        error_message = (
+                            _sanitized_error_message(error) or type(error).__name__
+                        )
                 except Exception as error:
                     LOG.error(
                         "Unexpected audio preparation failure job=%s item=%s type=%s",
@@ -2626,14 +2702,6 @@ class AudioPreparationManager:
                     job["status"] = "awaiting_approval"
                     job["message"] = "Additional approved requests are required to continue."
                 elif any(
-                    item["status"] == "awaiting_approval" for item in job["items"]
-                ):
-                    job["status"] = "awaiting_approval"
-                    job["message"] = (
-                        "Additional paid requests are not authorised for remaining "
-                        "optional music clips."
-                    )
-                elif any(
                     item["status"] in {"failed", "needs_review", "uncertain"}
                     for item in job["items"]
                 ):
@@ -2641,6 +2709,30 @@ class AudioPreparationManager:
                     job["message"] = (
                         "Some items failed or need review; failed items may be retried "
                         "individually."
+                    )
+                    awaiting_paid = sum(
+                        item["status"] == "awaiting_approval"
+                        and item.get("spec", {}).get("source_kind") == "google_lyria"
+                        for item in job["items"]
+                    )
+                    if awaiting_paid:
+                        job["message"] += (
+                            f" {awaiting_paid} optional music clip(s) remain "
+                            "awaiting separate paid approval."
+                        )
+                elif any(
+                    item["status"] == "awaiting_approval" for item in job["items"]
+                ):
+                    awaiting_paid = sum(
+                        item["status"] == "awaiting_approval"
+                        and item.get("spec", {}).get("source_kind") == "google_lyria"
+                        for item in job["items"]
+                    )
+                    job["status"] = "awaiting_approval"
+                    job["message"] = (
+                        "Free/local preparation is complete; "
+                        f"{awaiting_paid} optional music clip(s) require "
+                        "separate paid-request approval."
                     )
                 else:
                     job["status"] = "completed"

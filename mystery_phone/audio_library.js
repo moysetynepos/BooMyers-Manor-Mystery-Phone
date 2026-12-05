@@ -523,7 +523,7 @@ function renderJobs(jobs) {
       `${job.kind === "operator_speech"
         ? `Expected requests: ${job.expected_provider_requests}; approved maximum: ${job.approved_request_budget}; actual attempted: ${job.actual_attempted_requests}; successful recordings: ${job.successful_recordings}; failed: ${job.failed_recordings}; uncertain: ${job.uncertain_results}; remaining authorization: ${job.remaining_authorization}.`
         : job.kind === "collection"
-          ? `Expected initial Lyria requests: ${job.expected_paid_music_requests}; approved maximum: ${job.approved_paid_music_requests}; actual attempted: ${job.actual_attempted_paid_requests}; successful recordings: ${job.successful_recordings}; failed: ${job.failed_recordings}; uncertain: ${job.uncertain_results}; remaining authorization: ${job.remaining_paid_music_authorization}.`
+          ? `Expected initial Lyria requests: ${job.expected_paid_music_requests}; approved maximum: ${job.approved_paid_music_requests}; actual attempted: ${job.actual_attempted_paid_requests}; installed: ${job.installed_recordings}; already available: ${job.already_available_recordings}; failed: ${job.failed_recordings}; skipped: ${job.skipped_recordings}; awaiting separate paid approval: ${job.awaiting_paid_approval_recordings}; uncertain: ${job.uncertain_results}; remaining authorization: ${job.remaining_paid_music_authorization}.`
           : ""}`;
     item.append(detail);
     const itemList = document.createElement("ul");

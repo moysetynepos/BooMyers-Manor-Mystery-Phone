@@ -83,6 +83,39 @@ class ComparativeTestError(ValueError):
     """A safe, owner-visible diagnostic workflow error."""
 
 
+def _sanitized_local_error(error):
+    if isinstance(error, OSError):
+        error_code = getattr(error, "winerror", None)
+        code_label = "Windows error" if error_code is not None else "errno"
+        if error_code is None:
+            error_code = error.errno
+        detail = (
+            error.strerror
+            or str(error)
+            or "The local file operation failed."
+        )
+        if error_code is not None:
+            detail = f"{code_label} {error_code}: {detail}"
+    else:
+        detail = str(error) or type(error).__name__
+    detail = str(detail)
+    home = str(Path.home())
+    if home:
+        detail = detail.replace(home, "[home]")
+    detail = re.sub(
+        r"(?i)(?:[a-z]:[\\/]|\\\\)[^\s\"'<>|]+",
+        "[path]",
+        detail,
+    )
+    detail = re.sub(
+        r"(?<![\w:])/(?:[^\s/]+/)*[^\s/,;\"']+",
+        "[path]",
+        detail,
+    )
+    detail = re.sub(r"[\r\n\t]+", " ", detail).strip()
+    return f"{type(error).__name__}: {detail[:200]}"
+
+
 def _pricing_is_current(pricing):
     return (
         time.strftime("%Y-%m-%d", time.gmtime())
@@ -2867,7 +2900,7 @@ def _wait_for_preparation_job(manager, job_id):
             job = manager.get_job(job_id)
             print(
                 f"\rPreparation: {job['status']} — "
-                f"{job.get('message', '')[:90]}",
+                f"{job.get('message', '')[:160]}",
                 end="",
                 flush=True,
             )
@@ -2929,6 +2962,22 @@ def _prepare_free_audio(results_root):
         f"Preparation finished: {result['status']}. "
         f"Assets remain in the isolated diagnostic library."
     )
+    print(
+        "Recordings: "
+        f"installed {result.get('installed_recordings', 0)}; "
+        f"already available {result.get('already_available_recordings', 0)}; "
+        f"failed {result.get('failed_recordings', 0)}; "
+        f"skipped {result.get('skipped_recordings', 0)}; "
+        "awaiting separate paid approval "
+        f"{result.get('awaiting_paid_approval_recordings', 0)}; "
+        f"uncertain {result.get('uncertain_results', 0)}."
+    )
+    for item in result.get("items", []):
+        if item.get("status") in {"failed", "needs_review", "uncertain"}:
+            print(
+                f"  {item['asset_id']}: {item['status']} — "
+                f"{item.get('error') or 'No additional failure details were recorded.'}"
+            )
 
 
 def _prepare_paid_music(results_root):
@@ -3189,18 +3238,14 @@ def _retry_audio_preparation_item(results_root):
         eligible_items = [
             item for item in job.get("items", [])
             if item.get("status") in {"failed", "uncertain"}
-            and (
-                job.get("kind") == "operator_speech"
-                or item.get("source_kind") == "google_lyria"
-            )
         ]
         if eligible_items:
             eligible_jobs.append((job, eligible_items))
     if not eligible_jobs:
-        print("No failed or uncertain paid preparation items are available to retry.")
+        print("No failed or uncertain audio items are available to retry.")
         return
     job_index = _choose(
-        "Select the paused preparation job containing an uncertain or failed item:",
+        "Select the preparation job containing an uncertain or failed item:",
         [
             f"{job['id']} — {job['kind']}, "
             f"{len(items)} retryable item(s), status {job['status']}"
@@ -3209,7 +3254,7 @@ def _retry_audio_preparation_item(results_root):
     )
     job, items = eligible_jobs[job_index]
     item_index = _choose(
-        "Select exactly one item for a separately approved retry:",
+        "Select exactly one item to retry:",
         [
             f"{item['asset_id']} — {item['status']}, "
             f"{item.get('attempt_count', item.get('provider_attempt_count', 0))} "
@@ -3218,11 +3263,22 @@ def _retry_audio_preparation_item(results_root):
         ],
     )
     item = items[item_index]
-    print(
-        "A previous failed or interrupted provider attempt may have incurred "
-        "charges. It is not repeated unless you explicitly authorize this new "
-        "single attempt."
+    paid_retry = (
+        job["kind"] == "operator_speech"
+        or item.get("source_kind") == "google_lyria"
     )
+    if not paid_retry:
+        print(
+            "This procedural/Commons retry makes no paid provider request and "
+            "will not regenerate successful items."
+        )
+        confirmation = "RETRY FREE"
+    else:
+        print(
+            "A previous failed or interrupted provider attempt may have incurred "
+            "charges. It is not repeated unless you explicitly authorize this new "
+            "single attempt."
+        )
     if job["kind"] == "operator_speech":
         if not _pricing_is_current(TTS_PRICING) and not _confirm_reverified_pricing(
             TTS_PRICING, "TTS"
@@ -3230,7 +3286,7 @@ def _retry_audio_preparation_item(results_root):
             print("No provider request was made.")
             return
         confirmation = "RUN OPERATOR RETRY"
-    else:
+    elif item.get("source_kind") == "google_lyria":
         if not library.ffmpeg_path or not library.ffprobe_path:
             print(
                 "Lyria retry is unavailable because ffmpeg/ffprobe are missing "
@@ -3258,34 +3314,43 @@ def _retry_audio_preparation_item(results_root):
         )
         confirmation = "RUN MUSIC RETRY"
     if input(
-        f"To authorize this one separate paid attempt, type {confirmation}: "
+        (
+            f"To authorize this one separate paid attempt, type {confirmation}: "
+            if paid_retry
+            else f"To start this free retry, type {confirmation}: "
+        )
     ).strip() != confirmation:
         print("No provider request was made.")
         return
-    api_key = _owner_api_key()
-    prior_key = os.environ.get("GEMINI_API_KEY")
-    os.environ["GEMINI_API_KEY"] = api_key
-    try:
-        kwargs = (
-            {
-                "additional_max_requests": 1,
-                "confirm_paid_synthesis": True,
-            }
-            if job["kind"] == "operator_speech"
-            else {
-                "additional_max_music_requests": 1,
-                "confirm_paid_music": True,
-            }
-        )
+    if paid_retry:
+        api_key = _owner_api_key()
+        prior_key = os.environ.get("GEMINI_API_KEY")
+        os.environ["GEMINI_API_KEY"] = api_key
+        try:
+            kwargs = (
+                {
+                    "additional_max_requests": 1,
+                    "confirm_paid_synthesis": True,
+                }
+                if job["kind"] == "operator_speech"
+                else {
+                    "additional_max_music_requests": 1,
+                    "confirm_paid_music": True,
+                }
+            )
+            retried_job = manager.retry_job_item(
+                job["id"], item["asset_id"], **kwargs
+            )
+        finally:
+            if prior_key is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = prior_key
+    else:
         retried_job = manager.retry_job_item(
-            job["id"], item["asset_id"], **kwargs
+            job["id"], item["asset_id"]
         )
-        result = _wait_for_preparation_job(manager, retried_job["id"])
-    finally:
-        if prior_key is None:
-            os.environ.pop("GEMINI_API_KEY", None)
-        else:
-            os.environ["GEMINI_API_KEY"] = prior_key
+    result = _wait_for_preparation_job(manager, retried_job["id"])
     print(
         f"Retry batch finished: {result['status']}; "
         f"{result.get('actual_attempted_requests', result.get('actual_attempted_paid_requests', 0))} "
@@ -3372,9 +3437,6 @@ def main(argv=None):
     )
     arguments = parser.parse_args(argv)
     results_root = arguments.results_root.expanduser()
-    results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(results_root, 0o700)
     actions = (
         "Run one approved text comparison",
         "Resume interrupted text-response validation offline",
@@ -3382,7 +3444,7 @@ def main(argv=None):
         "Prepare a curated free/procedural or Commons audio collection",
         "Prepare selected optional Lyria music",
         "Prepare a small paid Kore Operator sample",
-        "Separately approve one failed/uncertain audio retry",
+        "Retry one failed/uncertain audio item (paid retries require approval)",
         "Export Android review packages",
         "Create a local music derivative",
         "Export validated diagnostic audio assets for later transfer",
@@ -3390,6 +3452,9 @@ def main(argv=None):
         "Exit",
     )
     try:
+        results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(results_root, 0o700)
         action = _choose("BooMyers Assignment 23 diagnostic:", actions)
         if action == 0:
             _run_text_comparison(results_root)
@@ -3449,7 +3514,7 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         print(
             "Assignment 23 could not complete the selected local action "
-            f"({type(error).__name__}).",
+            f"({_sanitized_local_error(error)}).",
             file=sys.stderr,
         )
         return 1
