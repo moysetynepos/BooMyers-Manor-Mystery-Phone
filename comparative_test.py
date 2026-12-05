@@ -3014,7 +3014,7 @@ def _prepare_paid_music(results_root):
             for plan in plans
         ],
     )
-    plan = plans[selected]
+    plan = manager.collection_plan(plans[selected]["id"])
     missing_clips = plan["counts"]["optional_paid_music_clips"]
     prices = plan["music_prices_usd_per_generation"]
     if not prices:

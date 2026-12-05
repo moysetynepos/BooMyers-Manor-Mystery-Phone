@@ -54,3 +54,6 @@ jobs:
 
       - name: Run real procedural collection preparation
         run: python -m unittest discover -s tests -p test_audio_preparation.py -k christmas_procedural_collection_installs_persists_and_previews -v
+
+      - name: Run isolated diagnostic menu integration checks
+        run: python -m unittest discover -s tests -p test_comparative_test.py -v

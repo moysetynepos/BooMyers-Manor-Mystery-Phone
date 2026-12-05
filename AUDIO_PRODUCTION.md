@@ -192,10 +192,11 @@ hosted by multiple third parties; those download hosts and redirects need
 verification before they can safely be added to this library's explicit
 source-host allowlist. The development environment could not resolve external
 hosts, so no live Openverse acquisition or host verification was possible and
-it is not enabled as an unverified fallback. The reported owner test reached
-Commons but found no acceptable candidates, so Commons remains the supported
-automatic source for owner retesting with the new bounded queries and rejection
-diagnostics.
+it is not enabled as an unverified fallback. The latest owner-run Commons
+attempts returned zero search results and numerous HTTP 429 rate-limit
+responses. Acquisition remains outstanding; Commons is still the supported
+automatic source for owner retesting with the bounded queries and rejection
+diagnostics, but resolving it is not a prerequisite for comparative testing.
 No account, provider key, paid generation, or individual manual download is
 required for the local procedural starter batch. Metadata ranking reduces
 irrelevant downloads but cannot guarantee audible accuracy; the manager shows
@@ -224,10 +225,14 @@ additional offline procedural assets, 18 unverified Commons candidates, eight
 optional paid music prompts, and two rights-review items (the unverified
 composition/recording placeholder and the chime-like musical transition).
 These are readiness counts, not acquisition quotas. No external Christmas
-recording or Lyria track was obtained for this assignment, and the development
-environment could not resolve the Commons host. The owner-managed preview on
-Home Assistant may differ if the library already contains replacements or
-other recordings.
+recording or Lyria track has been acquired. The owner-managed preview on Home
+Assistant may differ if the library already contains replacements or other
+recordings.
+
+The owner has since confirmed on Windows that all eight procedural Christmas
+recordings install successfully. Windows CI also exercises the diagnostic's
+menu workflows against mocked provider responses and isolated temporary
+storage; those checks make no paid API requests.
 
 ### Optional original Christmas music
 
