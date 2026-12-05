@@ -596,6 +596,8 @@ class MysteryEngineTests(unittest.TestCase):
                     engine.DIFFICULTY_PROFILES[3],
                     "test-key",
                     True,
+                    selected_creative_context=None,
+                    selected_private_profile=None,
                 )
                 with self.assertRaisesRegex(
                     ValueError, "supports exactly five stages"

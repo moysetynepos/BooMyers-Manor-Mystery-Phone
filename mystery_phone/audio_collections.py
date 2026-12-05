@@ -8,6 +8,34 @@ else:
     import creative_resources
 
 
+LYRIA_3_CLIP_MODEL = "lyria-3-clip-preview"
+LYRIA_3_PRO_MODEL = "lyria-3-pro-preview"
+LYRIA_MODEL_PRICES_USD = {
+    LYRIA_3_CLIP_MODEL: 0.04,
+    LYRIA_3_PRO_MODEL: 0.08,
+}
+
+
+def select_lyria_model(intended_duration_seconds, model_override=None):
+    """Choose the recording model from usable duration, with a validated override."""
+    if (
+        isinstance(intended_duration_seconds, bool)
+        or not isinstance(intended_duration_seconds, (int, float))
+        or not 1 <= intended_duration_seconds <= 180
+    ):
+        raise ValueError("The intended music duration must be from 1 to 180 seconds.")
+    recommended = (
+        LYRIA_3_PRO_MODEL
+        if intended_duration_seconds >= 20
+        else LYRIA_3_CLIP_MODEL
+    )
+    if model_override is not None:
+        if model_override not in LYRIA_MODEL_PRICES_USD:
+            raise ValueError("The selected Lyria model override is unsupported.")
+        return model_override
+    return recommended
+
+
 OPERATOR_SPEECH_MESSAGES = {
     "switchboard_greeting": (
         "Good evening. Boo Myers Manor exchange. The Operator speaking. I'll connect you now.",
@@ -193,21 +221,53 @@ def _asset(
     }
 
 
-def _lyria_music_asset(asset_id, display_name, prompt, description, intended_use):
-    playback_prompt = (
-        f"{prompt} Create a complete, well-resolved miniature within the first "
-        "eight seconds for telephone playback; continue the original composition "
-        "naturally to the full 30-second clip."
+def _lyria_music_asset(
+    asset_id,
+    display_name,
+    prompt,
+    description,
+    intended_use,
+    *,
+    intended_duration_seconds=8,
+    model_override=None,
+):
+    model = select_lyria_model(
+        intended_duration_seconds, model_override=model_override
     )
+    if model == LYRIA_3_CLIP_MODEL:
+        playback_prompt = (
+            f"{prompt} Create a complete, well-resolved miniature within the first "
+            "eight seconds for telephone playback; continue the original composition "
+            "naturally to the full 30-second clip."
+        )
+        maximum_duration = 30.0
+        price = LYRIA_MODEL_PRICES_USD[model]
+        provider_name = "Google Gemini API — Lyria 3 Clip Preview"
+    else:
+        playback_prompt = (
+            f"{prompt} Create a coherent, original full composition suitable for "
+            f"an intended usable passage of about {intended_duration_seconds} "
+            "seconds. Include a natural musical arc and ending; do not imitate "
+            "protected music."
+        )
+        maximum_duration = 180.0
+        price = LYRIA_MODEL_PRICES_USD[model]
+        provider_name = "Google Gemini API — Lyria 3 Pro Preview"
     return {
         "id": asset_id,
         "display_name": display_name,
         "category": "music",
         "source_kind": "google_lyria",
-        "provider": "Google Gemini API — Lyria 3 Clip Preview",
-        "model": "lyria-3-clip-preview",
+        "provider": provider_name,
+        "model": model,
         "prompt": playback_prompt,
-        "estimated_cost_usd_per_request": 0.04,
+        "estimated_cost_usd_per_request": price,
+        "intended_duration_seconds": intended_duration_seconds,
+        "model_selection_policy": (
+            "Clip below 20 seconds; Pro at 20 seconds or longer. This manifest "
+            "choice may be explicitly overridden before an approved request."
+        ),
+        "model_override": model_override,
         "source_status": "optional_paid_preparation_not_generated",
         "licence_requirement": (
             "Use only after an owner-approved Gemini API request and review of "
@@ -230,9 +290,9 @@ def _lyria_music_asset(asset_id, display_name, prompt, description, intended_use
         "selection_weight": 1.0,
         "suggested_duration_limits": {
             "minimum_seconds": 1.0,
-            "maximum_seconds": 30.0,
+            "maximum_seconds": maximum_duration,
         },
-        "default_playback_duration_seconds": 8.0,
+        "default_playback_duration_seconds": intended_duration_seconds,
         "puzzle_safety": "not_verified",
     }
 
@@ -253,12 +313,14 @@ CHRISTMAS_LYRIA_MUSIC = (
     _lyria_music_asset(
         "save_santa.music.lyria.north_pole_wonder",
         "Optional original North Pole wonder",
-        "Create an original 30-second instrumental orchestral miniature suggesting "
+        "Create an original extended instrumental orchestral composition suggesting "
         "a vast, welcoming winter workshop: curious celesta, light woodwinds, "
         "soft strings, and restrained bell accents. Keep it warm and wondrous, "
         "not childish or busy. No voice, lyrics, or recognizable borrowed melody.",
         "Optional original orchestral miniature with curious, sparkling textures.",
-        "A brief North Pole reveal or wonder moment; never a continuous bed.",
+        "An extended North Pole orchestral passage with multiple reusable moments; "
+        "review edits musically before use.",
+        intended_duration_seconds=30,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.warm_festive",

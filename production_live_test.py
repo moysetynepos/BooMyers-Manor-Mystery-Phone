@@ -2,6 +2,8 @@
 """Owner-confirmed, isolated live test of a selected ordinary-case pipeline."""
 
 import argparse
+import copy
+from contextlib import ExitStack
 import getpass
 import json
 import os
@@ -52,6 +54,11 @@ TOKEN_FIELDS = {
     "thoughts": "thoughtsTokenCount",
     "total": "totalTokenCount",
 }
+TEXT_INPUT_PRICE_USD_PER_MILLION = 0.75
+TEXT_OUTPUT_PRICE_USD_PER_MILLION = 3.75
+TEXT_PRICING_VERIFIED_DATE = "2026-12-05"
+TEXT_PRICING_VALID_THROUGH_DATE = "2026-12-31"
+TEXT_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 
 
 def _desktop_directory():
@@ -184,13 +191,63 @@ def _sanitized_error(error):
 def _empty_metrics():
     return {
         "request_count": 0,
+        "successful_request_count": 0,
+        "failed_request_count": 0,
         "request_purposes": [],
         "request_durations_seconds": [],
         "token_usage": {name: None for name in TOKEN_FIELDS},
         "candidate_finish_reasons": [],
         "validation_failures": [],
         "errors": [],
+        "request_attempts": [],
     }
+
+
+def _write_json_atomically(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, path)
+
+
+def _token_cost_estimate(token_usage):
+    if datetime.now().date().isoformat() > TEXT_PRICING_VALID_THROUGH_DATE:
+        return None
+    if not isinstance(token_usage, dict):
+        return None
+    prompt_tokens = token_usage.get("prompt")
+    candidate_tokens = token_usage.get("candidate")
+    thoughts_tokens = token_usage.get("thoughts")
+    if (
+        not isinstance(prompt_tokens, int)
+        or isinstance(prompt_tokens, bool)
+        or not isinstance(candidate_tokens, int)
+        or isinstance(candidate_tokens, bool)
+        or not isinstance(thoughts_tokens, int)
+        or isinstance(thoughts_tokens, bool)
+    ):
+        return None
+    return round(
+        prompt_tokens * TEXT_INPUT_PRICE_USD_PER_MILLION / 1_000_000
+        + (candidate_tokens + thoughts_tokens)
+        * TEXT_OUTPUT_PRICE_USD_PER_MILLION
+        / 1_000_000,
+        6,
+    )
+
+
+def _replay_json_response(response):
+    if isinstance(response, dict) and "candidates" not in response:
+        return copy.deepcopy(response)
+    if not isinstance(response, dict):
+        raise ValueError("A saved model response is not a JSON object.")
+    raw = engine._candidate_text(response).strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
+    return json.loads(raw)
 
 
 def _record_response_metadata(metrics, response):
@@ -308,6 +365,13 @@ def run_confirmed_live_test(
     confirmation=None,
     request_timeout_seconds=None,
     generation_path="production",
+    theme_code="11",
+    difficulty=1,
+    creative_context=None,
+    private_profile=None,
+    audio_library=None,
+    artifact_directory=None,
+    saved_responses=None,
 ):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required")
@@ -316,6 +380,13 @@ def run_confirmed_live_test(
         or generation_path not in PIPELINE_REQUEST_BUDGETS
     ):
         raise ValueError("Unsupported generation pipeline.")
+    if (
+        not isinstance(theme_code, str)
+        or theme_code != "50" and theme_code not in engine.THEMES
+    ):
+        raise ValueError("Unsupported ordinary adventure theme.")
+    if type(difficulty) is not int or difficulty not in engine.DIFFICULTY_PROFILES:
+        raise ValueError("Unsupported adventure difficulty.")
     maximum_request_count = PIPELINE_REQUEST_BUDGETS[generation_path]
 
     base_config = engine.GEMINI_TEXT_CONFIG
@@ -329,11 +400,34 @@ def run_confirmed_live_test(
         ),
         max_output_tokens=base_config.max_output_tokens,
     )
-    artifact_directory = _create_artifact_directory()
+    artifact_directory = (
+        Path(artifact_directory)
+        if artifact_directory is not None
+        else _create_artifact_directory()
+    )
+    artifact_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if saved_responses is None and (
+        (artifact_directory / "request-journal.json").exists()
+        or (artifact_directory / "report.json").exists()
+    ):
+        raise ValueError(
+            "A live comparison cannot reuse an existing attempt directory."
+        )
+    spoiler_directory = artifact_directory / "SPOILERS"
+    spoiler_directory.mkdir(mode=0o700, exist_ok=True)
+    runtime_directory = artifact_directory / (
+        ".replay-runtime" if saved_responses is not None else ".runtime"
+    )
+    runtime_directory.mkdir(mode=0o700, exist_ok=True)
+    journal_path = artifact_directory / "request-journal.json"
     metrics = _empty_metrics()
     started_at = time.monotonic()
+    generation_duration = None
     failure = None
     state = None
+    replay_queue = (
+        list(saved_responses) if saved_responses is not None else None
+    )
     validation_status = {
         "case_structure_validated": False,
         "puzzle_review_passed": False,
@@ -344,6 +438,27 @@ def run_confirmed_live_test(
     real_gemini_text_json = engine.gemini_text_json
     real_validate_case_data = engine.validate_case_data
     real_validate_puzzle_review = engine.validate_puzzle_review
+
+    def save_request_journal():
+        _write_json_atomically(
+            journal_path,
+            {
+                "schema_version": 1,
+                "pipeline": generation_path,
+                "model": config.model,
+                "maximum_authorized_requests": maximum_request_count,
+                "attempted_provider_requests": metrics["request_count"],
+                "successful_provider_requests": metrics[
+                    "successful_request_count"
+                ],
+                "failed_provider_requests": metrics["failed_request_count"],
+                "attempts": metrics["request_attempts"],
+                "billing_note": (
+                    "A request marked in_progress when the process stopped may "
+                    "have been billed; do not retry it without separate approval."
+                ),
+            },
+        )
 
     def measured_api_post(model, payload, request_key, timeout=None):
         if model != config.model:
@@ -373,29 +488,75 @@ def run_confirmed_live_test(
             raise RuntimeError("Unexpected Gemini request timeout")
 
         metrics["request_count"] += 1
+        purpose = (
+            metrics["request_purposes"][-1]
+            if metrics["request_purposes"]
+            else "unknown"
+        )
+        attempt = {
+            "request_number": metrics["request_count"],
+            "purpose": purpose,
+            "model": model,
+            "status": "in_progress",
+            "billing_status": "uncertain_until_response",
+            "started_at": datetime.now().astimezone().isoformat(),
+            "duration_seconds": None,
+            "usage": None,
+            "error": None,
+        }
+        metrics["request_attempts"].append(attempt)
+        save_request_journal()
         request_started_at = time.monotonic()
         try:
             response = real_api_post(model, payload, request_key, timeout=timeout)
         except Exception as error:
-            metrics["request_durations_seconds"].append(
-                round(time.monotonic() - request_started_at, 3)
-            )
-            metrics["errors"].append(_sanitized_error(error))
+            elapsed = round(time.monotonic() - request_started_at, 3)
+            metrics["request_durations_seconds"].append(elapsed)
+            metrics["failed_request_count"] += 1
+            sanitized = _sanitized_error(error)
+            attempt.update({
+                "status": "failed",
+                "duration_seconds": elapsed,
+                "error": sanitized,
+            })
+            metrics["errors"].append(sanitized)
+            save_request_journal()
             raise
 
-        metrics["request_durations_seconds"].append(
-            round(time.monotonic() - request_started_at, 3)
-        )
+        elapsed = round(time.monotonic() - request_started_at, 3)
+        metrics["request_durations_seconds"].append(elapsed)
+        metrics["successful_request_count"] += 1
         _record_response_metadata(metrics, response)
+        attempt.update({
+            "status": "succeeded",
+            "billing_status": "provider_response_received",
+            "duration_seconds": elapsed,
+            "usage": (
+                copy.deepcopy(response.get("usageMetadata"))
+                if isinstance(response, dict)
+                and isinstance(response.get("usageMetadata"), dict)
+                else None
+            ),
+        })
+        save_request_journal()
         _preserve_candidate(
-            artifact_directory, metrics["request_count"], response
+            spoiler_directory, metrics["request_count"], response
         )
         return response
+
+    def deny_replay_provider_request(*_args, **_kwargs):
+        raise RuntimeError("saved_response_replay_provider_call_blocked")
 
     def measured_gemini_text_json(
         prompt, request_key, request_purpose="story_generation"
     ):
         metrics["request_purposes"].append(request_purpose)
+        if replay_queue is not None:
+            if not replay_queue:
+                raise RuntimeError("saved_response_sequence_exhausted")
+            response = replay_queue.pop(0)
+            _record_response_metadata(metrics, response)
+            return _replay_json_response(response)
         try:
             return real_gemini_text_json(
                 prompt, request_key, request_purpose=request_purpose
@@ -424,56 +585,71 @@ def run_confirmed_live_test(
 
     isolated_media_directory = artifact_directory / "media"
     try:
-        with (
-            patch.object(engine, "api_post", side_effect=measured_api_post),
-            patch.object(engine, "gemini_text_json", side_effect=measured_gemini_text_json),
-            patch.object(engine, "validate_case_data", side_effect=measured_validate_case_data),
-            patch.object(
+        engine_config = {
+            "BASE_DIR": str(runtime_directory),
+            "STATE_FILE": str(runtime_directory / "case_state.json"),
+            "HISTORY_FILE": str(runtime_directory / "case_history.json"),
+            "CHRISTMAS_PREPARED_FILE": str(
+                runtime_directory / "christmas_prepared.json"
+            ),
+            "CHRISTMAS_STATUS_FILE": str(
+                runtime_directory / "christmas_status.json"
+            ),
+            "ASTERISK_MEDIA_DIR": str(isolated_media_directory),
+            "MEDIA_DIR": str(isolated_media_directory),
+            "SFX_DIR": str(isolated_media_directory / "sfx"),
+            "OUTPUT_WAV": str(isolated_media_directory / "last_call.wav"),
+            "FALLBACK_TXT": str(isolated_media_directory / "last_fallback.txt"),
+            "LAST_NOTIFICATION_WAV": str(
+                isolated_media_directory / "last_notification.wav"
+            ),
+            "AUDIO_LIBRARY": audio_library,
+            "AUDIO_PRODUCTION_ENABLED": True,
+            "AUDIO_MIX_SETTINGS": {
+                "music_enabled": True,
+                "ambience_enabled": True,
+                "sound_effects_enabled": True,
+                "speech_only": False,
+                "overall_background_gain_db": 0.0,
+            },
+        }
+        generation_started_at = time.monotonic()
+        with ExitStack() as patch_stack:
+            patch_stack.enter_context(patch.object(
+                engine,
+                "api_post",
+                side_effect=(
+                    measured_api_post
+                    if replay_queue is None
+                    else deny_replay_provider_request
+                ),
+            ))
+            patch_stack.enter_context(
+                patch.object(engine, "gemini_text_json", side_effect=measured_gemini_text_json)
+            )
+            patch_stack.enter_context(
+                patch.object(engine, "validate_case_data", side_effect=measured_validate_case_data)
+            )
+            patch_stack.enter_context(patch.object(
                 engine,
                 "validate_puzzle_review",
                 side_effect=measured_validate_puzzle_review,
-            ),
-            patch.object(engine, "BASE_DIR", str(artifact_directory)),
-            patch.object(engine, "GEMINI_TEXT_CONFIG", config),
-            patch.object(
-                engine, "STATE_FILE",
-                str(artifact_directory / "case_state.json"),
-            ),
-            patch.object(
-                engine, "HISTORY_FILE",
-                str(artifact_directory / "case_history.json"),
-            ),
-            patch.object(
-                engine,
-                "CHRISTMAS_PREPARED_FILE",
-                str(artifact_directory / "christmas_prepared.json"),
-            ),
-            patch.object(
-                engine,
-                "CHRISTMAS_STATUS_FILE",
-                str(artifact_directory / "christmas_status.json"),
-            ),
-            patch.object(engine, "ASTERISK_MEDIA_DIR", str(isolated_media_directory)),
-            patch.object(engine, "MEDIA_DIR", str(isolated_media_directory)),
-            patch.object(engine, "SFX_DIR", str(isolated_media_directory / "sfx")),
-            patch.object(
-                engine,
-                "OUTPUT_WAV",
-                str(isolated_media_directory / "last_call.wav"),
-            ),
-            patch.object(
-                engine,
-                "FALLBACK_TXT",
-                str(isolated_media_directory / "last_fallback.txt"),
-            ),
-        ):
+            ))
+            patch_stack.enter_context(patch.object(engine, "GEMINI_TEXT_CONFIG", config))
+            for name, value in engine_config.items():
+                patch_stack.enter_context(patch.object(engine, name, value))
             state = engine.generate_full_case(
-                "11",
-                1,
+                theme_code,
+                difficulty,
                 api_key,
                 stage_count=5,
                 persist_active=True,
                 generation_path=generation_path,
+                creative_context=creative_context,
+                private_profile=private_profile,
+            )
+            generation_duration = round(
+                time.monotonic() - generation_started_at, 3
             )
             if generation_path == "modular_experimental":
                 validation_status["puzzle_review_passed"] = True
@@ -484,6 +660,8 @@ def run_confirmed_live_test(
             validation_status["isolated_game_state_saved"] = True
     except Exception as error:
         failure = _sanitized_error(error)
+    if generation_duration is None:
+        generation_duration = round(time.monotonic() - generation_started_at, 3)
 
     errors = list(metrics["errors"])
     if failure and failure not in errors:
@@ -496,14 +674,45 @@ def run_confirmed_live_test(
     report = {
         "status": "passed" if failure is None else "failed",
         "generation_path": generation_path,
+        "theme_code": theme_code,
+        "difficulty": difficulty,
+        "creative_selection": (
+            engine.creative_resources.selection_metadata(creative_context)
+            if creative_context is not None
+            else None
+        ),
+        "personalisation_profile_selected": private_profile is not None,
         "model": config.model,
         "thinking_level": config.thinking_level,
         "request_timeout_seconds": config.request_timeout_seconds,
         "maximum_request_count": maximum_request_count,
         "actual_request_count": metrics["request_count"],
+        "successful_request_count": metrics["successful_request_count"],
+        "failed_request_count": metrics["failed_request_count"],
+        "reused_saved_response_count": (
+            len(saved_responses) - len(replay_queue)
+            if replay_queue is not None
+            else 0
+        ),
         "request_purposes": metrics["request_purposes"],
         "request_durations_seconds": metrics["request_durations_seconds"],
+        "generation_duration_seconds": generation_duration,
         "token_usage": metrics["token_usage"],
+        "estimated_text_cost_usd": _token_cost_estimate(
+            metrics["token_usage"]
+        ),
+        "text_pricing": {
+            "verified_date": TEXT_PRICING_VERIFIED_DATE,
+            "valid_through_date": TEXT_PRICING_VALID_THROUGH_DATE,
+            "source": TEXT_PRICING_URL,
+            "input_usd_per_million_tokens": TEXT_INPUT_PRICE_USD_PER_MILLION,
+            "output_usd_per_million_tokens": TEXT_OUTPUT_PRICE_USD_PER_MILLION,
+            "estimate_note": (
+                "List-price token estimate only; actual provider billing, free "
+                "tier eligibility, taxes, and project terms may differ. Reverify "
+                "pricing if running after the listed validity date."
+            ),
+        },
         "candidate_finish_reasons": metrics["candidate_finish_reasons"],
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
         "tts_request_count": 0,
@@ -515,12 +724,11 @@ def run_confirmed_live_test(
         "error_category": error_category,
         "validation_failures": metrics["validation_failures"],
         "errors": errors,
+        "request_attempts": metrics["request_attempts"],
         "artifact_directory_name": artifact_directory.name,
     }
     report_path = artifact_directory / "report.json"
-    report_path.write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
-    )
+    _write_json_atomically(report_path, report)
     return report, report_path
 
 
