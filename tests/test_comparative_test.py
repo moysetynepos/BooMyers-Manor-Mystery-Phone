@@ -1096,7 +1096,7 @@ class ComparativeTestTests(unittest.TestCase):
                 {call.kwargs["generation_path"] for call in calls},
                 {"production", "modular_experimental"},
             )
-            self.assertTrue(run_directory.is_relative_to(results_root))
+            self.assertTrue(run_directory.is_relative_to(results_root.resolve()))
             self.assertEqual(
                 manifest["maximum_authorized_text_requests"], 7
             )
