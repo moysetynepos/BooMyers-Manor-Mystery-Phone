@@ -18,3 +18,12 @@ These standards apply to every change in this repository:
   relevant platform-specific behavior.
 - Keep owner-facing recovery usable without programming knowledge, manual JSON
   inspection, or lengthy command-line investigations.
+- Treat Windows as the primary target from the start. Account for filesystem
+  paths (including equivalent short and long names), temporary-file cleanup and
+  open handles, subprocess arguments, console input, and cancellation; test
+  filesystem behavior rather than assuming path strings are identical.
+- Carry resolved CI failures forward as regression cases. Fix compatibility
+  assumptions instead of weakening tests to make checks pass.
+- Run relevant automated checks before completion. When Windows is unavailable
+  locally, use the Windows GitHub check and distinguish CI coverage from owner
+  machine testing.
