@@ -1307,7 +1307,7 @@ def run_comparison(
     )
     theme_id = context["theme_id"]
     plan = comparison_plan(resolved_theme_code, difficulty, pipelines)
-    results_root = Path(results_root).expanduser()
+    results_root = Path(results_root).expanduser().resolve()
     run_id = run_id or _new_run_id()
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", run_id):
         raise ComparativeTestError("The comparison identifier is invalid.")
