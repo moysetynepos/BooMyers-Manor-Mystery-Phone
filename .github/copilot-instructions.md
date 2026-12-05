@@ -1,0 +1,29 @@
+# Repository development standards
+
+These standards apply to every change in this repository:
+
+- Anticipate foreseeable failures while implementing each feature; make useful
+  diagnostics and recovery part of the feature rather than a later add-on.
+- When something fails, report what failed, where it failed, why it failed when
+  known, relevant expected and actual values, provider errors, processing stage,
+  exception details, and a recommended next action.
+- Preserve enough technical evidence to diagnose problems without requiring an
+  owner to reproduce them unnecessarily. Automatically save a concise,
+  human-readable report in the established local test-results location after
+  each test or preparation operation, including failures and cancellations.
+- Never include credentials, tokens, or other secrets in diagnostic output.
+- Preserve successful work if later processing fails. Never automatically
+  repeat a paid provider request; require appropriate, explicit authorization.
+- Test failure handling and recovery alongside successful operation, including
+  relevant platform-specific behavior.
+- Keep owner-facing recovery usable without programming knowledge, manual JSON
+  inspection, or lengthy command-line investigations.
+- Treat Windows as the primary target from the start. Account for filesystem
+  paths (including equivalent short and long names), temporary-file cleanup and
+  open handles, subprocess arguments, console input, and cancellation; test
+  filesystem behavior rather than assuming path strings are identical.
+- Carry resolved CI failures forward as regression cases. Fix compatibility
+  assumptions instead of weakening tests to make checks pass.
+- Run relevant automated checks before completion. When Windows is unavailable
+  locally, use the Windows GitHub check and distinguish CI coverage from owner
+  machine testing.

@@ -12,6 +12,7 @@ import random
 import re
 import shutil
 import sys
+import subprocess
 import time
 import uuid
 import wave
@@ -155,12 +156,209 @@ def _read_json(path):
 
 
 def default_results_root():
+    return (
+        production_live_test._desktop_directory()
+        / "BooMyers-Test-Results"
+        / "Assignment-23"
+    )
+
+
+def _legacy_results_root():
     return Path.home() / "Documents" / "BooMyers-Test-Results" / "Assignment-23"
 
 
 def diagnostic_audio_library(results_root, library_id="default"):
     root = Path(results_root) / "resources" / "audio-libraries" / library_id
+    try:
+        is_default_root = Path(results_root).expanduser().resolve() == (
+            default_results_root().expanduser().resolve()
+        )
+    except OSError:
+        is_default_root = False
+    legacy_root = (
+        _legacy_results_root() / "resources" / "audio-libraries" / library_id
+    )
+    if (
+        is_default_root
+        and not (root / "catalog.v1.json").is_file()
+        and (legacy_root / "catalog.v1.json").is_file()
+    ):
+        root = legacy_root
     return audio_library.AudioLibrary(root)
+
+
+def _safe_diagnostic_text(value):
+    value = str(value or "")
+    value = re.sub(
+        r"(?i)(x-goog-api-key|gemini_api_key|api[_-]?key)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        value,
+    )
+    value = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "[REDACTED]", value)
+    value = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", value)
+    value = value.replace(str(Path.home()), "[home]")
+    return re.sub(r"[\r\n\t]+", " ", value).strip()[:500]
+
+
+def _write_diagnostic_report(
+    results_root,
+    operation,
+    status,
+    *,
+    result=None,
+    error=None,
+    started_at=None,
+):
+    results_root = Path(results_root)
+    report_directory = results_root / "diagnostics"
+    timestamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    report_path = report_directory / (
+        f"assignment-23-{timestamp}-{uuid.uuid4().hex[:8]}.txt"
+    )
+    lines = [
+        "BooMyers Assignment 23 operation report",
+        f"Operation: {_safe_diagnostic_text(operation)}",
+        f"Status: {_safe_diagnostic_text(status)}",
+        f"Started: {time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(started_at or time.time()))}",
+        f"Finished: {time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime())}",
+        f"Results folder: {results_root}",
+    ]
+    if isinstance(result, dict):
+        for field in (
+            "id",
+            "job_id",
+            "result_location",
+            "actual_attempted_paid_requests",
+            "approved_paid_music_requests",
+            "actual_attempted_requests",
+            "approved_request_budget",
+        ):
+            if field in result:
+                lines.append(
+                    f"{field.replace('_', ' ').title()}: "
+                    f"{_safe_diagnostic_text(result[field])}"
+                )
+        message = result.get("message")
+        if message:
+            lines.append(f"Details: {_safe_diagnostic_text(message)}")
+        items = result.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") in {
+                    "failed",
+                    "needs_review",
+                    "uncertain",
+                    "blocked",
+                    "cancelled",
+                }:
+                    lines.extend((
+                        "",
+                        f"Item: {_safe_diagnostic_text(item.get('asset_id', 'unknown'))}",
+                        f"  Stage: {_safe_diagnostic_text(item.get('processing_stage', 'not recorded'))}",
+                        f"  Status: {_safe_diagnostic_text(item.get('status'))}",
+                        f"  Failure: {_safe_diagnostic_text(item.get('error', 'No failure detail was recorded.'))}",
+                    ))
+                    for field, label in (
+                        ("duration_diagnostics", "Duration measurements"),
+                        ("source_diagnostics", "Provider diagnostics"),
+                    ):
+                        details = item.get(field)
+                        if isinstance(details, dict):
+                            lines.append(f"  {label}:")
+                            for key, value in details.items():
+                                if key == "network_or_api_error_details":
+                                    for detail in value if isinstance(value, list) else []:
+                                        lines.append(
+                                            f"    Provider error: {_safe_diagnostic_text(detail)}"
+                                        )
+                                elif isinstance(value, (str, int, float, bool)):
+                                    lines.append(
+                                        f"    {key.replace('_', ' ')}: "
+                                        f"{_safe_diagnostic_text(value)}"
+                                    )
+    if error is not None:
+        lines.extend((
+            "",
+            f"Exception: {type(error).__name__}",
+            f"Failure: {_safe_diagnostic_text(_sanitized_local_error(error))}",
+        ))
+        traceback_frames = []
+        current = error.__traceback__
+        while current is not None:
+            code = current.tb_frame.f_code
+            traceback_frames.append(
+                f"{Path(code.co_filename).name}:{current.tb_lineno} in {code.co_name}"
+            )
+            current = current.tb_next
+        if traceback_frames:
+            lines.append("Failure location:")
+            lines.extend(f"  {frame}" for frame in traceback_frames[-8:])
+        diagnostics = getattr(error, "diagnostics", None)
+        if isinstance(diagnostics, dict):
+            lines.append("Technical diagnostics:")
+            for key, value in diagnostics.items():
+                lines.append(
+                    f"  {key.replace('_', ' ')}: {_safe_diagnostic_text(value)}"
+                )
+    if status in {"failed", "completed_with_errors", "uncertain"}:
+        next_action = (
+            "Review the failed stage and saved job details. Resume or recover the "
+            "existing item where available; authorize a new paid request only when "
+            "you intend to pay for another generation."
+        )
+    elif status == "cancelled":
+        next_action = (
+            "The operation stopped cleanly. Existing assets and the preparation "
+            "journal were retained; resume the existing job if you want to continue."
+        )
+    elif status == "awaiting_approval":
+        next_action = (
+            "Review the remaining optional items. No additional paid request will "
+            "run without a separate approval."
+        )
+    else:
+        next_action = "No recovery action is currently required."
+    lines.extend(("", f"Recommended next action: {next_action}", ""))
+    try:
+        report_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(report_directory, 0o700)
+        temporary_path = report_path.with_name(report_path.name + ".tmp")
+        with temporary_path.open("w", encoding="utf-8", newline="\n") as report:
+            report.write("\n".join(lines))
+            report.flush()
+            os.fsync(report.fileno())
+        os.replace(temporary_path, report_path)
+    except OSError as report_error:
+        print(
+            "DIAGNOSTIC REPORT COULD NOT BE SAVED at "
+            f"{report_path}: {_sanitized_local_error(report_error)}",
+            file=sys.stderr,
+        )
+        return None
+    print(f"\nDIAGNOSTIC REPORT: {report_path}")
+    print(f"Results folder: {results_root}")
+    return report_path
+
+
+def _open_results_folder(results_root):
+    results_root = Path(results_root).resolve()
+    if os.name == "nt":
+        startfile = getattr(os, "startfile", None)
+        if startfile is None:
+            raise ComparativeTestError("Windows could not open the results folder.")
+        startfile(os.fspath(results_root))
+    else:
+        command = ["open"] if sys.platform == "darwin" else ["xdg-open"]
+        try:
+            subprocess.Popen([*command, os.fspath(results_root)])
+        except OSError as error:
+            raise ComparativeTestError(
+                "The results folder could not be opened; use this location: "
+                f"{results_root} ({_sanitized_local_error(error)})"
+            ) from error
 
 
 def _theme_code_for_id(theme_id):
@@ -1334,10 +1532,13 @@ def run_comparison(
     _write_json(run_directory / "audio-catalogue-revisions.json", catalogue)
     audio_root = Path(library.root)
     try:
-        audio_root_relative = audio_root.relative_to(results_root).as_posix()
+        audio_root_relative = Path(
+            os.path.relpath(audio_root, results_root)
+        ).as_posix()
     except ValueError as error:
         raise ComparativeTestError(
-            "The diagnostic audio library must be inside isolated test storage."
+            "The saved audio library is on a different drive and cannot be "
+            "referenced from this results folder."
         ) from error
 
     run_manifest = {
@@ -2552,7 +2753,7 @@ def _run_text_comparison(results_root):
         "After reviewing the catalogue, type AUDIO FROZEN to continue: "
     ).strip() != "AUDIO FROZEN":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Audio catalogue review was not confirmed."}
     print("\nPaid text-generation plan")
     print(f"  Theme: {plan['theme']} (requested dial code {requested_theme_code})")
     print(f"  Difficulty: {difficulty}")
@@ -2592,12 +2793,12 @@ def _run_text_comparison(results_root):
     print(f"  {plan['cost_note']}")
     if not _confirm_reverified_pricing(TEXT_PRICING, "text-generation"):
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Pricing was not reverified."}
     if input(
         "\nTo authorize only this selected comparison, type RUN: "
     ).strip() != "RUN":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Paid comparison was not authorized."}
     api_key = _owner_api_key()
 
     def continue_after_failure(reports):
@@ -2639,6 +2840,11 @@ def _run_text_comparison(results_root):
         "Manifest status: "
         f"{manifest['status']}. Reopening results does not regenerate responses."
     )
+    return {
+        "status": manifest["status"],
+        "result_location": str(run_directory),
+        "pipeline_results": manifest.get("pipeline_results", {}),
+    }
 
 
 def _resume_text_comparison():
@@ -2656,6 +2862,7 @@ def _resume_text_comparison():
     print(f"Comparison status: {manifest.get('status')}")
     for pipeline, report in reports.items():
         print(f"  {pipeline}: {report.get('status')}")
+    return {"status": manifest.get("status", "completed"), "items": []}
 
 
 def _export_android_review_action():
@@ -2671,14 +2878,15 @@ def _export_android_review_action():
                 "No packages were exported. The same local private profile is "
                 "needed to remove its exact details from portable files."
             )
-            return
+            return {"status": "cancelled", "message": "The required private profile was not selected."}
     packages = export_android_review_packages(run_directory, private_profile)
     if not packages:
         print("No completed case was ready for export.")
-        return
+        return {"status": "not_needed", "message": "No completed case was ready for export."}
     print("Created three separate portable packages for each completed case:")
     for package in packages:
         print(f"  {package}")
+    return {"status": "completed", "result_location": str(run_directory)}
     print(
         "Upload the ANSWER-BLIND package's Markdown evidence and scorecard "
         "to ChatGPT first. Keep EDITORIAL-SPOILERS separate until the independent "
@@ -2780,7 +2988,10 @@ def _run_audio_scene(results_root):
                 "The run used a private profile. Use the Android export action "
                 "and select the same local profile to refresh review packages safely."
             )
-        return
+        return {
+            "status": "completed",
+            "result_location": str(selected_attempt),
+        }
     turns = []
     state, _runtime = _load_state_for_pipeline(
         run_directory / "pipelines" / pipeline
@@ -2820,7 +3031,7 @@ def _run_audio_scene(results_root):
     if time.strftime("%Y-%m-%d", time.gmtime()) > TTS_PRICING["valid_through_date"]:
         if not _confirm_reverified_pricing(TTS_PRICING, "TTS"):
             print("No provider request was made.")
-            return
+            return {"status": "cancelled", "message": "Pricing was not reverified."}
     if existing_attempts:
         print(
             "Previous incomplete attempts: "
@@ -2845,11 +3056,11 @@ def _run_audio_scene(results_root):
     ).strip()
     if not budget_text.isdigit():
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "No valid provider attempt budget was entered."}
     budget = int(budget_text)
     if not 1 <= budget <= theoretical_maximum:
         print("No provider request was made; the approved count is out of range.")
-        return
+        return {"status": "cancelled", "message": "The requested attempt budget was outside the allowed range."}
     print(
         f"Authorizing at most {budget} TTS provider attempts for this scene. "
         "This application-level count is not an exact monetary billing cap; "
@@ -2859,12 +3070,12 @@ def _run_audio_scene(results_root):
         "Confirm the written adventure was reviewed first; type REVIEWED: "
     ).strip() != "REVIEWED":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "The written adventure review was not confirmed."}
     if input(
         "To authorize this separate paid audio attempt, type RUN AUDIO: "
     ).strip() != "RUN AUDIO":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Paid audio was not authorized."}
     api_key = _owner_api_key()
     report = synthesize_representative_scene(
         run_directory=run_directory,
@@ -2892,6 +3103,10 @@ def _run_audio_scene(results_root):
             "The run used a private profile. Use the Android export action "
             "and select the same local profile to refresh review packages safely."
         )
+    return {
+        "status": report.get("status", "completed"),
+        "result_location": str(report.get("attempt_directory", scene_directory)),
+    }
 
 
 def _wait_for_preparation_job(manager, job_id):
@@ -2909,7 +3124,16 @@ def _wait_for_preparation_job(manager, job_id):
                 return job
             time.sleep(0.5)
     except KeyboardInterrupt:
-        manager.cancel_job(job_id)
+        try:
+            manager.cancel_job(job_id)
+        except audio_preparation.AudioPreparationError:
+            current = manager.get_job(job_id)
+            if current is None or current["status"] in {
+                "created",
+                "queued",
+                "running",
+            }:
+                raise
         print("\nCancellation requested. The job journal is retained.")
         while True:
             job = manager.get_job(job_id)
@@ -2936,6 +3160,8 @@ def _prepare_free_audio(results_root):
             "Commons formats may require these tools."
         )
     plans = manager.collection_plans()
+    if not plans:
+        return {"status": "not_needed", "message": "No curated audio collections are available."}
     selected = _choose(
         "Select a curated audio collection (free/procedural and Commons only):",
         [
@@ -2952,7 +3178,7 @@ def _prepare_free_audio(results_root):
     )
     if input("Start this free/local preparation? Type PREPARE: ").strip() != "PREPARE":
         print("No audio preparation was started.")
-        return
+        return {"status": "cancelled", "message": "Free audio preparation was not started."}
     job = manager.start_collection(
         plan["id"], max_approved_music_requests=0, confirm_paid_music=False
     )
@@ -2978,6 +3204,7 @@ def _prepare_free_audio(results_root):
                 f"  {item['asset_id']}: {item['status']} — "
                 f"{item.get('error') or 'No additional failure details were recorded.'}"
             )
+    return result
 
 
 def _prepare_paid_music(results_root):
@@ -2997,7 +3224,7 @@ def _prepare_paid_music(results_root):
             + ". Install FFmpeg/ffprobe for your Windows user and restart this "
             "tool. No provider request was made."
         )
-        return
+        return {"status": "blocked", "message": "FFmpeg/ffprobe are unavailable."}
     manager = audio_preparation.AudioPreparationManager(library, engine)
     plans = [
         plan for plan in manager.collection_plans()
@@ -3005,7 +3232,7 @@ def _prepare_paid_music(results_root):
     ]
     if not plans:
         print("No missing optional Lyria clips are available to prepare.")
-        return
+        return {"status": "not_needed", "message": "No missing optional Lyria clips are available."}
     selected = _choose(
         "Select a curated collection for optional paid music preparation:",
         [
@@ -3022,7 +3249,7 @@ def _prepare_paid_music(results_root):
             "The recorded pricing check has expired. Recheck current "
             "model availability, project eligibility, and pricing first."
         )
-        return
+        return {"status": "blocked", "message": "Lyria pricing must be reverified."}
     print(
         f"Last checked {plan['music_pricing_verified_date']}: "
         + "; ".join(
@@ -3065,7 +3292,7 @@ def _prepare_paid_music(results_root):
     ).strip()
     if not count_text.isdigit() or not 1 <= int(count_text) <= missing_clips:
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "No valid music request count was selected."}
     request_count = int(count_text)
     selected_specs = missing_specs[:request_count]
     print("This batch will attempt each selected asset at most once:")
@@ -3109,13 +3336,13 @@ def _prepare_paid_music(results_root):
         "eligibility, type PRICES VERIFIED: "
     ).strip() != "PRICES VERIFIED":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Lyria pricing was not reverified."}
     if input(
         "To explicitly authorize this optional music batch, type "
         "RUN MUSIC to approve this batch: "
     ).strip() != "RUN MUSIC":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Lyria generation was not authorized."}
     api_key = _owner_api_key()
     prior_key = os.environ.get("GEMINI_API_KEY")
     os.environ["GEMINI_API_KEY"] = api_key
@@ -3152,6 +3379,7 @@ def _prepare_paid_music(results_root):
         )
     else:
         print("The provider did not return token-usage metadata for this batch.")
+    return result
 
 
 def _prepare_operator_sample(results_root):
@@ -3163,13 +3391,13 @@ def _prepare_operator_sample(results_root):
     ]
     if not missing:
         print("All built-in Operator phrases are already available.")
-        return
+        return {"status": "not_needed", "message": "All Operator phrases are already available."}
     phrase_count = input(
         f"How many of the {len(missing)} missing phrases to prepare? "
     ).strip()
     if not phrase_count.isdigit() or not 1 <= int(phrase_count) <= len(missing):
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "No valid Operator phrase count was selected."}
     selected = missing[:int(phrase_count)]
     print(
         f"Selected {len(selected)} missing Operator phrases. Maximum initial "
@@ -3196,7 +3424,7 @@ def _prepare_operator_sample(results_root):
         )
     elif not _confirm_reverified_pricing(TTS_PRICING, "TTS"):
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "TTS pricing was not reverified."}
     print(
         f"Pricing source: {TTS_PRICING['source']}. Confirm current model "
         "availability, paid-tier eligibility, and existing project balance."
@@ -3205,7 +3433,7 @@ def _prepare_operator_sample(results_root):
         "To approve this separate paid preparation batch, type RUN OPERATOR: "
     ).strip() != "RUN OPERATOR":
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "Operator synthesis was not authorized."}
     api_key = _owner_api_key()
     prior_key = os.environ.get("GEMINI_API_KEY")
     os.environ["GEMINI_API_KEY"] = api_key
@@ -3226,6 +3454,7 @@ def _prepare_operator_sample(results_root):
         f"Operator batch finished: {result['status']}; "
         f"{result.get('actual_attempted_requests', 0)} provider attempts recorded."
     )
+    return result
 
 
 def _retry_audio_preparation_item(results_root):
@@ -3243,7 +3472,7 @@ def _retry_audio_preparation_item(results_root):
             eligible_jobs.append((job, eligible_items))
     if not eligible_jobs:
         print("No failed or uncertain audio items are available to retry.")
-        return
+        return {"status": "not_needed", "message": "No retryable audio items are available."}
     job_index = _choose(
         "Select the preparation job containing an uncertain or failed item:",
         [
@@ -3263,11 +3492,22 @@ def _retry_audio_preparation_item(results_root):
         ],
     )
     item = items[item_index]
-    paid_retry = (
+    recover_saved_response = (
+        item.get("source_kind") == "google_lyria"
+        and item.get("recovery_available") is True
+    )
+    paid_retry = not recover_saved_response and (
         job["kind"] == "operator_speech"
         or item.get("source_kind") == "google_lyria"
     )
-    if not paid_retry:
+    if recover_saved_response:
+        print(
+            "The paid Lyria response is already saved locally. This recovery "
+            "retries only local validation and conversion; no provider request "
+            "or additional approval is needed."
+        )
+        confirmation = "RECOVER LOCAL"
+    elif not paid_retry:
         print(
             "This procedural/Commons retry makes no paid provider request and "
             "will not regenerate successful items."
@@ -3284,7 +3524,7 @@ def _retry_audio_preparation_item(results_root):
             TTS_PRICING, "TTS"
         ):
             print("No provider request was made.")
-            return
+            return {"status": "cancelled", "message": "TTS pricing was not reverified."}
         confirmation = "RUN OPERATOR RETRY"
     elif item.get("source_kind") == "google_lyria":
         if not library.ffmpeg_path or not library.ffprobe_path:
@@ -3292,27 +3532,28 @@ def _retry_audio_preparation_item(results_root):
                 "Lyria retry is unavailable because ffmpeg/ffprobe are missing "
                 "from PATH. No provider request was made."
             )
-            return
-        plan = audio_preparation.AudioPreparationManager(
-            library, engine
-        ).collection_plan(job["collection_id"])
-        if not plan["music_prices_usd_per_generation"]:
+            return {"status": "blocked", "message": "FFmpeg/ffprobe are unavailable."}
+        if not recover_saved_response:
+            plan = audio_preparation.AudioPreparationManager(
+                library, engine
+            ).collection_plan(job["collection_id"])
+            if not plan["music_prices_usd_per_generation"]:
+                print(
+                    "The Lyria pricing check has expired. Reverify model "
+                    "availability and pricing before retrying."
+                )
+                return {"status": "blocked", "message": "Lyria pricing must be reverified."}
+            model = item.get("model")
+            if model not in plan["music_prices_usd_per_generation"]:
+                print("The retry's approved model and price could not be verified.")
+                return {"status": "blocked", "message": "The original Lyria model price could not be verified."}
+            unit_price = plan["music_prices_usd_per_generation"][model]
             print(
-                "The Lyria pricing check has expired. Reverify model "
-                "availability and pricing before retrying."
+                f"One optional Lyria retry uses {model}; estimate "
+                f"US${unit_price:.2f} per generation before tax. Verify the "
+                "existing project's eligibility and current pricing."
             )
-            return
-        model = item.get("model")
-        if model not in plan["music_prices_usd_per_generation"]:
-            print("The retry's approved model and price could not be verified.")
-            return
-        unit_price = plan["music_prices_usd_per_generation"][model]
-        print(
-            f"One optional Lyria retry uses {model}; estimate "
-            f"US${unit_price:.2f} per generation before tax. Verify the "
-            "existing project's eligibility and current pricing."
-        )
-        confirmation = "RUN MUSIC RETRY"
+            confirmation = "RUN MUSIC RETRY"
     if input(
         (
             f"To authorize this one separate paid attempt, type {confirmation}: "
@@ -3321,7 +3562,7 @@ def _retry_audio_preparation_item(results_root):
         )
     ).strip() != confirmation:
         print("No provider request was made.")
-        return
+        return {"status": "cancelled", "message": "The retry was not confirmed."}
     if paid_retry:
         api_key = _owner_api_key()
         prior_key = os.environ.get("GEMINI_API_KEY")
@@ -3356,6 +3597,7 @@ def _retry_audio_preparation_item(results_root):
         f"{result.get('actual_attempted_requests', result.get('actual_attempted_paid_requests', 0))} "
         "attempts recorded."
     )
+    return result
 
 
 def _create_music_derivative(results_root):
@@ -3368,7 +3610,7 @@ def _create_music_derivative(results_root):
     ]
     if not masters:
         print("No validated music masters are available for local editing.")
-        return
+        return {"status": "not_needed", "message": "No validated music masters are available."}
     source = masters[_choose(
         "Choose an existing master; it will remain unchanged:",
         [
@@ -3385,7 +3627,7 @@ def _create_music_derivative(results_root):
     ]
     if not duration_options:
         print("The selected recording is too short for a useful derivative.")
-        return
+        return {"status": "cancelled", "message": "The selected master is too short."}
     duration = duration_options[_choose(
         "Choose a local telephone cue length; no provider request is made:",
         [f"{seconds} seconds" for seconds in duration_options],
@@ -3398,13 +3640,13 @@ def _create_music_derivative(results_root):
         start = float(start_text)
     except ValueError:
         print("No derivative was created; enter a number of seconds.")
-        return
+        return {"status": "cancelled", "message": "An invalid edit start time was entered."}
     suffix = input(
         "Short stable suffix for the new asset ID (for example opening): "
     ).strip().lower()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", suffix):
         print("No derivative was created; the asset ID suffix is invalid.")
-        return
+        return {"status": "cancelled", "message": "An invalid derivative ID suffix was entered."}
     asset_id = f"{source['id']}.edit.{suffix}"
     result = manager.create_music_derivative(
         source["id"],
@@ -3421,6 +3663,7 @@ def _create_music_derivative(results_root):
         f"Created local derivative {result['id']} revision {result['revision']}; "
         "the source master remains unchanged and telephone WAV was validated."
     )
+    return {"status": "completed", "result_location": str(library.root)}
 
 
 def main(argv=None):
@@ -3433,10 +3676,13 @@ def main(argv=None):
         "--results-root",
         type=Path,
         default=default_results_root(),
-        help="Isolated local results directory (default: Documents).",
+        help=(
+            "Isolated local results directory "
+            "(default: Desktop/BooMyers-Test-Results/Assignment-23)."
+        ),
     )
     arguments = parser.parse_args(argv)
-    results_root = arguments.results_root.expanduser()
+    results_root = arguments.results_root.expanduser().resolve()
     actions = (
         "Run one approved text comparison",
         "Resume interrupted text-response validation offline",
@@ -3449,31 +3695,64 @@ def main(argv=None):
         "Create a local music derivative",
         "Export validated diagnostic audio assets for later transfer",
         "Import a validated audio bundle into isolated test storage",
+        "Open the results folder",
         "Exit",
     )
+    operation = "Starting diagnostic"
+    operation_result = None
+    error = None
+    status = "failed"
+    return_code = 0
+    started_at = time.time()
+    write_report = True
     try:
         results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(results_root, 0o700)
+        print(f"Results folder: {results_root}")
+        legacy_catalog = (
+            _legacy_results_root()
+            / "resources"
+            / "audio-libraries"
+            / "default"
+            / "catalog.v1.json"
+        )
+        current_catalog = (
+            results_root
+            / "resources"
+            / "audio-libraries"
+            / "default"
+            / "catalog.v1.json"
+        )
+        if (
+            results_root == default_results_root().expanduser().resolve()
+            and legacy_catalog.is_file()
+            and not current_catalog.is_file()
+        ):
+            print(
+                "Existing Documents audio assets and preparation history will "
+                "be reused in place; no files are copied or overwritten."
+            )
         action = _choose("BooMyers Assignment 23 diagnostic:", actions)
+        operation = actions[action]
         if action == 0:
-            _run_text_comparison(results_root)
+            operation_result = _run_text_comparison(results_root)
         elif action == 1:
-            _resume_text_comparison()
+            operation_result = _resume_text_comparison()
         elif action == 2:
-            _run_audio_scene(results_root)
+            operation_result = _run_audio_scene(results_root)
         elif action == 3:
-            _prepare_free_audio(results_root)
+            operation_result = _prepare_free_audio(results_root)
         elif action == 4:
-            _prepare_paid_music(results_root)
+            operation_result = _prepare_paid_music(results_root)
         elif action == 5:
-            _prepare_operator_sample(results_root)
+            operation_result = _prepare_operator_sample(results_root)
         elif action == 6:
-            _retry_audio_preparation_item(results_root)
+            operation_result = _retry_audio_preparation_item(results_root)
         elif action == 7:
-            _export_android_review_action()
+            operation_result = _export_android_review_action()
         elif action == 8:
-            _create_music_derivative(results_root)
+            operation_result = _create_music_derivative(results_root)
         elif action == 9:
             library = diagnostic_audio_library(results_root, library_id="default")
             destination = results_root / "transfer" / "audio-library-a23.zip"
@@ -3487,6 +3766,10 @@ def main(argv=None):
                 "The archive includes stable IDs, revisions, source rights, and "
                 "attribution; it contains no generated cases or game state."
             )
+            operation_result = {
+                "status": "completed",
+                "result_location": str(destination),
+            }
         elif action == 10:
             library = diagnostic_audio_library(results_root, library_id="default")
             source = Path(
@@ -3500,24 +3783,81 @@ def main(argv=None):
                 "Import only into isolated Assignment 23 test storage? Type IMPORT: "
             ).strip() != "IMPORT":
                 print("No bundle was imported.")
-                return 0
-            result = import_audio_library_bundle(library, source)
-            print(
-                f"Imported {result['imported_asset_count']} assets and "
-                f"{result['imported_revision_count']} recordings/revisions into "
-                "isolated test storage. Existing IDs were not overwritten."
+                operation_result = {
+                    "status": "cancelled",
+                    "message": "Audio bundle import was not confirmed.",
+                }
+            else:
+                imported = import_audio_library_bundle(library, source)
+                print(
+                    f"Imported {imported['imported_asset_count']} assets and "
+                    f"{imported['imported_revision_count']} recordings/revisions into "
+                    "isolated test storage. Existing IDs were not overwritten."
+                )
+                operation_result = {
+                    "status": "completed",
+                    **imported,
+                    "result_location": str(library.root),
+                }
+        elif action == 11:
+            _open_results_folder(results_root)
+            operation_result = {
+                "status": "completed",
+                "result_location": str(results_root),
+            }
+        else:
+            status = "completed"
+            write_report = False
+        if write_report:
+            result_status = (
+                operation_result.get("status")
+                if isinstance(operation_result, dict)
+                else None
             )
-        return 0
-    except (ComparativeTestError, audio_preparation.AudioPreparationError) as error:
-        print(f"Assignment 23 diagnostic error: {error}", file=sys.stderr)
-        return 1
-    except (OSError, ValueError) as error:
+            status = result_status or "completed"
+            if status == "completed_with_failures":
+                status = "completed_with_errors"
+            elif status == "resumed_offline_no_paid_requests":
+                status = "completed"
+    except (ComparativeTestError, audio_preparation.AudioPreparationError) as caught:
+        error = caught
+        status = "failed"
+        return_code = 1
+        print(f"Assignment 23 diagnostic error: {caught}", file=sys.stderr)
+    except (OSError, ValueError) as caught:
+        error = caught
+        status = "failed"
+        return_code = 1
         print(
             "Assignment 23 could not complete the selected local action "
-            f"({_sanitized_local_error(error)}).",
+            f"({_sanitized_local_error(caught)}).",
             file=sys.stderr,
         )
-        return 1
+    except (KeyboardInterrupt, EOFError) as caught:
+        error = caught if isinstance(caught, KeyboardInterrupt) else None
+        status = "cancelled"
+        return_code = 130 if isinstance(caught, KeyboardInterrupt) else 0
+        print("\nAssignment 23 operation cancelled; existing work was retained.")
+    except Exception as caught:
+        error = caught
+        status = "failed"
+        return_code = 1
+        print(
+            "Assignment 23 encountered an unexpected local failure "
+            f"({_sanitized_local_error(caught)}).",
+            file=sys.stderr,
+        )
+    finally:
+        if write_report:
+            _write_diagnostic_report(
+                results_root,
+                operation,
+                status,
+                result=operation_result,
+                error=error,
+                started_at=started_at,
+            )
+    return return_code
 
 
 if __name__ == "__main__":
