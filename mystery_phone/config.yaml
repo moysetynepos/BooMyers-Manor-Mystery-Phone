@@ -6,6 +6,11 @@ url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
 arch:
   - amd64
   - aarch64
+ingress: true
+ingress_port: 8766
+panel_title: Audio Library
+panel_icon: mdi:music-box-multiple
+panel_admin: true
 init: false
 startup: services
 boot: auto
@@ -23,6 +28,16 @@ options:
   home_assistant_url: http://homeassistant:8123
   webhook_id: ""
   handset_safety_delay_seconds: 5
+  audio_production_enabled: true
+  audio_music_enabled: true
+  audio_ambience_enabled: true
+  audio_sound_effects_enabled: true
+  audio_background_gain_db: 0.0
+  audio_library_soft_limit_mb: 10240
+  audio_low_space_reserve_mb: 1024
+  audio_temporary_retention_days: 7
+  audio_library_max_upload_mb: 25
+  audio_library_management_enabled: true
 schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
@@ -31,3 +46,13 @@ schema:
   home_assistant_url: str
   webhook_id: password
   handset_safety_delay_seconds: int(5,120)
+  audio_production_enabled: bool
+  audio_music_enabled: bool
+  audio_ambience_enabled: bool
+  audio_sound_effects_enabled: bool
+  audio_background_gain_db: float(-24.0,6.0)
+  audio_library_soft_limit_mb: int(256,102400)
+  audio_low_space_reserve_mb: int(64,16384)
+  audio_temporary_retention_days: int(1,90)
+  audio_library_max_upload_mb: int(1,25)
+  audio_library_management_enabled: bool

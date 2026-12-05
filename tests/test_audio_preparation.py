@@ -1,0 +1,1383 @@
+import base64
+import csv
+import hashlib
+import io
+import json
+import math
+import struct
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from mystery_phone.audio_collections import (
+    OPERATOR_SPEECH_MESSAGES,
+    SHARED_PROCEDURAL_ASSETS,
+    collection_manifest,
+    operator_phrase_manifest,
+)
+from mystery_phone.audio_library import AudioLibrary, reusable_speech_text_sha256
+from mystery_phone.audio_management import (
+    _attribution_csv,
+    _technical_failure_audio,
+    create_server,
+)
+from mystery_phone.audio_preparation import (
+    AudioPreparationError,
+    AudioPreparationManager,
+    GoogleLyriaMusicSource,
+    SourceAcquisitionError,
+    WikimediaCommonsSource,
+    _license_kind,
+    prepare_operator_phrase,
+)
+
+
+def make_wav(rate=24000, seconds=0.25, amplitude=6000, frequency=440):
+    samples = [
+        int(amplitude * math.sin(2 * math.pi * frequency * index / rate))
+        for index in range(round(rate * seconds))
+    ]
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return output.getvalue()
+
+
+class FakeResponse(io.BytesIO):
+    def __init__(self, content, url, status=200):
+        super().__init__(content)
+        self.url = url
+        self.status = status
+
+    def geturl(self):
+        return self.url
+
+    def getcode(self):
+        return self.status
+
+
+class FakeOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append(request)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return FakeResponse(response, request.full_url)
+
+
+class JobJournalOpener(FakeOpener):
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.jobs_path = None
+        self.journal_observations = []
+
+    def open(self, request, timeout):
+        if self.jobs_path and self.jobs_path.is_file():
+            saved = json.loads(self.jobs_path.read_text(encoding="utf-8"))
+            job = next(
+                item for item in saved["jobs"]
+                if item.get("kind") == "collection"
+            )
+            item = next(
+                item for item in job["items"]
+                if item.get("spec", {}).get("source_kind") == "google_lyria"
+            )
+            self.journal_observations.append(
+                (
+                    job["actual_attempted_paid_requests"],
+                    item["paid_request_state"],
+                    item["paid_request_attempt_count"],
+                )
+            )
+        return super().open(request, timeout)
+
+
+class EngineStub:
+    OPERATOR_VOICE = "Kore"
+    OPERATOR_STYLE = "An even, courteous 1940s British GPO switchboard operator."
+    UNAVAILABLE_AUDIO = "bundled-emergency-recording.wav"
+
+    def __init__(self, api_key="test-key"):
+        self.api_key = api_key
+        self.synthesis_calls = 0
+        self.provider_requests = 0
+        self.max_attempts_used = []
+        self.fail_text_once = None
+        self._failed_text = None
+        self.fail_after_request_once = None
+        self._failed_after_request_text = None
+
+    @staticmethod
+    def clean_spoken(text):
+        return text
+
+    def get_api_key(self):
+        return self.api_key
+
+    def gemini_tts_pcm24k(
+        self,
+        text,
+        voice,
+        style,
+        api_key,
+        max_attempts=4,
+        before_provider_request=None,
+    ):
+        self.synthesis_calls += 1
+        self.max_attempts_used.append(max_attempts)
+        if text == self.fail_text_once and self._failed_text != text:
+            self._failed_text = text
+            raise RuntimeError("Synthetic provider failure.")
+        if before_provider_request is not None:
+            before_provider_request()
+        self.provider_requests += 1
+        if (
+            text == self.fail_after_request_once
+            and self._failed_after_request_text != text
+        ):
+            self._failed_after_request_text = text
+            raise RuntimeError("Synthetic response was lost after the request.")
+        samples = [
+            int(5000 * math.sin(2 * math.pi * 440 * index / 24000))
+            for index in range(6000)
+        ]
+        return struct.pack(f"<{len(samples)}h", *samples)
+
+
+class AudioPreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.library = AudioLibrary(
+            Path(self.temporary_directory.name) / "library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        self.engine = EngineStub()
+
+    def tearDown(self):
+        self.temporary_directory.cleanup()
+
+    @staticmethod
+    def _wait_for_job(manager, job_id, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            job = manager.get_job(job_id)
+            if job["status"] not in {"queued", "running"}:
+                return job
+            time.sleep(0.02)
+        raise AssertionError("Audio preparation job did not finish in time.")
+
+    @staticmethod
+    def _single_knock_collection():
+        return {
+            "id": "test_procedural",
+            "name": "Test Procedural",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": SHARED_PROCEDURAL_ASSETS[:1],
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+
+    @staticmethod
+    def _single_lyria_collection():
+        spec = next(
+            asset
+            for asset in collection_manifest()["christmas_essentials"]["assets"]
+            if asset.get("source_kind") == "google_lyria"
+        )
+        return {
+            "id": "test_lyria",
+            "name": "Test Lyria",
+            "description": "A test music collection.",
+            "manifest_version": 1,
+            "assets": (spec,),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+
+    @staticmethod
+    def _api_response(
+        license_name="CC BY 4.0",
+        file_url=None,
+        title="File:Winter wind in forest.wav",
+        description="A winter breeze moving through a pine forest.",
+        categories=("Winter weather", "Forest ambience"),
+    ):
+        file_url = file_url or (
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/rain.wav"
+        )
+        return json.dumps(
+            {
+                "query": {
+                    "pages": [
+                        {
+                            "pageid": 123,
+                            "title": title,
+                            "categories": [
+                                {"title": f"Category:{category}"}
+                                for category in categories
+                            ],
+                            "imageinfo": [
+                                {
+                                    "url": file_url,
+                                    "mime": "audio/wav",
+                                    "extmetadata": {
+                                        "LicenseShortName": {"value": license_name},
+                                        "LicenseUrl": {
+                                            "value": "https://creativecommons.org/licenses/by/4.0/"
+                                        },
+                                        "Artist": {
+                                            "value": "<a href='https://example.test'>A. Listener</a>"
+                                        },
+                                        "ImageDescription": {
+                                            "value": description
+                                        },
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        ).encode("utf-8")
+
+    @staticmethod
+    def _wind_asset():
+        return {
+            "id": "test.winter.wind",
+            "display_name": "Winter wind through a forest",
+            "category": "ambience",
+            "source_kind": "wikimedia_commons",
+            "source_query": "winter wind field recording",
+            "description": "A brief curated winter wind texture.",
+            "intended_use": "A quiet exterior transition.",
+            "source_relevance": {
+                "required_concepts": [
+                    ["wind", "breeze"],
+                    ["winter", "snow"],
+                ],
+                "preferred_concepts": [["forest", "pine"]],
+                "incompatible_concepts": ["rain", "song"],
+                "minimum_score": 0.65,
+            },
+            "suggested_duration_limits": {
+                "minimum_seconds": 0.05,
+                "maximum_seconds": 20,
+            },
+        }
+
+    @classmethod
+    def _commons_page(
+        cls,
+        page_id,
+        title,
+        description,
+        file_url,
+        categories=(),
+        license_name="CC BY 4.0",
+    ):
+        page = json.loads(
+            cls._api_response(
+                license_name=license_name,
+                file_url=file_url,
+                title=title,
+                description=description,
+                categories=categories,
+            ).decode("utf-8")
+        )["query"]["pages"][0]
+        page["pageid"] = page_id
+        return page
+
+    @staticmethod
+    def _search_results(pages):
+        return json.dumps({"query": {"pages": pages}}).encode("utf-8")
+
+    @staticmethod
+    def _lyria_response():
+        return json.dumps(
+            {
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{
+                        "type": "audio",
+                        "data": base64.b64encode(
+                            make_wav(seconds=2.0)
+                        ).decode("ascii"),
+                    }],
+                }],
+            }
+        ).encode("utf-8")
+
+    def test_operator_manifest_is_complete_stable_and_life_counts_are_exact(self):
+        phrases = operator_phrase_manifest()
+        self.assertEqual(len(phrases), 52)
+        self.assertEqual(len({phrase["id"] for phrase in phrases}), len(phrases))
+        self.assertEqual(len({phrase["text"] for phrase in phrases}), len(phrases))
+        words = {4: "four", 3: "three", 2: "two"}
+        for life_count, word in words.items():
+            texts = OPERATOR_SPEECH_MESSAGES[f"incorrect_answer_{life_count}"]
+            self.assertTrue(texts)
+            self.assertTrue(
+                all(word in text.casefold() for text in texts),
+                f"Incorrect life count in {life_count}-life phrase",
+            )
+        self.assertTrue(
+            all(
+                "one life" in text.casefold() or "last life" in text.casefold()
+                for text in OPERATOR_SPEECH_MESSAGES["final_life_warning"]
+            )
+        )
+        self.assertTrue(all(phrase["voice"] == "Kore" for phrase in phrases))
+        self.assertTrue(
+            all(
+                not any(
+                    claim in text.casefold()
+                    for claim in (
+                        "automatically reconnect",
+                        "i'll call you back",
+                        "the line will reconnect",
+                    )
+                )
+                for text in OPERATOR_SPEECH_MESSAGES["connection_failure"]
+            )
+        )
+        self.assertTrue(
+            all(
+                not any(
+                    claim in text.casefold()
+                    for claim in (
+                        "progress has been saved",
+                        "recorded your progress",
+                        "safely noted",
+                        "ready when you call again",
+                    )
+                )
+                for text in OPERATOR_SPEECH_MESSAGES["progress_saved"]
+            )
+        )
+
+    def test_emergency_recording_remains_until_an_approved_kore_phrase_is_ready(self):
+        def add_phrase(asset_id, phrase):
+            return self.library.add_recording(
+                asset_id,
+                make_wav(),
+                f"{asset_id}.wav",
+                {
+                    "display_name": "Technical fallback phrase",
+                    "category": "reusable_speech",
+                    "themes": [],
+                    "characters": [],
+                    "description": "A spoken technical fallback.",
+                    "intended_use": "A short operator response to a failed call.",
+                    "speech_key": "technical_failure",
+                    "speech_text": phrase,
+                    "speech_text_sha256": reusable_speech_text_sha256(phrase),
+                    "speech_voice": "Kore",
+                },
+            )
+
+        add_phrase(
+            "operator.unapproved-technical",
+            "This is not one of the approved emergency phrases.",
+        )
+        self.assertEqual(
+            _technical_failure_audio(self.library, self.engine),
+            ("bundled-emergency-recording.wav", False),
+        )
+
+        approved_phrase = OPERATOR_SPEECH_MESSAGES["technical_failure"][0]
+        approved = add_phrase("operator.approved-technical", approved_phrase)
+        content, used_local_phrase = _technical_failure_audio(
+            self.library, self.engine
+        )
+        self.assertTrue(used_local_phrase)
+        self.assertEqual(
+            content,
+            self.library.read_audio(approved["id"], kind="telephone"),
+        )
+
+    def test_resident_evil_manifest_separates_footstep_and_alarm_uses(self):
+        assets = {
+            asset["id"]: asset
+            for asset in collection_manifest()["theme.resident_evil"]["assets"]
+        }
+        expected_ids = {
+            "resident_evil.human.footsteps",
+            "resident_evil.military.boots",
+            "resident_evil.zombie.shuffle",
+            "resident_evil.mrx.footsteps",
+            "resident_evil.nemesis.footsteps",
+            "resident_evil.lab.alarm",
+        }
+        self.assertTrue(expected_ids.issubset(assets))
+        self.assertEqual(
+            assets["resident_evil.mrx.footsteps"]["characters"], ["mr_x_game"]
+        )
+        self.assertEqual(
+            assets["resident_evil.mrx.footsteps"]["interpretations"],
+            ["resident_evil_2"],
+        )
+        self.assertEqual(
+            assets["resident_evil.nemesis.footsteps"]["interpretations"],
+            ["resident_evil_3"],
+        )
+        self.assertIn(
+            "ordinary human movement",
+            assets["resident_evil.zombie.shuffle"]["intended_use"],
+        )
+
+    def test_preview_reports_existing_missing_and_unresolved_rights_without_network(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        plan = manager.collection_plan("christmas_essentials")
+        self.assertGreater(plan["counts"]["procedural_ready"], 0)
+        self.assertGreater(plan["counts"]["awaiting_source_verification"], 0)
+        self.assertGreater(plan["counts"]["rights_review_required"], 0)
+        self.assertEqual(plan["counts"]["procedural_ready"], 8)
+        self.assertEqual(plan["counts"]["automatically_obtainable_candidates"], 18)
+        self.assertEqual(plan["counts"]["optional_paid_music_clips"], 8)
+        self.assertEqual(plan["counts"]["rights_review_required"], 2)
+        self.assertEqual(plan["counts"]["external_recordings_obtained"], 0)
+        self.assertEqual(plan["counts"]["estimated_optional_music_cost_usd"], 0.32)
+        self.assertEqual(plan["music_price_per_clip_usd"], 0.04)
+        music = next(
+            asset for asset in plan["assets"]
+            if asset["id"] == "save_santa.music.original"
+        )
+        self.assertEqual(music["state"], "rights_review_required")
+        self.assertFalse(music["source_query"])
+        self.assertEqual(self.library.list_assets(), [])
+
+    def test_collection_plan_reports_seeded_recordings_separately_from_unverified_candidates(self):
+        seeded_library = AudioLibrary(
+            Path(self.temporary_directory.name) / "seeded-library",
+            seed=True,
+            low_space_min_bytes=0,
+        )
+        manager = AudioPreparationManager(
+            seeded_library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+
+        plan = manager.collection_plan("christmas_essentials")
+
+        self.assertEqual(plan["counts"]["manifest_assets"], 36)
+        self.assertEqual(plan["counts"]["existing_valid_assets"], 0)
+        self.assertEqual(plan["counts"]["eligible_existing_recordings"], 14)
+        self.assertEqual(plan["counts"]["installed_procedural_recordings"], 14)
+        self.assertEqual(plan["counts"]["external_recordings_obtained"], 0)
+        self.assertEqual(plan["counts"]["optional_paid_music_installed"], 0)
+        self.assertEqual(plan["counts"]["automatically_obtainable_candidates"], 18)
+        self.assertEqual(plan["counts"]["optional_paid_music_clips"], 8)
+
+    def test_commons_music_transition_is_blocked_before_provider_attempt(self):
+        collection = {
+            "id": "test_transition",
+            "name": "Test Transition",
+            "description": "A test collection.",
+            "manifest_version": 1,
+            "assets": (
+                {
+                    "id": "test.magical.chimes",
+                    "display_name": "Magical chimes",
+                    "category": "musical_transition",
+                    "source_kind": "wikimedia_commons",
+                },
+            ),
+            "existing_asset_ids": (),
+            "theme_ids": (),
+        }
+        source = FakeOpener([])
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=source,
+            request_interval=0,
+        )
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            job = manager.start_collection(collection["id"])
+
+        self.assertEqual(job["items"][0]["status"], "blocked")
+        self.assertIn("rights", job["items"][0]["error"].lower())
+        self.assertEqual(source.requests, [])
+
+    def test_procedural_single_event_preparation_is_resumable_and_never_overwrites(self):
+        collection = self._single_knock_collection()
+        spec = collection["assets"][0]
+        source = FakeOpener([])
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={"test_procedural": collection},
+        ):
+            manager = AudioPreparationManager(
+                self.library, self.engine, source=source, request_interval=0
+            )
+            job = manager.start_collection("test_procedural")
+            completed = self._wait_for_job(manager, job["id"])
+            self.assertEqual(completed["status"], "completed")
+            asset = self.library.get_asset(spec["id"])
+            self.assertEqual(
+                asset["puzzle_safety"], "procedural_single_event"
+            )
+            self.assertEqual(asset["technical_metadata"]["sample_rate_hz"], 24000)
+            self.assertEqual(source.requests, [])
+
+            edited = self.library.update_metadata(
+                spec["id"], {"description": "Owner-approved wording."}
+            )
+            second_job = manager.start_collection("test_procedural")
+            self.assertEqual(second_job["status"], "completed")
+            unchanged = self.library.get_asset(spec["id"])
+            self.assertEqual(unchanged["description"], "Owner-approved wording.")
+            self.assertEqual(
+                unchanged["metadata_revision"], edited["metadata_revision"]
+            )
+
+            reopened = AudioPreparationManager(
+                self.library, self.engine, source=source, request_interval=0
+            )
+            self.assertEqual(len(reopened.list_jobs()), 2)
+
+    def test_interrupted_collection_item_is_paused_and_resumes_after_restart(self):
+        collection = self._single_knock_collection()
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            manager._launch = lambda job_id: None
+            job = manager.start_collection(collection["id"])
+        with manager._lock:
+            interrupted = manager._jobs[job["id"]]
+            interrupted["status"] = "running"
+            interrupted["items"][0]["status"] = "running"
+            manager._save_jobs()
+
+        restarted = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        recovered = restarted.get_job(job["id"])
+        self.assertEqual(recovered["status"], "paused")
+        self.assertEqual(recovered["items"][0]["status"], "pending")
+        self.assertIn("remains resumable", recovered["items"][0]["error"])
+        resumed = restarted.resume_job(job["id"])
+        completed = self._wait_for_job(restarted, resumed["id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["items"][0]["attempt_count"], 1)
+
+    def test_interrupted_paid_speech_attempt_is_uncertain_until_explicit_retry(self):
+        phrase = operator_phrase_manifest()[0]
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        manager._launch = lambda job_id: None
+        job = manager.start_speech_batch(
+            1, confirm_paid_synthesis=True
+        )
+        with manager._lock:
+            interrupted = manager._jobs[job["id"]]
+            interrupted["status"] = "running"
+            interrupted["actual_attempted_requests"] = 1
+            interrupted["reserved_request_upper_bound"] = 1
+            interrupted["items"][0].update(
+                {
+                    "status": "running",
+                    "attempt_count": 1,
+                    "provider_attempt_count": 1,
+                    "provider_request_state": "reserved_before_request",
+                }
+            )
+            manager._save_jobs()
+
+        restarted = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        recovered = restarted.get_job(job["id"])
+        self.assertEqual(recovered["status"], "paused")
+        self.assertEqual(recovered["items"][0]["status"], "uncertain")
+        self.assertEqual(recovered["actual_attempted_requests"], 1)
+        self.assertEqual(recovered["uncertain_results"], 1)
+        self.assertEqual(self.engine.provider_requests, 0)
+
+        resumed = restarted.resume_job(job["id"])
+        still_paused = self._wait_for_job(restarted, resumed["id"])
+        self.assertEqual(still_paused["items"][0]["status"], "uncertain")
+        self.assertEqual(self.engine.provider_requests, 0)
+
+        retried = restarted.retry_job_item(
+            job["id"],
+            phrase["id"],
+            additional_max_requests=1,
+            confirm_paid_synthesis=True,
+        )
+        completed = self._wait_for_job(restarted, retried["id"])
+        self.assertEqual(completed["items"][0]["status"], "completed")
+        self.assertEqual(completed["approved_request_budget"], 2)
+        self.assertEqual(completed["actual_attempted_requests"], 2)
+        self.assertEqual(completed["reserved_retry_requests"], 0)
+        self.assertEqual(self.engine.provider_requests, 1)
+
+    def test_corrupt_saved_job_items_fail_explicitly(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        manager.jobs_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "jobs": [{"id": "a" * 32, "items": [None]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(
+            AudioPreparationError, "job items are invalid"
+        ):
+            AudioPreparationManager(
+                self.library,
+                self.engine,
+                source=FakeOpener([]),
+                request_interval=0,
+            )
+
+    def test_commons_adapter_accepts_individually_licensed_audio_and_records_attribution(self):
+        opener = FakeOpener([self._api_response(), make_wav()])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+        result = source.acquire(self._wind_asset(), self.library)
+        self.assertIn("Wikimedia Commons", result["source"])
+        self.assertIn("A. Listener", result["attribution"])
+        self.assertIn("CC BY 4.0", result["licence"])
+        self.assertEqual(result["source_title"], "File:Winter wind in forest.wav")
+        self.assertEqual(
+            result["source_description"],
+            "A winter breeze moving through a pine forest.",
+        )
+        self.assertEqual(result["source_categories"], [
+            "Category:Winter weather",
+            "Category:Forest ambience",
+        ])
+        self.assertEqual(result["source_relevance"]["status"], "metadata_match")
+        self.assertIn("does not verify the audible contents", result["source_relevance"]["uncertainty"])
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(
+            urllib.parse.urlparse(opener.requests[0].full_url).hostname,
+            "commons.wikimedia.org",
+        )
+        self.assertEqual(
+            urllib.parse.urlparse(opener.requests[1].full_url).hostname,
+            "upload.wikimedia.org",
+        )
+
+    def test_commons_relevance_ranks_metadata_and_preserves_intended_description(self):
+        lower = self._commons_page(
+            1,
+            "File:Winter wind in open fields.wav",
+            "Cold winter wind over open fields.",
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/field.wav",
+            categories=("Winter weather",),
+            license_name="CC0",
+        )
+        higher = self._commons_page(
+            2,
+            "File:Pine forest winter breeze.wav",
+            "A winter breeze through a pine forest, with no speech.",
+            "https://upload.wikimedia.org/wikipedia/commons/2/2c/forest.wav",
+            categories=("Winter weather", "Pine forest"),
+        )
+        opener = FakeOpener([
+            self._search_results([lower, higher]),
+            make_wav(),
+        ])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=source, request_interval=0
+        )
+
+        asset = manager._build_asset(self._wind_asset())
+
+        self.assertEqual(asset["description"], self._wind_asset()["description"])
+        self.assertEqual(asset["intended_use"], self._wind_asset()["intended_use"])
+        self.assertEqual(asset["source_title"], "File:Pine forest winter breeze.wav")
+        self.assertEqual(
+            asset["source_description"],
+            "A winter breeze through a pine forest, with no speech.",
+        )
+        self.assertEqual(
+            asset["source_url"],
+            "https://commons.wikimedia.org/wiki/File:Pine_forest_winter_breeze.wav",
+        )
+        self.assertIn("A. Listener", asset["source_creator"])
+        self.assertIn("CC BY 4.0", asset["source_licence"])
+        self.assertEqual(asset["source_relevance"]["status"], "metadata_match")
+        self.assertGreaterEqual(
+            asset["source_relevance"]["matched_preferred_concept_count"], 1
+        )
+        self.assertEqual(
+            urllib.parse.urlparse(opener.requests[1].full_url).path,
+            "/wikipedia/commons/2/2c/forest.wav",
+        )
+        self.assertEqual(len(opener.requests), 2)
+
+    def test_commons_skips_uncertain_reindeer_and_animal_footstep_candidates(self):
+        reindeer = {
+            "category": "creature_sounds",
+            "source_query": "reindeer vocalization animal sound recording",
+            "source_relevance": {
+                "required_concepts": [
+                    ["reindeer", "rangifer", "caribou"],
+                    ["vocalization", "vocalisation", "call", "grunt"],
+                ],
+                "incompatible_concepts": ["horse", "goat", "sheep", "elk"],
+            },
+        }
+        generic_animal = self._commons_page(
+            1,
+            "File:Animal call.wav",
+            "A quiet animal call.",
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/animal.wav",
+            categories=("Animal sounds",),
+        )
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([self._search_results([generic_animal])]),
+            request_interval=0,
+        )
+        with self.assertRaisesRegex(SourceAcquisitionError, "No candidate matched"):
+            source.acquire(reindeer, self.library)
+        self.assertEqual(len(source.opener.requests), 1)
+
+        resident_evil = {
+            asset["id"]: asset
+            for asset in collection_manifest()["theme.resident_evil"]["assets"]
+        }
+        human_steps = resident_evil["resident_evil.human.footsteps"]
+        animal_steps = self._commons_page(
+            2,
+            "File:Human horse walking footsteps.wav",
+            "Human and horse walking over gravel with hooves.",
+            "https://upload.wikimedia.org/wikipedia/commons/2/2c/horse.wav",
+            categories=("Human walking", "Horse movement"),
+        )
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([self._search_results([animal_steps])]),
+            request_interval=0,
+        )
+        with self.assertRaisesRegex(SourceAcquisitionError, "No candidate matched"):
+            source.acquire(human_steps, self.library)
+        self.assertEqual(len(source.opener.requests), 1)
+
+    def test_commons_rejects_modern_telephone_metadata_for_rotary_asset(self):
+        rotary = next(
+            asset
+            for asset in collection_manifest()["shared_audio_essentials"]["assets"]
+            if asset["id"] == "shared.telephone.rotary"
+        )
+        modern_phone = self._commons_page(
+            1,
+            "File:Modern mobile phone rotary dial ringtone.wav",
+            "A smartphone app playing a digital touch-tone telephone effect.",
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/phone.wav",
+            categories=("Mobile phone sounds",),
+        )
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([self._search_results([modern_phone])]),
+            request_interval=0,
+        )
+        with self.assertRaisesRegex(SourceAcquisitionError, "No candidate matched"):
+            source.acquire(rotary, self.library)
+        self.assertEqual(len(source.opener.requests), 1)
+
+    def test_attribution_survives_metadata_edits_replacement_and_exports_by_revision(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=WikimediaCommonsSource(
+                opener=FakeOpener([self._api_response(), make_wav()]),
+                request_interval=0,
+            ),
+            request_interval=0,
+        )
+        asset = manager._build_asset(self._wind_asset())
+        snapshot = self.library.snapshot_asset(asset["id"], "save_santa")
+        original_audio = self.library.read_snapshot(snapshot)
+        provenance = snapshot["attribution_manifest"]
+        self.assertEqual(provenance["source_title"], "File:Winter wind in forest.wav")
+        self.assertEqual(provenance["source_creator"], "A. Listener")
+        self.assertIn("CC BY 4.0", provenance["source_licence"])
+
+        self.library.update_metadata(
+            asset["id"],
+            {"description": "Owner wording; the original source remains recorded."},
+        )
+        replacement = self.library.replace_recording(
+            asset["id"],
+            make_wav(frequency=660),
+            "owner-replacement.wav",
+        )
+        self.assertEqual(
+            replacement["source"],
+            "Owner replacement; provenance pending verification",
+        )
+        self.assertEqual(self.library.read_snapshot(snapshot), original_audio)
+        self.assertEqual(
+            snapshot["attribution_manifest"]["source_title"],
+            "File:Winter wind in forest.wav",
+        )
+
+        rows = list(
+            csv.DictReader(
+                io.StringIO(
+                    _attribution_csv(self.library).decode("utf-8-sig")
+                )
+            )
+        )
+        by_revision = {row["revision"]: row for row in rows}
+        self.assertEqual(
+            by_revision["1"]["source_title"],
+            "File:Winter wind in forest.wav",
+        )
+        self.assertEqual(by_revision["1"]["attribution"], "A. Listener")
+        self.assertEqual(by_revision["1"]["is_current_revision"], "False")
+        self.assertTrue(by_revision["1"]["content_sha256"])
+        self.assertEqual(
+            by_revision["2"]["source"],
+            "Owner replacement; provenance pending verification",
+        )
+        self.assertEqual(by_revision["2"]["is_current_revision"], "True")
+
+    def test_generated_music_prompt_is_preserved_in_revision_attribution_export(self):
+        prompt = "An original instrumental Christmas transition."
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        asset = self.library.add_recording(
+            "test.generated.music",
+            make_wav(),
+            "generated-music.wav",
+            {
+                "display_name": "Generated Christmas transition",
+                "category": "music",
+                "description": "Original, owner-approved generated music.",
+                "source": "Google Gemini API - Lyria 3 Clip Preview",
+                "source_url": "https://ai.google.dev/gemini-api/docs/music-generation",
+                "source_title": "Original generated music",
+                "source_description": "Generated from an approved prompt.",
+                "source_creator": "Generated using Google Lyria",
+                "source_licence": "Gemini API Additional Terms of Service.",
+                "source_prompt": prompt,
+                "source_prompt_sha256": prompt_hash,
+            },
+        )
+        self.library.replace_recording(
+            asset["id"],
+            make_wav(frequency=660),
+            "owner-replacement.wav",
+        )
+
+        rows = list(
+            csv.DictReader(
+                io.StringIO(
+                    _attribution_csv(self.library).decode("utf-8-sig")
+                )
+            )
+        )
+        revisions = {row["revision"]: row for row in rows}
+
+        self.assertEqual(revisions["1"]["source_prompt"], prompt)
+        self.assertEqual(revisions["1"]["source_prompt_sha256"], prompt_hash)
+        self.assertEqual(revisions["2"]["source_prompt"], "")
+
+    def test_commons_rejects_restrictive_licences_and_untrusted_redirects(self):
+        self.assertIsNone(_license_kind("CC BY-SA 4.0"))
+        self.assertIsNone(_license_kind("CC BY-NC 4.0"))
+        self.assertIsNone(_license_kind("CC BY-ND 4.0"))
+        self.assertIsNotNone(_license_kind("CC BY 4.0"))
+        self.assertIsNotNone(_license_kind("Public domain"))
+
+        rejected_license = WikimediaCommonsSource(
+            opener=FakeOpener([self._api_response("CC BY-SA 4.0")]),
+            request_interval=0,
+        )
+        with self.assertRaises(SourceAcquisitionError):
+            rejected_license.acquire(
+                self._wind_asset(),
+                self.library,
+            )
+        self.assertEqual(len(rejected_license.opener.requests), 1)
+
+        redirect = urllib.error.HTTPError(
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/rain.wav",
+            302,
+            "Found",
+            {"Location": "https://outside.example/audio.wav"},
+            None,
+        )
+        untrusted_redirect = WikimediaCommonsSource(
+            opener=FakeOpener([self._api_response(), redirect]),
+            request_interval=0,
+        )
+        with self.assertRaises(SourceAcquisitionError):
+            untrusted_redirect.acquire(
+                self._wind_asset(),
+                self.library,
+            )
+        self.assertEqual(len(untrusted_redirect.opener.requests), 2)
+        self.assertFalse(
+            any("outside.example" in request.full_url for request in untrusted_redirect.opener.requests)
+        )
+
+    def test_music_adapter_refuses_recording_only_rights_and_speech_preview_is_unpaid(self):
+        opener = FakeOpener([])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+        with self.assertRaises(SourceAcquisitionError):
+            source.acquire(
+                {"category": "music", "source_query": "public domain music"},
+                self.library,
+            )
+        self.assertEqual(opener.requests, [])
+
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=source, request_interval=0
+        )
+        plan = manager.speech_batch_plan()
+        self.assertEqual(plan["total_phrases"], len(operator_phrase_manifest()))
+        self.assertGreaterEqual(plan["total_phrases"], 40)
+        self.assertLessEqual(plan["total_phrases"], 60)
+        self.assertEqual(plan["missing"], plan["total_phrases"])
+        self.assertEqual(plan["expected_provider_requests"], plan["missing"])
+        self.assertEqual(
+            plan["maximum_provider_requests"],
+            plan["missing"] * plan["maximum_attempts_per_phrase"],
+        )
+        self.assertIsNone(plan["cost_estimate"])
+        self.assertEqual(self.engine.synthesis_calls, 0)
+        with self.assertRaises(AudioPreparationError):
+            manager.start_speech_batch(
+                plan["maximum_attempts_per_phrase"],
+                confirm_paid_synthesis=False,
+            )
+        self.assertEqual(self.engine.synthesis_calls, 0)
+
+    def test_lyria_paid_attempt_is_journalled_and_retry_requires_one_new_approval(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        self.library.ffmpeg_path = "ffmpeg"
+        self.library.ffprobe_path = "ffprobe"
+        opener = JobJournalOpener([
+            urllib.error.URLError("connection lost"),
+            self._lyria_response(),
+        ])
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        opener.jobs_path = manager.jobs_path
+        technical = {
+            "duration_seconds": 2.0,
+            "quality": {"status": "valid"},
+        }
+        with (
+            patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ),
+            patch.object(
+                self.library, "validate_audio_candidate", return_value=technical
+            ),
+            patch.object(
+                self.library,
+                "add_recording",
+                return_value={"id": spec["id"]},
+            ),
+            patch("mystery_phone.audio_preparation._audio_is_usable", return_value=True),
+        ):
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+            )
+            uncertain = self._wait_for_job(manager, job["id"])
+            self.assertEqual(uncertain["items"][0]["status"], "uncertain")
+            self.assertEqual(uncertain["expected_paid_music_requests"], 1)
+            self.assertEqual(uncertain["approved_paid_music_requests"], 1)
+            self.assertEqual(uncertain["actual_attempted_paid_requests"], 1)
+            self.assertEqual(uncertain["uncertain_results"], 1)
+            self.assertEqual(
+                uncertain["remaining_paid_music_authorization"], 0
+            )
+            with self.assertRaises(AudioPreparationError):
+                manager.retry_job_item(
+                    job["id"],
+                    spec["id"],
+                    additional_max_music_requests=2,
+                    confirm_paid_music=True,
+                )
+            retried = manager.retry_job_item(
+                job["id"],
+                spec["id"],
+                additional_max_music_requests=1,
+                confirm_paid_music=True,
+            )
+            completed = self._wait_for_job(manager, retried["id"])
+
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["items"][0]["status"], "completed")
+        self.assertEqual(completed["expected_paid_music_requests"], 1)
+        self.assertEqual(completed["approved_paid_music_requests"], 2)
+        self.assertEqual(completed["actual_attempted_paid_requests"], 2)
+        self.assertEqual(completed["items"][0]["paid_request_attempt_count"], 2)
+        self.assertEqual(completed["reserved_paid_music_retries"], 0)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(
+            opener.journal_observations,
+            [
+                (1, "reserved_before_request", 1),
+                (2, "reserved_before_request", 2),
+            ],
+        )
+        self.assertEqual(
+            opener.requests[0].get_header("X-goog-api-key"),
+            "test-key",
+        )
+        self.assertEqual(self.engine.synthesis_calls, 0)
+
+    def test_interrupted_lyria_request_is_not_replayed_after_restart(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        self.library.ffmpeg_path = "ffmpeg"
+        self.library.ffprobe_path = "ffprobe"
+        opener = JobJournalOpener([self._lyria_response()])
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        opener.jobs_path = manager.jobs_path
+        manager._launch = lambda job_id: None
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+            )
+        with manager._lock:
+            interrupted = manager._jobs[job["id"]]
+            interrupted["status"] = "running"
+            interrupted["actual_attempted_paid_requests"] = 1
+            interrupted["items"][0].update(
+                {
+                    "status": "running",
+                    "attempt_count": 1,
+                    "paid_request_attempt_count": 1,
+                    "paid_request_state": "reserved_before_request",
+                }
+            )
+            manager._save_jobs()
+
+        restarted = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        recovered = restarted.get_job(job["id"])
+        self.assertEqual(recovered["status"], "paused")
+        self.assertEqual(recovered["items"][0]["status"], "uncertain")
+        self.assertEqual(recovered["expected_paid_music_requests"], 1)
+        self.assertEqual(recovered["actual_attempted_paid_requests"], 1)
+        self.assertEqual(opener.requests, [])
+
+        technical = {
+            "duration_seconds": 2.0,
+            "quality": {"status": "valid"},
+        }
+        with (
+            patch.object(
+                self.library, "validate_audio_candidate", return_value=technical
+            ),
+            patch.object(
+                self.library,
+                "add_recording",
+                return_value={"id": spec["id"]},
+            ),
+            patch("mystery_phone.audio_preparation._audio_is_usable", return_value=True),
+        ):
+            retried = restarted.retry_job_item(
+                job["id"],
+                spec["id"],
+                additional_max_music_requests=1,
+                confirm_paid_music=True,
+            )
+            completed = self._wait_for_job(restarted, retried["id"])
+
+        self.assertEqual(completed["items"][0]["status"], "completed")
+        self.assertEqual(completed["actual_attempted_paid_requests"], 2)
+        self.assertEqual(completed["items"][0]["paid_request_attempt_count"], 2)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(opener.journal_observations, [
+            (2, "reserved_before_request", 2),
+        ])
+
+    def test_exact_operator_recording_is_cached_without_a_second_synthesis(self):
+        phrase = operator_phrase_manifest()[0]
+        first = prepare_operator_phrase(self.library, self.engine, phrase)
+        second = prepare_operator_phrase(self.library, self.engine, phrase)
+        self.assertEqual(first["id"], phrase["id"])
+        self.assertEqual(second["id"], phrase["id"])
+        self.assertEqual(self.engine.synthesis_calls, 1)
+        self.assertEqual(second["speech_text"], phrase["text"])
+        plan = AudioPreparationManager(
+            self.library, self.engine, source=FakeOpener([]), request_interval=0
+        ).speech_batch_plan()
+        self.assertEqual(plan["existing_valid"], 1)
+        self.assertEqual(plan["missing"], plan["total_phrases"] - 1)
+
+    def test_speech_batch_preview_flags_missing_recording_for_review(self):
+        phrase = operator_phrase_manifest()[0]
+        asset = prepare_operator_phrase(self.library, self.engine, phrase)
+        self.library._safe_path(asset["telephone_file_reference"]).unlink()
+
+        plan = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        ).speech_batch_plan()
+
+        first_phrase = plan["items"][0]
+        self.assertEqual(first_phrase["state"], "existing_needs_review")
+        self.assertEqual(first_phrase["existing_asset_id"], asset["id"])
+        self.assertEqual(plan["existing_needs_review"], 1)
+        self.assertEqual(plan["existing_valid"], 0)
+        self.assertEqual(plan["missing"], plan["total_phrases"] - 1)
+
+    def test_speech_batch_makes_one_initial_request_per_phrase_and_keeps_successes(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        plan = manager.speech_batch_plan()
+        job = manager.start_speech_batch(
+            3, confirm_paid_synthesis=True
+        )
+        completed = self._wait_for_job(manager, job["id"])
+        self.assertEqual(completed["status"], "awaiting_approval")
+        self.assertEqual(completed["expected_provider_requests"], plan["missing"])
+        self.assertEqual(completed["approved_request_budget"], 3)
+        self.assertEqual(completed["actual_attempted_requests"], 3)
+        self.assertEqual(completed["successful_recordings"], 3)
+        self.assertEqual(completed["failed_recordings"], 0)
+        self.assertEqual(completed["remaining_authorization"], 0)
+        self.assertEqual(self.engine.provider_requests, 3)
+        self.assertEqual(self.engine.max_attempts_used, [1, 1, 1])
+        self.assertEqual(
+            [item["status"] for item in completed["items"][:3]],
+            ["completed"] * 3,
+        )
+        self.assertTrue(
+            all(item["status"] == "pending" for item in completed["items"][3:])
+        )
+
+    def test_speech_batch_retries_only_an_authorised_failed_phrase(self):
+        phrase = operator_phrase_manifest()[0]
+        self.engine.fail_text_once = phrase["text"]
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        job = manager.start_speech_batch(
+            4, confirm_paid_synthesis=True
+        )
+        paused = self._wait_for_job(manager, job["id"])
+        self.assertEqual(paused["status"], "awaiting_approval")
+        self.assertEqual(paused["items"][0]["status"], "failed")
+        self.assertEqual(paused["reserved_request_upper_bound"], 4)
+        self.assertEqual(paused["actual_attempted_requests"], 4)
+        self.assertEqual(paused["successful_recordings"], 4)
+        self.assertEqual(self.engine.provider_requests, 4)
+        self.assertEqual(paused["items"][0]["provider_attempt_count"], 0)
+
+        retried = manager.retry_job_item(
+            job["id"],
+            phrase["id"],
+            additional_max_requests=1,
+            confirm_paid_synthesis=True,
+        )
+        resumed = self._wait_for_job(manager, retried["id"])
+        self.assertEqual(resumed["status"], "awaiting_approval")
+        self.assertEqual(resumed["items"][0]["status"], "completed")
+        self.assertEqual(resumed["approved_request_budget"], 5)
+        self.assertEqual(resumed["actual_attempted_requests"], 5)
+        self.assertEqual(resumed["reserved_retry_requests"], 0)
+        self.assertEqual(resumed["successful_recordings"], 5)
+        self.assertEqual(self.engine.provider_requests, 5)
+        self.assertEqual(resumed["items"][0]["provider_attempt_count"], 1)
+        self.assertEqual(self.engine.max_attempts_used, [1] * 6)
+
+    def test_lost_speech_result_is_uncertain_and_never_retried_automatically(self):
+        phrase = operator_phrase_manifest()[0]
+        self.engine.fail_after_request_once = phrase["text"]
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        job = manager.start_speech_batch(
+            1, confirm_paid_synthesis=True
+        )
+        uncertain = self._wait_for_job(manager, job["id"])
+        self.assertEqual(uncertain["items"][0]["status"], "uncertain")
+        self.assertEqual(uncertain["actual_attempted_requests"], 1)
+        self.assertEqual(uncertain["uncertain_results"], 1)
+        self.assertEqual(self.engine.provider_requests, 1)
+        self.assertEqual(self.engine.synthesis_calls, 1)
+
+    def test_speech_batch_resume_requires_explicit_additional_budget(self):
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            request_interval=0,
+        )
+        job = manager.start_speech_batch(
+            4, confirm_paid_synthesis=True
+        )
+        paused = self._wait_for_job(manager, job["id"])
+        self.assertEqual(paused["status"], "awaiting_approval")
+        self.assertEqual(self.engine.provider_requests, 4)
+        self.assertEqual(paused["actual_attempted_requests"], 4)
+        with self.assertRaises(AudioPreparationError):
+            manager.resume_job(
+                job["id"],
+                additional_max_requests=4,
+                confirm_paid_synthesis=False,
+            )
+        resumed = manager.resume_job(
+            job["id"],
+            additional_max_requests=4,
+            confirm_paid_synthesis=True,
+        )
+        final = self._wait_for_job(manager, resumed["id"])
+        self.assertEqual(final["status"], "awaiting_approval")
+        self.assertEqual(final["approved_request_budget"], 8)
+        self.assertEqual(final["actual_attempted_requests"], 8)
+        self.assertEqual(final["remaining_authorization"], 0)
+        self.assertEqual(self.engine.provider_requests, 8)
+        self.assertEqual(self.engine.max_attempts_used, [1] * 8)
+
+    def test_authenticated_management_api_exposes_previews_and_requires_paid_approval(self):
+        server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            self.engine,
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        headers = {
+            "X-Ingress-Path": "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        }
+        try:
+            for path in (
+                "/api/preparations/collections",
+                "/api/speech/batch-plan",
+            ):
+                request = urllib.request.Request(
+                    base_url + path, headers=headers
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+                    json.loads(response.read())
+
+            attribution_request = urllib.request.Request(
+                base_url + "/api/attributions.csv",
+                headers=headers,
+            )
+            with urllib.request.urlopen(attribution_request, timeout=3) as response:
+                self.assertEqual(response.status, 200)
+                self.assertTrue(
+                    response.headers["Content-Type"].startswith("text/csv")
+                )
+                self.assertIn(b"source_title", response.read())
+
+            request = urllib.request.Request(
+                base_url + "/api/speech/batches",
+                data=json.dumps(
+                    {
+                        "max_approved_requests": 4,
+                        "confirm_paid_synthesis": False,
+                    }
+                ).encode("utf-8"),
+                headers={
+                    **headers,
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(request, timeout=3)
+            self.assertEqual(error.exception.code, 400)
+            self.assertEqual(self.engine.synthesis_calls, 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

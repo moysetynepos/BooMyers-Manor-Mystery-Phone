@@ -47,6 +47,41 @@ routine playtests.
 
 The add-on stores game progress in its private persistent data directory and shares audio through Home Assistant's `/media/asterisk` folder. Its local request port is protected by the token you just created.
 
+The Assignment 22 audio library architecture and owner-manager instructions are
+in [`AUDIO_PRODUCTION.md`](AUDIO_PRODUCTION.md). The manager is delivered as an
+admin-only Home Assistant ingress panel on internal port `8766`; that port must
+not be added to the published `ports` mapping. The Assignment 22 branch is not
+deployed automatically, so do not expect the panel on an existing installation
+until the reviewed change is merged and the owner performs a coordinated
+update.
+
+After that update, use **Audio Library → Prepare audio collections** to preview
+and start a curated batch. Local procedural assets are generated offline.
+Commons candidates are acquired only during an owner-started batch with
+outbound internet; the manager checks source relevance, licence, and technical
+quality, while making clear that source metadata does not prove audible
+contents. The 10 GiB library allocation is a configurable soft warning, not a
+hard limit. Ordinary gameplay does not search for or download recordings.
+
+The eight optional Christmas music prompts can be prepared with the existing
+Gemini API key after explicit paid approval. Google's published Lyria 3 Clip
+Preview price is US$0.04 per clip; eight initial clips are estimated at
+US$0.32 before tax, subject to current price, account access, and billing.
+Additional retries require separate approval. Review the current
+[music-generation guide](https://ai.google.dev/gemini-api/docs/music-generation),
+[pricing](https://ai.google.dev/gemini-api/docs/pricing), and
+[Gemini API terms](https://ai.google.dev/gemini-api/terms) before enabling paid
+preparation; no Lyria request is needed for gameplay.
+
+The built-in Kore Operator batch contains 52 fixed phrases and makes one
+initial TTS request per missing phrase within the owner-approved maximum.
+Actual provider attempts are journalled; successful recordings are retained,
+and failed phrases can be retried only through a separately approved batch.
+The configured Gemini TTS project/model price is not estimated by the manager.
+An interrupted paid request with an uncertain result is not automatically
+repeated. The library manager also provides an attribution CSV for recorded
+sources and prior revisions.
+
 ### Optional private story profile
 
 To personalize new stories, create `/data/private_profile.json` in the add-on's persistent data directory. This add-on's configured slug is `boomyers_mystery_phone`, so on the Home Assistant host the matching add-on data directory is `/addon_configs/boomyers_mystery_phone/`; use your existing file-management method to write the file there so the add-on sees it at `/data/private_profile.json`. Copy the structure of [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json), replacing only the fictional placeholders with details you choose to share. Do not edit the public source code or commit the real file.

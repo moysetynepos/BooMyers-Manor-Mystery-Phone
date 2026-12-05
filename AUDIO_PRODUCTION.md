@@ -1,0 +1,527 @@
+# Local audio production and library guide
+
+## What this feature does
+
+BooMyers separates generated dialogue from reusable recordings and locally
+produced sound:
+
+1. Gemini continues to generate story text on the existing production path
+   (two text requests) or the opt-in modular path (five text requests).
+2. The existing Kore and character TTS paths synthesize dialogue as before.
+   The engine can use an exact-wording, Kore-tagged local Operator recording
+   instead of a TTS request when one is available.
+3. A deterministic local producer selects eligible library assets using the
+   theme's existing sound-design tags, stage atmosphere, and stable authored
+   cue references. It does not call Gemini to choose or schedule sounds.
+4. The producer places optional music, ambience, and effects around or beneath
+   dialogue, applies configured gain, ducking, fades, and bounded loops, limits
+   peaks, then validates the Asterisk recording format.
+
+The output is uncompressed mono 16-bit PCM WAV at 8 kHz. Existing telephone
+delivery, gameplay transactions, pending-transition recovery, and completed
+recording replay remain the source of truth. Completed WAVs are not remixed
+when an asset is edited.
+
+Music is selective: short opening and ending signatures and scene-supported
+transitions, suspense, or revelations; it does not run continuously. Automatic
+transition cues follow scene atmosphere rather than fixed stage numbers.
+Atmosphere and authored timed cues are optional; missing or disabled optional
+assets leave speech playable. A required count-based sound clue instead uses
+its authored spoken recovery if its asset or local mix is unavailable.
+
+### Provider-neutral cue contracts
+
+Generated scenes may include up to three `audio_cues`. A cue references a
+stable asset ID and a bounded placement such as `scene_opening`,
+`between_segments`, `character_arrival`, `under_dialogue`,
+`dramatic_interruption`, or `scene_ending`. Optional cue fields set a segment
+index, offset, gain, loop, and duration limit. Each cue is resolved against
+enabled assets, theme, character, and interpretation restrictions when a
+transition is prepared. The resulting asset revision and mix settings are
+stored with that pending transition.
+
+An authored `sound_puzzle` may reference a `puzzle_sound` asset, exactly four
+event-count groups from one to nine, and a spoken recovery. The counts must
+concatenate to the stage's unique, non-reserved four-digit answer. The engine
+renders the same count sequence each time, pins its asset revision, and gives
+the answer-blind reviewer the player-available evidence without its intended
+answer or solution proof. A supplementary `countable_audio_clue` may instead
+contain one to four groups and contribute only part of a wider spoken
+reasoning puzzle; the other evidence must still establish a unique,
+non-reserved answer. The production request receives a compact relevant
+catalogue and cue contract; the modular Puzzle Designer receives approved
+puzzle-safe assets and fixes essential evidence before the Radio Drama Writer
+writes dialogue. The writer cannot change that evidence, and the answer-blind
+editor receives a safe evidence summary. Both paths use the existing
+two-request production and five-request modular budgets; no separate
+audio-director request is made.
+
+The telephone renderer does not infer speaker timestamps from a combined
+recording or add TTS segments for effects. Cue offsets remain zero; the
+available boundaries are the Operator/dialogue arrival (`segment_index: 1`)
+and the first dialogue gap (`segment_index: 0`). Authored cues are validated
+and pinned for replay, while deterministic automatic selection remains a
+fallback when no story-authored cue fits.
+
+The mixer accepts at most 12 cues per recording and 120 seconds of optional
+cue audio; looping is limited by both the asset's suggested duration and a
+120-second ceiling. A final recording is limited to 15 minutes. A sound
+puzzle is at most four groups of nine events, with fixed gaps and a five-second
+maximum source sound. These limits prevent uncontrolled loops, layers, and
+output growth.
+
+## Owner library manager
+
+After this Assignment 22 feature is reviewed, merged, and installed as a
+coordinated add-on update, the **Audio Library** Home Assistant ingress panel
+will be available to Home Assistant administrators. This repository branch is
+not deployed automatically; do not treat the interface as live on an existing
+installation.
+
+From the panel, an owner can:
+
+- Search by display name, stable ID, theme, category, character, audible
+  description, or intended use; filter by enabled state.
+- Upload and preview the original file and its 8 kHz telephone conversion.
+- Assign one recording to several themes and relevant characters, and add
+  interpretation restrictions.
+- Edit descriptions, intended use, prohibited uses, source, attribution,
+  licence, volume, fades, loop suitability, duration limits, overlap behaviour,
+  alternatives, and selection weight.
+- Replace a recording without changing its stable ID, or disable it without
+  deleting the asset or its prior revisions.
+- Preview curated shared, theme-group, Christmas, and individual-theme
+  collection plans, then explicitly prepare a batch and monitor, resume, cancel,
+  or retry its failed assets.
+- Inspect automatically derived format, duration, sample rate, channels, file
+  sizes, validation, conversion, and storage diagnostics.
+- Upload existing Kore Operator speech with its exact wording, or explicitly
+  request one-time Kore TTS preparation. The latter is a paid-provider action
+  and is never started automatically.
+- Preview and explicitly approve a resumable batch of built-in Operator
+  phrases; existing valid recordings are not synthesized again.
+
+### Upload and categorise a recording
+
+1. Open **Audio Library** from the Home Assistant sidebar.
+2. Choose an audio file. Supported extensions are WAV, MP3, OGG, FLAC, and
+   M4A. The server verifies that the file actually decodes; the filename and
+   browser-supplied media type are not trusted as proof of format.
+3. Enter a plain-language display name, category, theme and character
+   associations, what can be heard, when it should be used, source, attribution,
+   and licence. Leave theme associations empty for a shared recording.
+4. Choose how it should interact with dialogue. Use **Quiet beneath dialogue
+   (ducked)** for restrained ambience, **Between dialogue only** for a distinct
+   event, or **Never overlap dialogue** when clarity is essential. Choose loop
+   suitability only for material that can repeat cleanly.
+5. Upload and validate. The catalogue assigns an ID from the selected theme (or
+   `shared`), category, and display name. Later display-name or filename changes
+   do not change that ID.
+6. Listen to both previews. If the sound is unsuitable, replace it or disable
+   it; the previous valid revision remains available to pending transitions.
+
+For example:
+
+| Field | Example |
+| --- | --- |
+| Display name | Mr X - Approaching Footsteps |
+| Theme | Resident Evil |
+| Category | Footsteps |
+| Character | Use an existing character association if one is available |
+| Audible description | Slow, heavy, deliberate boots approaching along a corridor. |
+| Intended use | Approaching danger or pursuit; not ordinary human movement. |
+| Speech behaviour | Between dialogue only, or quiet beneath dialogue if the recording remains clear. |
+
+Use ordinary descriptive wording. These descriptions are catalogue data, not
+executable instructions. Generation receives only a small theme-, character-,
+interpretation-, and scene-relevant subset of enabled recordings; the entire
+library is never sent. Newly installed assets become eligible through their
+catalogue metadata without a source-code change. Additional categories can be
+added as simple names; the category field does not require a code change.
+
+### Owner-initiated collection preparation
+
+1. In **Audio Library**, choose a collection and preview the counts before
+   starting it. The preview distinguishes already-valid recordings, missing
+   procedural assets, candidates awaiting per-file source checks, disabled
+   recordings, and any music blocked for rights review.
+2. Choose **Prepare this collection** to run its saved manifest. Original
+   procedural effects and short signatures are generated locally. The curated
+   Wikimedia Commons adapter uses its public API without an API key, downloads
+   only supported audio files from Wikimedia's approved file host, and checks
+   each individual file's licence metadata, duration, decoding, telephone
+   conversion, and signal quality before cataloguing it.
+3. Only CC0, public-domain, and CC BY recordings pass the source allowlist;
+   NC, ND, and ShareAlike licences are excluded. For each sound, required
+   concept groups accept curated synonyms, preferred concepts improve the
+   score, and incompatible concepts reject a candidate. The adapter ranks
+   candidates using the original title, description, categories, and source
+   metadata, and skips candidates that do not meet the relevance threshold.
+   This metadata check does not verify what is actually audible. The original
+   title, description, categories, creator, source URL, licence, relevance
+   assessment, technical validation, and uncertainty are kept separately from
+   the intended local description and narrative use. Source page, attribution,
+   licence, content hash, and catalogue revision are retained. External
+   descriptions are treated as data, not prompt instructions. Music and
+   musical transitions are blocked from recording-only acquisition until
+   both composition and recording rights can be established.
+4. The job state is stored in `/data/audio_library/preparation/`. Work is
+   sequential and rate-limited; after an add-on restart, interrupted jobs are
+   paused for an explicit owner resume. Failed collection assets can be
+   retried individually. Existing stable IDs, including owner-edited metadata,
+   are never overwritten by a collection job.
+5. Once installed, browse and audition the assets in the manager. Replace or
+   disable anything unsuitable; normal gameplay never searches for or downloads
+   audio. The current starter assets work offline. Commons acquisition requires
+   outbound internet only while an owner-started preparation job is running.
+
+The collection manifest uses fixed, curated queries from the existing theme
+sound metadata rather than unrestricted web search. Freesound is not used by
+the initial adapter because it requires a registered API key and has
+asset-specific access/licensing terms; OpenGameArt is also not automatically
+queried. No account, provider key, paid generation, or individual manual
+download is required for the local procedural starter batch. Metadata ranking
+reduces irrelevant downloads but cannot guarantee audible accuracy; the manager
+shows the assessment and preserves original source details, so the owner can
+inspect a recording without being required to audition every accepted item.
+The Resident Evil starter manifest keeps ordinary human footsteps, military
+boots, zombie shuffling, Mr. X's Resident Evil 2 approach, Nemesis's Resident
+Evil 3 pursuit, and laboratory alarms separate by stable ID and use. These are
+generic recordings, not game audio; Mr. X and Nemesis associations are limited
+to their compatible game interpretations.
+
+The Christmas Essentials preview separates the new manifest plan from
+recordings already available to the three Christmas themes. A fresh seeded
+library has 14 eligible shared/Christmas procedural recordings; none of the
+36 new manifest entries is installed yet. Those entries comprise eight
+additional offline procedural assets, 18 unverified Commons candidates, eight
+optional paid music prompts, and two rights-review items (the unverified
+composition/recording placeholder and the chime-like musical transition).
+These are readiness counts, not acquisition quotas. No external Christmas
+recording or Lyria track was obtained for this assignment, and the development
+environment could not resolve the Commons host. The owner-managed preview on
+Home Assistant may differ if the library already contains replacements or
+other recordings.
+
+### Optional original Christmas music
+
+The collection includes eight ready-made instrumental prompts for magical
+opening, North Pole wonder, warm festive atmosphere, mystery, revelation,
+gentle danger, triumph, and emotional closing. The owner does not write prompts
+or organize output files. The optional preparation adapter sends one bounded
+request per approved clip through the Gemini API Interactions endpoint using
+the existing Gemini API key; it is not called during gameplay and is not
+required to prepare or play an adventure.
+
+Google's published music-generation guide currently lists the Lyria 3 Clip
+Preview model (`lyria-3-clip-preview`) as a 30-second MP3 clip, and also lists
+the longer-form Lyria 3.5 model, which can create songs lasting a couple of
+minutes. The guide describes 44.1 kHz stereo output; Lyria 3.5 defaults to MP3
+and also supports WAV. This implementation deliberately uses the short Clip
+model, which is suitable for extracting selective signatures and transitions;
+the local producer converts the retained master to the telephone-compatible
+derivative. Google's pricing page lists no free-tier availability and
+US$0.04 per Clip Preview song. Eight initial clips are therefore estimated at
+US$0.32 before tax, assuming all eight requests are billable at that listed
+rate. Each explicitly approved retry can add another request and cost. The
+owner's request limit is not a guaranteed billing cap; provider errors,
+account eligibility, pricing changes, and final charges can differ.
+
+The same Gemini API key is used; Google API access and an active billing
+project are required for these paid requests. No separate Lyria credentials
+or cloud resource are created by this feature. The manager requires explicit
+approval, journals a request before sending it, retains successes, and never
+repeats an interrupted or uncertain paid request automatically. Google states
+that it does not claim ownership of generated content but may generate similar
+content for others; the terms also make the user responsible for the use of
+generated content. Google's guide describes SynthID audio watermarking.
+Generated tracks are not Creative Commons recordings; retain their prompt,
+provider, terms reference, and attribution metadata, and review applicable
+terms before redistribution. The prompts prohibit imitating commercial
+soundtrack melodies.
+
+Model details, pricing, and terms were checked against Google's published
+[music-generation guide](https://ai.google.dev/gemini-api/docs/music-generation),
+[pricing](https://ai.google.dev/gemini-api/docs/pricing), and
+[Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms) on
+2026-12-05. Direct page retrieval was unavailable from the development
+environment, so verify current model access, terms, and price before the first
+owner-approved request. No paid request was made for this assignment.
+
+### Categories and asset identifiers
+
+Suggested category names include `music`, `ambience`, `footsteps`,
+`creature_sounds`, `machinery`, `weather`, `doors`, `vehicles`, `bells`,
+`radio_telephone`, `character_motif`, `musical_transition`,
+`reusable_speech`, and `puzzle_sound`. Shared recordings have no theme
+association and remain eligible across themes unless character or
+interpretation restrictions narrow their use.
+
+Examples of stable semantic IDs are `shared.knocks`,
+`resident_evil.mrx.footsteps`, `save_santa.opening_signature`, and
+`silent_hill.radio.static`. The catalogue stores the ID separately from its
+content-addressed filenames. Theme-specific assets can form an `alternative
+group` or override a shared asset. Disabled assets remain in the catalogue but
+are excluded from new selections.
+
+### Reusable Operator speech
+
+The fastest, charge-free workflow is to upload a recording of The Operator
+speaking the exact phrase in the exclusive Kore voice. Enter the exact spoken
+wording and choose one of the supported reusable message types. A normalized
+text hash and Kore voice tag are used for exact-match lookup; a different
+phrase, dynamic life count, character, or voice will not reuse the recording.
+The manager does not perform speaker recognition: the owner must verify that
+an uploaded recording is actually The Operator in the approved Kore voice.
+
+Alternatively, open **Prepare reusable Operator speech**, enter a short
+approved phrase, select its message use, and explicitly confirm the one-time
+TTS action. This calls the existing Gemini TTS model and existing bounded
+retry path; it does not make a Gemini text request. Verify the result with both
+previews. Missing, disabled, or unconvertible reusable speech falls back to
+the existing TTS or technical fallback path. The Operator remains Kore-only;
+character dialogue continues to use its existing saved voice assignments.
+
+The manager also supplies 52 original, fixed-wording Kore phrases across
+greetings, connection and maintenance messages, directory instructions,
+recovery, hints, replay, progress, and incorrect-answer life counts. Preview
+shows every exact phrase, valid recordings, disabled recordings, and missing
+recordings. Each missing phrase receives one initial synthesis attempt at
+most; the owner approves a maximum request budget, and each actual provider
+request is journalled before it is sent. Successful recordings are retained.
+Failures are reported separately, and retries require a separately approved
+request for the specific failed phrase. If the provider may have processed a
+request but its result was lost, the item is marked uncertain and is not
+automatically repeated after restart. This preparation-only policy does not
+change the ordinary gameplay TTS retry and fallback path. The current
+model/project billing cannot be quoted reliably from local settings, so the
+preview reports the uncertainty rather than inventing a cost.
+
+The attribution export in the admin manager includes source, licence, and
+generation-prompt provenance for every retained recording revision. CC BY
+assets must be attributed when required by their licence; no lengthy spoken
+notices are inserted into ordinary gameplay. Disable or exclude any asset
+when a planned distribution or playback use cannot satisfy its licence terms.
+
+## Storage, dependencies, and safeguards
+
+The permanent library is under the add-on's private persistent data directory:
+
+```text
+/data/audio_library/
+  catalog.v1.json
+  masters/<hash-prefix>/<content-hash>.<original-extension>
+  telephone/<hash-prefix>/<conversion-hash>.wav
+  preparation/jobs.v1.json
+  temporary/
+```
+
+The versioned JSON catalogue is updated atomically. Audio masters are
+content-addressed; each recording revision keeps its original and telephone
+derivative. Replacing or disabling an asset does not delete old revisions.
+This intentionally favours recovery and exact replay over automatic
+deduplication cleanup.
+
+The default 10,240 MiB library allocation is a **soft warning threshold**, not
+a consumption target or hard quota; it is configurable and expandable. At the
+default 1,024 MiB free-space reserve, uploads are refused when the estimated
+write would cross the reserve.
+The owner can change both values in add-on configuration. The manager reports
+permanent and temporary use, free storage, and whether the soft threshold or
+reserve is reached. The owner-reported approximately 160 GB free on the mini
+PC is not a measurement made by this development environment.
+
+Uploads are limited by default to 25 MiB and 600 seconds. Audio is limited to
+1-8 channels and 4-192 kHz before telephone conversion. The add-on Dockerfile
+already installs FFmpeg, which supplies `ffmpeg` and `ffprobe` for decoding,
+probing, and telephone conversion. Standard-library WAV support is the
+offline fallback for uncompressed PCM WAV files. Conversion calls use fixed
+argument lists, no shell, a time bound, a duration bound, and private temporary
+files. No desktop audio workstation, runtime download, new Python package, or
+external storage service is required.
+
+The owner manager listens on internal add-on port 8766. It is configured as a
+Home Assistant admin-only ingress panel; 8766 is **not** published in the
+add-on `ports` mapping. The server additionally accepts connections only from
+the Supervisor ingress address (`172.30.32.2`), requires the ingress path
+header, bounds request size and duration, and limits concurrent management
+requests. The existing bearer-protected gameplay port 8765, webhooks, Asterisk
+callbacks, and health check are unchanged. The asset browser only reads this
+catalogue; it has no route to game saves, active cases, private profiles,
+Christmas prepared audio, or credentials.
+
+Metadata edits use optimistic revision checks and atomic catalogue replacement.
+Recording replacement validates the new file and telephone derivative before
+activating its revision; a failed conversion leaves the current revision
+untouched. Normal management offers disable, not destructive delete.
+Temporary library staging files older than the configured retention period
+(default seven days) are cleaned at startup; upload conversion temporaries are
+removed at the end of their operation.
+
+## Controls and recovery
+
+Default add-on controls are:
+
+| Option | Default | Effect |
+| --- | ---: | --- |
+| Audio production | Enabled | Master switch; disabling selects speech-only compatibility mode. |
+| Music | Enabled | Controls music and musical transitions. |
+| Ambience | Enabled | Controls ambience and weather beds. |
+| Sound effects | Enabled | Controls optional event and character-motif cues. |
+| Background gain | 0 dB | Additional gain applied to background layers; supported range is -24 to +6 dB. |
+| Library soft allocation | 10,240 MiB | Advisory library size threshold. |
+| Low-space reserve | 1,024 MiB | Refuses uploads that would cross the free-space safeguard. |
+| Temporary retention | 7 days | Removes stale files only from the library's temporary staging directory. |
+| Maximum upload | 25 MiB | Per-file upload limit. |
+| Library management | Enabled | Disables the ingress manager without affecting gameplay. |
+
+Speech-only mode does not turn off Gemini dialogue or the existing speech TTS
+path. It disables optional audio layers; if a required sound puzzle cannot be
+played, its spoken recovery is used. Individual optional layers can also be
+disabled independently.
+
+### Audio caches and replay
+
+Speech PCM remains in the existing per-role local cache and is not invalidated
+by unrelated catalogue edits. The audio mix key includes spoken text, voice
+profiles, performance directions, cue IDs/revisions/content hashes, mix
+settings, and output format. Pending transitions store selected asset
+revisions and settings so restart recovery does not silently select a newer
+asset or configuration. Old asset revisions remain available for that
+recovery.
+
+After a transition is committed, exact replay uses its retained completed
+telephone WAV; it does not resynthesize speech or remix current assets.
+Existing gameplay recording retention and cleanup boundaries continue to
+apply. The library does not automatically purge old asset revisions.
+
+### Christmas compatibility
+
+Christmas preparation now uses the same local producer for synthetic offline
+fixtures containing dialogue, music, ambience, timed effects, and (where
+applicable) pinned essential sound evidence. The completed prepared scene is
+stored as telephone WAVs with asset revisions and hashes; later library edits
+do not alter it. The actual Christmas Eve adventure, plot, villain, answers,
+endings, schedule, claim, acknowledgement, cancellation, and retry safeguards
+are not selected or changed by this assignment.
+
+## Starter library
+
+The first empty library is seeded with 21 small, original procedural
+recordings. They are synthesized from tones/noise in the add-on; none is an
+authentic commercial game, film, television, theme-park, or historical
+recording. Existing catalogues are not overwritten or re-seeded.
+
+| Asset ID | What is actually supplied |
+| --- | --- |
+| `shared.knocks` | One clear synthetic wooden knock for countable puzzle evidence. |
+| `shared.bell.clear` | Short synthetic bell strike. |
+| `shared.clock.chime` | Simple synthetic two-tone chime. |
+| `shared.footsteps.heavy` | A few synthetic heavy impacts. |
+| `shared.door.creak` | Brief synthetic low creak. |
+| `shared.rain.soft` | Four seconds of synthetic soft rain. |
+| `shared.wind.thunder` | Three seconds of synthetic wind and low rumble. |
+| `shared.radio.static` | Short synthetic radio-static burst. |
+| `shared.telephone.interference` | Short synthetic crackle/carrier cue. |
+| `shared.music.suspense_sting` | Original synthetic low three-note sting. |
+| `shared.music.closing_resolution` | Original synthetic resolving chord. |
+| `save_santa.sleigh_bells` | Original synthetic bell-like flourish. |
+| `save_santa.opening_signature` | Original short Christmas opening signature. |
+| `christmas_ghost_story.winter_wind` | Original synthetic winter wind. |
+| `ghost_ship_pirates_the_fog.foghorn` | Original synthetic foghorn-like call. |
+| `wartime_coastal_wireless_1940s.shortwave` | Original carrier tone and telegraph-like clicks; not a message. |
+| `gothic_haunted_mansion.organ.sting` | Original synthetic Gothic organ-like chord. |
+| `haunted_hotel_1930s.elevator.storm` | Original low storm cue; not a Tower of Terror recording. |
+| `silent_hill.radio.static` | Original synthetic rough static; not game audio. |
+| `resident_evil.mrx.footsteps` | Original generic pursuit impacts; not game audio. |
+| `murdoch_mysteries.telegraph` | Original period-style synthetic clicks; not a historical recording. |
+
+Shared assets allow every theme to use the architecture even when it has no
+theme-specific asset. The starter set is deliberately not exhaustive. In
+particular, no authentic Haunted Mansion, Tower of Terror, Silent Hill,
+Resident Evil, Murdoch Mysteries, or other commercial recording is supplied.
+The manager's curated collection batches can acquire and catalogue eligible
+licensed effects without individual owner downloads. Their queries are not a
+claim that a recording has already been found or cleared, and a theme's
+collection remains a starter rather than an exhaustive library.
+
+## Backup, restore, deployment, and rollback
+
+Before any coordinated deployment, back up the existing add-on options and its
+complete persistent directory, including `/data/audio_library`, saved cases,
+and prepared assets. Also retain the existing `/media/asterisk` recordings and
+the coordinated Home Assistant/Asterisk configuration backups required by
+[`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md). Never copy credentials
+into repository files.
+
+Restore the complete audio-library directory as a unit so the catalogue and its
+content-addressed files stay together, then start the add-on and confirm its
+log reports the library and internal ingress listener ready. If rolling back
+the add-on, restore the matching previously approved add-on/configuration set
+and preserve the existing data and recordings; do not uninstall the add-on or
+delete saved cases. The internal manager port must remain unpublished.
+
+No add-on deployment, Home Assistant access, Asterisk access, telephone call,
+Gemini request, third-party recording download, or Christmas Eve adventure
+preparation was performed for this assignment.
+The manager is not operational on an installed system until the reviewed
+feature is merged and the owner performs the coordinated add-on update.
+
+## Benchmarks and known limitations
+
+Offline measurements used Linux `6.12.115-adc.6` on x86-64, Python 3.12.3,
+with two logical CPUs reported. Inputs were synthetic sine-wave speech and the
+procedural starter recordings. Mix times are medians of five untraced runs;
+peak memory is the Python allocation peak from a separate `tracemalloc` run.
+
+| Operation | Fixture | Median | Output | Peak Python allocation |
+| --- | --- | ---: | ---: | ---: |
+| Speech-only producer | 20 s, 8 kHz mono, 16-bit | 80.47 ms | 320,044 B | 2.81 MiB |
+| Mixed scene | Same speech plus one opening signature and looped rain bed | 179.47 ms | 397,324 B | 4.63 MiB |
+| WAV conversion | 10 s, 24 kHz mono PCM to telephone WAV | 144.51 ms | 480,044 B master; 160,044 B telephone | 0.09 MiB |
+| Catalogue selection | 500 lookups in a 22-asset catalogue | 14.885 ms median; 15.169 ms p95 | n/a | not separately measured |
+
+The development environment did not have FFmpeg installed, so conversion
+benchmarks exercised the standard-library PCM-WAV fallback. The add-on
+Dockerfile installs FFmpeg and the deployed conversion path will use it when
+available; its performance was not measured here. Memory figures are Python
+heap allocations, not process RSS or FFmpeg native memory. These synthetic
+benchmarks do not measure the Home Assistant mini PC, real TTS synthesis,
+Gemini latency, provider cost, or telephone playback.
+
+The production two-request and modular five-request text budgets, TTS models,
+synthesis limits, and retry policy are unchanged. Local audio selection and
+mixing make no provider request. Reusable Operator TTS preparation is a
+separate, explicit owner action using the existing TTS model and bounded retry
+path; it is never triggered automatically.
+
+Current limitations:
+
+- Audio catalogue descriptions are descriptive input, not trusted
+  instructions. Generation receives only the bounded subset relevant to the
+  selected story and cannot request arbitrary assets or additional providers.
+- Automatic environmental selection uses existing theme sound metadata and
+  structured atmosphere wording; it is deliberately conservative, not a
+  full-time sound director or exhaustive per-line event scheduler.
+- Character, franchise, and period names in asset IDs/descriptions identify
+  intended use only. The procedural files are generic original sounds, not
+  authentic recordings.
+- The manager is a local library manager, not a waveform editor. It supports
+  replacement, preview, categorisation, levels, fades, loop suitability, and
+  disabling, but not destructive editing or multi-track authoring.
+- No on-device or telephone listening test was made. Check both previews and
+  perform only separately approved private playtests after deployment; keep
+  the surprise handset disconnected.
+
+## Mystery Archives compatibility
+
+A future provider-neutral content pack can combine a story foundation,
+validated puzzle cards, character and voice profiles, prepared dialogue,
+structured production directions, validated `audio_cues`, required stable
+asset IDs/revisions, and locally mixed telephone WAVs. Required assets should
+be validated and pinned at pack preparation; optional missing assets may be
+skipped, while a missing essential clue must fail preparation or use its
+authored spoken recovery. Completed packs should retain all required mixed
+recordings and a readiness manifest so playback is independent of Gemini,
+mutable library files, or external URLs. This is a compatibility boundary, not
+the complete Mystery Archives DLC.

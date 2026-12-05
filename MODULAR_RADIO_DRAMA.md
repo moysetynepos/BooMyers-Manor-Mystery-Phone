@@ -108,6 +108,14 @@ audio request:
    never spoken. Music, sound-effect selection, mixing, and reusable assets
    are not part of this assignment.
 
+Assignment 22 subsequently adds a local, deterministic audio library and producer
+around this existing boundary; it does not add a Gemini text request or change
+either generation pipeline's request budget. Existing atmosphere directions can
+guide local selection, and authored content may add validated cue and sound-puzzle
+fields. The production prompts remain unchanged and do not request those fields.
+See [`AUDIO_PRODUCTION.md`](AUDIO_PRODUCTION.md) for the later implementation and
+its content-pack contract.
+
 The fourth request is the existing Assignment 19 answer-blind puzzle review,
 run before the full-story editor. It independently derives and checks the
 answers from player-visible clues, then assesses the separately labelled
