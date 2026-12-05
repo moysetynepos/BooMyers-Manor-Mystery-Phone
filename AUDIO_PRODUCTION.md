@@ -145,8 +145,9 @@ added as simple names; the category field does not require a code change.
    starting it. The preview distinguishes already-valid recordings, missing
    procedural assets, candidates awaiting per-file source checks, disabled
    recordings, and any music blocked for rights review.
-2. Choose **Prepare this collection** to run its saved manifest. Original
-   procedural effects and short signatures are generated locally. The curated
+2. Choose **Prepare this collection** to run its free/local saved manifest.
+   Original procedural effects and short signatures are generated locally;
+   paid music is never included in this acquisition pass. The curated
    Wikimedia Commons adapter uses its public API without an API key, downloads
    only supported audio files from Wikimedia's approved file host, and checks
    each individual file's licence metadata, duration, decoding, telephone
@@ -181,10 +182,13 @@ checks up to three curated query variants and up to 20 results per query,
 deduplicating pages and capping file downloads at five per item before applying
 the existing audio-format, licence, relevance, incompatible-concept, duration,
 and signal-quality checks. Each preparation item records separate counts for
-results, audio candidates, licence/relevance/technical rejections, and
-network/API failures; the manager shows those counts for both successful and
-failed acquisitions. These larger bounded searches and query synonyms do not
-relax the CC0/public-domain/CC BY allowlist or semantic relevance rules.
+results without audio metadata, audio candidates, licence/relevance/technical
+rejections, and network/API failures. The adapter requests Commons' media type
+metadata, recognizes supported audio MIME/container combinations such as OGG,
+and records bounded per-file technical rejection reasons. The manager shows
+these counts for successful and failed acquisitions. These larger bounded
+searches and query synonyms do not relax the CC0/public-domain/CC BY allowlist
+or semantic relevance rules.
 
 Openverse was investigated as a possible free search fallback. Its API can
 return per-item licence and attribution metadata, but the audio itself is
@@ -192,16 +196,20 @@ hosted by multiple third parties; those download hosts and redirects need
 verification before they can safely be added to this library's explicit
 source-host allowlist. The development environment could not resolve external
 hosts, so no live Openverse acquisition or host verification was possible and
-it is not enabled as an unverified fallback. The latest owner-run Commons
-attempts returned zero search results and numerous HTTP 429 rate-limit
-responses. Acquisition remains outstanding; Commons is still the supported
-automatic source for owner retesting with the bounded queries and rejection
-diagnostics, but resolving it is not a prerequisite for comparative testing.
-No account, provider key, paid generation, or individual manual download is
-required for the local procedural starter batch. Metadata ranking reduces
-irrelevant downloads but cannot guarantee audible accuracy; the manager shows
-the assessment and preserves original source details, so the owner can inspect
-a recording without being required to audition every accepted item.
+it is not enabled as an unverified fallback. The latest owner test improved
+Commons retrieval and rate-limit handling, but hundreds of search results
+yielded only two recognized audio candidates, both rejected by technical
+validation. The added media-type parsing and rejection details make the next
+bounded Commons attempt diagnostic without relaxing licensing or relevance
+checks; Commons remains the supported automatic source, and the owner is not
+required to locate individual recordings manually. No account, provider key,
+or paid generation is required for the local procedural starter batch.
+Metadata ranking reduces irrelevant downloads but cannot guarantee audible
+accuracy; original source details remain available for owner review.
+This development session also attempted a curated birdsong acquisition, but
+its host could not resolve `commons.wikimedia.org` (errno -5); it downloaded
+nothing and did not change a library. Offline Commons tests exercise supported
+audio metadata and technical rejection reporting with mocked responses.
 
 The shared recording installer now flushes FFmpeg-generated telephone WAVs
 through a writable file handle, as required by Windows file synchronization.
@@ -243,6 +251,24 @@ or organize output files. The optional preparation adapter sends one bounded
 request per approved clip through the Gemini API Interactions endpoint using
 the existing Gemini API key; it is not called during gameplay and is not
 required to prepare or play an adventure.
+
+The paid-music menu and Home Assistant selection checkboxes ask for the specific
+clips to prepare; each paid job or resume processes only those Lyria assets.
+Free Commons acquisition remains a separate operation and is never repeated by
+paid music preparation. Existing valid recordings are counted and retained.
+The supplied local key stays available until the background preparation or
+retry worker finishes; a missing local key is reported before a provider
+attempt is journalled. Failed items show their prior reason before any retry
+approval. Operation reports identify completed recordings as well as failures.
+Successful music masters and their telephone recordings are also copied to a
+descriptively named `listening-copies/` folder beside the selected results;
+the content-addressed internal library files are not renamed or edited.
+
+Future prompt selection now calls for the intended mood and characteristic
+instruments at the start, self-contained resolved signatures for short opening
+and closing cues, and gradual development for longer atmospheric passages.
+Existing masters are preserved; use the local trim/fade derivative tools for
+practical edits rather than regenerating an accepted recording.
 
 Google's published music-generation guide currently lists the Lyria 3 Clip
 Preview model (`lyria-3-clip-preview`) as a 30-second MP3 clip, and also lists

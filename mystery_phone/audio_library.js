@@ -383,7 +383,16 @@ function renderCollectionPlan(plan) {
   list.replaceChildren();
   for (const asset of plan.assets || []) {
     const item = document.createElement("li");
-    item.textContent =
+    if (asset.state === "optional_paid_generation") {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.paidMusicAssetId = asset.id;
+      label.append(checkbox, ` Select for paid music: ${asset.display_name}`);
+      item.append(label);
+    }
+    const details = document.createElement("p");
+    details.textContent =
       `${asset.display_name} (${asset.id}) — ${asset.state}. ` +
       `${asset.description || ""} Intended use: ${asset.intended_use || ""} ` +
       `${asset.reason || ""}` +
@@ -391,6 +400,7 @@ function renderCollectionPlan(plan) {
       `${asset.installed_source ? ` Source: ${asset.installed_source}.` : ""}` +
       `${asset.installed_source_url ? ` URL: ${asset.installed_source_url}.` : ""}` +
       `${asset.prompt ? ` Preparation prompt: ${asset.prompt}` : ""}`;
+    item.append(details);
     list.append(item);
   }
   byId("collection-prepare-button").disabled =
@@ -538,6 +548,18 @@ function renderJobs(jobs) {
           ? ` — Commons: ${sourceDiagnostics.search_queries_attempted || 0} queries; ${sourceDiagnostics.search_results_returned || 0} results; ${sourceDiagnostics.audio_candidates_found || 0} audio candidates; rejected for licensing ${sourceDiagnostics.candidates_rejected_for_licensing || 0}, relevance ${sourceDiagnostics.candidates_rejected_for_relevance || 0}, technical reasons ${sourceDiagnostics.candidates_rejected_for_technical_reasons || 0}; network/API failures ${sourceDiagnostics.network_or_api_failures || 0}.`
           : ""}` +
         `${jobItem.error ? ` — ${jobItem.error}` : ""}`;
+      if (
+        job.kind === "collection"
+        && jobItem.source_kind === "google_lyria"
+        && jobItem.status === "awaiting_approval"
+      ) {
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.dataset.resumeMusicAssetId = jobItem.asset_id;
+        label.append(checkbox, " Select for paid music preparation");
+        child.append(label);
+      }
       if (["failed", "uncertain"].includes(jobItem.status)) {
         appendJobAction(child, "Retry this item", async () => {
           let body = { asset_id: jobItem.asset_id };
@@ -597,17 +619,21 @@ function renderJobs(jobs) {
             confirm_paid_synthesis: additional > 0,
           };
         } else if (job.kind === "collection") {
-          const waiting = job.items.filter(
-            (jobItem) => jobItem.status === "awaiting_approval",
-          ).length;
+          const selectedAssetIds = Array.from(
+            itemList.querySelectorAll("input[data-resume-music-asset-id]:checked"),
+            (checkbox) => checkbox.dataset.resumeMusicAssetId,
+          );
           const available = job.remaining_paid_music_authorization;
-          const additional = waiting && available < 1
-            ? musicApproval(20 - job.approved_paid_music_requests)
-            : 0;
-          if (additional && additional > waiting) {
-            throw new Error("The additional Lyria request cap exceeds the remaining music clips.");
+          const needed = Math.max(0, selectedAssetIds.length - available);
+          if (needed > 20 - job.approved_paid_music_requests) {
+            throw new Error("The selected clips exceed the remaining Lyria request safety budget.");
+          }
+          const additional = needed ? musicApproval(needed) : 0;
+          if (additional !== needed) {
+            throw new Error(`Approve at least ${needed} additional Lyria request(s) for the selected clips.`);
           }
           body = {
+            selected_asset_ids: selectedAssetIds,
             additional_max_music_requests: additional,
             confirm_paid_music: additional > 0,
           };
@@ -666,6 +692,11 @@ byId("collection-prepare-button").addEventListener("click", async () => {
       collections.find((collection) => collection.id === collectionId)
         ?.counts?.optional_paid_music_clips || 0,
     );
+    const selectedAssetIds = [
+      ...byId("collection-assets").querySelectorAll(
+        "input[data-paid-music-asset-id]:checked",
+      ),
+    ].map((input) => input.dataset.paidMusicAssetId);
     if (!Number.isInteger(maximum) || maximum < 0 || maximum > Math.min(20, available)) {
       throw new Error("Choose no more than the missing clips or the 20-request safety maximum.");
     }
@@ -675,16 +706,23 @@ byId("collection-prepare-button").addEventListener("click", async () => {
     if (maximum === 0 && confirmPaid) {
       throw new Error("Uncheck paid music approval or choose at least one request.");
     }
+    if (selectedAssetIds.length !== maximum) {
+      throw new Error(
+        "Check exactly as many specific Lyria clips as the paid request maximum.",
+      );
+    }
+    const options = {
+      max_approved_music_requests: maximum,
+      confirm_paid_music: confirmPaid,
+    };
+    if (maximum > 0) options.selected_asset_ids = selectedAssetIds;
     await jobAction(
       `api/preparations/collections/${encodeURIComponent(collectionId)}`,
-      {
-        max_approved_music_requests: maximum,
-        confirm_paid_music: confirmPaid,
-      },
+      options,
     );
     showStatus(
       maximum
-        ? `The collection started with up to ${maximum} paid music requests authorised.`
+        ? `The selected ${maximum} Lyria clip(s) started in a paid-only job.`
         : "The collection started without authorising any paid music generation.",
     );
   } catch (error) {

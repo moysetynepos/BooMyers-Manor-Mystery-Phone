@@ -120,6 +120,43 @@ def _isolated_library(results_root, library_id="default"):
 
 
 class ComparativeTestTests(unittest.TestCase):
+    def test_preparation_report_names_successes_and_technical_failure_reasons(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            report_path = comparative_test._write_diagnostic_report(
+                Path(temporary_directory),
+                "Prepare Commons audio",
+                "completed_with_errors",
+                result={
+                    "successful_recordings": 1,
+                    "failed_recordings": 1,
+                    "items": [
+                        {
+                            "asset_id": "test.music.success",
+                            "source_kind": "google_lyria",
+                            "status": "completed",
+                        },
+                        {
+                            "asset_id": "test.commons.rejected",
+                            "processing_stage": "technical_validation",
+                            "status": "failed",
+                            "error": "No licensed candidate passed technical audio validation.",
+                            "source_diagnostics": {
+                                "candidates_rejected_for_technical_reasons": 1,
+                                "technical_rejection_details": [
+                                    "File:broken.ogg: The uploaded file is not decodable audio."
+                                ],
+                            },
+                        },
+                    ],
+                },
+            )
+            report = report_path.read_text(encoding="utf-8")
+
+        self.assertIn("Successful recording: test.music.success", report)
+        self.assertIn("test.commons.rejected", report)
+        self.assertIn("technical_validation", report)
+        self.assertIn("The uploaded file is not decodable audio.", report)
+
     def test_main_menu_option_four_routes_to_free_audio_preparation(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             results_root = Path(temporary_directory) / "results"
@@ -211,7 +248,7 @@ class ComparativeTestTests(unittest.TestCase):
         summary = {
             "id": "christmas_essentials",
             "name": "Christmas Essentials",
-            "counts": {"optional_paid_music_clips": 1},
+            "counts": {"optional_paid_music_clips": 2},
         }
         details = {
             **summary,
@@ -228,6 +265,18 @@ class ComparativeTestTests(unittest.TestCase):
                 "intended_duration_seconds": 8,
                 "intended_use": "Validate one selected music attempt.",
                 "model_selection_policy": "Use Clip for durations below 20 seconds.",
+            }, {
+                "id": "test.music.lyria.second",
+                "display_name": "Test second selected Clip",
+                "state": "optional_paid_generation",
+                "model": LYRIA_3_CLIP_MODEL,
+                "intended_duration_seconds": 8,
+                "intended_use": "Validate a second specifically selected music attempt.",
+                "model_selection_policy": "Use Clip for durations below 20 seconds.",
+            }, {
+                "id": "test.music.already_available",
+                "display_name": "Retained valid master",
+                "state": "already_present",
             }],
         }
         manager = Mock()
@@ -244,7 +293,7 @@ class ComparativeTestTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as temporary_directory,
             patch(
                 "builtins.input",
-                side_effect=["5", "1", "1", "", "PRICES VERIFIED", "RUN MUSIC"],
+                side_effect=["5", "1", "1,2", "", "PRICES VERIFIED", "RUN MUSIC"],
             ),
             patch.object(
                 comparative_test,
@@ -275,11 +324,16 @@ class ComparativeTestTests(unittest.TestCase):
         manager.collection_plan.assert_called_once_with("christmas_essentials")
         manager.start_collection.assert_called_once_with(
             "christmas_essentials",
-            max_approved_music_requests=1,
+            max_approved_music_requests=2,
             confirm_paid_music=True,
             model_overrides={},
+            selected_asset_ids=[
+                "test.music.lyria.clip",
+                "test.music.lyria.second",
+            ],
         )
-        self.assertIn("Maximum authorized generation requests: 1", output.getvalue())
+        self.assertIn("Maximum authorized generation requests: 2", output.getvalue())
+        self.assertIn("Existing valid recordings: 1", output.getvalue())
         self.assertIn("1 paid provider attempts recorded", output.getvalue())
 
     def test_paired_comparison_and_scene_audio_run_through_menu_with_mocked_providers(self):
@@ -730,12 +784,21 @@ class ComparativeTestTests(unittest.TestCase):
         clip["id"] = "test.music.lyria.clip"
         clip["display_name"] = "Simulated Lyria Clip"
         clip["intended_duration_seconds"] = 8
+        unrelated_free_asset = {
+            "id": "test.commons.unselected",
+            "display_name": "Unselected free Commons ambience",
+            "category": "ambience",
+            "source_kind": "wikimedia_commons",
+            "source_query": "winter ambience",
+            "description": "A free asset deliberately outside the paid selection.",
+            "intended_use": "Verify paid preparation stays isolated.",
+        }
         collection = {
             "id": "christmas_essentials",
             "name": "Christmas Essentials",
             "description": "One selected Clip for isolated menu integration.",
             "manifest_version": 1,
-            "assets": (clip,),
+            "assets": (clip, unrelated_free_asset),
             "existing_asset_ids": (),
             "theme_ids": (),
         }
@@ -786,8 +849,43 @@ class ComparativeTestTests(unittest.TestCase):
             }).encode("utf-8")
             opener = MockProviderOpener([provider_payload])
             music_source = GoogleLyriaMusicSource(opener=opener, timeout=1)
+            commons_opener = MockProviderOpener([])
+            commons_source = WikimediaCommonsSource(
+                opener=commons_opener, request_interval=0
+            )
             results_root = Path(temporary_directory) / "results"
             output = io.StringIO()
+
+            class FailingFreeSource:
+                def acquire(self, _asset, _library):
+                    raise comparative_test.audio_preparation.AudioPreparationError(
+                        "Simulated unrelated Commons outage."
+                    )
+
+            with patch.object(
+                comparative_test.audio_preparation,
+                "collection_manifest",
+                return_value={collection["id"]: collection},
+            ):
+                free_manager = comparative_test.audio_preparation.AudioPreparationManager(
+                    _isolated_library(results_root),
+                    engine,
+                    source=FailingFreeSource(),
+                    request_interval=0,
+                )
+                free_job = free_manager.start_collection(
+                    collection["id"],
+                    max_approved_music_requests=0,
+                    confirm_paid_music=False,
+                )
+                with redirect_stdout(io.StringIO()):
+                    failed_free_result = comparative_test._wait_for_preparation_job(
+                        free_manager, free_job["id"]
+                    )
+            self.assertEqual(failed_free_result["failed_recordings"], 1)
+            self.assertEqual(
+                failed_free_result["actual_attempted_paid_requests"], 0
+            )
 
             with (
                 patch.object(
@@ -804,6 +902,11 @@ class ComparativeTestTests(unittest.TestCase):
                     comparative_test.audio_preparation,
                     "GoogleLyriaMusicSource",
                     return_value=music_source,
+                ),
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "WikimediaCommonsSource",
+                    return_value=commons_source,
                 ),
                 patch.object(
                     comparative_test,
@@ -840,8 +943,10 @@ class ComparativeTestTests(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(commons_opener.requests, [])
             request = opener.requests[0]
             self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(request.get_header("X-goog-api-key"), "simulated-key")
             self.assertEqual(
                 json.loads(request.data)["model"],
                 LYRIA_3_CLIP_MODEL,
@@ -860,11 +965,32 @@ class ComparativeTestTests(unittest.TestCase):
             )
             jobs_path = library.root / "preparation" / "jobs.v1.json"
             jobs = json.loads(jobs_path.read_text(encoding="utf-8"))["jobs"]
-            self.assertEqual(jobs[0]["status"], "completed")
-            self.assertEqual(jobs[0]["approved_paid_music_requests"], 1)
-            self.assertEqual(jobs[0]["actual_attempted_paid_requests"], 1)
+            paid_job = next(
+                job for job in jobs
+                if job["actual_attempted_paid_requests"] == 1
+            )
+            retained_free_failure = next(
+                job for job in jobs
+                if any(
+                    item["asset_id"] == unrelated_free_asset["id"]
+                    for item in job["items"]
+                )
+            )
+            self.assertEqual(paid_job["status"], "completed")
+            self.assertEqual(paid_job["approved_paid_music_requests"], 1)
+            self.assertEqual(paid_job["actual_attempted_paid_requests"], 1)
+            self.assertEqual(len(paid_job["items"]), 1)
+            self.assertEqual(paid_job["items"][0]["asset_id"], clip["id"])
+            self.assertEqual(retained_free_failure["status"], "completed_with_errors")
             self.assertEqual(
-                jobs[0]["items"][0]["paid_request_attempt_count"],
+                next(
+                    item for item in retained_free_failure["items"]
+                    if item["asset_id"] == unrelated_free_asset["id"]
+                )["status"],
+                "failed",
+            )
+            self.assertEqual(
+                paid_job["items"][0]["paid_request_attempt_count"],
                 1,
             )
             self.assertIn(
@@ -872,6 +998,40 @@ class ComparativeTestTests(unittest.TestCase):
                 output.getvalue(),
             )
             self.assertIn("1 paid provider attempts recorded", output.getvalue())
+            self.assertIn(
+                "Successfully installed: Simulated Lyria Clip",
+                output.getvalue(),
+            )
+            self.assertIn("Preparation finished: completed;", output.getvalue())
+            self.assertIn("failed 0", output.getvalue())
+            listening_copies = list(
+                (results_root / "listening-copies").iterdir()
+            )
+            self.assertEqual(len(listening_copies), 2)
+            master_copy = next(
+                path for path in listening_copies
+                if "original-master" in path.name
+            )
+            telephone_copy = next(
+                path for path in listening_copies
+                if "telephone-recording" in path.name
+            )
+            self.assertEqual(master_copy.read_bytes(), simulated_mp3)
+            self.assertEqual(
+                telephone_copy.read_bytes(),
+                library.read_audio(clip["id"], kind="telephone"),
+            )
+            self.assertNotEqual(
+                master_copy.name,
+                Path(music_asset["file_reference"]).name,
+            )
+            report_files = list((results_root / "diagnostics").glob("*.txt"))
+            self.assertEqual(len(report_files), 1)
+            report = report_files[0].read_text(encoding="utf-8")
+            self.assertIn(
+                "Successful recording: test.music.lyria.clip",
+                report,
+            )
 
             with (
                 patch(
@@ -1064,8 +1224,9 @@ class ComparativeTestTests(unittest.TestCase):
         self.assertIn("installed 1", output.getvalue())
         self.assertIn("failed 1", output.getvalue())
         self.assertIn("awaiting separate paid approval 1", output.getvalue())
+        self.assertIn("test.commons.wind: failed", output.getvalue())
         self.assertIn(
-            "test.commons.wind: failed — The Commons source returned HTTP 503.",
+            "Previous failure: The Commons source returned HTTP 503.",
             output.getvalue(),
         )
 
@@ -1117,6 +1278,98 @@ class ComparativeTestTests(unittest.TestCase):
             "failed-job", "test.commons.wind"
         )
         self.assertIn("makes no paid provider request", output.getvalue())
+
+    def test_paid_retry_keeps_key_available_until_worker_finishes_and_reports_prior_failure(self):
+        manager = Mock()
+        manager.list_jobs.return_value = [{
+            "id": "failed-job",
+            "kind": "collection",
+            "collection_id": "test_collection",
+            "status": "completed_with_errors",
+            "items": [{
+                "asset_id": "test.music.lyria.clip",
+                "source_kind": "google_lyria",
+                "model": LYRIA_3_CLIP_MODEL,
+                "status": "failed",
+                "attempt_count": 1,
+                "error": (
+                    "Missing gemini_mystery_api_key in [path]; "
+                    "no provider request was sent."
+                ),
+            }],
+        }]
+        manager.collection_plan.return_value = {
+            "music_prices_usd_per_generation": {
+                LYRIA_3_CLIP_MODEL: 0.04,
+            },
+        }
+        manager.retry_job_item.return_value = {"id": "retry-job"}
+        observed_worker_keys = []
+
+        def finish_job(_job_id):
+            observed_worker_keys.append(os.environ.get("GEMINI_API_KEY"))
+            return {
+                "id": "retry-job",
+                "status": "completed",
+                "actual_attempted_paid_requests": 1,
+                "items": [{
+                    "asset_id": "test.music.lyria.clip",
+                    "source_kind": "google_lyria",
+                    "status": "completed",
+                }],
+            }
+
+        manager.get_job.side_effect = finish_job
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            with (
+                patch(
+                    "builtins.input",
+                    side_effect=["7", "1", "1", "RUN MUSIC RETRY"],
+                ),
+                patch.object(
+                    comparative_test,
+                    "diagnostic_audio_library",
+                    return_value=SimpleNamespace(
+                        ffmpeg_path="ffmpeg", ffprobe_path="ffprobe"
+                    ),
+                ),
+                patch.object(
+                    comparative_test.audio_preparation,
+                    "AudioPreparationManager",
+                    return_value=manager,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_owner_api_key",
+                    return_value="simulated-key",
+                ),
+                redirect_stdout(output),
+            ):
+                result = comparative_test.main([
+                    "--results-root",
+                    str(results_root),
+                ])
+
+            reports = list((results_root / "diagnostics").glob("*.txt"))
+            self.assertEqual(len(reports), 1)
+            report = reports[0].read_text(encoding="utf-8")
+
+        self.assertEqual(result, 0)
+        self.assertEqual(observed_worker_keys, ["simulated-key"])
+        manager.retry_job_item.assert_called_once_with(
+            "failed-job",
+            "test.music.lyria.clip",
+            additional_max_music_requests=1,
+            confirm_paid_music=True,
+        )
+        self.assertIn(
+            "Previous failure: Missing gemini_mystery_api_key in [path]",
+            output.getvalue(),
+        )
+        self.assertIn("Successful recording: test.music.lyria.clip", report)
+        self.assertNotIn("simulated-key", output.getvalue() + report)
 
     def test_initial_matrix_supports_all_themes_and_difficulty_levels(self):
         theme_codes = set(creative_resources.THEME_ID_BY_DIAL_CODE) - {"50"}
