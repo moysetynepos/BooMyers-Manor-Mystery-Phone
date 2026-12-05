@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -130,9 +131,74 @@ class ComparativeTestTests(unittest.TestCase):
                 result = comparative_test.main(
                     ["--results-root", str(results_root)]
                 )
+            report_files = list((results_root / "diagnostics").glob("*.txt"))
+            self.assertEqual(len(report_files), 1)
+            report = report_files[0].read_text(encoding="utf-8")
         self.assertEqual(result, 0)
         self.assertIn("Select a curated audio collection", output.getvalue())
         self.assertIn("No audio preparation was started.", output.getvalue())
+        self.assertIn("Operation: Prepare a curated free/procedural or Commons audio collection", report)
+        self.assertIn("Status: cancelled", report)
+        self.assertIn(str(report_files[0]), output.getvalue())
+
+    def test_default_results_root_uses_desktop_and_reuses_existing_documents_library(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            desktop = root / "Desktop"
+            default_root = desktop / "BooMyers-Test-Results" / "Assignment-23"
+            legacy_root = root / "Documents" / "BooMyers-Test-Results" / "Assignment-23"
+            old_library = audio_library.AudioLibrary(
+                legacy_root / "resources" / "audio-libraries" / "default",
+                seed=False,
+                low_space_min_bytes=0,
+            )
+            old_asset = old_library.add_recording(
+                "test.local.existing",
+                _wav_bytes(),
+                "existing.wav",
+                {
+                    "display_name": "Existing recording",
+                    "category": "ambience",
+                    "description": "Already prepared.",
+                    "intended_use": "Keep without copying.",
+                    "source": "Original local recording",
+                    "attribution": "Local test",
+                    "licence": "Original",
+                    "suggested_duration_limits": {
+                        "minimum_seconds": 0.1,
+                        "maximum_seconds": 10,
+                    },
+                },
+            )
+            with (
+                patch.object(
+                    comparative_test.production_live_test,
+                    "_desktop_directory",
+                    return_value=desktop,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_legacy_results_root",
+                    return_value=legacy_root,
+                ),
+            ):
+                self.assertEqual(comparative_test.default_results_root(), default_root)
+                selected_library = comparative_test.diagnostic_audio_library(
+                    default_root
+                )
+                self.assertEqual(selected_library.root, old_library.root)
+                self.assertEqual(
+                    selected_library.get_asset(old_asset["id"])["revision"], 1
+                )
+                self.assertFalse(
+                    (
+                        default_root
+                        / "resources"
+                        / "audio-libraries"
+                        / "default"
+                        / "catalog.v1.json"
+                    ).exists()
+                )
 
     def test_paid_music_menu_fetches_asset_details_from_selected_collection(self):
         summary = {
@@ -447,15 +513,18 @@ class ComparativeTestTests(unittest.TestCase):
             "existing_asset_ids": (),
             "theme_ids": (),
         }
-        provider_error = urllib.error.HTTPError(
-            "https://commons.wikimedia.org/w/api.php",
-            429,
-            "Too Many Requests",
-            {},
-            None,
-        )
+        provider_errors = [
+            urllib.error.HTTPError(
+                "https://commons.wikimedia.org/w/api.php",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "0"},
+                None,
+            )
+            for _ in range(4)
+        ]
         failed_source = WikimediaCommonsSource(
-            opener=MockProviderOpener([provider_error]),
+            opener=MockProviderOpener(provider_errors),
             request_interval=0,
         )
         wav_content = _wav_bytes()
@@ -870,6 +939,7 @@ class ComparativeTestTests(unittest.TestCase):
             results_root = Path(temporary_directory) / "results"
             private_path = results_root / "private-user" / "audio-library"
             stderr = io.StringIO()
+            stdout = io.StringIO()
             with (
                 patch("builtins.input", return_value="1"),
                 patch.object(
@@ -879,17 +949,56 @@ class ComparativeTestTests(unittest.TestCase):
                         13, "Permission denied", str(private_path)
                     ),
                 ),
-                redirect_stdout(io.StringIO()),
+                redirect_stdout(stdout),
                 redirect_stderr(stderr),
             ):
                 result = comparative_test.main(
                     ["--results-root", str(results_root)]
                 )
+            report_files = list((results_root / "diagnostics").glob("*.txt"))
+            self.assertEqual(len(report_files), 1)
+            report = report_files[0].read_text(encoding="utf-8")
         self.assertEqual(result, 1)
         self.assertIn("PermissionError", stderr.getvalue())
         self.assertIn("errno 13: Permission denied", stderr.getvalue())
         self.assertNotIn("private-user", stderr.getvalue())
         self.assertNotIn(str(results_root), stderr.getvalue())
+        self.assertIn("Status: failed", report)
+        self.assertIn("Exception: PermissionError", report)
+        self.assertIn("Failure location:", report)
+        self.assertNotIn("private-user", report)
+
+    def test_keyboard_cancellation_writes_report_without_traceback(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            output = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch("builtins.input", side_effect=KeyboardInterrupt),
+                redirect_stdout(output),
+                redirect_stderr(stderr),
+            ):
+                result = comparative_test.main(
+                    ["--results-root", str(results_root)]
+                )
+            report_files = list((results_root / "diagnostics").glob("*.txt"))
+            self.assertEqual(len(report_files), 1)
+            report = report_files[0].read_text(encoding="utf-8")
+        self.assertEqual(result, 130)
+        self.assertIn("operation cancelled", output.getvalue())
+        self.assertNotIn("Traceback", output.getvalue() + stderr.getvalue())
+        self.assertIn(
+            "Status: cancelled",
+            report,
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows folder opening is Windows-specific.")
+    def test_windows_results_folder_action_uses_shell_file_manager(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory)
+            with patch("os.startfile") as startfile:
+                comparative_test._open_results_folder(results_root)
+        startfile.assert_called_once_with(str(results_root.resolve()))
 
     def test_free_audio_menu_reports_counts_and_individual_failure_reasons(self):
         plan = {

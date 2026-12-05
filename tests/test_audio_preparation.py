@@ -29,6 +29,7 @@ from mystery_phone.audio_collections import (
     select_lyria_model,
 )
 from mystery_phone.audio_library import (
+    AudioLibraryError,
     AudioLibrary,
     export_audio_library_bundle,
     import_audio_library_bundle,
@@ -555,12 +556,15 @@ class AudioPreparationTests(unittest.TestCase):
             spec,
             self.engine,
             before_request=lambda: response_events.append("requested"),
-            after_response=lambda usage: response_events.append(usage),
+            after_response=lambda usage, audio: response_events.append(
+                (usage, audio)
+            ),
         )
         self.assertEqual(json.loads(opener.requests[0].data)["model"], LYRIA_3_PRO_MODEL)
         self.assertEqual(len(opener.requests), 1)
         self.assertEqual(response_events[0], "requested")
-        self.assertEqual(response_events[1]["totalTokenCount"], 17)
+        self.assertEqual(response_events[1][0]["totalTokenCount"], 17)
+        self.assertEqual(response_events[1][1], response_audio)
         self.assertEqual(result["content"], response_audio)
         self.assertIn("lyria-3-pro-preview", result["source_url"])
         self.assertIn("Lyria 3 Pro Preview", result["source"])
@@ -1384,9 +1388,9 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(
             search_queries,
             [
-                "filetype:audio winter wind field recording",
-                "filetype:audio winter wind outdoors",
-                "filetype:audio winter breeze outdoors",
+                "winter wind field recording",
+                "winter wind outdoors",
+                "winter breeze outdoors",
             ],
         )
         self.assertEqual(
@@ -1401,6 +1405,31 @@ class AudioPreparationTests(unittest.TestCase):
             )["gsrnamespace"],
             ["6"],
         )
+
+    def test_commons_retries_rate_limits_honors_retry_after_and_caches_searches(self):
+        limited = urllib.error.HTTPError(
+            "https://commons.wikimedia.org/w/api.php",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "2"},
+            None,
+        )
+        opener = FakeOpener([limited, self._search_results([])])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+
+        with patch("mystery_phone.audio_preparation.time.sleep") as sleep:
+            self.assertEqual(source._search_candidates("snow forest"), [])
+            self.assertEqual(source._search_candidates("  snow   forest "), [])
+
+        self.assertEqual(len(opener.requests), 2)
+        sleep.assert_called_once_with(2.0)
+        self.assertEqual(source._metrics["rate_limit_retries"], 1)
+        self.assertEqual(source._metrics["search_cache_hits"], 1)
+        request_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(opener.requests[1].full_url).query
+        )
+        self.assertEqual(request_query["gsrsearch"], ["snow forest"])
+        self.assertEqual(request_query["gsrnamespace"], ["6"])
 
     def test_commons_reports_technical_rejections_separately(self):
         relevant = self._commons_page(
@@ -1896,6 +1925,112 @@ class AudioPreparationTests(unittest.TestCase):
             "test-key",
         )
         self.assertEqual(self.engine.synthesis_calls, 0)
+
+    def test_saved_lyria_master_recovers_after_local_validation_failure_without_new_paid_request(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        self.library.ffmpeg_path = "ffmpeg"
+        self.library.ffprobe_path = "ffprobe"
+        response_audio = make_wav(seconds=35.0)
+        provider_response = json.dumps({
+            "output_audio": {
+                "data": base64.b64encode(response_audio).decode("ascii"),
+                "mime_type": "audio/mpeg",
+            },
+            "usageMetadata": {"totalTokenCount": 17},
+        }).encode("utf-8")
+        opener = FakeOpener([provider_response])
+        music_source = GoogleLyriaMusicSource(opener=opener, timeout=1)
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=music_source,
+            request_interval=0,
+        )
+        technical = {
+            "duration_seconds": 35.0,
+            "quality": {"status": "valid"},
+        }
+        validation_calls = 0
+
+        def validate_audio(_content, _filename):
+            nonlocal validation_calls
+            validation_calls += 1
+            if validation_calls == 1:
+                raise AudioLibraryError("Synthetic local conversion failure.")
+            return technical
+
+        saved_asset = {
+            "id": spec["id"],
+            "technical_metadata": {
+                "validation_status": "valid",
+                "telephone_conversion_status": "valid",
+            },
+            "telephone_file_reference": "telephone/recovered.wav",
+        }
+        with (
+            patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ),
+            patch.object(
+                self.library, "validate_audio_candidate", side_effect=validate_audio
+            ),
+            patch.object(
+                self.library, "add_recording", return_value=saved_asset
+            ) as add_recording,
+            patch(
+                "mystery_phone.audio_preparation._audio_is_usable",
+                return_value=True,
+            ),
+        ):
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+            )
+            failed = self._wait_for_job(manager, job["id"])
+            self.assertEqual(failed["items"][0]["status"], "failed")
+            self.assertTrue(failed["items"][0]["recovery_available"])
+            self.assertEqual(failed["actual_attempted_paid_requests"], 1)
+            response_path = (
+                manager.root / manager._jobs[job["id"]]["items"][0]["paid_response_file"]
+            )
+            self.assertEqual(response_path.read_bytes(), response_audio)
+
+            restarted = AudioPreparationManager(
+                self.library,
+                self.engine,
+                source=FakeOpener([]),
+                music_source=music_source,
+                request_interval=0,
+            )
+            recovered = restarted.get_job(job["id"])
+            self.assertTrue(recovered["items"][0]["recovery_available"])
+            retried = restarted.retry_job_item(job["id"], spec["id"])
+            completed = self._wait_for_job(restarted, retried["id"])
+
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["items"][0]["status"], "completed")
+        self.assertFalse(completed["items"][0]["recovery_available"])
+        self.assertEqual(completed["actual_attempted_paid_requests"], 1)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(validation_calls, 2)
+        self.assertEqual(
+            completed["items"][0]["duration_diagnostics"],
+            {
+                "actual_master_duration_seconds": 35.0,
+                "curated_minimum_seconds": 1.0,
+                "curated_maximum_seconds": 30.0,
+                "intended_playback_duration_seconds": 8,
+            },
+        )
+        metadata = add_recording.call_args.args[3]
+        self.assertEqual(
+            metadata["suggested_duration_limits"]["maximum_seconds"], 35.0
+        )
+        self.assertEqual(metadata["default_playback_duration_seconds"], 8)
 
     def test_interrupted_lyria_request_is_not_replayed_after_restart(self):
         collection = self._single_lyria_collection()

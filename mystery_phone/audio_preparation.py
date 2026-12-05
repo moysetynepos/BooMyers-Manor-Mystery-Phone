@@ -2,6 +2,7 @@
 
 import copy
 import base64
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import io
@@ -73,6 +74,8 @@ MAX_SOURCE_CANDIDATES = 20
 MAX_SOURCE_QUERY_VARIANTS = 3
 MAX_SOURCE_DOWNLOAD_ATTEMPTS = 5
 MAX_SOURCE_CATEGORIES = 20
+MAX_SOURCE_RATE_LIMIT_RETRIES = 3
+MAX_SOURCE_RETRY_DELAY_SECONDS = 60.0
 SOURCE_AUDIO_EXTENSIONS = frozenset(
     {".wav", ".mp3", ".ogg", ".oga", ".flac", ".m4a"}
 )
@@ -175,6 +178,8 @@ class SourceAcquisitionError(AudioPreparationError):
                 "technical rejections",
             ),
             ("network_or_api_failures", "network/API failures"),
+            ("rate_limit_retries", "rate-limit retries"),
+            ("search_cache_hits", "cached searches"),
         )
         return "; ".join(
             f"{label}: {diagnostics.get(field, 0)}"
@@ -252,6 +257,8 @@ class WikimediaCommonsSource:
         self.request_interval = max(0.0, float(request_interval))
         self._request_lock = threading.Lock()
         self._last_request = 0.0
+        self._search_cache = {}
+        self._metrics = {"rate_limit_retries": 0, "search_cache_hits": 0}
 
     @staticmethod
     def _validate_url(url, allowed_host):
@@ -278,40 +285,81 @@ class WikimediaCommonsSource:
                 time.sleep(delay)
             self._last_request = time.monotonic()
 
+    @staticmethod
+    def _retry_after_seconds(headers, fallback):
+        value = headers.get("Retry-After") if headers else None
+        if not value:
+            return fallback
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                return max(0.0, retry_at.timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                return fallback
+
     def _get_bytes(self, url, allowed_host, maximum_bytes):
         current_url = url
         for _ in range(4):
             self._validate_url(current_url, allowed_host)
-            self._rate_limit()
-            request = urllib.request.Request(
-                current_url,
-                headers={
-                    "Accept": "application/json, audio/*;q=0.9, */*;q=0.1",
-                    "User-Agent": SOURCE_USER_AGENT,
-                },
-                method="GET",
-            )
-            try:
-                response = self.opener.open(request, timeout=self.timeout)
-            except urllib.error.HTTPError as error:
-                if error.code not in _REDIRECT_CODES:
+            rate_limit_attempt = 0
+            response = None
+            while True:
+                self._rate_limit()
+                request = urllib.request.Request(
+                    current_url,
+                    headers={
+                        "Accept": "application/json, audio/*;q=0.9, */*;q=0.1",
+                        "User-Agent": SOURCE_USER_AGENT,
+                    },
+                    method="GET",
+                )
+                try:
+                    response = self.opener.open(request, timeout=self.timeout)
+                except urllib.error.HTTPError as error:
+                    if error.code in _REDIRECT_CODES:
+                        location = error.headers.get("Location")
+                        error.close()
+                        if not location:
+                            raise SourceAcquisitionError(
+                                "The audio source returned an invalid redirect."
+                            ) from None
+                        current_url = urllib.parse.urljoin(current_url, location)
+                        self._validate_url(current_url, allowed_host)
+                        break
+                    if (
+                        error.code in {429, 503}
+                        and rate_limit_attempt < MAX_SOURCE_RATE_LIMIT_RETRIES
+                    ):
+                        delay = self._retry_after_seconds(
+                            error.headers,
+                            min(2 ** (rate_limit_attempt + 1), 30),
+                        )
+                        error.close()
+                        if delay > MAX_SOURCE_RETRY_DELAY_SECONDS:
+                            raise SourceAcquisitionError(
+                                "The audio source requested a long rate-limit wait; "
+                                "try this search again later."
+                            ) from None
+                        self._metrics["rate_limit_retries"] += 1
+                        rate_limit_attempt += 1
+                        time.sleep(max(delay, self.request_interval))
+                        continue
+                    status = error.code
+                    error.close()
                     raise SourceAcquisitionError(
-                        f"The audio source returned HTTP {error.code}."
+                        f"The audio source returned HTTP {status}."
                     ) from None
-                location = error.headers.get("Location")
-                if not location:
+                except (OSError, urllib.error.URLError, TimeoutError) as error:
+                    detail = _sanitized_error_message(error, maximum=120)
                     raise SourceAcquisitionError(
-                        "The audio source returned an invalid redirect."
+                        "The audio source could not be reached "
+                        f"({detail or type(error).__name__})."
                     ) from None
-                current_url = urllib.parse.urljoin(current_url, location)
-                self._validate_url(current_url, allowed_host)
+                break
+            if response is None:
                 continue
-            except (OSError, urllib.error.URLError, TimeoutError) as error:
-                detail = _sanitized_error_message(error, maximum=120)
-                raise SourceAcquisitionError(
-                    "The audio source could not be reached "
-                    f"({detail or type(error).__name__})."
-                ) from None
             try:
                 self._validate_url(response.geturl(), allowed_host)
                 status = response.getcode()
@@ -322,6 +370,7 @@ class WikimediaCommonsSource:
                 content = response.read(maximum_bytes + 1)
             finally:
                 response.close()
+                del response
             if len(content) > maximum_bytes:
                 raise SourceAcquisitionError("The source file exceeds the audio size limit.")
             if not content:
@@ -363,13 +412,18 @@ class WikimediaCommonsSource:
     def _search_candidates(self, query):
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise SourceAcquisitionError("The curated source query is invalid.")
+        normalized_query = " ".join(query.split())
+        cache_key = normalized_query.casefold()
+        if cache_key in self._search_cache:
+            self._metrics["search_cache_hits"] += 1
+            return copy.deepcopy(self._search_cache[cache_key])
         parameters = urllib.parse.urlencode(
             {
                 "action": "query",
                 "format": "json",
                 "formatversion": 2,
                 "generator": "search",
-                "gsrsearch": f"filetype:audio {query.strip()}",
+                "gsrsearch": normalized_query,
                 "gsrnamespace": 6,
                 "gsrlimit": MAX_SOURCE_CANDIDATES,
                 "prop": "imageinfo|categories",
@@ -378,23 +432,42 @@ class WikimediaCommonsSource:
                 "iiprop": "url|extmetadata|mime|size",
             }
         )
-        response = self._get_bytes(
-            f"{WIKIMEDIA_API_URL}?{parameters}",
-            WIKIMEDIA_API_HOST,
-            2 * 1024 * 1024,
-        )
-        try:
-            data = json.loads(response.decode("utf-8"))
-            pages = data.get("query", {}).get("pages", [])
-        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-            raise SourceAcquisitionError(
-                "The audio source returned invalid catalogue metadata."
-            ) from None
-        if not isinstance(pages, list):
-            raise SourceAcquisitionError(
-                "The audio source returned invalid catalogue metadata."
+        for rate_limit_attempt in range(MAX_SOURCE_RATE_LIMIT_RETRIES + 1):
+            response = self._get_bytes(
+                f"{WIKIMEDIA_API_URL}?{parameters}",
+                WIKIMEDIA_API_HOST,
+                2 * 1024 * 1024,
             )
-        return pages
+            try:
+                data = json.loads(response.decode("utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                    error_code = data["error"].get("code", "unknown")
+                    if (
+                        error_code in {"ratelimited", "maxlag"}
+                        and rate_limit_attempt < MAX_SOURCE_RATE_LIMIT_RETRIES
+                    ):
+                        self._metrics["rate_limit_retries"] += 1
+                        time.sleep(
+                            min(2 ** (rate_limit_attempt + 1), 30)
+                        )
+                        continue
+                    raise SourceAcquisitionError(
+                        f"The audio source API returned {error_code}."
+                    )
+                pages = data.get("query", {}).get("pages", [])
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                raise SourceAcquisitionError(
+                    "The audio source returned invalid catalogue metadata."
+                ) from None
+            if not isinstance(pages, list):
+                raise SourceAcquisitionError(
+                    "The audio source returned invalid catalogue metadata."
+                )
+            self._search_cache[cache_key] = copy.deepcopy(pages)
+            return pages
+        raise SourceAcquisitionError(
+            "The audio source remained rate limited after bounded retries."
+        )
 
     @staticmethod
     def _candidate_queries(asset):
@@ -439,6 +512,8 @@ class WikimediaCommonsSource:
             "candidates_rejected_for_technical_reasons": 0,
             "network_or_api_failures": 0,
             "network_or_api_error_details": [],
+            "search_cache_hits": 0,
+            "rate_limit_retries": 0,
         }
 
     @staticmethod
@@ -606,6 +681,7 @@ class WikimediaCommonsSource:
                 "Music requires separate composition and recording rights review."
             )
         diagnostics = self._new_diagnostics()
+        starting_metrics = dict(self._metrics)
         seen_pages = set()
         successful_searches = 0
         downloads_attempted = 0
@@ -620,6 +696,14 @@ class WikimediaCommonsSource:
                         _sanitized_error_message(error, maximum=120)
                     )
                 continue
+            diagnostics["search_cache_hits"] = (
+                self._metrics["search_cache_hits"]
+                - starting_metrics["search_cache_hits"]
+            )
+            diagnostics["rate_limit_retries"] = (
+                self._metrics["rate_limit_retries"]
+                - starting_metrics["rate_limit_retries"]
+            )
             successful_searches += 1
             diagnostics["search_results_returned"] += len(pages)
             eligible = []
@@ -816,6 +900,14 @@ class WikimediaCommonsSource:
                 f"{message} Network/API detail: "
                 f"{diagnostics['network_or_api_error_details'][0]}"
             )
+        diagnostics["search_cache_hits"] = (
+            self._metrics["search_cache_hits"]
+            - starting_metrics["search_cache_hits"]
+        )
+        diagnostics["rate_limit_retries"] = (
+            self._metrics["rate_limit_retries"]
+            - starting_metrics["rate_limit_retries"]
+        )
         raise SourceAcquisitionError(message, diagnostics=diagnostics)
 
 
@@ -959,8 +1051,32 @@ class GoogleLyriaMusicSource:
         if len(audio_data) > MAX_UPLOAD_BYTES:
             raise SourceAcquisitionError("The generated music exceeds the audio size limit.")
         provider_usage = _provider_usage_summary(data)
-        after_response(provider_usage)
+        try:
+            after_response(provider_usage, audio_data)
+        except Exception as error:
+            detail = _sanitized_error_message(error, maximum=120)
+            raise PaidRequestUncertain(
+                "The Lyria provider returned audio, but it could not be safely "
+                "saved locally before processing "
+                f"({detail or type(error).__name__}). Do not repeat this paid "
+                "request automatically."
+            ) from None
 
+        return self.recover_response(asset, audio_data)
+
+    @staticmethod
+    def recover_response(asset, audio_data):
+        prompt = asset.get("prompt", "")
+        model = asset.get("model", LYRIA_3_CLIP_MODEL)
+        if (
+            not isinstance(prompt, str)
+            or model not in LYRIA_MODEL_PRICES_USD
+            or not isinstance(audio_data, bytes)
+            or not audio_data
+        ):
+            raise AudioPreparationError(
+                "The saved Lyria response cannot be matched to its approved asset."
+            )
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         provider_name = (
             "Google Gemini API — Lyria 3 Clip Preview"
@@ -1000,8 +1116,9 @@ class GoogleLyriaMusicSource:
             "source_prompt_sha256": prompt_hash,
             "technical_validation_status": "pending",
             "modification_notice": (
-                "Provider MP3 converted to mono 8 kHz 16-bit PCM for telephone "
-                "compatibility; the original MP3 master is retained."
+                "Provider MP3 is retained as the full master and converted to mono "
+                "8 kHz 16-bit PCM for telephone compatibility. The default playback "
+                "excerpt remains independently bounded."
             ),
             "attribution": f"Generated using Google {model}.",
             "licence": "Gemini API terms; review before redistribution.",
@@ -1028,8 +1145,12 @@ def _asset_metadata(asset, source=None):
             "speech_overlap_behavior", "between_dialogue_only"
         ),
         "puzzle_safety": asset.get("puzzle_safety", "not_verified"),
-        "suggested_duration_limits": asset.get(
-            "suggested_duration_limits", {"minimum_seconds": 0.0, "maximum_seconds": 600.0}
+        "suggested_duration_limits": source.get(
+            "suggested_duration_limits",
+            asset.get(
+                "suggested_duration_limits",
+                {"minimum_seconds": 0.0, "maximum_seconds": 600.0},
+            ),
         ),
         "default_playback_duration_seconds": asset.get(
             "default_playback_duration_seconds"
@@ -1205,6 +1326,8 @@ class AudioPreparationManager:
         self.music_source = music_source or GoogleLyriaMusicSource()
         self.root = library.root / "preparation"
         self.root.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(self.root, 0o700)
         self.jobs_path = self.root / "jobs.v1.json"
         self._lock = threading.RLock()
         self._active_job_id = None
@@ -1225,6 +1348,13 @@ class AudioPreparationManager:
                     )
                 changed = True
             for item in job.get("items", []):
+                if (
+                    item.get("spec", {}).get("source_kind") == "google_lyria"
+                    and self._discover_saved_response(job["id"], item)
+                ):
+                    item["paid_response_received"] = True
+                    item["paid_request_state"] = "response_received"
+                    changed = True
                 if item.get("status") == "running":
                     has_paid_attempt = (
                         job.get("kind") == "operator_speech"
@@ -1237,14 +1367,24 @@ class AudioPreparationManager:
                         item.get("spec", {}).get("source_kind") == "google_lyria"
                         and item.get("paid_request_attempt_count", 0) > 0
                     )
-                    item["status"] = "uncertain" if has_paid_attempt else "pending"
-                    item["error"] = (
-                        "A paid provider attempt was journalled before restart; "
-                        "its result and billing are uncertain. Authorise a retry "
-                        "explicitly if needed."
-                        if has_paid_attempt
-                        else "The item was interrupted before a paid request; it remains resumable."
-                    )
+                    if self.library.get_asset(item.get("asset_id")):
+                        item["status"] = "already_present"
+                        item["error"] = None
+                    elif has_paid_attempt and item.get("paid_response_file"):
+                        item["status"] = "failed"
+                        item["error"] = (
+                            "The paid response is saved locally; retrying this item "
+                            "will resume validation without another provider request."
+                        )
+                    else:
+                        item["status"] = "uncertain" if has_paid_attempt else "pending"
+                        item["error"] = (
+                            "A paid provider attempt was journalled before restart; "
+                            "its result and billing are uncertain. Authorise a retry "
+                            "explicitly if needed."
+                            if has_paid_attempt
+                            else "The item was interrupted before a paid request; it remains resumable."
+                        )
                     changed = True
             if job.get("status") in {"queued", "running"}:
                 job["status"] = "paused"
@@ -1318,6 +1458,150 @@ class AudioPreparationManager:
                 os.remove(temporary_name)
             except FileNotFoundError:
                 pass
+
+    def _response_filename(self, job_id, item, attempt=None):
+        attempt = attempt or item.get("paid_request_attempt_count", 0)
+        if (
+            not re.fullmatch(r"[a-f0-9]{32}", str(job_id))
+            or not ASSET_ID_PATTERN.fullmatch(str(item.get("asset_id", "")))
+            or type(attempt) is not int
+            or attempt < 1
+        ):
+            raise AudioPreparationError(
+                "The saved Lyria response has invalid recovery identifiers."
+            )
+        return f"{job_id}-{item['asset_id']}-{attempt}.mp3"
+
+    def _response_path(self, item):
+        relative = item.get("paid_response_file")
+        if not isinstance(relative, str) or not relative:
+            return None
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise AudioPreparationError(
+                "The saved Lyria response has an invalid recovery path."
+            )
+        path = (self.root / relative_path).resolve()
+        if not path.is_relative_to(self.root.resolve()):
+            raise AudioPreparationError(
+                "The saved Lyria response is outside preparation storage."
+            )
+        return path if path.is_file() else None
+
+    def _discover_saved_response(self, job_id, item):
+        attempt_count = item.get("paid_request_attempt_count", 0)
+        if type(attempt_count) is not int or attempt_count < 1:
+            return False
+        latest = self.root / "responses" / self._response_filename(
+            job_id, item, attempt_count
+        )
+        candidates = [latest]
+        current_path = self._response_path(item)
+        if current_path is not None and current_path not in candidates:
+            candidates.append(current_path)
+        for path in candidates:
+            if not path.is_file():
+                continue
+            content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            saved_hash = (
+                item.get("paid_response_sha256")
+                if path == current_path
+                else None
+            )
+            if saved_hash and saved_hash != content_hash:
+                continue
+            item["paid_response_file"] = path.relative_to(self.root).as_posix()
+            item["paid_response_sha256"] = content_hash
+            return True
+        return False
+
+    def _save_paid_response(self, job_id, item_index, provider_usage, content):
+        if not isinstance(content, bytes) or not content:
+            raise AudioPreparationError("The Lyria provider returned empty audio.")
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise AudioPreparationError(
+                "The Lyria response exceeds the local recovery size limit."
+            )
+        with self._lock:
+            job = self._jobs[job_id]
+            item = job["items"][item_index]
+            filename = self._response_filename(job_id, item)
+            response_directory = self.root / "responses"
+            response_directory.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(response_directory, 0o700)
+            destination = response_directory / filename
+            content_hash = hashlib.sha256(content).hexdigest()
+            if destination.exists():
+                if (
+                    destination.stat().st_size != len(content)
+                    or hashlib.sha256(destination.read_bytes()).hexdigest()
+                    != content_hash
+                ):
+                    raise AudioPreparationError(
+                        "A different Lyria response already occupies its recovery file."
+                    )
+            else:
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=".response-", suffix=".tmp", dir=response_directory
+                )
+                try:
+                    with os.fdopen(descriptor, "wb") as response_file:
+                        response_file.write(content)
+                        response_file.flush()
+                        os.fsync(response_file.fileno())
+                    os.replace(temporary_name, destination)
+                    if os.name != "nt":
+                        directory_fd = os.open(response_directory, os.O_RDONLY)
+                        try:
+                            os.fsync(directory_fd)
+                        finally:
+                            os.close(directory_fd)
+                finally:
+                    try:
+                        os.remove(temporary_name)
+                    except FileNotFoundError:
+                        pass
+            item["paid_response_received"] = True
+            item["paid_request_state"] = "response_received"
+            item["paid_response_file"] = destination.relative_to(
+                self.root
+            ).as_posix()
+            item["paid_response_sha256"] = content_hash
+            item["processing_stage"] = "provider_response_saved"
+            if isinstance(provider_usage, dict):
+                item["provider_usage"] = copy.deepcopy(provider_usage)
+            job["updated_at"] = self._now()
+            self._save_jobs()
+
+    def _load_paid_response(self, item):
+        path = self._response_path(item)
+        if path is None:
+            return None
+        content = path.read_bytes()
+        expected_hash = item.get("paid_response_sha256")
+        if (
+            len(content) > MAX_UPLOAD_BYTES
+            or expected_hash
+            and hashlib.sha256(content).hexdigest() != expected_hash
+        ):
+            raise AudioPreparationError(
+                "The saved Lyria response failed its integrity check; the paid "
+                "provider request will not be repeated."
+            )
+        return content
+
+    def _discard_paid_response(self, job_id, item_index):
+        with self._lock:
+            item = self._jobs[job_id]["items"][item_index]
+            path = self._response_path(item)
+            if path is not None:
+                path.unlink()
+            item.pop("paid_response_file", None)
+            item.pop("paid_response_sha256", None)
+            item["recovery_available"] = False
+            self._jobs[job_id]["updated_at"] = self._now()
+            self._save_jobs()
 
     @staticmethod
     def _valid_existing_ids(library):
@@ -1882,8 +2166,7 @@ class AudioPreparationManager:
                 )
             ]
 
-    @staticmethod
-    def _public_job(job):
+    def _public_job(self, job):
         result = copy.deepcopy(job)
         items = result.get("items", [])
         result["installed_recordings"] = sum(
@@ -1951,6 +2234,11 @@ class AudioPreparationManager:
                 - result["reserved_paid_music_retries"],
             )
         for item in result.get("items", []):
+            item["recovery_available"] = (
+                self._response_path(item) is not None
+                if item.get("paid_response_file")
+                else False
+            )
             spec = item.get("spec")
             if isinstance(spec, dict):
                 item["source_kind"] = spec.get("source_kind", "")
@@ -1964,6 +2252,8 @@ class AudioPreparationManager:
                     )
             item.pop("spec", None)
             item.pop("phrase", None)
+            item.pop("paid_response_file", None)
+            item.pop("paid_response_sha256", None)
         return result
 
     def get_job(self, job_id):
@@ -2030,6 +2320,19 @@ class AudioPreparationManager:
             if spec.get("source_kind") == "google_lyria"
             and spec.get("id") not in existing
         ]
+        recovery_ids = {
+            item.get("asset_id")
+            for saved_job in self._jobs.values()
+            for item in saved_job.get("items", [])
+            if item.get("spec", {}).get("source_kind") == "google_lyria"
+            and self._response_path(item) is not None
+        }
+        if any(spec["id"] in recovery_ids for spec in missing_music):
+            raise AudioPreparationError(
+                "A previous Lyria response for this asset is already saved locally. "
+                "Recover it from its existing preparation job instead of generating "
+                "another paid response."
+            )
         if (
             type(max_approved_music_requests) is not int
             or max_approved_music_requests < 0
@@ -2403,8 +2706,19 @@ class AudioPreparationManager:
                 job.get("kind") == "collection"
                 and item.get("spec", {}).get("source_kind") == "google_lyria"
             ):
+                recovery_available = self._response_path(item) is not None
                 existing_retry_budget = item.get("retry_paid_request_budget", 0)
-                if existing_retry_budget:
+                if recovery_available:
+                    if additional_max_music_requests != 0 or confirm_paid_music:
+                        raise AudioPreparationError(
+                            "A locally saved Lyria response needs no additional "
+                            "paid request authorization."
+                        )
+                    item["retry_paid_request_budget"] = 0
+                    job["reserved_paid_music_retries"] = max(
+                        0, job.get("reserved_paid_music_retries", 0) - 1
+                    )
+                elif existing_retry_budget:
                     if additional_max_music_requests != 0:
                         raise AudioPreparationError(
                             "This music item already has an unused, explicitly approved retry request."
@@ -2456,6 +2770,9 @@ class AudioPreparationManager:
         before_paid_request=None,
         after_paid_response=None,
         acquisition_diagnostics_callback=None,
+        recovered_paid_response=None,
+        job_id=None,
+        item_index=None,
     ):
         if spec.get("source_kind") == "local_procedural":
             content = _pcm_wav_bytes(_procedural_samples(spec["id"]))
@@ -2489,12 +2806,17 @@ class AudioPreparationManager:
             content = source.pop("content")
             filename = source.pop("filename")
         elif spec.get("source_kind") == "google_lyria":
-            source = self.music_source.generate(
-                spec,
-                self.engine,
-                before_paid_request,
-                after_paid_response,
-            )
+            if recovered_paid_response is None:
+                source = self.music_source.generate(
+                    spec,
+                    self.engine,
+                    before_paid_request,
+                    after_paid_response,
+                )
+            else:
+                source = self.music_source.recover_response(
+                    spec, recovered_paid_response
+                )
             content = source.pop("content")
             filename = source.pop("filename")
         else:
@@ -2503,16 +2825,68 @@ class AudioPreparationManager:
             )
         technical = self.library.validate_audio_candidate(content, filename)
         limits = spec.get("suggested_duration_limits", {})
-        if (
-            technical["duration_seconds"] < float(limits.get("minimum_seconds", 0.0))
-            or technical["duration_seconds"] > float(limits.get("maximum_seconds", 600.0))
-        ):
-            raise AudioLibraryError("The recording is outside the curated duration limits.")
+        duration = technical["duration_seconds"]
+        minimum_duration = float(limits.get("minimum_seconds", 0.0))
+        maximum_duration = float(limits.get("maximum_seconds", 600.0))
+        intended_playback_duration = spec.get(
+            "default_playback_duration_seconds"
+        )
+        item = None
+        with self._lock:
+            if job_id is not None and item_index is not None:
+                item = self._jobs[job_id]["items"][item_index]
+            if item is not None:
+                item["processing_stage"] = "master_duration_validation"
+                item["duration_diagnostics"] = {
+                    "actual_master_duration_seconds": duration,
+                    "curated_minimum_seconds": minimum_duration,
+                    "curated_maximum_seconds": maximum_duration,
+                    "intended_playback_duration_seconds": intended_playback_duration,
+                }
+                self._save_jobs()
+        if duration < minimum_duration:
+            raise AudioLibraryError(
+                "The recording is shorter than the curated minimum "
+                f"({duration:.3f}s measured; {minimum_duration:.3f}s expected)."
+            )
+        if spec.get("source_kind") == "google_lyria":
+            maximum_library_duration = float(
+                getattr(self.library, "max_duration_seconds", 600)
+            )
+            if duration > maximum_library_duration:
+                raise AudioLibraryError(
+                    "The Lyria master exceeds the library safety limit "
+                    f"({duration:.3f}s measured; {maximum_library_duration:.3f}s maximum)."
+                )
+            source["suggested_duration_limits"] = {
+                "minimum_seconds": minimum_duration,
+                "maximum_seconds": max(maximum_duration, duration),
+            }
+            if intended_playback_duration is not None:
+                source["source_description"] = (
+                    f"Full master duration: {duration:.3f}s. "
+                    f"Default playback excerpt: "
+                    f"{float(intended_playback_duration):.3f}s."
+                )
+        elif duration > maximum_duration:
+            raise AudioLibraryError(
+                "The recording exceeds the curated maximum "
+                f"({duration:.3f}s measured; {maximum_duration:.3f}s expected)."
+            )
         if technical.get("quality", {}).get("status") != "valid":
             raise AudioLibraryError("The telephone derivative needs audio-quality review.")
+        with self._lock:
+            if item is not None:
+                item["processing_stage"] = "asset_registration"
+                self._save_jobs()
         source["technical_validation_status"] = "valid"
         metadata = _asset_metadata(spec, source)
-        return self.library.add_recording(spec["id"], content, filename, metadata)
+        asset = self.library.add_recording(spec["id"], content, filename, metadata)
+        with self._lock:
+            if item is not None:
+                item["processing_stage"] = "asset_registered"
+                self._save_jobs()
+        return asset
 
     def _journal_speech_request(self, job_id, item_index):
         with self._lock:
@@ -2549,6 +2923,11 @@ class AudioPreparationManager:
         with self._lock:
             job = self._jobs[job_id]
             item = job["items"][item_index]
+            if self._response_path(item) is not None:
+                raise AudioPreparationError(
+                    "A saved Lyria response must be recovered locally before "
+                    "another paid request can be considered."
+                )
             if len(self.library.list_assets(include_disabled=True)) >= MAX_ASSET_COUNT:
                 raise AudioLibraryError(
                     "The audio library has reached its recording limit."
@@ -2597,16 +2976,12 @@ class AudioPreparationManager:
             job["updated_at"] = self._now()
             self._save_jobs()
 
-    def _journal_music_response(self, job_id, item_index, provider_usage=None):
-        with self._lock:
-            job = self._jobs[job_id]
-            item = job["items"][item_index]
-            item["paid_response_received"] = True
-            item["paid_request_state"] = "response_received"
-            if isinstance(provider_usage, dict):
-                item["provider_usage"] = copy.deepcopy(provider_usage)
-            job["updated_at"] = self._now()
-            self._save_jobs()
+    def _journal_music_response(
+        self, job_id, item_index, provider_usage=None, content=None
+    ):
+        self._save_paid_response(
+            job_id, item_index, provider_usage, content
+        )
 
     def _process_item(self, job_id, item_index):
         with self._lock:
@@ -2614,7 +2989,10 @@ class AudioPreparationManager:
             spec = copy.deepcopy(item.get("spec"))
             phrase = copy.deepcopy(item.get("phrase"))
             asset_id = item["asset_id"]
+            recovered_paid_response = self._load_paid_response(item)
         if self.library.get_asset(asset_id):
+            if recovered_paid_response is not None:
+                self._discard_paid_response(job_id, item_index)
             return "already_present"
         if phrase:
             asset = prepare_operator_phrase(
@@ -2632,9 +3010,9 @@ class AudioPreparationManager:
                 before_paid_request=lambda: self._journal_music_request(
                     job_id, item_index
                 ),
-                after_paid_response=lambda provider_usage=None: (
+                after_paid_response=lambda provider_usage=None, content=None: (
                     self._journal_music_response(
-                        job_id, item_index, provider_usage
+                        job_id, item_index, provider_usage, content
                     )
                 ),
                 acquisition_diagnostics_callback=lambda diagnostics: (
@@ -2642,7 +3020,12 @@ class AudioPreparationManager:
                         job_id, item_index, diagnostics
                     )
                 ),
+                recovered_paid_response=recovered_paid_response,
+                job_id=job_id,
+                item_index=item_index,
             )
+            if spec.get("source_kind") == "google_lyria":
+                self._discard_paid_response(job_id, item_index)
         return "completed" if _audio_is_usable(asset, self.library) else "needs_review"
 
     def _save_source_diagnostics(self, job_id, item_index, diagnostics):
@@ -2704,6 +3087,17 @@ class AudioPreparationManager:
                             ),
                             None,
                         )
+                        if pending_index is None:
+                            pending_index = next(
+                                (
+                                    index
+                                    for index, item in pending_items
+                                    if item.get("spec", {}).get("source_kind")
+                                    == "google_lyria"
+                                    and self._response_path(item) is not None
+                                ),
+                                None,
+                            )
                         if pending_index is None:
                             pending_index = next(
                                 (

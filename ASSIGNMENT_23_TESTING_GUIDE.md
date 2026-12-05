@@ -31,14 +31,40 @@ and exits without making a request. The equivalent command from Command Prompt
 is `py -3 comparative_test.py`. To change the output location, run
 `py -3 comparative_test.py --results-root "D:\BooMyers-Test-Results"`.
 
-All diagnostic cases, saved responses, reports, audio and audio-library files
+New diagnostic cases, saved responses, reports, audio and audio-library files
 are kept under
-`%USERPROFILE%\Documents\BooMyers-Test-Results\Assignment-23` by default.
-They are separate from Home Assistant's `/data`, live game state, case and
-voice history, delivery journals, prepared Christmas recordings and schedules.
-Keep this directory private: its `SPOILERS` folder contains answers and may
-contain generated personalisation. The ordinary `BLIND` exports redact private
-profile names where they can be identified.
+`%USERPROFILE%\Desktop\BooMyers-Test-Results\Assignment-23` by default (using
+the Windows Desktop location when it is redirected). Existing audio libraries
+under Documents are reused in place when the Desktop library does not yet
+exist; no files are copied, deleted, or overwritten. To work directly with the
+older Documents results, use
+`py -3 comparative_test.py --results-root "%USERPROFILE%\Documents\BooMyers-Test-Results\Assignment-23"`.
+The **Open the results folder** menu action opens the active results location.
+After each menu operation, the tool displays and saves the exact path to a
+concise text diagnostic report, including cancellation and failure details.
+These results are separate from Home Assistant's `/data`, live game state,
+case and voice history, delivery journals, prepared Christmas recordings and
+schedules. Keep this directory private: its `SPOILERS` folder contains answers
+and may contain generated personalisation. The ordinary `BLIND` exports redact
+private profile names where they can be identified.
+
+## Offline recovery checks
+
+The focused automated regression checks do not make paid provider requests:
+
+```text
+py -3 -m unittest discover -s tests -p test_audio_preparation.py -v
+py -3 -m unittest discover -s tests -p test_comparative_test.py -v
+```
+
+They simulate a received Lyria response, a local conversion/validation failure,
+recovery from the saved master without a second paid request, a full master
+longer than its intended playback excerpt, Commons rate limiting and search
+caching. For a Windows owner check, run the launcher, select a free/procedural
+collection, and confirm the diagnostic report is displayed and opens from the
+results folder. Do not select paid Lyria generation for these checks. Automated
+simulations do not establish live-provider behavior or replace testing on the
+owner's Windows installation.
 
 ## Credentials and private profile
 
