@@ -3210,7 +3210,7 @@ def _api_post_once(model, payload, api_key, timeout):
         raise GeminiRequestError("provider_response_json_invalid") from None
 
 
-def api_post(model, payload, api_key, timeout=55):
+def api_post(model, payload, api_key, timeout=55, before_provider_request=None):
     if not GEMINI_REQUEST_SLOT.acquire(blocking=False):
         raise GeminiRequestError("request_in_progress")
 
@@ -3219,6 +3219,8 @@ def api_post(model, payload, api_key, timeout=55):
 
     def request():
         try:
+            if before_provider_request is not None:
+                before_provider_request()
             outcome["response"] = _api_post_once(
                 model, payload, api_key, timeout
             )
@@ -3425,7 +3427,14 @@ def _tts_pcm_from_response(resp):
     raise RuntimeError("Gemini TTS returned no audio data")
 
 
-def gemini_tts_pcm24k(text, voice_name, style_prompt, api_key, max_attempts=4):
+def gemini_tts_pcm24k(
+    text,
+    voice_name,
+    style_prompt,
+    api_key,
+    max_attempts=4,
+    before_provider_request=None,
+):
     """Synthesizes speech via Gemini 3.8 Flash TTS, returning raw 24kHz 16-bit mono PCM bytes."""
     text = clean_spoken(text)
     if not text:
@@ -3446,7 +3455,15 @@ def gemini_tts_pcm24k(text, voice_name, style_prompt, api_key, max_attempts=4):
                 }
             }
         }
-        return api_post(model, payload, api_key, timeout=45)
+        if before_provider_request is None:
+            return api_post(model, payload, api_key, timeout=45)
+        return api_post(
+            model,
+            payload,
+            api_key,
+            timeout=45,
+            before_provider_request=before_provider_request,
+        )
 
     attempts = (
         [(TTS_PRIMARY_MODEL, True), (TTS_FALLBACK_MODEL, False)]
@@ -6961,12 +6978,14 @@ optional and must occur in at most one stage of the complete case. Use only a
 listed puzzle asset. A simple "sound_puzzle" may encode the four answer digits
 as four clearly separated groups of one to nine identical events. A
 "countable_audio_clue" may contribute one observation to a wider spoken
-reasoning puzzle, but its group counts must not reveal the answer and the
-answer must require at least two spoken facts. Never use Morse code, musical
-pitch, obscure instruments, commercial recordings, or specialist knowledge.
-Provide a spoken recovery that communicates the same evidence. The identical
-single-event sound will be played in four groups after the scene dialogue;
-prepare the player to listen for it and do not rely on exact timestamps.
+reasoning puzzle in one to four clearly separated groups; its group counts
+must not reveal the answer and the answer must require at least two spoken
+facts. Never use Morse code, musical pitch, obscure instruments, commercial
+recordings, or specialist knowledge. Provide a spoken recovery that
+communicates the same evidence and group count. The identical single-event
+sound will play after the scene dialogue; prepare the player to listen for
+the specified groups and do not rely on exact timestamps. The direct-answer
+"sound_puzzle" still requires exactly four groups, one per answer digit.
 If the catalogue is empty or no suitable safe recording fits, use an ordinary
 spoken puzzle and set both audio-evidence fields to null.
 

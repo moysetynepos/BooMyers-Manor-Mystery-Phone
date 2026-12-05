@@ -40,19 +40,21 @@ enabled assets, theme, character, and interpretation restrictions when a
 transition is prepared. The resulting asset revision and mix settings are
 stored with that pending transition.
 
-An authored `sound_puzzle` may reference a `puzzle_sound` asset, four event
-counts from one to nine, and a spoken recovery. The counts must concatenate to
-the stage's unique, non-reserved four-digit answer. The engine renders the
-same count sequence each time, pins its asset revision, and gives the
-answer-blind reviewer the player-available evidence without its intended
-answer or solution proof. A countable sound clue may instead contribute one
-piece of evidence to a wider spoken reasoning puzzle. The existing production
-request receives a compact relevant catalogue and cue contract; the modular
-Puzzle Designer receives approved puzzle-safe assets and fixes essential
-evidence before the Radio Drama Writer writes dialogue. The writer cannot
-change that evidence, and the answer-blind editor receives a safe evidence
-summary. These features use the existing two-request production and five-request
-modular budgets; no separate audio-director request is made.
+An authored `sound_puzzle` may reference a `puzzle_sound` asset, exactly four
+event-count groups from one to nine, and a spoken recovery. The counts must
+concatenate to the stage's unique, non-reserved four-digit answer. The engine
+renders the same count sequence each time, pins its asset revision, and gives
+the answer-blind reviewer the player-available evidence without its intended
+answer or solution proof. A supplementary `countable_audio_clue` may instead
+contain one to four groups and contribute only part of a wider spoken
+reasoning puzzle; the other evidence must still establish a unique,
+non-reserved answer. The production request receives a compact relevant
+catalogue and cue contract; the modular Puzzle Designer receives approved
+puzzle-safe assets and fixes essential evidence before the Radio Drama Writer
+writes dialogue. The writer cannot change that evidence, and the answer-blind
+editor receives a safe evidence summary. Both paths use the existing
+two-request production and five-request modular budgets; no separate
+audio-director request is made.
 
 The telephone renderer does not infer speaker timestamps from a combined
 recording or add TTS segments for effects. Cue offsets remain zero; the
@@ -150,11 +152,19 @@ added as simple names; the category field does not require a code change.
    each individual file's licence metadata, duration, decoding, telephone
    conversion, and signal quality before cataloguing it.
 3. Only CC0, public-domain, and CC BY recordings pass the source allowlist;
-   NC, ND, and ShareAlike licences are excluded. Source page, attribution,
+   NC, ND, and ShareAlike licences are excluded. For each sound, required
+   concept groups accept curated synonyms, preferred concepts improve the
+   score, and incompatible concepts reject a candidate. The adapter ranks
+   candidates using the original title, description, categories, and source
+   metadata, and skips candidates that do not meet the relevance threshold.
+   This metadata check does not verify what is actually audible. The original
+   title, description, categories, creator, source URL, licence, relevance
+   assessment, technical validation, and uncertainty are kept separately from
+   the intended local description and narrative use. Source page, attribution,
    licence, content hash, and catalogue revision are retained. External
    descriptions are treated as data, not prompt instructions. Music and
-   musical transitions are not downloaded under a recording-only licence:
-   composition and recording rights must both be established separately.
+   musical transitions are blocked from recording-only acquisition until
+   both composition and recording rights can be established.
 4. The job state is stored in `/data/audio_library/preparation/`. Work is
    sequential and rate-limited; after an add-on restart, interrupted jobs are
    paused for an explicit owner resume. Failed collection assets can be
@@ -169,18 +179,74 @@ The collection manifest uses fixed, curated queries from the existing theme
 sound metadata rather than unrestricted web search. Freesound is not used by
 the initial adapter because it requires a registered API key and has
 asset-specific access/licensing terms; OpenGameArt is also not automatically
-queried. No account, provider key, paid generation, individual manual download,
-or per-file owner audition is required for the local procedural starter batch.
+queried. No account, provider key, paid generation, or individual manual
+download is required for the local procedural starter batch. Metadata ranking
+reduces irrelevant downloads but cannot guarantee audible accuracy; the manager
+shows the assessment and preserves original source details, so the owner can
+inspect a recording without being required to audition every accepted item.
 The Resident Evil starter manifest keeps ordinary human footsteps, military
 boots, zombie shuffling, Mr. X's Resident Evil 2 approach, Nemesis's Resident
 Evil 3 pursuit, and laboratory alarms separate by stable ID and use. These are
 generic recordings, not game audio; Mr. X and Nemesis associations are limited
 to their compatible game interpretations.
-The development environment could not resolve the Commons host, so no Commons
-recordings were obtained or verified during this assignment. Manifest entries
-marked `awaiting_live_source_verification` are planned query candidates, not
-downloaded or cleared assets; the owner-initiated job performs those checks on
-the Home Assistant host.
+
+The Christmas Essentials preview separates the new manifest plan from
+recordings already available to the three Christmas themes. A fresh seeded
+library has 14 eligible shared/Christmas procedural recordings; none of the
+36 new manifest entries is installed yet. Those entries comprise eight
+additional offline procedural assets, 18 unverified Commons candidates, eight
+optional paid music prompts, and two rights-review items (the unverified
+composition/recording placeholder and the chime-like musical transition).
+These are readiness counts, not acquisition quotas. No external Christmas
+recording or Lyria track was obtained for this assignment, and the development
+environment could not resolve the Commons host. The owner-managed preview on
+Home Assistant may differ if the library already contains replacements or
+other recordings.
+
+### Optional original Christmas music
+
+The collection includes eight ready-made instrumental prompts for magical
+opening, North Pole wonder, warm festive atmosphere, mystery, revelation,
+gentle danger, triumph, and emotional closing. The owner does not write prompts
+or organize output files. The optional preparation adapter sends one bounded
+request per approved clip through the Gemini API Interactions endpoint using
+the existing Gemini API key; it is not called during gameplay and is not
+required to prepare or play an adventure.
+
+Google's published music-generation guide currently lists the Lyria 3 Clip
+Preview model (`lyria-3-clip-preview`) as a 30-second MP3 clip, and also lists
+the longer-form Lyria 3.5 model, which can create songs lasting a couple of
+minutes. The guide describes 44.1 kHz stereo output; Lyria 3.5 defaults to MP3
+and also supports WAV. This implementation deliberately uses the short Clip
+model, which is suitable for extracting selective signatures and transitions;
+the local producer converts the retained master to the telephone-compatible
+derivative. Google's pricing page lists no free-tier availability and
+US$0.04 per Clip Preview song. Eight initial clips are therefore estimated at
+US$0.32 before tax, assuming all eight requests are billable at that listed
+rate. Each explicitly approved retry can add another request and cost. The
+owner's request limit is not a guaranteed billing cap; provider errors,
+account eligibility, pricing changes, and final charges can differ.
+
+The same Gemini API key is used; Google API access and an active billing
+project are required for these paid requests. No separate Lyria credentials
+or cloud resource are created by this feature. The manager requires explicit
+approval, journals a request before sending it, retains successes, and never
+repeats an interrupted or uncertain paid request automatically. Google states
+that it does not claim ownership of generated content but may generate similar
+content for others; the terms also make the user responsible for the use of
+generated content. Google's guide describes SynthID audio watermarking.
+Generated tracks are not Creative Commons recordings; retain their prompt,
+provider, terms reference, and attribution metadata, and review applicable
+terms before redistribution. The prompts prohibit imitating commercial
+soundtrack melodies.
+
+Model details, pricing, and terms were checked against Google's published
+[music-generation guide](https://ai.google.dev/gemini-api/docs/music-generation),
+[pricing](https://ai.google.dev/gemini-api/docs/pricing), and
+[Gemini API Additional Terms](https://ai.google.dev/gemini-api/terms) on
+2026-12-05. Direct page retrieval was unavailable from the development
+environment, so verify current model access, terms, and price before the first
+owner-approved request. No paid request was made for this assignment.
 
 ### Categories and asset identifiers
 
@@ -220,15 +286,22 @@ The manager also supplies 52 original, fixed-wording Kore phrases across
 greetings, connection and maintenance messages, directory instructions,
 recovery, hints, replay, progress, and incorrect-answer life counts. Preview
 shows every exact phrase, valid recordings, disabled recordings, and missing
-recordings. The batch reports one expected provider request per missing phrase
-and reserves up to the existing four-attempt retry limit for each phrase before
-it runs. The owner chooses and confirms the maximum provider-attempt budget;
-the job prepares one phrase at a time, saves each valid recording, and can be
-resumed or retried without repeating successful work. The currently configured
-model/project billing cannot be quoted reliably from local settings, and audio
-duration/model fallback is not known before synthesis, so the preview states
-this uncertainty rather than inventing a cost. No paid request was made for
-this assignment.
+recordings. Each missing phrase receives one initial synthesis attempt at
+most; the owner approves a maximum request budget, and each actual provider
+request is journalled before it is sent. Successful recordings are retained.
+Failures are reported separately, and retries require a separately approved
+request for the specific failed phrase. If the provider may have processed a
+request but its result was lost, the item is marked uncertain and is not
+automatically repeated after restart. This preparation-only policy does not
+change the ordinary gameplay TTS retry and fallback path. The current
+model/project billing cannot be quoted reliably from local settings, so the
+preview reports the uncertainty rather than inventing a cost.
+
+The attribution export in the admin manager includes source, licence, and
+generation-prompt provenance for every retained recording revision. CC BY
+assets must be attributed when required by their licence; no lengthy spoken
+notices are inserted into ordinary gameplay. Disable or exclude any asset
+when a planned distribution or playback use cannot satisfy its licence terms.
 
 ## Storage, dependencies, and safeguards
 

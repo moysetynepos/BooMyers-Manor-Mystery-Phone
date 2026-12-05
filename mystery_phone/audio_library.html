@@ -72,6 +72,10 @@
           <label>Telephone-quality preview<audio id="telephone-preview" controls preload="none"></audio></label>
         </div>
         <div id="technical" class="technical"></div>
+        <details>
+          <summary>Source, licensing and acquisition assessment</summary>
+          <div id="provenance" class="technical"></div>
+        </details>
         <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
         <label>Category
           <input name="category" list="category-suggestions" maxlength="48" required>
@@ -124,6 +128,7 @@
           <label>Fade in (seconds)<input name="fade_in" type="number" min="0" max="30" step="0.1"></label>
           <label>Fade out (seconds)<input name="fade_out" type="number" min="0" max="30" step="0.1"></label>
           <label>Suggested maximum duration (seconds)<input name="maximum_duration" type="number" min="0.1" max="600" step="0.1"></label>
+          <label>Default maximum playback excerpt (seconds; blank uses full asset)<input name="default_playback_duration_seconds" type="number" min="0.1" max="120" step="0.1"></label>
         </div>
         <label>Alternative group (same semantic sound)
           <input name="alternative_group" type="text" maxlength="100">
@@ -133,6 +138,13 @@
           <input name="overrides" type="text" maxlength="300">
         </label>
         <label>Source<input name="source" type="text" maxlength="200"></label>
+        <label>Original source URL<input name="source_url" type="url" maxlength="500"></label>
+        <label>Original source title<input name="source_title" type="text" maxlength="240"></label>
+        <label>Original source description<textarea name="source_description" maxlength="1500"></textarea></label>
+        <label>Source categories (comma-separated)<input name="source_categories" type="text" maxlength="1000"></label>
+        <label>Source creator<input name="source_creator" type="text" maxlength="300"></label>
+        <label>Source licence<input name="source_licence" type="text" maxlength="300"></label>
+        <label>Modifications<textarea name="modification_notice" maxlength="500"></textarea></label>
         <label>Attribution<input name="attribution" type="text" maxlength="300"></label>
         <label>Licence / owner-supplied status<input name="licence" type="text" maxlength="200"></label>
         <label><input name="owner_supplied" type="checkbox"> Owner supplied</label>
@@ -231,31 +243,46 @@
       </form>
       <hr>
       <h2>Prepare audio collections</h2>
-      <p class="muted">Collections are prepared only when you start a batch. Procedural assets are original; Commons candidates are checked individually for licence, duration and telephone quality. Music is not acquired without separate composition-rights review.</p>
+      <p class="muted">Collections are prepared only when you start a batch. Original procedural assets can be prepared offline. Commons recordings are candidates until source metadata, licence, duration and telephone quality pass validation. Optional Christmas Lyria music uses the configured Gemini API key, costs US$0.04 per 30-second clip at the published list price, and is never requested during preview. The bounded request approval is not a guaranteed billing cap.</p>
       <div class="filters">
         <label>Collection
           <select id="collection-select"></select>
         </label>
         <button id="collection-preview-button" type="button">Preview collection</button>
-        <button id="collection-prepare-button" type="button" disabled>Prepare this collection</button>
       </div>
+      <label>Maximum optional Lyria clips to generate (0 means none)
+        <input id="music-max-requests" type="number" min="0" max="20" step="1" value="0">
+      </label>
+      <label><input id="music-paid-confirm" type="checkbox"> I approve this maximum number of paid 30-second music-generation requests.</label>
+      <button id="collection-prepare-button" type="button" disabled>Prepare this collection</button>
       <p id="collection-summary" class="muted" role="status"></p>
       <details>
         <summary>Collection asset and source details</summary>
         <ul id="collection-assets"></ul>
       </details>
+      <details>
+        <summary>Attribution and source-status export</summary>
+        <p class="muted">The export includes source title and description, creator, source URL, licence, attribution, modifications, relevance, validation, and generation prompt details for every current and prior recording revision, including disabled assets.</p>
+        <a href="api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
+      </details>
       <h3>Preparation jobs</h3>
-      <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Failed collection assets can be retried individually.</p>
+      <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Paid request attempts are journalled before provider calls. If a paid result is interrupted or lost, it is marked uncertain and is never repeated automatically; retries require separate approval.</p>
+      <div class="filters">
+        <label>Additional approved Lyria music requests
+          <input id="music-additional-requests" type="number" min="1" max="20" step="1" value="1">
+        </label>
+        <label><input id="music-additional-confirm" type="checkbox"> I approve these additional paid music requests</label>
+      </div>
       <div class="filters">
         <label>Additional approved speech requests (only for resume or retry)
-          <input id="speech-additional-requests" type="number" min="4" max="1000" step="4" value="4">
+          <input id="speech-additional-requests" type="number" min="1" max="1000" step="1" value="1">
         </label>
       </div>
       <label><input id="speech-additional-confirm" type="checkbox"> I approve this additional maximum for paid speech preparation</label>
       <ul id="preparation-jobs"></ul>
       <hr>
       <h2>Prepare the built-in Operator phrase batch</h2>
-      <p class="muted">Preview the built-in original Kore phrases and existing recordings first. No synthesis happens during preview. Each missing phrase uses the configured Gemini TTS model and existing four-attempt retry policy. Cost cannot be estimated from the configured model and project settings; check provider pricing before approving.</p>
+      <p class="muted">Preview the built-in original Kore phrases and existing recordings first. No synthesis happens during preview. Each missing phrase initially uses one Gemini TTS provider attempt. Failed or uncertain phrases are retained and can be retried only in a separately approved batch. Cost cannot be estimated from the configured model and project settings; check provider pricing before approving.</p>
       <p id="speech-batch-summary" class="muted" role="status">Loading phrase availability…</p>
       <details>
         <summary>Review exact phrases and availability</summary>
@@ -263,7 +290,7 @@
       </details>
       <form id="speech-batch-form">
         <label>Maximum provider attempts to approve
-          <input name="max_approved_requests" type="number" min="4" max="1000" step="1" required>
+          <input name="max_approved_requests" type="number" min="1" max="1000" step="1" required>
         </label>
         <label><input name="confirm_paid_synthesis" type="checkbox" required> I approve no more than this number of provider attempts for this batch.</label>
         <button type="submit">Start approved Operator phrase batch</button>

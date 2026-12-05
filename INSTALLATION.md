@@ -56,13 +56,31 @@ until the reviewed change is merged and the owner performs a coordinated
 update.
 
 After that update, use **Audio Library → Prepare audio collections** to preview
-and explicitly start a curated local batch. Original procedural assets work
-offline; Commons source preparation needs outbound internet only while that
-owner-started batch is running and does not require an API key. The 10 GiB
-library allocation is a configurable soft warning, not a hard limit. Ordinary
-gameplay does not search for or download recordings. The built-in Kore Operator
-phrase batch is a separate paid TTS action: review the missing recordings and
-provider-attempt cap, then explicitly approve it before synthesis.
+and start a curated batch. Local procedural assets are generated offline.
+Commons candidates are acquired only during an owner-started batch with
+outbound internet; the manager checks source relevance, licence, and technical
+quality, while making clear that source metadata does not prove audible
+contents. The 10 GiB library allocation is a configurable soft warning, not a
+hard limit. Ordinary gameplay does not search for or download recordings.
+
+The eight optional Christmas music prompts can be prepared with the existing
+Gemini API key after explicit paid approval. Google's published Lyria 3 Clip
+Preview price is US$0.04 per clip; eight initial clips are estimated at
+US$0.32 before tax, subject to current price, account access, and billing.
+Additional retries require separate approval. Review the current
+[music-generation guide](https://ai.google.dev/gemini-api/docs/music-generation),
+[pricing](https://ai.google.dev/gemini-api/docs/pricing), and
+[Gemini API terms](https://ai.google.dev/gemini-api/terms) before enabling paid
+preparation; no Lyria request is needed for gameplay.
+
+The built-in Kore Operator batch contains 52 fixed phrases and makes one
+initial TTS request per missing phrase within the owner-approved maximum.
+Actual provider attempts are journalled; successful recordings are retained,
+and failed phrases can be retried only through a separately approved batch.
+The configured Gemini TTS project/model price is not estimated by the manager.
+An interrupted paid request with an uncertain result is not automatically
+repeated. The library manager also provides an attribution CSV for recorded
+sources and prior revisions.
 
 ### Optional private story profile
 

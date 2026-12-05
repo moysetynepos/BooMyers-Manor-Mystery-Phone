@@ -595,17 +595,18 @@ count-based audio form in the entire adventure:
   concatenate to that stage's four-digit answer.
 - "countable_audio_clue" is one evidence component within a wider spoken
   reasoning puzzle. The answer must also require at least two spoken facts;
-  its four counts must not concatenate to the answer or reveal the answer by
+  its one to four counts must not concatenate to the answer or reveal it by
   themselves. Do not replace the required spoken reasoning with sound counting.
 In either form, provide a concise spoken recovery that communicates the same
 player-available clue if the local recording cannot be played. The Writer will
 not alter this evidence; its validated asset, groups, and recovery are merged
 locally after the Writer responds. The grouped sound is appended after the
-scene's speech, so the puzzle instructions must prepare the player to listen
-for it after the dialogue; do not design a clue around exact timestamps or
-alignment with a combined recording. Keep audio puzzles occasional: leave both
-audio fields null in every other stage, and use an ordinary spoken puzzle when
-no suitable approved sound fits.
+scene's speech, so prepare the player to listen for its one to four groups
+after the dialogue; do not design a clue around exact timestamps or alignment
+with a combined recording. The direct-answer "sound_puzzle" still requires
+exactly four groups, one per answer digit. Keep audio puzzles occasional:
+leave both audio fields null in every other stage, and use an ordinary spoken
+puzzle when no suitable approved sound fits.
 
 You may add limited puzzle-specific evidence, such as a badge number, arrival
 time, room assignment, or recorded observation, when the relevant opportunity

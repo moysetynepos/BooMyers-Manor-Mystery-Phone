@@ -17,10 +17,10 @@ OPERATOR_SPEECH_MESSAGES = {
         "Good evening; The Operator speaking. Give me just a moment to connect your call.",
     ),
     "connection_failure": (
-        "I'm sorry, the line has failed. I'll restore the connection in a moment.",
-        "I'm afraid we've lost the connection. Please hold while I try the line again.",
-        "The connection has broken off. Stay with me, please; I'll make another attempt.",
-        "The line has gone dead. I'll see if I can bring it back for you.",
+        "I'm sorry, the connection has failed. Please try calling again when convenient.",
+        "I'm afraid the line has dropped; this call cannot continue.",
+        "The call has been interrupted. Please ring the exchange again if you wish to continue.",
+        "The line has gone dead. I cannot restore it from here.",
     ),
     "no_active_adventure": (
         "There is no adventure in progress on this line at present.",
@@ -77,19 +77,19 @@ OPERATOR_SPEECH_MESSAGES = {
     "directory_instructions": (
         "To begin, choose an adventure from the directory and enter its number when prompted.",
         "The directory lists the available adventures. Enter the number of your choice to begin.",
-        "For a new case, consult the directory and follow the prompts for theme and character.",
-        "Choose a listed adventure, then follow the exchange instructions. Your progress is saved between calls.",
+        "For a new case, consult the directory and select one of the listed adventures.",
+        "Choose a listed adventure from the directory when you are ready to begin.",
     ),
     "progress_saved": (
-        "Your progress has been noted. You may return to this case later.",
-        "I've recorded your progress. The adventure will be ready when you call again.",
-        "Your place in the case is safely noted. We can continue another time.",
+        "Your call is ending now. The case may be available if you ring again.",
+        "We can try this case another time; please keep its number to hand.",
+        "Thank you for calling. Consult the directory next time if you wish to continue.",
     ),
     "technical_failure": (
         "I'm afraid the line is experiencing technical trouble. Please try your call again shortly.",
-        "The exchange has encountered a difficulty. I'll have the line checked; please call again soon.",
+        "The exchange has encountered a difficulty; this call cannot continue.",
         "I'm sorry, the connection cannot be completed just now. Please try again in a little while.",
-        "The line is not responding properly. Your progress is safe; please call again shortly.",
+        "The line is not responding properly. I cannot confirm that this call was completed.",
     ),
 }
 
@@ -136,7 +136,22 @@ def _asset(
     alternative_group="",
     fade_in=0.05,
     fade_out=0.1,
+    required_concepts=None,
+    preferred_concepts=(),
+    incompatible_concepts=(),
 ):
+    if required_concepts is None:
+        words = re.findall(r"[a-z0-9]+", display_name.casefold())
+        stop_words = {
+            "a", "an", "and", "at", "by", "for", "from", "in", "on",
+            "or", "the", "to", "with",
+        }
+        concepts = [
+            [word, f"{word}s"] for word in words
+            if word not in stop_words and len(word) > 2
+        ]
+    else:
+        concepts = [list(group) for group in required_concepts]
     return {
         "id": asset_id,
         "display_name": display_name,
@@ -144,6 +159,14 @@ def _asset(
         "source_kind": "wikimedia_commons",
         "provider": "Wikimedia Commons public API",
         "source_query": query,
+        "source_relevance": {
+            "required_concepts": concepts,
+            "preferred_concepts": [
+                list(group) for group in preferred_concepts
+            ],
+            "incompatible_concepts": list(incompatible_concepts),
+            "minimum_score": 0.65,
+        },
         "source_priority": ["CC0", "Public domain", "CC BY"],
         "licence_requirement": (
             "The individual Commons file must declare CC0, public domain, or CC BY "
@@ -168,6 +191,136 @@ def _asset(
         },
         "puzzle_safety": "not_verified",
     }
+
+
+def _lyria_music_asset(asset_id, display_name, prompt, description, intended_use):
+    playback_prompt = (
+        f"{prompt} Create a complete, well-resolved miniature within the first "
+        "eight seconds for telephone playback; continue the original composition "
+        "naturally to the full 30-second clip."
+    )
+    return {
+        "id": asset_id,
+        "display_name": display_name,
+        "category": "music",
+        "source_kind": "google_lyria",
+        "provider": "Google Gemini API — Lyria 3 Clip Preview",
+        "model": "lyria-3-clip-preview",
+        "prompt": playback_prompt,
+        "estimated_cost_usd_per_request": 0.04,
+        "source_status": "optional_paid_preparation_not_generated",
+        "licence_requirement": (
+            "Use only after an owner-approved Gemini API request and review of "
+            "current Gemini API terms and generated-content disclosure requirements."
+        ),
+        "description": description,
+        "intended_use": intended_use,
+        "themes": ["save_santa", "christmas_murder_mystery", "christmas_ghost_story"],
+        "characters": [],
+        "interpretations": [],
+        "prohibited_uses": [
+            "Do not imitate or reproduce a protected commercial soundtrack or melody.",
+            "Do not use as continuous background music.",
+        ],
+        "loop_suitable": False,
+        "speech_overlap_behavior": "between_dialogue_only",
+        "default_gain_db": -24.0,
+        "fade_preferences": {"in_seconds": 0.15, "out_seconds": 0.6},
+        "alternative_group": "",
+        "selection_weight": 1.0,
+        "suggested_duration_limits": {
+            "minimum_seconds": 1.0,
+            "maximum_seconds": 30.0,
+        },
+        "default_playback_duration_seconds": 8.0,
+        "puzzle_safety": "not_verified",
+    }
+
+
+CHRISTMAS_LYRIA_MUSIC = (
+    _lyria_music_asset(
+        "save_santa.music.lyria.magical_opening",
+        "Optional original Lyria magical opening",
+        "Create an original 30-second instrumental Christmas radio-drama opening. "
+        "Use delicate celesta, soft high strings, a few warm orchestral bells, "
+        "and a gentle rising sense of wonder. No vocals, no lyrics, no quotation "
+        "or imitation of any known Christmas song or film/game soundtrack. "
+        "Resolve cleanly within the final seconds; suitable for a short 8 kHz "
+        "telephone signature.",
+        "Optional owner-generated instrumental with a bright celesta and strings.",
+        "A short, selective opening signature for a magical Christmas story.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.north_pole_wonder",
+        "Optional original North Pole wonder",
+        "Create an original 30-second instrumental orchestral miniature suggesting "
+        "a vast, welcoming winter workshop: curious celesta, light woodwinds, "
+        "soft strings, and restrained bell accents. Keep it warm and wondrous, "
+        "not childish or busy. No voice, lyrics, or recognizable borrowed melody.",
+        "Optional original orchestral miniature with curious, sparkling textures.",
+        "A brief North Pole reveal or wonder moment; never a continuous bed.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.warm_festive",
+        "Optional original warm festive atmosphere",
+        "Compose an original 30-second instrumental festive passage with gentle "
+        "pizzicato strings, warm woodwinds, soft piano, and a few light bells. "
+        "Evocative of a calm candlelit Christmas interior, with a clear natural "
+        "ending. No vocals, lyrics, carol quotation, or soundtrack imitation.",
+        "Optional warm instrumental palette for a cosy indoor scene.",
+        "A short transition or quiet scene punctuation, not dialogue underscoring.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.mystery",
+        "Optional original Christmas mystery suspense",
+        "Create an original 30-second instrumental mystery transition for a "
+        "Christmas radio drama: muted low strings, a delicate celesta motif, "
+        "subtle harmonic uncertainty, and a restrained unresolved ending. "
+        "No horror impact, vocals, lyrics, or recognizable existing melody.",
+        "Optional restrained low-string and celesta suspense cue.",
+        "A brief clue discovery or suspense transition; keep dialogue clear.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.revelation",
+        "Optional original magical revelation",
+        "Compose an original 30-second instrumental reveal: a quiet held string "
+        "harmony opens into a rising harp and celesta figure, then resolves with "
+        "soft warm orchestral color. Make the change unmistakable but not loud. "
+        "No vocals, lyrics, or borrowed Christmas or film themes.",
+        "Optional rising harp and celesta reveal with a gentle resolution.",
+        "A short magical revelation or discovery, only when supported by the scene.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.gentle_danger",
+        "Optional original gentle danger",
+        "Create an original 30-second instrumental cue for mild, storybook "
+        "Christmas danger: low cello pulse, soft tremolo strings, and a few "
+        "distant bell tones. Keep it restrained and humane, without loud hits, "
+        "percussion bursts, vocals, lyrics, or recognizable borrowed music.",
+        "Optional quiet cello-and-string tension cue.",
+        "A brief gentle-danger transition; never under essential speech.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.triumphant",
+        "Optional original triumphant resolution",
+        "Compose an original 30-second instrumental festive resolution with "
+        "warm strings, modest French horns, light woodwinds, and restrained "
+        "sparkling bells. Build to a satisfying but not bombastic cadence. "
+        "No lyrics, vocals, carol quotation, or protected soundtrack imitation.",
+        "Optional warm orchestral ending with a clear triumphant cadence.",
+        "A short successful ending when earned by the story.",
+    ),
+    _lyria_music_asset(
+        "save_santa.music.lyria.emotional_closing",
+        "Optional original emotional closing",
+        "Create an original 30-second instrumental emotional Christmas closing "
+        "for a radio drama: intimate piano, warm legato strings, a gentle lift, "
+        "and a tender final cadence. Avoid sentimentality, vocals, lyrics, "
+        "recognizable Christmas melodies, or soundtrack imitation.",
+        "Optional intimate piano-and-strings ending.",
+        "A warm, short closing after a meaningful resolution.",
+    ),
+)
 
 
 def _procedural_asset(
@@ -359,6 +512,9 @@ CHRISTMAS_ASSETS = (
         ("save_santa",),
         loop_suitable=False,
         max_duration=20,
+        required_concepts=(("sleigh", "sled"), ("approach", "arrival", "runner", "runners", "moving", "departing")),
+        preferred_concepts=(("snow", "winter", "ice"), ("bell", "bells")),
+        incompatible_concepts=("automobile", "car", "aircraft", "train"),
     ),
     _asset(
         "save_santa.sleigh.departure",
@@ -369,6 +525,9 @@ CHRISTMAS_ASSETS = (
         "A departure transition after a scene; do not use as a continuous bed.",
         ("save_santa",),
         max_duration=20,
+        required_concepts=(("sleigh", "sled"), ("depart", "receding", "runner", "runners", "moving")),
+        preferred_concepts=(("snow", "winter", "ice"),),
+        incompatible_concepts=("automobile", "car", "aircraft", "train"),
     ),
     _asset(
         "save_santa.reindeer.calls",
@@ -379,6 +538,11 @@ CHRISTMAS_ASSETS = (
         "A restrained animal detail in a general Christmas setting; never imply a named character is present.",
         ("save_santa",),
         max_duration=12,
+        required_concepts=(
+            ("reindeer", "rangifer", "caribou"),
+            ("vocalization", "vocalisation", "call", "calls", "grunt", "snort", "bellow"),
+        ),
+        incompatible_concepts=("horse", "goat", "sheep", "elk"),
     ),
     _asset(
         "save_santa.reindeer.hooves",
@@ -389,6 +553,20 @@ CHRISTMAS_ASSETS = (
         "Reindeer movement only when the story establishes it; source may be a horse and must be described honestly.",
         ("save_santa",),
         max_duration=20,
+        required_concepts=(
+            ("hoof", "hooves", "hoofbeat", "hoofbeats"),
+            ("snow", "winter", "ice", "packed"),
+        ),
+        preferred_concepts=(("walking", "walk", "trot", "trotting"),),
+        incompatible_concepts=(
+            "human",
+            "person",
+            "civilian",
+            "footstep",
+            "footsteps",
+            "sleigh",
+            "ski",
+        ),
     ),
     _asset(
         "save_santa.snow.footsteps",
@@ -401,6 +579,11 @@ CHRISTMAS_ASSETS = (
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=30,
+        required_concepts=(
+            ("footstep", "footsteps", "walking", "walk", "boots", "shoes"),
+            ("snow", "snowfall", "winter", "ice"),
+        ),
+        incompatible_concepts=("hoof", "hooves", "horse", "sleigh", "ski", "snowmobile"),
     ),
     _asset(
         "save_santa.winter.wind",
@@ -511,6 +694,7 @@ CHRISTMAS_ASSETS = (
         "A restrained magical transition; not a substitute for dialogue or puzzle evidence.",
         ("save_santa", "christmas_ghost_story"),
         max_duration=8,
+        required_concepts=(("bell", "bells", "chime", "chimes"),),
     ),
     _asset(
         "save_santa.magical.disturbance",
@@ -531,6 +715,8 @@ CHRISTMAS_ASSETS = (
         "An occasional Christmas detail; not the recognisable recording or music of a commercial work.",
         ("save_santa",),
         max_duration=12,
+        required_concepts=(("sleigh bell", "sleigh bells", "jingle bell", "jingle bells"),),
+        incompatible_concepts=("carol", "song", "soundtrack", "official theme"),
     ),
     _asset(
         "save_santa.footsteps.workshop",
@@ -543,6 +729,11 @@ CHRISTMAS_ASSETS = (
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=30,
+        required_concepts=(
+            ("footstep", "footsteps", "walking", "walk", "boots", "shoes"),
+            ("wood", "wooden", "floor", "board", "boards"),
+        ),
+        incompatible_concepts=("hoof", "hooves", "horse", "sleigh", "snow"),
     ),
     _asset(
         "save_santa.wind.chimney",
@@ -594,7 +785,32 @@ SHARED_ASSETS = (
     _asset("shared.ship.rigging", "Ship and rigging", "vehicles", "ship rigging creaking water ambience sound recording", "A ship's rigging or hull movement over water.", "Maritime ambience; not a commercial soundtrack.", (), loop_suitable=True, overlap="duck_under_dialogue", max_duration=60),
     _asset("shared.water.drops", "Water dripping", "ambience", "water dripping cave room sound recording", "Distinct water drops in an indoor or cavernous space.", "A restrained environmental texture.", (), loop_suitable=True, overlap="duck_under_dialogue", max_duration=45),
     _asset("shared.radio.tuning", "Radio tuning", "radio_telephone", "radio tuning static dial sound recording", "A radio being tuned, with static or station noise.", "A short transition; do not imply a decodable transmission.", (), max_duration=12),
-    _asset("shared.telephone.rotary", "Rotary telephone", "radio_telephone", "rotary telephone dial ring sound recording", "A historical telephone dial or ring, as described by source.", "Period telephone action; verify recording date/style before assigning a period claim.", (), max_duration=15),
+    _asset(
+        "shared.telephone.rotary",
+        "Rotary telephone",
+        "radio_telephone",
+        "rotary telephone dial ring sound recording",
+        "A rotary-style telephone dial or ring as described by its source; "
+        "recording date and historical authenticity are not verified.",
+        "A generic rotary telephone action; do not claim historical authenticity "
+        "or a date unless independently verified.",
+        (),
+        max_duration=15,
+        required_concepts=(
+            ("rotary", "crank"),
+            ("telephone", "phone"),
+            ("dial", "ring", "ringing"),
+        ),
+        incompatible_concepts=(
+            "mobile",
+            "cellphone",
+            "smartphone",
+            "touch tone",
+            "touch-tone",
+            "dtmf",
+            "digital ringtone",
+        ),
+    ),
     _asset("shared.machine.motor", "Small electric motor", "machinery", "small electric motor machine operating sound recording", "A small motor running or starting.", "A machinery action between spoken lines.", (), max_duration=20),
     _asset("shared.laboratory.equipment", "Laboratory equipment", "machinery", "laboratory equipment machine operating sound recording", "A real mechanical or electrical laboratory device.", "Scientific setting; do not imply a specific device not described by source.", (), max_duration=30),
     _asset("shared.cat.movement", "Cat movement", "creature_sounds", "cat walking purring meowing sound recording", "Cat movement or vocalization, according to source details.", "Only use for a cat that is present in the scene.", (), max_duration=15),
@@ -654,6 +870,11 @@ def theme_collection_assets(theme_id, profile):
                 max_duration=60 if category == "ambience" else 30,
                 loop_suitable=category in {"ambience", "weather"},
                 overlap="duck_under_dialogue" if category in {"ambience", "weather"} else "between_dialogue_only",
+                required_concepts=tuple(
+                    (word, f"{word}s")
+                    for word in re.findall(r"[a-z0-9]+", tag.casefold())
+                    if len(word) > 2
+                ),
             )
         )
     if theme_id == "resident_evil":
@@ -679,6 +900,26 @@ def theme_collection_assets(theme_id, profile):
                         "Do not use for military boots, zombie shuffles, Mr. X, or Nemesis.",
                     ),
                     max_duration=30,
+                    required_concepts=(
+                        ("human", "person", "civilian", "footstep", "footsteps", "walking", "boots", "shoes"),
+                        ("walking", "walk", "steps", "footstep", "footsteps"),
+                    ),
+                    incompatible_concepts=(
+                        "military",
+                        "combat",
+                        "dragging",
+                        "shuffling",
+                        "pursuit",
+                        "running",
+                        "hoof",
+                        "hooves",
+                        "hoofbeat",
+                        "hoofbeats",
+                        "animal",
+                        "horse",
+                        "deer",
+                        "reindeer",
+                    ),
                 ),
                 _asset(
                     "resident_evil.military.boots",
@@ -693,6 +934,11 @@ def theme_collection_assets(theme_id, profile):
                         "Do not use for ordinary civilians, zombie shuffling, Mr. X, or Nemesis.",
                     ),
                     max_duration=30,
+                    required_concepts=(
+                        ("military", "army", "soldier", "tactical"),
+                        ("boot", "boots", "footstep", "footsteps", "march", "marching"),
+                    ),
+                    incompatible_concepts=("civilian", "zombie", "shuffling", "dragging", "approaching", "pursuit"),
                 ),
                 _asset(
                     "resident_evil.zombie.shuffle",
@@ -707,6 +953,11 @@ def theme_collection_assets(theme_id, profile):
                         "Do not use for ordinary people, military boots, Mr. X, or Nemesis.",
                     ),
                     max_duration=30,
+                    required_concepts=(
+                        ("shuffle", "shuffling", "shamble", "shambling", "dragging"),
+                        ("footstep", "footsteps", "feet", "walking"),
+                    ),
+                    incompatible_concepts=("military", "running", "pursuit", "approaching"),
                 ),
                 _asset(
                     "resident_evil.mrx.footsteps",
@@ -722,6 +973,12 @@ def theme_collection_assets(theme_id, profile):
                         "Do not use for ordinary humans, military movement, zombies, or Nemesis.",
                     ),
                     max_duration=15,
+                    required_concepts=(
+                        ("heavy", "slow", "deliberate", "measured"),
+                        ("approach", "approaching", "advance", "advancing"),
+                        ("boot", "boots", "footstep", "footsteps", "corridor"),
+                    ),
+                    incompatible_concepts=("zombie", "military", "running", "sprint", "aggressive", "pursuit"),
                 ),
                 _asset(
                     "resident_evil.nemesis.footsteps",
@@ -737,6 +994,11 @@ def theme_collection_assets(theme_id, profile):
                         "Do not use for ordinary humans, military movement, zombies, or Mr. X.",
                     ),
                     max_duration=15,
+                    required_concepts=(
+                        ("aggressive", "pursuit", "chase", "running", "sprinting"),
+                        ("heavy", "boot", "boots", "footstep", "footsteps"),
+                    ),
+                    incompatible_concepts=("slow", "deliberate", "shuffle", "military", "march"),
                 ),
                 _asset(
                     "resident_evil.lab.alarm",
@@ -783,6 +1045,7 @@ def collection_manifest():
             "assets": (
                 *CHRISTMAS_ASSETS,
                 *CHRISTMAS_PROCEDURAL_ASSETS,
+                *CHRISTMAS_LYRIA_MUSIC,
                 CHRISTMAS_MUSIC_REVIEW,
             ),
             "existing_asset_ids": (
@@ -894,6 +1157,7 @@ def collection_manifest():
 
 __all__ = [
     "CHRISTMAS_ASSETS",
+    "CHRISTMAS_LYRIA_MUSIC",
     "CHRISTMAS_MUSIC_REVIEW",
     "CHRISTMAS_PROCEDURAL_ASSETS",
     "COLLECTION_MANIFEST_VERSION",

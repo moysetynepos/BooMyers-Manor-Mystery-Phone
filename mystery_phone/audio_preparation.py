@@ -1,6 +1,8 @@
 """Owner-initiated, resumable preparation of local audio collections."""
 
 import copy
+import base64
+import hashlib
 import html
 import io
 import json
@@ -23,6 +25,7 @@ if __package__:
         ASSET_ID_PATTERN,
         AudioLibraryError,
         AudioStorageLow,
+        MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
@@ -34,6 +37,7 @@ else:
         ASSET_ID_PATTERN,
         AudioLibraryError,
         AudioStorageLow,
+        MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
@@ -46,8 +50,18 @@ JOB_SCHEMA_VERSION = 1
 TTS_MAX_ATTEMPTS = 4
 MAX_COLLECTION_ITEMS = 300
 MAX_SPEECH_REQUEST_BUDGET = 1000
+MAX_MUSIC_REQUEST_BUDGET = 20
 MAX_SOURCE_CANDIDATES = 5
+MAX_SOURCE_CATEGORIES = 20
 SOURCE_TIMEOUT_SECONDS = 20
+LYRIA_TIMEOUT_SECONDS = 180
+LYRIA_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+LYRIA_MODEL = "lyria-3-clip-preview"
+LYRIA_API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+LYRIA_DOCUMENTATION_URL = "https://ai.google.dev/gemini-api/docs/music-generation"
+LYRIA_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
+LYRIA_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
+LYRIA_PRICE_PER_CLIP_USD = 0.04
 SOURCE_USER_AGENT = (
     "BooMyersManorMysteryPhone/1.0 "
     "(owner-initiated local audio preparation; Wikimedia Commons API)"
@@ -70,6 +84,10 @@ class AudioPreparationError(ValueError):
 
 class SourceAcquisitionError(AudioPreparationError):
     """A curated source could not provide a usable, properly licensed file."""
+
+
+class PaidRequestUncertain(SourceAcquisitionError):
+    """A paid provider request may have completed but its recording was not retained."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -227,7 +245,9 @@ class WikimediaCommonsSource:
                 "gsrsearch": f"filetype:audio {query.strip()}",
                 "gsrnamespace": 6,
                 "gsrlimit": MAX_SOURCE_CANDIDATES,
-                "prop": "imageinfo",
+                "prop": "imageinfo|categories",
+                "cllimit": MAX_SOURCE_CATEGORIES,
+                "clshow": "!hidden",
                 "iiprop": "url|extmetadata|mime|size",
             }
         )
@@ -259,6 +279,154 @@ class WikimediaCommonsSource:
         if isinstance(page_id, int) and page_id > 0:
             return f"https://commons.wikimedia.org/?curid={page_id}"
         return "https://commons.wikimedia.org/"
+
+    @staticmethod
+    def _relevance_assessment(asset, page, info, licence):
+        source_relevance = asset.get("source_relevance", {})
+        if not isinstance(source_relevance, dict):
+            source_relevance = {}
+
+        def concept_groups(value):
+            if isinstance(value, str):
+                return [value]
+            return list(value) if isinstance(value, (list, tuple)) else []
+
+        required = concept_groups(source_relevance.get("required_concepts", []))
+        preferred = concept_groups(source_relevance.get("preferred_concepts", []))
+        incompatible = concept_groups(source_relevance.get("incompatible_concepts", []))
+        metadata = info.get("extmetadata", {})
+
+        def metadata_value(key, maximum=700):
+            entry = metadata.get(key)
+            if not isinstance(entry, dict):
+                return ""
+            return _plain_metadata(entry.get("value", ""), maximum)
+
+        categories = []
+        for item in page.get("categories", []):
+            title = item.get("title") if isinstance(item, dict) else None
+            if isinstance(title, str):
+                categories.append(_plain_metadata(title, 160))
+        category_text = " ".join(categories)
+        fields = {
+            "title": _plain_metadata(page.get("title", ""), 240),
+            "description": " ".join(
+                (
+                    metadata_value("ImageDescription"),
+                    metadata_value("ObjectName", 200),
+                )
+            ).strip(),
+            "categories": category_text,
+        }
+
+        def matched_terms(concept):
+            if isinstance(concept, str):
+                terms = [concept]
+            elif isinstance(concept, (list, tuple)):
+                terms = [
+                    term for term in concept
+                    if isinstance(term, str) and term.strip()
+                ]
+            else:
+                return []
+            matches = []
+            for term in terms:
+                term = " ".join(term.casefold().split())
+                expression = (
+                    r"(?<![a-z0-9])"
+                    + re.escape(term).replace(r"\ ", r"[\s_-]+")
+                    + r"s?(?![a-z0-9])"
+                )
+                matched_fields = [
+                    field_name
+                    for field_name, text in fields.items()
+                    if re.search(expression, text.casefold())
+                ]
+                if matched_fields:
+                    matches.append(
+                        {"term": term, "fields": matched_fields}
+                    )
+            return matches
+
+        required_matches = []
+        missing_required = []
+        matched_required_count = 0
+        for concept in required:
+            matches = matched_terms(concept)
+            if matches:
+                matched_required_count += 1
+                required_matches.extend(
+                    f"{match['term']} ({', '.join(match['fields'])})"
+                    for match in matches
+                )
+            else:
+                missing_required.append(
+                    " / ".join(
+                        concept if isinstance(concept, (list, tuple))
+                        else [str(concept)]
+                    )
+                )
+        preferred_matches = []
+        matched_preferred_count = 0
+        for concept in preferred:
+            matches = matched_terms(concept)
+            if matches:
+                matched_preferred_count += 1
+                preferred_matches.extend(
+                    f"{match['term']} ({', '.join(match['fields'])})"
+                    for match in matches
+                )
+        incompatible_matches = []
+        for term in incompatible:
+            matches = matched_terms(term)
+            if matches:
+                incompatible_matches.extend(
+                    f"{match['term']} ({', '.join(match['fields'])})"
+                    for match in matches
+                )
+
+        required_score = (
+            matched_required_count / len(required) if required else 0.0
+        )
+        preferred_score = (
+            matched_preferred_count / len(preferred) if preferred else 0.0
+        )
+        score = min(
+            1.0,
+            required_score * 0.8
+            + preferred_score * 0.15
+            + (0.05 if required_matches else 0.0),
+        )
+        try:
+            minimum_score = float(source_relevance.get("minimum_score", 0.65))
+        except (TypeError, ValueError):
+            minimum_score = 0.65
+        suitable = (
+            not missing_required
+            and not incompatible_matches
+            and required_matches
+            and score >= minimum_score
+        )
+        return {
+            "status": "metadata_match" if suitable else (
+                "incompatible_metadata" if incompatible_matches
+                else "insufficient_metadata"
+            ),
+            "score": round(score, 3),
+            "matched_required_concepts": required_matches,
+            "matched_required_concept_count": matched_required_count,
+            "missing_required_concepts": missing_required,
+            "matched_preferred_concepts": preferred_matches,
+            "matched_preferred_concept_count": matched_preferred_count,
+            "incompatible_concepts": incompatible_matches,
+            "metadata_fields_considered": [
+                key for key, value in fields.items() if value
+            ],
+            "uncertainty": (
+                "Metadata matching ranks source descriptions; it does not verify "
+                "the audible contents of a recording."
+            ),
+        }, fields, categories
 
     def acquire(self, asset, library):
         if asset.get("category") in {"music", "musical_transition"}:
@@ -314,14 +482,47 @@ class WikimediaCommonsSource:
             licence = self._license_metadata(info.get("extmetadata", {}))
             if not licence:
                 continue
-            eligible.append((page, info, filename, licence))
+            relevance, source_fields, categories = self._relevance_assessment(
+                asset, page, info, licence
+            )
+            if relevance["status"] != "metadata_match":
+                continue
+            licence_priority = (
+                2 if licence["license_kind"] == "public domain / CC0" else 1
+            )
+            eligible.append(
+                (
+                    relevance["score"],
+                    licence_priority,
+                    page,
+                    info,
+                    filename,
+                    licence,
+                    relevance,
+                    source_fields,
+                    categories,
+                )
+            )
         if not eligible:
             raise SourceAcquisitionError(
                 "No candidate matched the curated query and approved licence allowlist."
             )
 
         rejected = 0
-        for page, info, filename, licence in eligible:
+        for (
+            relevance_score,
+            licence_priority,
+            page,
+            info,
+            filename,
+            licence,
+            relevance,
+            source_fields,
+            categories,
+        ) in sorted(
+            eligible,
+            key=lambda item: (-item[0], -item[1]),
+        ):
             try:
                 content = self._get_bytes(
                     info["url"], WIKIMEDIA_FILE_HOST, MAX_UPLOAD_BYTES
@@ -357,13 +558,191 @@ class WikimediaCommonsSource:
                 "content": content,
                 "filename": filename,
                 "source": source[:200],
+                "source_url": source_url,
+                "source_title": source_fields["title"],
+                "source_description": source_fields["description"],
+                "source_categories": categories[:MAX_SOURCE_CATEGORIES],
+                "source_creator": attribution,
+                "source_licence": licence["licence"],
+                "source_relevance": relevance,
+                "modification_notice": (
+                    "Converted to mono 8 kHz 16-bit PCM for telephone delivery; "
+                    "the source master is retained unchanged."
+                ),
                 "attribution": attribution,
                 "licence": licence["licence"],
+                "technical_validation_status": "valid",
                 "technical_metadata": technical,
             }
         raise SourceAcquisitionError(
             f"No licensed candidate passed audio validation ({rejected} rejected)."
         )
+
+
+class GoogleLyriaMusicSource:
+    """Single-request, explicitly approved Lyria clip generation adapter."""
+
+    def __init__(self, opener=None, timeout=LYRIA_TIMEOUT_SECONDS):
+        self.opener = opener or urllib.request.build_opener(_NoRedirect)
+        self.timeout = float(timeout)
+
+    def generate(self, asset, engine, before_request, after_response):
+        if asset.get("source_kind") != "google_lyria":
+            raise SourceAcquisitionError("This item is not an approved Lyria music prompt.")
+        prompt = asset.get("prompt")
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > 4000
+            or not isinstance(asset.get("id"), str)
+            or not ASSET_ID_PATTERN.fullmatch(asset["id"])
+        ):
+            raise SourceAcquisitionError("The curated Lyria preparation prompt is invalid.")
+        api_key = engine.get_api_key()
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise AudioPreparationError("The configured Gemini API key is unavailable.")
+
+        payload = json.dumps(
+            {"model": LYRIA_MODEL, "input": prompt.strip()},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            LYRIA_API_URL,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            method="POST",
+        )
+        slot = getattr(engine, "GEMINI_REQUEST_SLOT", None)
+        if slot is not None and not slot.acquire(blocking=False):
+            raise AudioPreparationError(
+                "Another Gemini request is active; retry this music item later."
+            )
+        try:
+            before_request()
+            try:
+                response = self.opener.open(
+                    request, timeout=self.timeout
+                )
+            except urllib.error.HTTPError as error:
+                if error.code >= 500 or error.code in {408, 429}:
+                    raise PaidRequestUncertain(
+                        f"The Lyria provider returned HTTP {error.code}; "
+                        "billing or result completion is uncertain."
+                    ) from None
+                raise SourceAcquisitionError(
+                    f"The Lyria provider rejected the request (HTTP {error.code})."
+                ) from None
+            except (OSError, urllib.error.URLError, TimeoutError) as error:
+                raise PaidRequestUncertain(
+                    "The Lyria request did not return a result "
+                    f"({type(error).__name__}); provider billing is uncertain."
+                ) from None
+            try:
+                url = urllib.parse.urlsplit(response.geturl())
+                if (
+                    url.scheme != "https"
+                    or url.hostname != "generativelanguage.googleapis.com"
+                    or url.port not in (None, 443)
+                ):
+                    raise PaidRequestUncertain(
+                        "The Lyria provider redirected outside its approved host."
+                    )
+                if response.getcode() < 200 or response.getcode() >= 300:
+                    raise PaidRequestUncertain(
+                        f"The Lyria provider returned HTTP {response.getcode()}."
+                    )
+                response_body = response.read(LYRIA_MAX_RESPONSE_BYTES + 1)
+            except OSError as error:
+                raise PaidRequestUncertain(
+                    "The Lyria response could not be read; provider billing is uncertain."
+                ) from None
+            finally:
+                response.close()
+        finally:
+            if slot is not None:
+                slot.release()
+
+        if len(response_body) > LYRIA_MAX_RESPONSE_BYTES:
+            raise SourceAcquisitionError("The Lyria response exceeds its size limit.")
+        try:
+            data = json.loads(response_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise PaidRequestUncertain(
+                "The Lyria provider returned invalid JSON; provider billing is uncertain."
+            ) from None
+        audio_data = None
+        for step in data.get("steps", []) if isinstance(data, dict) else []:
+            if not isinstance(step, dict) or step.get("type") != "model_output":
+                continue
+            for block in step.get("content", []):
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "audio"
+                    and isinstance(block.get("data"), str)
+                ):
+                    try:
+                        audio_data = base64.b64decode(
+                            block["data"], validate=True
+                        )
+                    except (ValueError, base64.binascii.Error):
+                        raise PaidRequestUncertain(
+                            "The Lyria provider returned invalid encoded audio."
+                        ) from None
+                    break
+            if audio_data is not None:
+                break
+        if not audio_data:
+            raise PaidRequestUncertain(
+                "The Lyria provider returned no audio; provider billing is uncertain."
+            )
+        if len(audio_data) > MAX_UPLOAD_BYTES:
+            raise SourceAcquisitionError("The generated music exceeds the audio size limit.")
+        after_response()
+
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        return {
+            "content": audio_data,
+            "filename": f"{asset['id']}.mp3",
+            "source": "Google Gemini API — Lyria 3 Clip Preview",
+            "source_url": LYRIA_DOCUMENTATION_URL,
+            "source_title": f"Original generated music — {asset['display_name']}",
+            "source_description": (
+                "Generated from an owner-approved original prompt using the "
+                "Lyria 3 Clip Preview model; the output may vary between requests."
+            ),
+            "source_categories": [],
+            "source_creator": "Generated using Google Lyria 3 Clip Preview",
+            "source_licence": (
+                "Gemini API Additional Terms of Service; not a Creative Commons "
+                f"licence. Review {LYRIA_TERMS_URL} and {LYRIA_PRICING_URL} "
+                "before redistribution or paid preparation."
+            ),
+            "source_relevance": {
+                "status": "not_assessed",
+                "score": 0.0,
+                "matched_required_concepts": [],
+                "missing_required_concepts": [],
+                "matched_preferred_concepts": [],
+                "incompatible_concepts": [],
+                "metadata_fields_considered": ["approved_prompt"],
+                "uncertainty": (
+                    "No automated or human audio-content analysis was performed."
+                ),
+            },
+            "source_prompt": prompt,
+            "source_prompt_sha256": prompt_hash,
+            "technical_validation_status": "pending",
+            "modification_notice": (
+                "Provider MP3 converted to mono 8 kHz 16-bit PCM for telephone "
+                "compatibility; the original MP3 master is retained."
+            ),
+            "attribution": "Generated using Google Lyria 3 Clip Preview.",
+            "licence": "Gemini API terms; review before redistribution.",
+        }
 
 
 def _asset_metadata(asset, source=None):
@@ -389,9 +768,37 @@ def _asset_metadata(asset, source=None):
         "suggested_duration_limits": asset.get(
             "suggested_duration_limits", {"minimum_seconds": 0.0, "maximum_seconds": 600.0}
         ),
+        "default_playback_duration_seconds": asset.get(
+            "default_playback_duration_seconds"
+        ),
         "alternative_group": asset.get("alternative_group", ""),
         "selection_weight": asset.get("selection_weight", 1.0),
         "source": source.get("source", "Original local procedural audio"),
+        "source_url": source.get("source_url", ""),
+        "source_title": source.get("source_title", ""),
+        "source_description": source.get("source_description", ""),
+        "source_categories": source.get("source_categories", []),
+        "source_creator": source.get("source_creator", ""),
+        "source_licence": source.get("source_licence", ""),
+        "source_prompt": source.get("source_prompt", ""),
+        "source_prompt_sha256": source.get("source_prompt_sha256", ""),
+        "source_relevance": source.get(
+            "source_relevance",
+            {
+                "status": "not_assessed",
+                "score": 0.0,
+                "matched_required_concepts": [],
+                "missing_required_concepts": [],
+                "matched_preferred_concepts": [],
+                "incompatible_concepts": [],
+                "metadata_fields_considered": [],
+                "uncertainty": "",
+            },
+        ),
+        "technical_validation_status": source.get(
+            "technical_validation_status", "valid"
+        ),
+        "modification_notice": source.get("modification_notice", ""),
         "attribution": source.get(
             "attribution",
             "Generated by BooMyers Mystery Phone's original procedural renderer.",
@@ -401,6 +808,19 @@ def _asset_metadata(asset, source=None):
         ),
         "owner_supplied": False,
     }
+
+
+def _recording_origin(asset):
+    source = str(asset.get("source", "")).casefold()
+    if "lyria" in source or "lyria" in str(asset.get("source_creator", "")).casefold():
+        return "optional_paid_music"
+    if asset.get("owner_supplied") is True:
+        return "owner_supplied"
+    if "procedural" in source:
+        return "local_procedural"
+    if asset.get("source_url"):
+        return "external_recording"
+    return "other_existing"
 
 
 def _audio_is_usable(asset, library=None):
@@ -422,7 +842,13 @@ def _audio_is_usable(asset, library=None):
         return False
 
 
-def prepare_operator_phrase(library, engine, phrase):
+def prepare_operator_phrase(
+    library,
+    engine,
+    phrase,
+    max_attempts=TTS_MAX_ATTEMPTS,
+    before_provider_request=None,
+):
     """Synthesize and persist one exact, stable Operator phrase."""
     text = engine.clean_spoken(phrase["text"])
     if text != phrase["text"]:
@@ -449,12 +875,15 @@ def prepare_operator_phrase(library, engine, phrase):
         return matching
 
     api_key = engine.get_api_key()
+    kwargs = {"max_attempts": max_attempts}
+    if before_provider_request is not None:
+        kwargs["before_provider_request"] = before_provider_request
     pcm = engine.gemini_tts_pcm24k(
         text,
         engine.OPERATOR_VOICE,
         engine.OPERATOR_STYLE,
         api_key,
-        max_attempts=TTS_MAX_ATTEMPTS,
+        **kwargs,
     )
     if not pcm or len(pcm) % 2:
         raise AudioPreparationError(
@@ -502,6 +931,7 @@ class AudioPreparationManager:
         library,
         engine,
         source=None,
+        music_source=None,
         request_interval=1.0,
     ):
         self.library = library
@@ -509,6 +939,7 @@ class AudioPreparationManager:
         self.source = source or WikimediaCommonsSource(
             request_interval=request_interval
         )
+        self.music_source = music_source or GoogleLyriaMusicSource()
         self.root = library.root / "preparation"
         self.root.mkdir(parents=True, exist_ok=True)
         self.jobs_path = self.root / "jobs.v1.json"
@@ -517,11 +948,39 @@ class AudioPreparationManager:
         self._jobs = self._load_jobs()
         changed = False
         for job in self._jobs.values():
+            if job.get("kind") == "operator_speech" and (
+                "actual_attempted_requests" not in job
+            ):
+                legacy_reserved = max(
+                    0, int(job.get("reserved_request_upper_bound", 0))
+                )
+                job["actual_attempted_requests"] = legacy_reserved
+                if legacy_reserved:
+                    job["legacy_accounting_note"] = (
+                        "This job predates per-request accounting; its prior "
+                        "reserved maximum is retained conservatively as uncertain."
+                    )
+                changed = True
             for item in job.get("items", []):
                 if item.get("status") == "running":
-                    item["status"] = "pending"
+                    has_paid_attempt = (
+                        job.get("kind") == "operator_speech"
+                        and (
+                            item.get("provider_attempt_count", 0) > 0
+                            or "provider_attempt_count" not in item
+                            and job.get("reserved_request_upper_bound", 0) > 0
+                        )
+                    ) or (
+                        item.get("spec", {}).get("source_kind") == "google_lyria"
+                        and item.get("paid_request_attempt_count", 0) > 0
+                    )
+                    item["status"] = "uncertain" if has_paid_attempt else "pending"
                     item["error"] = (
-                        "The item was interrupted by a restart; it remains resumable."
+                        "A paid provider attempt was journalled before restart; "
+                        "its result and billing are uncertain. Authorise a retry "
+                        "explicitly if needed."
+                        if has_paid_attempt
+                        else "The item was interrupted before a paid request; it remains resumable."
                     )
                     changed = True
             if job.get("status") in {"queued", "running"}:
@@ -630,6 +1089,12 @@ class AudioPreparationManager:
                     "Composition and recording rights must be verified separately; "
                     "automatic acquisition is disabled."
                 )
+            elif spec.get("source_kind") == "google_lyria":
+                state = "optional_paid_generation"
+                reason = (
+                    "A single original 30-second clip can be generated only after "
+                    "explicit approval; no request is made during preview."
+                )
             elif spec.get("category") in {"music", "musical_transition"}:
                 state = "rights_review_required"
                 reason = (
@@ -653,8 +1118,24 @@ class AudioPreparationManager:
                     "description": spec.get("description", ""),
                     "intended_use": spec.get("intended_use", ""),
                     "licence_requirement": spec.get("licence_requirement", ""),
+                    "prompt": spec.get("prompt", ""),
+                    "estimated_cost_usd_per_request": spec.get(
+                        "estimated_cost_usd_per_request"
+                    ),
                     "themes": spec.get("themes", []),
                     "characters": spec.get("characters", []),
+                    "installed_origin": (
+                        _recording_origin(installed) if installed else None
+                    ),
+                    "installed_source": (
+                        installed.get("source", "") if installed else ""
+                    ),
+                    "installed_attribution": (
+                        installed.get("attribution", "") if installed else ""
+                    ),
+                    "installed_source_url": (
+                        installed.get("source_url", "") if installed else ""
+                    ),
                     "state": state,
                     "reason": reason,
                 }
@@ -678,16 +1159,30 @@ class AudioPreparationManager:
                         "display_name": asset["display_name"],
                         "category": asset["category"],
                         "themes": asset["themes"],
+                        "origin": _recording_origin(asset),
+                        "source": asset.get("source", ""),
+                        "attribution": asset.get("attribution", ""),
+                        "source_url": asset.get("source_url", ""),
+                        "revision": asset.get("revision", 1),
                     }
                 )
+        origins = [asset["origin"] for asset in eligible_existing]
         counts = {
             "manifest_assets": len(items),
             "existing_valid_assets": sum(
                 item["state"] == "already_present" for item in items
             ),
             "eligible_existing_recordings": len(eligible_existing),
+            "installed_procedural_recordings": origins.count("local_procedural"),
+            "external_recordings_obtained": origins.count("external_recording"),
+            "optional_paid_music_installed": origins.count("optional_paid_music"),
+            "owner_supplied_recordings": origins.count("owner_supplied"),
             "missing_recordings": sum(
-                item["state"] in {"ready_procedural", "source_pending"}
+                item["state"] in {
+                    "ready_procedural",
+                    "source_pending",
+                    "optional_paid_generation",
+                }
                 for item in items
             ),
             "procedural_ready": sum(
@@ -695,6 +1190,34 @@ class AudioPreparationManager:
             ),
             "awaiting_source_verification": sum(
                 item["state"] == "source_pending" for item in items
+            ),
+            "automatically_obtainable_candidates": sum(
+                item["state"] == "source_pending" for item in items
+            ),
+            "optional_paid_music_clips": sum(
+                item["state"] == "optional_paid_generation" for item in items
+            ),
+            "estimated_optional_music_cost_usd": round(
+                sum(
+                    float(item.get("estimated_cost_usd_per_request") or 0)
+                    for item in items
+                    if item["state"] == "optional_paid_generation"
+                ),
+                2,
+            ),
+            "local_offline_preparable": sum(
+                item["state"] == "ready_procedural" for item in items
+            ),
+            "not_yet_obtained": sum(
+                item["state"] in {
+                    "ready_procedural",
+                    "source_pending",
+                    "optional_paid_generation",
+                    "rights_review_required",
+                    "unsupported_source",
+                    "existing_needs_review",
+                }
+                for item in items
             ),
             "rights_review_required": sum(
                 item["state"] == "rights_review_required" for item in items
@@ -712,6 +1235,14 @@ class AudioPreparationManager:
             "description": collection["description"],
             "manifest_version": collection.get("manifest_version", 1),
             "counts": counts,
+            "music_price_per_clip_usd": LYRIA_PRICE_PER_CLIP_USD,
+            "music_pricing_source": LYRIA_PRICING_URL,
+            "music_cost_note": (
+                "Current list pricing for one 30-second Lyria 3 Clip preview is "
+                "US$0.04 per generated clip, before tax. Provider errors, billing "
+                "eligibility, and final charges can differ; the application request "
+                "cap is not a guaranteed billing cap."
+            ),
             "eligible_existing_recordings": eligible_existing,
             "assets": items,
         }
@@ -732,6 +1263,9 @@ class AudioPreparationManager:
                     "description": plan["description"],
                     "manifest_version": plan["manifest_version"],
                     "counts": plan["counts"],
+                    "music_price_per_clip_usd": plan["music_price_per_clip_usd"],
+                    "music_pricing_source": plan["music_pricing_source"],
+                    "music_cost_note": plan["music_cost_note"],
                     "priority": collection.get("priority", 99),
                 }
             )
@@ -805,13 +1339,14 @@ class AudioPreparationManager:
             ),
             "missing": missing,
             "expected_provider_requests": missing,
-            "maximum_provider_requests": missing * TTS_MAX_ATTEMPTS,
-            "maximum_attempts_per_phrase": TTS_MAX_ATTEMPTS,
+            "maximum_provider_requests": missing,
+            "maximum_attempts_per_phrase": 1,
             "cost_estimate": None,
             "cost_estimate_note": (
                 "No verified unit price is available for the configured Gemini TTS "
                 "model and project. Check current provider pricing before approval; "
-                "this preview makes no paid requests."
+                "this preview makes no paid requests. The batch makes one initial "
+                "attempt per phrase; failed phrases require a separately approved retry."
             ),
             "items": items,
         }
@@ -830,7 +1365,60 @@ class AudioPreparationManager:
     @staticmethod
     def _public_job(job):
         result = copy.deepcopy(job)
+        items = result.get("items", [])
+        result["successful_recordings"] = sum(
+            item.get("status") == "completed"
+            for item in items
+        )
+        result["failed_recordings"] = sum(
+            item.get("status") in {"failed", "needs_review"}
+            for item in items
+        )
+        result["uncertain_results"] = sum(
+            item.get("status") == "uncertain" for item in items
+        )
+        if result.get("kind") == "operator_speech":
+            actual = result.get("actual_attempted_requests", 0)
+            approved = result.get("approved_request_budget", 0)
+            result["actual_attempted_requests"] = actual
+            result["reserved_retry_requests"] = result.get(
+                "reserved_retry_requests", 0
+            )
+            result["remaining_authorization"] = max(
+                0,
+                approved
+                - actual
+                - result["reserved_retry_requests"],
+            )
+            result["attempt_accounting"] = (
+                "Per-request journal; legacy jobs may report a conservative "
+                "reserved upper bound as uncertain."
+            )
+        elif result.get("kind") == "collection":
+            actual = result.get("actual_attempted_paid_requests", 0)
+            approved = result.get("approved_paid_music_requests", 0)
+            expected = result.get("expected_paid_music_requests")
+            if type(expected) is not int:
+                expected = sum(
+                    item.get("spec", {}).get("source_kind") == "google_lyria"
+                    and item.get("status") != "existing"
+                    for item in items
+                )
+            result["expected_paid_music_requests"] = expected
+            result["actual_attempted_paid_requests"] = actual
+            result["reserved_paid_music_retries"] = result.get(
+                "reserved_paid_music_retries", 0
+            )
+            result["remaining_paid_music_authorization"] = max(
+                0,
+                approved
+                - actual
+                - result["reserved_paid_music_retries"],
+            )
         for item in result.get("items", []):
+            spec = item.get("spec")
+            if isinstance(spec, dict):
+                item["source_kind"] = spec.get("source_kind", "")
             item.pop("spec", None)
             item.pop("phrase", None)
         return result
@@ -849,7 +1437,7 @@ class AudioPreparationManager:
         )
 
     def _ensure_idle(self):
-        if self._active_job_id or self._active_jobs():
+        if self._active_jobs():
             raise AudioPreparationError(
                 "Another audio preparation job is active; resume this job later."
             )
@@ -880,33 +1468,79 @@ class AudioPreparationManager:
                 self._save_jobs()
             raise AudioPreparationError("The audio preparation worker could not start.") from error
 
-    def start_collection(self, collection_id):
+    def start_collection(
+        self,
+        collection_id,
+        max_approved_music_requests=0,
+        confirm_paid_music=False,
+    ):
         collection = collection_manifest().get(collection_id)
         if not collection:
             raise AudioPreparationError("The requested audio collection does not exist.")
         if len(collection.get("assets", [])) > MAX_COLLECTION_ITEMS:
             raise AudioPreparationError("The audio collection exceeds its preparation limit.")
         existing = self._valid_existing_ids(self.library)
+        missing_music = [
+            spec
+            for spec in collection.get("assets", [])
+            if spec.get("source_kind") == "google_lyria"
+            and spec.get("id") not in existing
+        ]
+        if (
+            type(max_approved_music_requests) is not int
+            or max_approved_music_requests < 0
+            or max_approved_music_requests > MAX_MUSIC_REQUEST_BUDGET
+            or max_approved_music_requests > len(missing_music)
+        ):
+            raise AudioPreparationError(
+                "The approved Lyria request count exceeds this collection's "
+                f"missing clips or the {MAX_MUSIC_REQUEST_BUDGET}-request safety limit."
+            )
+        if max_approved_music_requests and confirm_paid_music is not True:
+            raise AudioPreparationError(
+                "Explicit confirmation is required before paid music preparation."
+            )
+        if confirm_paid_music is True and not max_approved_music_requests:
+            raise AudioPreparationError(
+                "Approve at least one Lyria request when confirming paid music preparation."
+            )
+        remaining_approved_music = max_approved_music_requests
         items = []
         for spec in collection.get("assets", []):
-            state = "existing" if spec["id"] in existing else (
-                "blocked"
-                if spec.get("source_kind") == "manual_rights_review"
-                or spec.get("category") in {"music", "musical_transition"}
-                else "pending"
-            )
-            reason = (
-                "Existing stable asset IDs are never overwritten."
-                if state == "existing"
-                else "Separate composition and recording rights review is required."
-                if state == "blocked"
-                else ""
-            )
+            if spec["id"] in existing:
+                state = "existing"
+                reason = "Existing stable asset IDs are never overwritten."
+            elif spec.get("source_kind") == "local_procedural":
+                state, reason = "pending", ""
+            elif spec.get("source_kind") == "manual_rights_review":
+                state = "blocked"
+                reason = "Composition and recording rights must be verified separately."
+            elif spec.get("source_kind") == "wikimedia_commons":
+                if spec.get("category") in {"music", "musical_transition"}:
+                    state = "blocked"
+                    reason = (
+                        "Composition and recording rights must be verified separately."
+                    )
+                else:
+                    state, reason = "pending", ""
+            elif spec.get("source_kind") == "google_lyria":
+                if remaining_approved_music:
+                    state, reason = "pending", ""
+                    remaining_approved_music -= 1
+                else:
+                    state = "awaiting_approval"
+                    reason = "No paid provider request has been approved for this clip."
+            else:
+                state = "blocked"
+                reason = "Separate composition and recording rights review is required."
             items.append(
                 {
                     "asset_id": spec["id"],
                     "status": state,
                     "attempt_count": 0,
+                    "paid_request_attempt_count": 0,
+                    "retry_paid_request_budget": 0,
+                    "paid_response_received": False,
                     "error": reason or None,
                     "spec": copy.deepcopy(spec),
                 }
@@ -923,15 +1557,28 @@ class AudioPreparationManager:
             "updated_at": self._now(),
             "cancel_requested": False,
             "message": "",
+            "expected_paid_music_requests": len(missing_music),
+            "approved_paid_music_requests": max_approved_music_requests,
+            "actual_attempted_paid_requests": 0,
+            "reserved_paid_music_retries": 0,
+            "uncertain_paid_requests": 0,
             "items": items,
         }
         with self._lock:
-            if any(item["status"] == "pending" for item in items):
+            has_pending = any(item["status"] == "pending" for item in items)
+            if has_pending:
                 self._ensure_idle()
             self._jobs[job_id] = job
             self._save_jobs()
-            if any(item["status"] == "pending" for item in items):
+            if has_pending:
                 self._launch(job_id)
+            elif any(item["status"] == "awaiting_approval" for item in items):
+                job["status"] = "awaiting_approval"
+                job["message"] = (
+                    "The local and free preparation is complete; optional music "
+                    "requires separate paid-request approval."
+                )
+                self._save_jobs()
             else:
                 job["status"] = "completed"
                 self._save_jobs()
@@ -946,11 +1593,11 @@ class AudioPreparationManager:
             )
         if (
             type(max_approved_requests) is not int
-            or max_approved_requests < TTS_MAX_ATTEMPTS
+            or max_approved_requests < 1
             or max_approved_requests > MAX_SPEECH_REQUEST_BUDGET
         ):
             raise AudioPreparationError(
-                f"Approve between {TTS_MAX_ATTEMPTS} and "
+                f"Approve between 1 and "
                 f"{MAX_SPEECH_REQUEST_BUDGET} maximum provider attempts."
             )
         plan = self.speech_batch_plan()
@@ -970,6 +1617,8 @@ class AudioPreparationManager:
                     "asset_id": phrase["id"],
                     "status": state,
                     "attempt_count": 0,
+                    "provider_attempt_count": 0,
+                    "retry_request_budget": 0,
                     "error": None,
                     "phrase": {
                         key: phrase[key]
@@ -988,6 +1637,9 @@ class AudioPreparationManager:
             "message": "",
             "approved_request_budget": max_approved_requests,
             "reserved_request_upper_bound": 0,
+            "actual_attempted_requests": 0,
+            "reserved_retry_requests": 0,
+            "uncertain_provider_attempts": 0,
             "expected_provider_requests": plan["missing"],
             "maximum_provider_requests": plan["maximum_provider_requests"],
             "items": items,
@@ -1004,6 +1656,8 @@ class AudioPreparationManager:
         job_id,
         additional_max_requests=0,
         confirm_paid_synthesis=False,
+        additional_max_music_requests=0,
+        confirm_paid_music=False,
     ):
         with self._lock:
             job = self._jobs.get(job_id)
@@ -1032,6 +1686,47 @@ class AudioPreparationManager:
                     job["approved_request_budget"] += additional_max_requests
                 if not any(item["status"] == "pending" for item in job["items"]):
                     raise AudioPreparationError("This job has no pending phrases to resume.")
+            elif job.get("kind") == "collection":
+                if (
+                    type(additional_max_music_requests) is not int
+                    or additional_max_music_requests < 0
+                ):
+                    raise AudioPreparationError(
+                        "Additional approved Lyria request count is invalid."
+                    )
+                if additional_max_music_requests:
+                    if confirm_paid_music is not True:
+                        raise AudioPreparationError(
+                            "Explicit confirmation is required before approving more paid music requests."
+                        )
+                    if (
+                        job.get("approved_paid_music_requests", 0)
+                        + additional_max_music_requests
+                        > MAX_MUSIC_REQUEST_BUDGET
+                    ):
+                        raise AudioPreparationError(
+                            "The collection exceeds the maximum approved music request budget."
+                        )
+                    job["approved_paid_music_requests"] += additional_max_music_requests
+                approved_remaining = max(
+                    0,
+                    job.get("approved_paid_music_requests", 0)
+                    - job.get("actual_attempted_paid_requests", 0)
+                    - job.get("reserved_paid_music_retries", 0),
+                )
+                waiting_music = [
+                    item
+                    for item in job["items"]
+                    if item.get("status") == "awaiting_approval"
+                    and item.get("spec", {}).get("source_kind") == "google_lyria"
+                ]
+                for item in waiting_music[:approved_remaining]:
+                    item["status"] = "pending"
+                    item["error"] = None
+                if not any(item["status"] == "pending" for item in job["items"]):
+                    raise AudioPreparationError(
+                        "This job has no pending recordings or unused approved music requests."
+                    )
             elif not any(item["status"] == "pending" for item in job["items"]):
                 raise AudioPreparationError("This job has no pending recordings to resume.")
             self._save_jobs()
@@ -1044,6 +1739,8 @@ class AudioPreparationManager:
         asset_id,
         additional_max_requests=0,
         confirm_paid_synthesis=False,
+        additional_max_music_requests=0,
+        confirm_paid_music=False,
     ):
         with self._lock:
             job = self._jobs.get(job_id)
@@ -1057,30 +1754,75 @@ class AudioPreparationManager:
                     current
                     for current in job.get("items", [])
                     if current.get("asset_id") == asset_id
-                    and current.get("status") == "failed"
+                    and current.get("status") in {"failed", "uncertain"}
                 ),
                 None,
             )
             if not item:
-                raise AudioPreparationError("That failed item is not available for retry.")
+                raise AudioPreparationError(
+                    "That failed or uncertain item is not available for retry."
+                )
             if job.get("kind") == "operator_speech":
-                if (
-                    type(additional_max_requests) is not int
-                    or additional_max_requests < TTS_MAX_ATTEMPTS
-                    or confirm_paid_synthesis is not True
-                ):
-                    raise AudioPreparationError(
-                        f"Retrying speech requires explicit approval for at least "
-                        f"{TTS_MAX_ATTEMPTS} additional provider attempts."
+                existing_retry_budget = item.get("retry_request_budget", 0)
+                if existing_retry_budget:
+                    if additional_max_requests != 0:
+                        raise AudioPreparationError(
+                            "This phrase already has an unused, explicitly approved retry request."
+                        )
+                else:
+                    if (
+                        type(additional_max_requests) is not int
+                        or additional_max_requests != 1
+                        or confirm_paid_synthesis is not True
+                    ):
+                        raise AudioPreparationError(
+                            "Retrying a speech phrase requires approval for exactly "
+                            "one additional provider attempt."
+                        )
+                    if (
+                        job["approved_request_budget"] + 1
+                        > MAX_SPEECH_REQUEST_BUDGET
+                    ):
+                        raise AudioPreparationError(
+                            "The speech batch exceeds the maximum approved request budget."
+                        )
+                    job["approved_request_budget"] += 1
+                    job["reserved_retry_requests"] = (
+                        job.get("reserved_retry_requests", 0) + 1
                     )
-                if (
-                    job["approved_request_budget"] + additional_max_requests
-                    > MAX_SPEECH_REQUEST_BUDGET
-                ):
-                    raise AudioPreparationError(
-                        "The speech batch exceeds the maximum approved request budget."
+                    item["retry_request_budget"] = 1
+            elif (
+                job.get("kind") == "collection"
+                and item.get("spec", {}).get("source_kind") == "google_lyria"
+            ):
+                existing_retry_budget = item.get("retry_paid_request_budget", 0)
+                if existing_retry_budget:
+                    if additional_max_music_requests != 0:
+                        raise AudioPreparationError(
+                            "This music item already has an unused, explicitly approved retry request."
+                        )
+                else:
+                    if (
+                        type(additional_max_music_requests) is not int
+                        or additional_max_music_requests != 1
+                        or confirm_paid_music is not True
+                    ):
+                        raise AudioPreparationError(
+                            "Retrying generated music requires approval for exactly "
+                            "one additional paid request."
+                        )
+                    if (
+                        job.get("approved_paid_music_requests", 0) + 1
+                        > MAX_MUSIC_REQUEST_BUDGET
+                    ):
+                        raise AudioPreparationError(
+                            "The collection exceeds the maximum approved music request budget."
+                        )
+                    job["approved_paid_music_requests"] += 1
+                    job["reserved_paid_music_retries"] = (
+                        job.get("reserved_paid_music_retries", 0) + 1
                     )
-                job["approved_request_budget"] += additional_max_requests
+                    item["retry_paid_request_budget"] = 1
             item["status"] = "pending"
             item["error"] = None
             self._save_jobs()
@@ -1100,7 +1842,12 @@ class AudioPreparationManager:
             self._save_jobs()
             return self._public_job(job)
 
-    def _build_asset(self, spec):
+    def _build_asset(
+        self,
+        spec,
+        before_paid_request=None,
+        after_paid_response=None,
+    ):
         if spec.get("source_kind") == "local_procedural":
             content = _pcm_wav_bytes(_procedural_samples(spec["id"]))
             source = {
@@ -1117,6 +1864,20 @@ class AudioPreparationManager:
                     "Music requires separate composition and recording rights review."
                 )
             source = self.source.acquire(spec, self.library)
+            relevance = source.get("source_relevance", {})
+            if not isinstance(relevance, dict) or relevance.get("status") != "metadata_match":
+                raise SourceAcquisitionError(
+                    "The source metadata did not meet the asset relevance threshold."
+                )
+            content = source.pop("content")
+            filename = source.pop("filename")
+        elif spec.get("source_kind") == "google_lyria":
+            source = self.music_source.generate(
+                spec,
+                self.engine,
+                before_paid_request,
+                after_paid_response,
+            )
             content = source.pop("content")
             filename = source.pop("filename")
         else:
@@ -1132,8 +1893,101 @@ class AudioPreparationManager:
             raise AudioLibraryError("The recording is outside the curated duration limits.")
         if technical.get("quality", {}).get("status") != "valid":
             raise AudioLibraryError("The telephone derivative needs audio-quality review.")
+        source["technical_validation_status"] = "valid"
         metadata = _asset_metadata(spec, source)
         return self.library.add_recording(spec["id"], content, filename, metadata)
+
+    def _journal_speech_request(self, job_id, item_index):
+        with self._lock:
+            job = self._jobs[job_id]
+            item = job["items"][item_index]
+            retry_budget = item.get("retry_request_budget", 0)
+            if retry_budget:
+                if (
+                    job.get("reserved_retry_requests", 0) < 1
+                    or job.get("actual_attempted_requests", 0)
+                    >= job.get("approved_request_budget", 0)
+                ):
+                    raise AudioPreparationError(
+                        "The reserved speech retry request is no longer available."
+                    )
+                item["retry_request_budget"] = retry_budget - 1
+                job["reserved_retry_requests"] -= 1
+            elif (
+                job["actual_attempted_requests"]
+                + job.get("reserved_retry_requests", 0)
+                >= job["approved_request_budget"]
+            ):
+                raise AudioPreparationError(
+                    "The approved speech request budget is exhausted."
+                )
+            job["actual_attempted_requests"] += 1
+            job["reserved_request_upper_bound"] = job["actual_attempted_requests"]
+            item["provider_attempt_count"] = item.get("provider_attempt_count", 0) + 1
+            item["provider_request_state"] = "reserved_before_request"
+            job["updated_at"] = self._now()
+            self._save_jobs()
+
+    def _journal_music_request(self, job_id, item_index):
+        with self._lock:
+            job = self._jobs[job_id]
+            item = job["items"][item_index]
+            if len(self.library.list_assets(include_disabled=True)) >= MAX_ASSET_COUNT:
+                raise AudioLibraryError(
+                    "The audio library has reached its recording limit."
+                )
+            if (
+                not getattr(self.library, "ffmpeg_path", None)
+                or not getattr(self.library, "ffprobe_path", None)
+            ):
+                raise AudioPreparationError(
+                    "FFmpeg and ffprobe are required to validate and convert "
+                    "the generated MP3 before any paid request."
+                )
+            maximum_duration = getattr(
+                self.library, "max_duration_seconds", 600
+            )
+            estimated_storage = (
+                MAX_UPLOAD_BYTES
+                + maximum_duration
+                * 8000
+                * 2
+            )
+            self.library._check_storage(estimated_storage)
+            retry_budget = item.get("retry_paid_request_budget", 0)
+            if retry_budget:
+                if (
+                    job.get("reserved_paid_music_retries", 0) < 1
+                    or job.get("actual_attempted_paid_requests", 0)
+                    >= job.get("approved_paid_music_requests", 0)
+                ):
+                    raise AudioPreparationError(
+                        "The reserved Lyria retry request is no longer available."
+                    )
+                item["retry_paid_request_budget"] = retry_budget - 1
+                job["reserved_paid_music_retries"] -= 1
+            elif (
+                job.get("actual_attempted_paid_requests", 0)
+                + job.get("reserved_paid_music_retries", 0)
+                >= job.get("approved_paid_music_requests", 0)
+            ):
+                raise AudioPreparationError(
+                    "The approved Lyria music request budget is exhausted."
+                )
+            job["actual_attempted_paid_requests"] += 1
+            item["paid_request_attempt_count"] += 1
+            item["paid_request_state"] = "reserved_before_request"
+            job["updated_at"] = self._now()
+            self._save_jobs()
+
+    def _journal_music_response(self, job_id, item_index):
+        with self._lock:
+            job = self._jobs[job_id]
+            item = job["items"][item_index]
+            item["paid_response_received"] = True
+            item["paid_request_state"] = "response_received"
+            job["updated_at"] = self._now()
+            self._save_jobs()
 
     def _process_item(self, job_id, item_index):
         with self._lock:
@@ -1144,9 +1998,25 @@ class AudioPreparationManager:
         if self.library.get_asset(asset_id):
             return "already_present"
         if phrase:
-            asset = prepare_operator_phrase(self.library, self.engine, phrase)
+            asset = prepare_operator_phrase(
+                self.library,
+                self.engine,
+                phrase,
+                max_attempts=1,
+                before_provider_request=lambda: self._journal_speech_request(
+                    job_id, item_index
+                ),
+            )
         else:
-            asset = self._build_asset(spec)
+            asset = self._build_asset(
+                spec,
+                before_paid_request=lambda: self._journal_music_request(
+                    job_id, item_index
+                ),
+                after_paid_response=lambda: self._journal_music_response(
+                    job_id, item_index
+                ),
+            )
         return "completed" if _audio_is_usable(asset, self.library) else "needs_review"
 
     def _run_job(self, job_id):
@@ -1160,32 +2030,100 @@ class AudioPreparationManager:
                         job["message"] = "Preparation was cancelled between items."
                         self._save_jobs()
                         return
-                    pending_index = next(
-                        (
-                            index
-                            for index, item in enumerate(job["items"])
-                            if item.get("status") == "pending"
-                        ),
-                        None,
-                    )
+                    pending_items = [
+                        (index, item)
+                        for index, item in enumerate(job["items"])
+                        if item.get("status") == "pending"
+                    ]
+                    pending_index = None
+                    if job.get("kind") == "operator_speech":
+                        pending_index = next(
+                            (
+                                index
+                                for index, item in pending_items
+                                if item.get("retry_request_budget", 0) > 0
+                            ),
+                            None,
+                        )
+                        if (
+                            pending_index is None
+                            and job.get("actual_attempted_requests", 0)
+                            + job.get("reserved_retry_requests", 0)
+                            < job.get("approved_request_budget", 0)
+                        ):
+                            pending_index = next(
+                                (
+                                    index
+                                    for index, item in pending_items
+                                    if item.get("retry_request_budget", 0) <= 0
+                                ),
+                                None,
+                            )
+                    elif job.get("kind") == "collection":
+                        pending_index = next(
+                            (
+                                index
+                                for index, item in pending_items
+                                if item.get("spec", {}).get("source_kind")
+                                != "google_lyria"
+                            ),
+                            None,
+                        )
+                        if pending_index is None:
+                            pending_index = next(
+                                (
+                                    index
+                                    for index, item in pending_items
+                                    if item.get("spec", {}).get("source_kind")
+                                    == "google_lyria"
+                                    and item.get("retry_paid_request_budget", 0) > 0
+                                ),
+                                None,
+                            )
+                        if pending_index is None and (
+                            job.get("actual_attempted_paid_requests", 0)
+                            + job.get("reserved_paid_music_retries", 0)
+                            < job.get("approved_paid_music_requests", 0)
+                        ):
+                            pending_index = next(
+                                (
+                                    index
+                                    for index, item in pending_items
+                                    if item.get("spec", {}).get("source_kind")
+                                    == "google_lyria"
+                                    and item.get("retry_paid_request_budget", 0) <= 0
+                                ),
+                                None,
+                            )
+                    else:
+                        pending_index = (
+                            pending_items[0][0] if pending_items else None
+                        )
                     if pending_index is None:
+                        if job.get("kind") == "collection":
+                            approved_remaining = max(
+                                0,
+                                job.get("approved_paid_music_requests", 0)
+                                - job.get("actual_attempted_paid_requests", 0)
+                                - job.get("reserved_paid_music_retries", 0),
+                            )
+                            waiting_music = next(
+                                (
+                                    index
+                                    for index, current in enumerate(job["items"])
+                                    if current.get("status") == "awaiting_approval"
+                                    and current.get("spec", {}).get("source_kind")
+                                    == "google_lyria"
+                                ),
+                                None,
+                            )
+                            if approved_remaining and waiting_music is not None:
+                                job["items"][waiting_music]["status"] = "pending"
+                                job["items"][waiting_music]["error"] = None
+                                self._save_jobs()
+                                continue
                         break
                     item = job["items"][pending_index]
-                    if job.get("kind") == "operator_speech":
-                        reserve = TTS_MAX_ATTEMPTS
-                        if (
-                            job["reserved_request_upper_bound"] + reserve
-                            > job["approved_request_budget"]
-                        ):
-                            job["status"] = "awaiting_approval"
-                            job["updated_at"] = self._now()
-                            job["message"] = (
-                                "The approved request budget is exhausted; approve more "
-                                "attempts before continuing."
-                            )
-                            self._save_jobs()
-                            return
-                        job["reserved_request_upper_bound"] += reserve
                     item["status"] = "running"
                     item["attempt_count"] = item.get("attempt_count", 0) + 1
                     item["error"] = None
@@ -1196,6 +2134,11 @@ class AudioPreparationManager:
                     result = self._process_item(job_id, pending_index)
                     status = result
                     error_message = None
+                except PaidRequestUncertain as error:
+                    status = "uncertain"
+                    error_message = str(error)[:300] or (
+                        "The paid request result and billing are uncertain."
+                    )
                 except (
                     AudioLibraryError,
                     AudioStorageLow,
@@ -1206,10 +2149,21 @@ class AudioPreparationManager:
                 ) as error:
                     status = "failed"
                     if job.get("kind") == "operator_speech":
-                        error_message = (
-                            "Operator phrase preparation failed "
-                            f"({type(error).__name__})."
-                        )
+                        with self._lock:
+                            failed_item = self._jobs[job_id]["items"][pending_index]
+                            if failed_item.get("provider_attempt_count", 0):
+                                status = "uncertain"
+                                self._jobs[job_id]["uncertain_provider_attempts"] += 1
+                                error_message = (
+                                    "A provider request was attempted but no valid "
+                                    "recording was retained; billing or result status "
+                                    f"is uncertain ({type(error).__name__})."
+                                )
+                            else:
+                                error_message = (
+                                    "Operator phrase preparation failed before a "
+                                    f"provider request ({type(error).__name__})."
+                                )
                     else:
                         error_message = str(error)[:300] or type(error).__name__
                 except Exception as error:
@@ -1229,6 +2183,20 @@ class AudioPreparationManager:
                     item = job["items"][pending_index]
                     item["status"] = status
                     item["error"] = error_message
+                    if status == "completed":
+                        item["provider_request_state"] = (
+                            "recording_saved"
+                            if job.get("kind") == "operator_speech"
+                            else item.get("provider_request_state")
+                        )
+                        if item.get("spec", {}).get("source_kind") == "google_lyria":
+                            item["paid_request_state"] = "recording_saved"
+                    elif status == "uncertain":
+                        if item.get("spec", {}).get("source_kind") == "google_lyria":
+                            item["paid_request_state"] = "uncertain"
+                            job["uncertain_paid_requests"] = (
+                                job.get("uncertain_paid_requests", 0) + 1
+                            )
                     job["updated_at"] = self._now()
                     self._save_jobs()
             with self._lock:
@@ -1240,7 +2208,15 @@ class AudioPreparationManager:
                     job["status"] = "awaiting_approval"
                     job["message"] = "Additional approved requests are required to continue."
                 elif any(
-                    item["status"] in {"failed", "needs_review"}
+                    item["status"] == "awaiting_approval" for item in job["items"]
+                ):
+                    job["status"] = "awaiting_approval"
+                    job["message"] = (
+                        "Additional paid requests are not authorised for remaining "
+                        "optional music clips."
+                    )
+                elif any(
+                    item["status"] in {"failed", "needs_review", "uncertain"}
                     for item in job["items"]
                 ):
                     job["status"] = "completed_with_errors"

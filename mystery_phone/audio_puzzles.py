@@ -50,7 +50,7 @@ def is_puzzle_safe_asset(asset):
     )
 
 
-def _validate_countable_specification(specification):
+def _validate_countable_specification(specification, exact_group_count=None):
     if not isinstance(specification, dict) or set(specification) != {
         "asset_id",
         "groups",
@@ -64,14 +64,18 @@ def _validate_countable_specification(specification):
         raise SoundPuzzleError("The countable audio asset identifier is invalid.")
     if (
         not isinstance(groups, list)
-        or len(groups) != 4
+        or not 1 <= len(groups) <= 4
+        or (
+            exact_group_count is not None
+            and len(groups) != exact_group_count
+        )
         or any(
             type(count) is not int or not 1 <= count <= MAX_COUNT_PER_GROUP
             for count in groups
         )
     ):
         raise SoundPuzzleError(
-            "A countable audio clue must contain four groups of one to nine sounds."
+            "Countable audio evidence must contain one to four groups of one to nine sounds."
         )
     if (
         not isinstance(recovery, str)
@@ -90,7 +94,9 @@ def _validate_countable_specification(specification):
 def validate_sound_puzzle(
     specification, answer, reserved_codes=(), used_answers=()
 ):
-    validated = _validate_countable_specification(specification)
+    validated = _validate_countable_specification(
+        specification, exact_group_count=4
+    )
     asset_id = validated["asset_id"]
     groups = validated["groups"]
     recovery = validated["spoken_recovery"]
@@ -108,7 +114,7 @@ def validate_sound_puzzle(
 
 
 def validate_countable_audio_clue(specification):
-    """Validate a four-group count clue used as one part of a larger puzzle."""
+    """Validate one to four count groups used as part of a larger puzzle."""
     return _validate_countable_specification(specification)
 
 
@@ -280,10 +286,10 @@ def build_count_sequence(telephone_wav, groups, gain_db=-6.0):
     """Repeat one validated telephone asset with fixed, clearly separated group gaps."""
     if (
         not isinstance(groups, list)
-        or len(groups) != 4
+        or not 1 <= len(groups) <= 4
         or any(type(count) is not int or not 1 <= count <= MAX_COUNT_PER_GROUP for count in groups)
     ):
-        raise SoundPuzzleError("A count sequence must contain exactly four groups of one to nine sounds.")
+        raise SoundPuzzleError("A count sequence must contain one to four groups of one to nine sounds.")
     try:
         with wave.open(io.BytesIO(telephone_wav), "rb") as wav_file:
             if (
@@ -349,13 +355,15 @@ def answer_blind_sequence_summary(
     groups = sequence.get("groups") if isinstance(sequence, dict) else None
     if (
         not isinstance(groups, list)
-        or len(groups) != 4
+        or not 1 <= len(groups) <= 4
         or any(type(value) is not int or not 1 <= value <= MAX_COUNT_PER_GROUP for value in groups)
     ):
         raise SoundPuzzleError("The answer-blind sequence summary is invalid.")
     summary = {
         "audible_evidence": (
-            "One identical, countable sound repeated in four groups. "
+            "One identical, countable sound repeated in "
+            f"{len(groups)} clearly separated group"
+            f"{'' if len(groups) == 1 else 's'}. "
             "Each event is clearly separated; group boundaries use a longer pause."
         ),
         "audible_group_counts": list(groups),

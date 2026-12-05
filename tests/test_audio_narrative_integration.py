@@ -916,6 +916,14 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             description="One short, original wooden knock.",
             intended_use="One isolated countable event.",
         )
+        clock = make_asset(
+            self.library,
+            "save_santa.puzzle.clock",
+            category="puzzle_sound",
+            puzzle_safety="procedural_single_event",
+            description="One isolated synthetic clock chime.",
+            intended_use="One countable time signal.",
+        )
         unsafe = make_asset(
             self.library,
             "save_santa.puzzle.unknown",
@@ -935,9 +943,12 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             "spoken_recovery": "One knock, then two, then one, then three.",
         }
         composed = {
-            "asset_id": safe["id"],
-            "groups": [1, 2, 1, 3],
-            "spoken_recovery": "One knock, then two, then one, then three.",
+            "asset_id": clock["id"],
+            "groups": [7],
+            "spoken_recovery": (
+                "Seven clock chimes establish the hour; use the other spoken "
+                "facts to determine the complete code."
+            ),
         }
         prepared_simple = audio_puzzles.prepare_required_sound_puzzle(
             simple,
@@ -953,8 +964,22 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             require_puzzle_safety=True,
         )
         self.assertEqual(prepared_simple["specification"]["groups"], [1, 2, 1, 3])
-        self.assertEqual(prepared_component["asset_snapshot"]["asset_id"], safe["id"])
+        self.assertEqual(prepared_component["specification"]["groups"], [7])
+        self.assertEqual(len(prepared_component["events"]), 7)
+        self.assertEqual(
+            {event["group"] for event in prepared_component["events"]},
+            {1},
+        )
+        self.assertEqual(prepared_component["asset_snapshot"]["asset_id"], clock["id"])
         self.assertNotIn("answer", prepared_component)
+        with self.assertRaises(audio_puzzles.SoundPuzzleError):
+            audio_puzzles.validate_sound_puzzle(
+                {
+                    **composed,
+                    "groups": [7],
+                },
+                "2468",
+            )
 
         invalid_asset_specification = {**simple, "asset_id": unsafe["id"]}
         with self.assertRaises(audio_puzzles.SoundPuzzleError):
@@ -978,7 +1003,13 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             "stage": 1,
             "answer": "2468",
             "countable_audio_clue": composed,
-            "dialogue_turns": [{"speaker": "Mara", "text": "The signal carries four facts."}],
+            "dialogue_turns": [{
+                "speaker": "Mara",
+                "text": (
+                    "The clock strikes seven; the spoken evidence supplies "
+                    "the rest of the deduction."
+                ),
+            }],
         }
         state = {
             "case_id": "recovery-case",
@@ -1057,10 +1088,10 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         )
         puzzle_asset = make_asset(
             self.library,
-            "save_santa.puzzle.bell",
+            "save_santa.puzzle.clock",
             category="puzzle_sound",
             puzzle_safety="procedural_single_event",
-            description="One isolated synthetic bell strike.",
+            description="One isolated synthetic clock chime.",
             intended_use="One countable single-event sound.",
         )
         unsafe_asset = make_asset(
@@ -1089,8 +1120,11 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         }
         specification = {
             "asset_id": puzzle_asset["id"],
-            "groups": [1, 2, 1, 3],
-            "spoken_recovery": "One bell, then two, then one, then three.",
+            "groups": [7],
+            "spoken_recovery": (
+                "Seven clock chimes establish the hour; the spoken evidence "
+                "supplies the rest."
+            ),
         }
         puzzle_blueprint = {
             "additional_evidence": [],
@@ -1153,7 +1187,7 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
                 "answer": "2468",
                 "solvability_proof": "Private proof 2468.",
                 "countable_audio_clue": specification,
-                "audio_evidence_description": "One isolated synthetic bell strike.",
+                "audio_evidence_description": "One isolated synthetic clock chime.",
                 "audio_evidence_snapshot": {
                     "file_reference": "/private/local/path.wav",
                 },
@@ -1180,7 +1214,7 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         self.assertIn(puzzle_asset["id"], designer_prompt)
         self.assertNotIn(unsafe_asset["id"], designer_prompt)
         self.assertIn(general["id"], writer_prompt)
-        self.assertIn("One isolated synthetic bell strike.", writer_prompt)
+        self.assertIn("One isolated synthetic clock chime.", writer_prompt)
         self.assertNotIn('"groups"', writer_prompt)
         self.assertNotIn('"spoken_recovery"', writer_prompt)
         self.assertNotIn("2468", writer_prompt)
@@ -1204,9 +1238,12 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         foundation = valid_foundation()
         puzzle_blueprint = valid_puzzle_blueprint(foundation)
         specification = {
-            "asset_id": "save_santa.puzzle.bell",
-            "groups": [1, 2, 1, 3],
-            "spoken_recovery": "One bell, then two, then one, then three.",
+            "asset_id": "save_santa.puzzle.clock",
+            "groups": [7],
+            "spoken_recovery": (
+                "Seven clock chimes establish the hour; the spoken evidence "
+                "supplies the rest."
+            ),
         }
         puzzle_blueprint["puzzles"][0]["countable_audio_clue"] = specification
         snapshot = {
@@ -1220,7 +1257,7 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             "enabled": True,
             "category": "puzzle_sound",
             "puzzle_safety": "procedural_single_event",
-            "description": "One isolated synthetic bell strike.",
+            "description": "One isolated synthetic clock chime.",
             "intended_use": "One countable single-event sound.",
         }]
 
@@ -1237,16 +1274,19 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         self.assertEqual(stage["audio_evidence_snapshot"], snapshot)
         self.assertEqual(
             stage["audio_evidence_description"],
-            "One isolated synthetic bell strike.",
+            "One isolated synthetic clock chime.",
         )
         self.assertNotIn("countable_audio_clue", case["puzzle_design"][0])
         self.assertNotIn("solvability_proof", case["puzzle_design"][0])
 
     def test_answer_blind_review_receives_audible_groups_and_recovery_only(self):
         clue = {
-            "asset_id": "save_santa.puzzle.bell",
-            "groups": [1, 2, 1, 3],
-            "spoken_recovery": "One bell, then two, then one, then three.",
+            "asset_id": "save_santa.puzzle.clock",
+            "groups": [7],
+            "spoken_recovery": (
+                "Seven clock chimes establish the hour; the spoken evidence "
+                "supplies the rest."
+            ),
         }
         case = {
             "stages": [{
@@ -1264,7 +1304,7 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
                 "hints": ["Notice the bell.", "Compare the clues.", "Use the order."],
                 "sound_puzzle": None,
                 "countable_audio_clue": clue,
-                "audio_evidence_description": "One isolated synthetic bell strike.",
+                "audio_evidence_description": "One isolated synthetic clock chime.",
             }],
         }
         prompt = engine._case_review_prompt(case, 1, rng=random.Random(5))
@@ -1273,8 +1313,8 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             1,
         )[1].split("\n\nPost-solve audit", 1)[0]
 
-        self.assertIn('"audible_group_counts": [1, 2, 1, 3]', solving_input)
-        self.assertIn("One isolated synthetic bell strike.", solving_input)
+        self.assertIn('"audible_group_counts": [7]', solving_input)
+        self.assertIn("One isolated synthetic clock chime.", solving_input)
         self.assertIn(clue["spoken_recovery"], solving_input)
         self.assertNotIn('"answer"', solving_input)
         self.assertNotIn("2468", solving_input)

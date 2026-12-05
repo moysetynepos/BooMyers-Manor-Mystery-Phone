@@ -74,6 +74,47 @@ function appendTechnical(container, technical) {
   }
 }
 
+function appendProvenance(container, asset) {
+  container.replaceChildren();
+  const relevance = asset.source_relevance || {};
+  const entries = [
+    ["Source", asset.source || "Not recorded"],
+    ["Original source title", asset.source_title || "Not recorded"],
+    ["Original source description", asset.source_description || "Not recorded"],
+    ["Source creator", asset.source_creator || asset.attribution || "Not recorded"],
+    ["Licence", asset.source_licence || asset.licence || "Not recorded"],
+    ["Attribution", asset.attribution || "Not recorded"],
+    ["Modification", asset.modification_notice || "None recorded"],
+    ["Technical validation", asset.technical_validation_status || "Not assessed"],
+    ["Relevance assessment", `${relevance.status || "not_assessed"} (${Number(relevance.score || 0).toFixed(3)})`],
+    ["Matched required concepts", (relevance.matched_required_concepts || []).join("; ") || "None"],
+    ["Missing required concepts", (relevance.missing_required_concepts || []).join("; ") || "None"],
+    ["Matched preferred concepts", (relevance.matched_preferred_concepts || []).join("; ") || "None"],
+    ["Incompatible concepts", (relevance.incompatible_concepts || []).join("; ") || "None"],
+    ["Metadata fields checked", (relevance.metadata_fields_considered || []).join(", ") || "None"],
+    ["Assessment uncertainty", relevance.uncertainty || "Metadata matching does not verify audible contents."],
+    ["Original generation prompt", asset.source_prompt || "Not applicable"],
+    ["Prompt SHA-256", asset.source_prompt_sha256 || "Not applicable"],
+  ];
+  for (const [label, value] of entries) {
+    const cell = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = `${label}: `;
+    cell.append(strong, document.createTextNode(String(value)));
+    container.append(cell);
+  }
+  if (asset.source_url) {
+    const cell = document.createElement("div");
+    const link = document.createElement("a");
+    link.textContent = "Open original source / provider documentation";
+    link.href = asset.source_url;
+    link.rel = "noopener noreferrer";
+    link.target = "_blank";
+    cell.append(link);
+    container.append(cell);
+  }
+}
+
 function fillSelectValues(select, values) {
   const selected = new Set(values || []);
   for (const option of select.options) {
@@ -111,10 +152,22 @@ function populateMetadata(asset) {
   setFormValue(form, "fade_in", asset.fade_preferences?.in_seconds);
   setFormValue(form, "fade_out", asset.fade_preferences?.out_seconds);
   setFormValue(form, "maximum_duration", asset.suggested_duration_limits?.maximum_seconds);
+  setFormValue(
+    form,
+    "default_playback_duration_seconds",
+    asset.default_playback_duration_seconds,
+  );
   setFormValue(form, "alternative_group", asset.alternative_group);
   setFormValue(form, "selection_weight", asset.selection_weight);
   setFormValue(form, "overrides", (asset.overrides || []).join(", "));
   setFormValue(form, "source", asset.source);
+  setFormValue(form, "source_url", asset.source_url);
+  setFormValue(form, "source_title", asset.source_title);
+  setFormValue(form, "source_description", asset.source_description);
+  setFormValue(form, "source_categories", (asset.source_categories || []).join(", "));
+  setFormValue(form, "source_creator", asset.source_creator);
+  setFormValue(form, "source_licence", asset.source_licence);
+  setFormValue(form, "modification_notice", asset.modification_notice);
   setFormValue(form, "attribution", asset.attribution);
   setFormValue(form, "licence", asset.licence);
   setFormValue(form, "owner_supplied", asset.owner_supplied);
@@ -125,6 +178,7 @@ function populateMetadata(asset) {
   fillSelectValues(byId("themes"), asset.themes);
   fillSelectValues(byId("characters"), asset.characters);
   appendTechnical(byId("technical"), asset.technical_metadata || {});
+  appendProvenance(byId("provenance"), asset);
   const prefix = `api/assets/${encodeURIComponent(asset.id)}`;
   byId("original-preview").src = `${prefix}/master?revision=${asset.revision}`;
   byId("telephone-preview").src = `${prefix}/telephone?revision=${asset.revision}`;
@@ -205,12 +259,25 @@ function formMetadata(form) {
       minimum_seconds: 0,
       maximum_seconds: Number(data.get("maximum_duration") || 600),
     },
+    default_playback_duration_seconds:
+      String(data.get("default_playback_duration_seconds") || "").trim()
+        ? Number(data.get("default_playback_duration_seconds"))
+        : null,
     speech_overlap_behavior: String(data.get("speech_overlap_behavior") || "duck_under_dialogue"),
     puzzle_safety: String(data.get("puzzle_safety") || "not_verified"),
     alternative_group: String(data.get("alternative_group") || ""),
     selection_weight: Number(data.get("selection_weight") || 1),
     overrides: selectedCommaValues(String(data.get("overrides") || "")),
     source: String(data.get("source") || ""),
+    source_url: String(data.get("source_url") || ""),
+    source_title: String(data.get("source_title") || ""),
+    source_description: String(data.get("source_description") || ""),
+    source_categories: selectedCommaValues(
+      String(data.get("source_categories") || ""),
+    ),
+    source_creator: String(data.get("source_creator") || ""),
+    source_licence: String(data.get("source_licence") || ""),
+    modification_notice: String(data.get("modification_notice") || ""),
     attribution: String(data.get("attribution") || ""),
     licence: String(data.get("licence") || ""),
     owner_supplied: data.get("owner_supplied") === "on",
@@ -302,11 +369,16 @@ byId("disable-button").addEventListener("click", async () => {
 function renderCollectionPlan(plan) {
   const counts = plan.counts || {};
   byId("collection-summary").textContent =
-    `${plan.name}: ${counts.existing_valid_assets || 0} exact manifest recordings already valid; ` +
-    `${counts.eligible_existing_recordings || 0} eligible library recordings available; ` +
-    `${counts.procedural_ready || 0} original procedural assets ready; ` +
-    `${counts.awaiting_source_verification || 0} source candidates need individual verification; ` +
-    `${counts.rights_review_required || 0} assets blocked for rights review.`;
+    `${plan.name}: ${counts.existing_valid_assets || 0} installed manifest recordings; ` +
+    `${counts.eligible_existing_recordings || 0} other eligible recordings in the library; ` +
+    `${counts.installed_procedural_recordings || 0} installed procedural; ` +
+    `${counts.external_recordings_obtained || 0} externally sourced; ` +
+    `${counts.owner_supplied_recordings || 0} owner-supplied; ` +
+    `${counts.procedural_ready || 0} locally preparable procedural assets; ` +
+    `${counts.automatically_obtainable_candidates || 0} unverified Commons candidates; ` +
+    `${counts.optional_paid_music_clips || 0} optional Lyria clips (up to US$${(counts.estimated_optional_music_cost_usd || 0).toFixed(2)}); ` +
+    `${counts.rights_review_required || 0} rights-review items. ` +
+    `Planned candidates are not counted as installed recordings. ${plan.music_cost_note || ""}`;
   const list = byId("collection-assets");
   list.replaceChildren();
   for (const asset of plan.assets || []) {
@@ -314,11 +386,19 @@ function renderCollectionPlan(plan) {
     item.textContent =
       `${asset.display_name} (${asset.id}) — ${asset.state}. ` +
       `${asset.description || ""} Intended use: ${asset.intended_use || ""} ` +
-      `${asset.reason || ""}`;
+      `${asset.reason || ""}` +
+      `${asset.installed_origin ? ` Installed origin: ${asset.installed_origin}.` : ""}` +
+      `${asset.installed_source ? ` Source: ${asset.installed_source}.` : ""}` +
+      `${asset.installed_source_url ? ` URL: ${asset.installed_source_url}.` : ""}` +
+      `${asset.prompt ? ` Preparation prompt: ${asset.prompt}` : ""}`;
     list.append(item);
   }
   byId("collection-prepare-button").disabled =
-    !(counts.procedural_ready || counts.awaiting_source_verification);
+    !(
+      counts.procedural_ready
+      || counts.awaiting_source_verification
+      || counts.optional_paid_music_clips
+    );
 }
 
 async function refreshCollectionPlan() {
@@ -350,8 +430,8 @@ function renderSpeechBatchPlan(plan) {
     `${plan.total_phrases} original phrases; ${plan.existing_valid} enabled recordings already valid; ` +
     `${plan.disabled_existing} valid recordings are disabled; ` +
     `${plan.existing_needs_review} existing recordings need review; ${plan.missing} missing. ` +
-    `Expected provider attempts: ${plan.expected_provider_requests}; worst case with the existing ` +
-    `${plan.maximum_attempts_per_phrase}-attempt retry policy: ${plan.maximum_provider_requests}. ` +
+    `Expected initial provider attempts: ${plan.expected_provider_requests}; ` +
+    `approved initial maximum: ${plan.maximum_provider_requests}; one attempt per phrase. ` +
     plan.cost_estimate_note;
   const list = byId("speech-batch-phrases");
   list.replaceChildren();
@@ -380,11 +460,26 @@ function speechApproval(maximum) {
   }
   const input = byId("speech-additional-requests");
   const count = Number(input.value);
-  if (!Number.isInteger(count) || count < 4 || count > 1000) {
-    throw new Error("Approve at least four and no more than 1,000 additional attempts.");
+  if (!Number.isInteger(count) || count < 1 || count > 1000) {
+    throw new Error("Approve at least one and no more than 1,000 additional attempts.");
   }
-  if (maximum && count > maximum) {
+  if (maximum !== undefined && count > maximum) {
     throw new Error("The requested speech attempt limit exceeds the remaining batch maximum.");
+  }
+  return count;
+}
+
+function musicApproval(maximum) {
+  if (!byId("music-additional-confirm").checked) {
+    throw new Error("Confirm the additional paid music request limit first.");
+  }
+  const input = byId("music-additional-requests");
+  const count = Number(input.value);
+  if (!Number.isInteger(count) || count < 1 || count > 20) {
+    throw new Error("Approve between one and 20 additional music requests.");
+  }
+  if (maximum !== undefined && count > maximum) {
+    throw new Error("The requested music limit exceeds the remaining safety budget.");
   }
   return count;
 }
@@ -426,23 +521,37 @@ function renderJobs(jobs) {
     detail.textContent =
       `${job.message || ""} ` +
       `${job.kind === "operator_speech"
-        ? `Approved attempts: ${job.approved_request_budget}; worst-case reserved: ${job.reserved_request_upper_bound}.`
-        : ""}`;
+        ? `Expected requests: ${job.expected_provider_requests}; approved maximum: ${job.approved_request_budget}; actual attempted: ${job.actual_attempted_requests}; successful recordings: ${job.successful_recordings}; failed: ${job.failed_recordings}; uncertain: ${job.uncertain_results}; remaining authorization: ${job.remaining_authorization}.`
+        : job.kind === "collection"
+          ? `Expected initial Lyria requests: ${job.expected_paid_music_requests}; approved maximum: ${job.approved_paid_music_requests}; actual attempted: ${job.actual_attempted_paid_requests}; successful recordings: ${job.successful_recordings}; failed: ${job.failed_recordings}; uncertain: ${job.uncertain_results}; remaining authorization: ${job.remaining_paid_music_authorization}.`
+          : ""}`;
     item.append(detail);
     const itemList = document.createElement("ul");
     for (const jobItem of job.items || []) {
       const child = document.createElement("li");
       child.textContent =
         `${jobItem.asset_id}: ${jobItem.status}` +
+        `${jobItem.provider_attempt_count ? ` (${jobItem.provider_attempt_count} TTS request attempts)` : ""}` +
+        `${jobItem.paid_request_attempt_count ? ` (${jobItem.paid_request_attempt_count} paid music request attempts)` : ""}` +
         `${jobItem.error ? ` — ${jobItem.error}` : ""}`;
-      if (jobItem.status === "failed") {
+      if (["failed", "uncertain"].includes(jobItem.status)) {
         appendJobAction(child, "Retry this item", async () => {
           let body = { asset_id: jobItem.asset_id };
           if (job.kind === "operator_speech") {
+            const alreadyApproved = jobItem.retry_request_budget > 0;
+            const additional = alreadyApproved ? 0 : speechApproval(1);
             body = {
               ...body,
-              additional_max_requests: speechApproval(),
-              confirm_paid_synthesis: true,
+              additional_max_requests: additional,
+              confirm_paid_synthesis: additional > 0,
+            };
+          } else if (jobItem.source_kind === "google_lyria") {
+            const alreadyApproved = jobItem.retry_paid_request_budget > 0;
+            const additional = alreadyApproved ? 0 : musicApproval(1);
+            body = {
+              ...body,
+              additional_max_music_requests: additional,
+              confirm_paid_music: additional > 0,
             };
           }
           await jobAction(
@@ -462,20 +571,41 @@ function renderJobs(jobs) {
       });
     } else if (
       ["paused", "awaiting_approval", "completed_with_errors"].includes(job.status)
-      && (job.items || []).some((jobItem) => jobItem.status === "pending")
+      && (
+        (job.items || []).some((jobItem) => jobItem.status === "pending")
+        || job.kind === "collection"
+          && (job.items || []).some((jobItem) => jobItem.status === "awaiting_approval")
+        || job.kind === "operator_speech"
+          && (job.items || []).some((jobItem) => jobItem.status === "pending")
+      )
     ) {
       appendJobAction(item, "Resume pending items", async () => {
         let body = {};
         if (job.kind === "operator_speech") {
           const pending = job.items.filter((jobItem) => jobItem.status === "pending").length;
-          const available = job.approved_request_budget - job.reserved_request_upper_bound;
-          const additional = available >= 4 ? 0 : speechApproval();
-          if (additional && additional < Math.min(4, pending * 4)) {
-            throw new Error("Approve at least four additional attempts to resume speech.");
+          const available = job.remaining_authorization;
+          const additional = available >= 1 ? 0 : speechApproval();
+          if (additional && additional > pending) {
+            throw new Error("The additional speech request cap exceeds the pending phrase count.");
           }
           body = {
             additional_max_requests: additional,
             confirm_paid_synthesis: additional > 0,
+          };
+        } else if (job.kind === "collection") {
+          const waiting = job.items.filter(
+            (jobItem) => jobItem.status === "awaiting_approval",
+          ).length;
+          const available = job.remaining_paid_music_authorization;
+          const additional = waiting && available < 1
+            ? musicApproval(20 - job.approved_paid_music_requests)
+            : 0;
+          if (additional && additional > waiting) {
+            throw new Error("The additional Lyria request cap exceeds the remaining music clips.");
+          }
+          body = {
+            additional_max_music_requests: additional,
+            confirm_paid_music: additional > 0,
           };
         }
         await jobAction(
@@ -526,10 +656,33 @@ byId("collection-prepare-button").addEventListener("click", async () => {
   const collectionId = byId("collection-select").value;
   if (!collectionId) return;
   try {
+    const maximum = Number(byId("music-max-requests").value);
+    const confirmPaid = byId("music-paid-confirm").checked;
+    const available = Number(
+      collections.find((collection) => collection.id === collectionId)
+        ?.counts?.optional_paid_music_clips || 0,
+    );
+    if (!Number.isInteger(maximum) || maximum < 0 || maximum > Math.min(20, available)) {
+      throw new Error("Choose no more than the missing clips or the 20-request safety maximum.");
+    }
+    if (maximum > 0 && !confirmPaid) {
+      throw new Error("Confirm the optional paid music request maximum first.");
+    }
+    if (maximum === 0 && confirmPaid) {
+      throw new Error("Uncheck paid music approval or choose at least one request.");
+    }
     await jobAction(
       `api/preparations/collections/${encodeURIComponent(collectionId)}`,
+      {
+        max_approved_music_requests: maximum,
+        confirm_paid_music: confirmPaid,
+      },
     );
-    showStatus("The owner-initiated collection job has started.");
+    showStatus(
+      maximum
+        ? `The collection started with up to ${maximum} paid music requests authorised.`
+        : "The collection started without authorising any paid music generation.",
+    );
   } catch (error) {
     showStatus(error.message, true);
   }
@@ -541,8 +694,8 @@ byId("speech-batch-form").addEventListener("submit", async (event) => {
   if (!currentSpeechPlan || currentSpeechPlan.missing === 0) return;
   try {
     const cap = Number(data.get("max_approved_requests"));
-    if (!Number.isInteger(cap) || cap < 4 || cap > 1000) {
-      throw new Error("Approve between four and 1,000 maximum provider attempts.");
+    if (!Number.isInteger(cap) || cap < 1 || cap > 1000) {
+      throw new Error("Approve between one and 1,000 maximum provider attempts.");
     }
     if (data.get("confirm_paid_synthesis") !== "on") {
       throw new Error("Explicit approval is required before paid speech preparation.");

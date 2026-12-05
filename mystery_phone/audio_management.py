@@ -2,7 +2,9 @@
 
 import email.policy
 from email.parser import BytesParser
+import csv
 import errno
+import io
 import json
 import logging
 import mimetypes
@@ -68,10 +70,18 @@ EDITABLE_FIELDS = {
     "speech_overlap_behavior",
     "puzzle_safety",
     "suggested_duration_limits",
+    "default_playback_duration_seconds",
     "alternative_group",
     "selection_weight",
     "enabled",
     "source",
+    "source_url",
+    "source_title",
+    "source_description",
+    "source_categories",
+    "source_creator",
+    "source_licence",
+    "modification_notice",
     "attribution",
     "licence",
     "owner_supplied",
@@ -95,6 +105,71 @@ def _jsonable_asset(asset):
         for revision in asset.get("revisions", [])
     ]
     return result
+
+
+def _attribution_csv(library):
+    output = io.StringIO(newline="")
+    fields = (
+        "asset_id",
+        "display_name",
+        "revision",
+        "is_current_revision",
+        "enabled",
+        "category",
+        "source",
+        "source_title",
+        "source_description",
+        "source_categories",
+        "source_url",
+        "source_creator",
+        "attribution",
+        "source_licence",
+        "licence",
+        "modification_notice",
+        "source_relevance",
+        "technical_validation_status",
+        "source_prompt",
+        "source_prompt_sha256",
+        "content_sha256",
+    )
+    writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for asset in sorted(
+        library.list_assets(include_disabled=True),
+        key=lambda item: item.get("id", ""),
+    ):
+        revisions = asset.get("revisions", [])
+        if not isinstance(revisions, list) or not revisions:
+            revisions = [asset]
+        for revision in revisions:
+            revision_number = revision.get("revision", asset.get("revision", 1))
+            provenance = revision.get("source_provenance")
+            if not isinstance(provenance, dict):
+                provenance = (
+                    asset
+                    if revision_number == asset.get("revision")
+                    else {}
+                )
+            row = {
+                **asset,
+                **provenance,
+                "revision": revision_number,
+                "is_current_revision": revision_number == asset.get("revision"),
+                "content_sha256": revision.get(
+                    "content_sha256", asset.get("content_sha256", "")
+                ),
+            }
+            row["source_relevance"] = json.dumps(
+                row.get("source_relevance", {}),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            row["source_categories"] = json.dumps(
+                row.get("source_categories", []),
+                ensure_ascii=False,
+            )
+            writer.writerow(row)
+    return output.getvalue().encode("utf-8-sig")
 
 
 def _read_multipart(handler, maximum_bytes):
@@ -516,6 +591,22 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self._options())
         if path == "/api/diagnostics":
             return self._send_json(200, self.server.library.storage_usage())
+        if path == "/api/attributions.csv":
+            try:
+                content = _attribution_csv(self.server.library)
+            except AudioLibraryError:
+                return self._send_error(503, "The audio catalogue is unavailable.")
+            except OSError as error:
+                return _library_io_error(self, error)
+            self.send_response(200)
+            self._headers("text/csv; charset=utf-8", len(content))
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="audio-library-attributions.csv"',
+            )
+            self.end_headers()
+            self.wfile.write(content)
+            return
         if path == "/api/preparations/collections":
             try:
                 return self._send_json(
@@ -651,8 +742,24 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         )
         if collection_match:
             try:
+                body = (
+                    self._json_body()
+                    if self.headers.get("Content-Length", "0") != "0"
+                    else {}
+                )
+                if set(body) - {
+                    "max_approved_music_requests",
+                    "confirm_paid_music",
+                }:
+                    raise AudioPreparationError(
+                        "Unknown collection preparation options were supplied."
+                    )
                 job = self.server.preparation.start_collection(
-                    collection_match.group(1)
+                    collection_match.group(1),
+                    max_approved_music_requests=body.get(
+                        "max_approved_music_requests", 0
+                    ),
+                    confirm_paid_music=body.get("confirm_paid_music") is True,
                 )
             except AudioPreparationError as error:
                 return self._send_error(400, str(error))
@@ -700,6 +807,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 unknown = set(body) - {
                     "additional_max_requests",
                     "confirm_paid_synthesis",
+                    "additional_max_music_requests",
+                    "confirm_paid_music",
                 }
                 if unknown:
                     raise AudioPreparationError("Unknown resume options were supplied.")
@@ -711,6 +820,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     confirm_paid_synthesis=(
                         body.get("confirm_paid_synthesis") is True
                     ),
+                    additional_max_music_requests=body.get(
+                        "additional_max_music_requests", 0
+                    ),
+                    confirm_paid_music=body.get("confirm_paid_music") is True,
                 )
             except AudioPreparationError as error:
                 return self._send_error(400, str(error))
@@ -740,6 +853,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "asset_id",
                     "additional_max_requests",
                     "confirm_paid_synthesis",
+                    "additional_max_music_requests",
+                    "confirm_paid_music",
                 }
                 if unknown:
                     raise AudioPreparationError("Unknown retry options were supplied.")
@@ -752,6 +867,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     confirm_paid_synthesis=(
                         body.get("confirm_paid_synthesis") is True
                     ),
+                    additional_max_music_requests=body.get(
+                        "additional_max_music_requests", 0
+                    ),
+                    confirm_paid_music=body.get("confirm_paid_music") is True,
                 )
             except AudioPreparationError as error:
                 return self._send_error(400, str(error))

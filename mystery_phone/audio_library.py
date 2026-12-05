@@ -1282,6 +1282,17 @@ class AudioLibrary:
         )
         if maximum_duration < minimum_duration:
             raise AudioLibraryError("Maximum duration must not be shorter than minimum duration.")
+        default_playback_duration = metadata.get(
+            "default_playback_duration_seconds",
+            previous.get("default_playback_duration_seconds"),
+        )
+        if default_playback_duration is not None:
+            default_playback_duration = _finite_number(
+                default_playback_duration,
+                "Default playback duration",
+                0.1,
+                MAX_CUE_DURATION_SECONDS,
+            )
         speech_key = _bounded_text(
             metadata.get("speech_key", previous.get("speech_key", "")),
             "Reusable speech key",
@@ -1321,6 +1332,201 @@ class AudioLibrary:
             speech_text_sha256 = ""
             speech_text = ""
             speech_voice = ""
+        source_relevance = metadata.get(
+            "source_relevance",
+            previous.get(
+                "source_relevance",
+                {
+                    "status": "not_assessed",
+                    "score": 0.0,
+                    "matched_required_concepts": [],
+                    "missing_required_concepts": [],
+                    "matched_preferred_concepts": [],
+                    "incompatible_concepts": [],
+                    "metadata_fields_considered": [],
+                    "uncertainty": "",
+                },
+            ),
+        )
+        relevance_fields = {
+            "status",
+            "score",
+            "matched_required_concepts",
+            "matched_required_concept_count",
+            "missing_required_concepts",
+            "matched_preferred_concepts",
+            "matched_preferred_concept_count",
+            "incompatible_concepts",
+            "metadata_fields_considered",
+            "uncertainty",
+        }
+        relevance_statuses = {
+            "not_assessed",
+            "metadata_match",
+            "insufficient_metadata",
+            "incompatible_metadata",
+        }
+        if (
+            not isinstance(source_relevance, dict)
+            or set(source_relevance) - relevance_fields
+            or source_relevance.get("status", "not_assessed")
+            not in relevance_statuses
+        ):
+            raise AudioLibraryError("Source relevance metadata is invalid.")
+        matched_required_concept_count = source_relevance.get(
+            "matched_required_concept_count", 0
+        )
+        matched_preferred_concept_count = source_relevance.get(
+            "matched_preferred_concept_count", 0
+        )
+        if any(
+            type(count) is not int or not 0 <= count <= 20
+            for count in (
+                matched_required_concept_count,
+                matched_preferred_concept_count,
+            )
+        ):
+            raise AudioLibraryError("Source relevance concept counts are invalid.")
+        source_relevance = {
+            "status": source_relevance.get("status", "not_assessed"),
+            "score": _finite_number(
+                source_relevance.get("score", 0.0),
+                "Source relevance score",
+                0.0,
+                1.0,
+            ),
+            "matched_required_concepts": _bounded_string_list(
+                source_relevance.get("matched_required_concepts", []),
+                "Matched source concepts",
+                maximum_items=20,
+                maximum_length=200,
+            ),
+            "matched_required_concept_count": matched_required_concept_count,
+            "missing_required_concepts": _bounded_string_list(
+                source_relevance.get("missing_required_concepts", []),
+                "Missing source concepts",
+                maximum_items=20,
+                maximum_length=200,
+            ),
+            "matched_preferred_concepts": _bounded_string_list(
+                source_relevance.get("matched_preferred_concepts", []),
+                "Preferred source concepts",
+                maximum_items=20,
+                maximum_length=200,
+            ),
+            "matched_preferred_concept_count": matched_preferred_concept_count,
+            "incompatible_concepts": _bounded_string_list(
+                source_relevance.get("incompatible_concepts", []),
+                "Incompatible source concepts",
+                maximum_items=20,
+                maximum_length=200,
+            ),
+            "metadata_fields_considered": _bounded_string_list(
+                source_relevance.get("metadata_fields_considered", []),
+                "Source metadata fields",
+                maximum_items=10,
+                maximum_length=80,
+            ),
+            "uncertainty": _bounded_text(
+                source_relevance.get("uncertainty", ""),
+                "Source relevance uncertainty",
+                300,
+            ),
+        }
+        source_url = _bounded_text(
+            metadata.get("source_url", previous.get("source_url", "")),
+            "Source URL",
+            500,
+        )
+        if source_url and not source_url.startswith("https://"):
+            raise AudioLibraryError("Source URLs must use HTTPS.")
+        source_categories = _bounded_string_list(
+            metadata.get("source_categories", previous.get("source_categories", [])),
+            "Source categories",
+            maximum_items=20,
+            maximum_length=160,
+        )
+        source_prompt = _bounded_text(
+            metadata.get("source_prompt", previous.get("source_prompt", "")),
+            "Source generation prompt",
+            2000,
+        )
+        source_prompt_sha256 = _bounded_text(
+            metadata.get(
+                "source_prompt_sha256",
+                previous.get("source_prompt_sha256", ""),
+            ),
+            "Source prompt hash",
+            64,
+        )
+        if source_prompt_sha256 and (
+            not re.fullmatch(r"[a-f0-9]{64}", source_prompt_sha256)
+            or not source_prompt
+            or hashlib.sha256(source_prompt.encode("utf-8")).hexdigest()
+            != source_prompt_sha256
+        ):
+            raise AudioLibraryError("Source generation prompt integrity is invalid.")
+        source_title = _bounded_text(
+            metadata.get("source_title", previous.get("source_title", "")),
+            "Original source title",
+            240,
+        )
+        source_description = _bounded_text(
+            metadata.get(
+                "source_description",
+                previous.get("source_description", ""),
+            ),
+            "Original source description",
+            1500,
+        )
+        source_creator = _bounded_text(
+            metadata.get("source_creator", previous.get("source_creator", "")),
+            "Source creator",
+            300,
+        )
+        source_licence = _bounded_text(
+            metadata.get("source_licence", previous.get("source_licence", "")),
+            "Source licence",
+            300,
+        )
+        modification_notice = _bounded_text(
+            metadata.get(
+                "modification_notice",
+                previous.get("modification_notice", ""),
+            ),
+            "Source modification notice",
+            500,
+        )
+        provenance_fields = (
+            "source",
+            "source_url",
+            "source_title",
+            "source_description",
+            "source_categories",
+            "source_creator",
+            "source_licence",
+            "attribution",
+            "licence",
+            "modification_notice",
+        )
+        provenance_changed = bool(previous) and any(
+            key in metadata and metadata[key] != previous.get(key)
+            for key in provenance_fields
+        )
+        if provenance_changed and "source_relevance" not in metadata:
+            source_relevance = {
+                "status": "not_assessed",
+                "score": 0.0,
+                "matched_required_concepts": [],
+                "missing_required_concepts": [],
+                "matched_preferred_concepts": [],
+                "incompatible_concepts": [],
+                "metadata_fields_considered": [],
+                "uncertainty": (
+                    "Source metadata was edited by the owner and has not been "
+                    "re-assessed automatically."
+                ),
+            }
         return {
             "display_name": display_name,
             "category": category,
@@ -1352,6 +1558,7 @@ class AudioLibrary:
                 "minimum_seconds": minimum_duration,
                 "maximum_seconds": maximum_duration,
             },
+            "default_playback_duration_seconds": default_playback_duration,
             "alternative_group": _bounded_text(
                 metadata.get(
                     "alternative_group", previous.get("alternative_group", "")
@@ -1371,6 +1578,24 @@ class AudioLibrary:
                 "Source",
                 200,
             ),
+            "source_url": source_url,
+            "source_title": source_title,
+            "source_description": source_description,
+            "source_categories": source_categories,
+            "source_creator": source_creator,
+            "source_licence": source_licence,
+            "source_prompt": source_prompt,
+            "source_prompt_sha256": source_prompt_sha256,
+            "source_relevance": source_relevance,
+            "technical_validation_status": _bounded_text(
+                metadata.get(
+                    "technical_validation_status",
+                    previous.get("technical_validation_status", "not_assessed"),
+                ),
+                "Source technical validation status",
+                40,
+            ),
+            "modification_notice": modification_notice,
             "attribution": _bounded_text(
                 metadata.get("attribution", previous.get("attribution", "")),
                 "Attribution",
@@ -1416,6 +1641,38 @@ class AudioLibrary:
     def _catalog(self):
         return self._read_catalog()
 
+    @staticmethod
+    def _source_provenance(asset):
+        return {
+            key: json.loads(json.dumps(asset.get(key, default)))
+            for key, default in {
+                "source": "",
+                "source_url": "",
+                "source_title": "",
+                "source_description": "",
+                "source_categories": [],
+                "source_creator": "",
+                "source_licence": "",
+                "source_prompt": "",
+                "source_prompt_sha256": "",
+                "source_relevance": {
+                    "status": "not_assessed",
+                    "score": 0.0,
+                    "matched_required_concepts": [],
+                    "missing_required_concepts": [],
+                    "matched_preferred_concepts": [],
+                    "incompatible_concepts": [],
+                    "metadata_fields_considered": [],
+                    "uncertainty": "",
+                },
+                "technical_validation_status": "not_assessed",
+                "modification_notice": "",
+                "attribution": "",
+                "licence": "",
+                "owner_supplied": False,
+            }.items()
+        }
+
     def list_assets(self, include_disabled=True):
         with self._lock:
             assets = self._catalog()["assets"]
@@ -1440,6 +1697,7 @@ class AudioLibrary:
             "file_reference": master_ref,
             "telephone_file_reference": telephone_ref,
             "technical_metadata": technical,
+            "source_provenance": self._source_provenance(asset),
             "created_at": _now(),
         }
         updated = dict(asset)
@@ -1476,6 +1734,7 @@ class AudioLibrary:
                 "file_reference": master_ref,
                 "telephone_file_reference": telephone_ref,
                 "technical_metadata": technical,
+                "source_provenance": self._source_provenance(editable),
                 "created_at": _now(),
             }
             asset = {
@@ -1522,8 +1781,57 @@ class AudioLibrary:
                 < technical["duration_seconds"]
             ):
                 raise AudioLibraryError("The replacement exceeds the asset's duration limit.")
+            previous_revisions = [
+                dict(revision) for revision in old_asset["revisions"]
+            ]
+            for revision in previous_revisions:
+                if (
+                    revision.get("revision") == old_asset["revision"]
+                    and "source_provenance" not in revision
+                ):
+                    revision["source_provenance"] = self._source_provenance(old_asset)
+            replacement_metadata = dict(old_asset)
+            replacement_metadata["revisions"] = previous_revisions
+            replacement_metadata.update(
+                {
+                    "source": "Owner replacement; provenance pending verification",
+                    "source_url": "",
+                    "source_title": "",
+                    "source_description": "",
+                    "source_categories": [],
+                    "source_creator": "",
+                    "source_licence": "",
+                    "source_prompt": "",
+                    "source_prompt_sha256": "",
+                    "source_relevance": {
+                        "status": "not_assessed",
+                        "score": 0.0,
+                        "matched_required_concepts": [],
+                        "missing_required_concepts": [],
+                        "matched_preferred_concepts": [],
+                        "incompatible_concepts": [],
+                        "metadata_fields_considered": [],
+                        "uncertainty": (
+                            "The recording was replaced by the owner; its source "
+                            "metadata has not been independently assessed."
+                        ),
+                    },
+                    "technical_validation_status": "valid",
+                    "modification_notice": (
+                        "Recording replaced by the owner; confirm the new source, "
+                        "licence and attribution before distribution."
+                    ),
+                    "attribution": "",
+                    "licence": "Owner supplied; verify distribution rights.",
+                    "owner_supplied": True,
+                }
+            )
             updated = self._next_revision(
-                old_asset, content_hash, master_ref, telephone_ref, technical
+                replacement_metadata,
+                content_hash,
+                master_ref,
+                telephone_ref,
+                technical,
             )
             self._validate_catalog_asset(updated)
             catalog["assets"][index] = updated
@@ -1559,6 +1867,12 @@ class AudioLibrary:
                 raise AudioLibraryError(
                     "Maximum duration cannot be shorter than the current recording."
                 )
+            updated["revisions"] = [
+                dict(revision) for revision in old_asset["revisions"]
+            ]
+            updated["revisions"][-1]["source_provenance"] = (
+                self._source_provenance(updated)
+            )
             updated["updated_at"] = _now()
             self._validate_catalog_asset(updated)
             catalog["assets"][index] = updated
@@ -1593,12 +1907,23 @@ class AudioLibrary:
 
     def _revision_for(self, asset, revision):
         if revision is None or revision == asset["revision"]:
+            current = next(
+                (
+                    item
+                    for item in asset.get("revisions", [])
+                    if item.get("revision") == asset["revision"]
+                ),
+                None,
+            )
+            if current:
+                return current
             return {
                 "revision": asset["revision"],
                 "content_sha256": asset["content_sha256"],
                 "file_reference": asset["file_reference"],
                 "telephone_file_reference": asset["telephone_file_reference"],
                 "technical_metadata": asset["technical_metadata"],
+                "source_provenance": self._source_provenance(asset),
             }
         for item in asset["revisions"]:
             if item["revision"] == revision:
@@ -1863,6 +2188,8 @@ class AudioLibrary:
             "duration_limit_seconds": min(
                 duration_limit or MAX_CUE_DURATION_SECONDS,
                 selected["suggested_duration_limits"]["maximum_seconds"],
+                selected.get("default_playback_duration_seconds")
+                or MAX_CUE_DURATION_SECONDS,
                 MAX_CUE_DURATION_SECONDS,
             ),
             "fade_preferences": selected["fade_preferences"],
@@ -1964,6 +2291,8 @@ class AudioLibrary:
                 "duration_limit_seconds": min(
                     MAX_CUE_DURATION_SECONDS,
                     selected["suggested_duration_limits"]["maximum_seconds"],
+                    selected.get("default_playback_duration_seconds")
+                    or MAX_CUE_DURATION_SECONDS,
                 ),
             },
             theme_id,
@@ -2000,6 +2329,14 @@ class AudioLibrary:
             "gain_db": asset["default_gain_db"],
             "fade_preferences": asset["fade_preferences"],
             "technical_metadata": revision["technical_metadata"],
+            "attribution_manifest": json.loads(
+                json.dumps(
+                    revision.get(
+                        "source_provenance",
+                        self._source_provenance(asset),
+                    )
+                )
+            ),
         }
 
     def read_snapshot(self, snapshot):
