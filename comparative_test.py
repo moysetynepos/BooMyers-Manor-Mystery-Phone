@@ -15,6 +15,7 @@ import sys
 import time
 import uuid
 import wave
+import zipfile
 from unittest.mock import patch
 
 from mystery_phone import (
@@ -385,7 +386,7 @@ def _redact_private_names(value, profile):
     return redact(value)
 
 
-def _public_player_clues(stage):
+def _public_player_clues(stage, include_success_transition=False):
     clues = {
         "dialogue_turns": [
             {"speaker": turn.get("speaker"), "text": turn.get("text")}
@@ -394,27 +395,29 @@ def _public_player_clues(stage):
         ],
         "recap": stage.get("recap", "") if isinstance(stage.get("recap"), str) else "",
     }
+    if include_success_transition:
+        clues["success_transition_dialogue"] = [
+            {"speaker": turn.get("speaker"), "text": turn.get("text")}
+            for turn in stage.get("success_transition", [])
+            if isinstance(turn, dict)
+        ]
     specification = stage.get("sound_puzzle") or stage.get(
         "countable_audio_clue"
     )
     if isinstance(specification, dict):
-        clues["listening_evidence"] = {
-            "scheduled": True,
-            "sound_description": stage.get("audio_evidence_description"),
-            "scheduled_sequence": (
-                "The production renderer constructs the countable sound "
-                "sequence from the saved puzzle specification. Its counts are "
-                "not included in this answer-blind text export."
-            ),
-            "human_audibility": (
-                "Not independently verified. Listen to the selected rendered "
-                "scene after separate audio approval."
-            ),
-            "spoken_recovery": (
-                "Not included: it is conditional accessibility recovery, not "
-                "spoken in the ordinary successful sound-render path."
-            ),
-        }
+        try:
+            clues["listening_evidence"] = audio_puzzles.answer_blind_sequence_summary(
+                {"groups": specification.get("groups")},
+                asset_description=stage.get("audio_evidence_description"),
+                spoken_recovery=specification.get("spoken_recovery"),
+            )
+        except audio_puzzles.SoundPuzzleError:
+            clues["listening_evidence"] = {
+                "scheduled": True,
+                "sound_description": stage.get("audio_evidence_description"),
+                "schedule_validity": "Could not be deterministically summarized.",
+                "human_audibility": "Not independently verified.",
+            }
     return clues
 
 
@@ -425,7 +428,10 @@ def build_answer_blind_export(case, theme_id, difficulty, label, profile=None):
         evidence = [
             {
                 "stage": earlier_index,
-                "player_available_evidence": _public_player_clues(earlier),
+                "player_available_evidence": _public_player_clues(
+                    earlier,
+                    include_success_transition=earlier_index < stage_index,
+                ),
             }
             for earlier_index, earlier in enumerate(stages[:stage_index], start=1)
         ]
@@ -456,6 +462,350 @@ def build_answer_blind_export(case, theme_id, difficulty, label, profile=None):
         ),
     }
     return _redact_private_names(output, profile)
+
+
+def build_answer_blind_markdown(export):
+    """Render the portable blind JSON as a readable, individually shareable file."""
+    lines = [
+        "# Answer-blind puzzle review",
+        "",
+        f"- Blind comparison identifier: {export['pipeline_label']}",
+        f"- Theme: {export['theme_id']}",
+        f"- Intended difficulty: Level {export['intended_difficulty']}",
+        "",
+        "Use only evidence listed before each stage. Derive and record an answer "
+        "and proof before consulting separately labelled hints or solutions.",
+        "",
+        "Telephone conventions: " + " ".join(export["telephone_conventions"]),
+        "",
+    ]
+    for stage in export["stages"]:
+        lines.extend((
+            f"## Stage {stage['stage']} (Level {stage['intended_difficulty']})",
+            "",
+        ))
+        for item in stage["player_available_evidence"]:
+            clues = item["player_available_evidence"]
+            lines.append(f"### Evidence available from stage {item['stage']}")
+            if clues.get("dialogue_turns"):
+                lines.append("")
+                for turn in clues["dialogue_turns"]:
+                    lines.append(f"- **{turn.get('speaker', 'Caller')}:** {turn.get('text', '')}")
+            if clues.get("recap"):
+                lines.extend(("", f"**Recoverable recap:** {clues['recap']}"))
+            for turn in clues.get("success_transition_dialogue", []):
+                lines.append(
+                    f"- **Success transition — {turn.get('speaker', 'Caller')}:** "
+                    f"{turn.get('text', '')}"
+                )
+            listening = clues.get("listening_evidence")
+            if isinstance(listening, dict):
+                lines.extend((
+                    "",
+                    "**Scheduled listening evidence:**",
+                    f"- Sound type: {listening.get('sound_type') or listening.get('sound_description')}",
+                    f"- Audible groups, in order: {listening.get('audible_group_counts')}",
+                    f"- Pauses: {listening.get('event_gap_seconds')} seconds between events; "
+                    f"{listening.get('group_gap_seconds')} seconds between groups.",
+                    f"- {listening.get('text_review_limit', 'Human audibility has not been independently verified.')}",
+                    "",
+                ))
+        lines.append("")
+    lines.extend((
+        "## Reviewer notes",
+        "",
+        "Check uniqueness, evidence sufficiency, exact zero placement, AM/PM and "
+        "time-format assumptions, difficulty, and hint progression. Textual sound "
+        "counts establish logical evidence only; they do not prove listening "
+        "difficulty or audibility.",
+        "",
+        "Do not open solution or hint files until independent solves are recorded.",
+        "",
+    ))
+    return "\n".join(lines)
+
+
+def _redact_private_profile_values(value, profile):
+    """Redact exact owner-profile values before making portable review files."""
+    excluded = {"profile_id", "schema_version", "status", "voice", "style"}
+    private_values = set()
+
+    def collect(item, key=""):
+        if isinstance(item, dict):
+            for child_key, child in item.items():
+                collect(child, child_key)
+        elif isinstance(item, list):
+            for child in item:
+                collect(child, key)
+        elif isinstance(item, str) and key not in excluded:
+            if item.strip() and (key == "name" or len(item.strip()) >= 4):
+                private_values.add(item.strip())
+
+    if isinstance(profile, dict):
+        collect(profile)
+    if not private_values:
+        return copy.deepcopy(value)
+    patterns = [
+        re.compile(re.escape(item), re.IGNORECASE)
+        for item in sorted(private_values, key=len, reverse=True)
+    ]
+
+    def redact(item):
+        if isinstance(item, str):
+            for pattern in patterns:
+                item = pattern.sub(PRIVATE_MARKER, item)
+            return item
+        if isinstance(item, list):
+            return [redact(child) for child in item]
+        if isinstance(item, dict):
+            return {key: redact(child) for key, child in item.items()}
+        return copy.deepcopy(item)
+
+    return redact(value)
+
+
+def recommended_listening_shortlist(case):
+    """Return a short, prioritized listening plan without synthesizing audio."""
+    candidates = representative_scene_candidates(case)
+    if not candidates:
+        return []
+    ranked = []
+    for scene in candidates:
+        duration = scene.get("estimated_duration_seconds", 0)
+        purposes = scene.get("suggested_purposes", [])
+        score = (
+            4 * bool(scene.get("listening_puzzle"))
+            + 2 * bool(scene.get("audio_cue_count"))
+            + 2 * (len(scene.get("speakers", [])) >= 2)
+            + 2 * any("character interaction" in item.lower() for item in purposes)
+            + 1 * any("resolution" in item.lower() for item in purposes)
+        )
+        ranked.append((score, duration, scene))
+    ranked.sort(
+        key=lambda item: (
+            item[1] > 150,
+            -item[0],
+            item[1],
+            item[2]["scene_id"],
+        )
+    )
+    selected = []
+    for score, duration, scene in ranked:
+        if len(selected) >= 3:
+            break
+        if scene["scene_id"] in {item["scene_id"] for item in selected}:
+            continue
+        priority = "core" if not selected else "optional"
+        selected.append({
+            "scene_id": scene["scene_id"],
+            "priority": priority,
+            "estimated_spoken_duration_seconds": duration,
+            "estimated_audio_cue_count": scene.get("audio_cue_count", 0),
+            "listening_puzzle": bool(scene.get("listening_puzzle")),
+            "suggested_purposes": scene.get("suggested_purposes", []),
+            "why_selected": (
+                "Representative scene selected for a short first listen; "
+                "subjective quality still requires owner listening."
+                if priority == "core"
+                else (
+                    "Optional follow-up only if the core scene does not cover "
+                    "this story or audio feature."
+                )
+            ),
+        })
+    return selected
+
+
+def export_android_review_packages(run_directory, private_profile=None):
+    """Create three separate portable packages for each available blind case."""
+    run_directory = Path(run_directory)
+    manifest = _read_json(run_directory / "run-manifest.json")
+    if manifest.get("personalisation_selected") and private_profile is None:
+        raise ComparativeTestError(
+            "This comparison used a private profile. Select the same local "
+            "profile before creating portable review packages, so its household "
+            "details can be excluded."
+        )
+    labels = manifest.get("blind_labels", {})
+    package_root = run_directory / "ANDROID-REVIEW-PACKAGES"
+    package_root.mkdir(mode=0o700, exist_ok=True)
+    exported = []
+    for label in sorted(labels):
+        pipeline = labels[label]
+        pipeline_directory = run_directory / "pipelines" / pipeline
+        state_path = pipeline_directory / ".runtime" / "case_state.json"
+        if not state_path.is_file():
+            state_path = pipeline_directory / ".replay-runtime" / "case_state.json"
+        if not state_path.is_file():
+            continue
+        state = _read_json(state_path)
+        case = state.get("case")
+        if not isinstance(case, dict):
+            continue
+        blind_directory = run_directory / "BLIND" / label.replace(" ", "-")
+        blind_path = blind_directory / "PLAYER-AVAILABLE-PUZZLE-EVIDENCE.json"
+        scorecard_path = blind_directory / "SCORECARD.json"
+        summary_path = blind_directory / "OWNER-SPOILER-FREE-SUMMARY.json"
+        if not all(path.is_file() for path in (blind_path, scorecard_path, summary_path)):
+            continue
+        blind = _read_json(blind_path)
+        scorecard = _read_json(scorecard_path)
+        summary = _read_json(summary_path)
+        shortlist = recommended_listening_shortlist(case)
+        editorial = _redact_private_profile_values(
+            build_editorial_export(
+                case,
+                _read_json(pipeline_directory / "report.json"),
+                manifest.get("creative_selection", {}),
+                profile=private_profile,
+            ),
+            private_profile,
+        )
+        solution_path = pipeline_directory / "SPOILERS" / "SPOILERS-answers-and-proofs.json"
+        hints_path = pipeline_directory / "SPOILERS" / "HINTS-OPEN-AFTER-FIRST-SOLVE.json"
+        if not solution_path.is_file() or not hints_path.is_file():
+            continue
+        case_directory = package_root / label.replace(" ", "-")
+        listening_directory = case_directory / "OWNER-LISTENING"
+        answer_directory = case_directory / "ANSWER-BLIND"
+        editorial_directory = case_directory / "EDITORIAL-SPOILERS"
+        for directory in (listening_directory, answer_directory, editorial_directory):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        _write_json(
+            listening_directory / "SPOILER-FREE-SUMMARY.json",
+            _redact_private_profile_values(summary, private_profile),
+        )
+        _write_json(
+            listening_directory / "AUDIO-LISTENING-SCORECARD.json",
+            build_audio_listening_scorecard(),
+        )
+        (listening_directory / "AUDIO-LISTENING-SCORECARD.md").write_text(
+            build_audio_listening_scorecard_markdown(),
+            encoding="utf-8",
+        )
+        _write_json(listening_directory / "RECOMMENDED-LISTENING-SHORTLIST.json", shortlist)
+        listening_lines = [
+            "# Owner listening pack",
+            "",
+            "Start with the core scene only; optional scenes are listed if more "
+            "listening is useful. Record subjective observations on the scorecard.",
+            "Telephone-quality mixed WAV is the default. Speech-only is included "
+            "when available. Listening does not verify physical telephone playback.",
+            "",
+            "## Recommended scenes",
+            "",
+        ]
+        for item in shortlist:
+            listening_lines.append(
+                f"- {item['scene_id']} ({item['priority']}, about "
+                f"{item['estimated_spoken_duration_seconds']} seconds): "
+                + ", ".join(item["suggested_purposes"])
+            )
+            if item["priority"] != "core":
+                listening_lines.append(
+                    "  - Optional only; not included in the default audio pack."
+                )
+                continue
+            audio_directory = (
+                pipeline_directory / "AUDIO" / item["scene_id"]
+            )
+            attempts = sorted(
+                path for path in audio_directory.glob("attempt-*")
+                if (path / "audio-report.json").is_file()
+                and _read_json(path / "audio-report.json").get("status") == "passed"
+            )
+            if not attempts:
+                listening_lines.append("  - Not synthesized; select it later only if wanted.")
+                continue
+            attempt = attempts[0]
+            audio_report = _read_json(attempt / "audio-report.json")
+            for key, filename in (
+                ("telephone_mixed", f"{item['scene_id']}-telephone-mixed.wav"),
+                ("telephone_speech_only", f"{item['scene_id']}-telephone-speech-only.wav"),
+            ):
+                output = audio_report.get("output_files", {}).get(key, {})
+                source_file = attempt / output.get("filename", "")
+                if output.get("filename") and source_file.is_file():
+                    shutil.copyfile(source_file, listening_directory / filename)
+                    listening_lines.append(f"  - {filename}")
+            if item.get("listening_puzzle"):
+                listening_lines.append(
+                    "  - Includes a listening puzzle; the blind package describes "
+                    "scheduled sound evidence."
+                )
+        (listening_directory / "README.md").write_text(
+            "\n".join(listening_lines) + "\n", encoding="utf-8"
+        )
+
+        blind_json = _redact_private_profile_values(blind, private_profile)
+        _write_json(
+            answer_directory / "PLAYER-AVAILABLE-PUZZLE-EVIDENCE.json",
+            blind_json,
+        )
+        (answer_directory / "PLAYER-AVAILABLE-PUZZLE-EVIDENCE.md").write_text(
+            build_answer_blind_markdown(blind_json), encoding="utf-8"
+        )
+        _write_json(answer_directory / "SCORECARD.json", scorecard)
+        _write_json(
+            answer_directory / "SPOILER-FREE-SUMMARY.json",
+            _redact_private_profile_values(summary, private_profile),
+        )
+        (answer_directory / "README.md").write_text(
+            "# Answer-blind review pack\n\n"
+            "Upload `PLAYER-AVAILABLE-PUZZLE-EVIDENCE.md` and "
+            "`SCORECARD.json` to ChatGPT first. The JSON file is the same "
+            "evidence in portable structured form. Do not include any editorial "
+            "spoiler package until independent answers and proofs are recorded.\n",
+            encoding="utf-8",
+        )
+
+        _write_json(editorial_directory / "COMPLETE-EDITORIAL-REVIEW.json", editorial)
+        _write_json(
+            editorial_directory / "SPOILERS-ANSWERS-AND-PROOFS.json",
+            _redact_private_profile_values(_read_json(solution_path), private_profile),
+        )
+        _write_json(
+            editorial_directory / "PROGRESSIVE-HINTS.json",
+            _redact_private_profile_values(_read_json(hints_path), private_profile),
+        )
+        _write_json(editorial_directory / "COMPARISON-SUMMARY.json", {
+            "case_identifier": label,
+            "theme": manifest.get("theme_name"),
+            "difficulty": manifest.get("difficulty"),
+            "creative_selection": manifest.get("creative_selection"),
+            "audio_catalogue_sha256": manifest.get("audio_catalogue_sha256"),
+            "validation_outcomes": editorial.get("validation_outcomes"),
+            "note": (
+                "This case identifier is blind. Do not map it to a generation "
+                "pipeline until independent written review is complete."
+            ),
+        })
+        (editorial_directory / "README-SPOILERS.md").write_text(
+            "# SPOILERS — complete editorial review\n\n"
+            "Contains the complete adventure, intended answers and proofs, "
+            "progressive hints, theme and character references, audio direction, "
+            "and validation outcomes. Keep this archive separate from the "
+            "answer-blind review until independent solving is complete.\n",
+            encoding="utf-8",
+        )
+        for archive_name, source_directory in (
+            (f"{label.replace(' ', '-')}-OWNER-LISTENING.zip", listening_directory),
+            (f"{label.replace(' ', '-')}-ANSWER-BLIND.zip", answer_directory),
+            (f"{label.replace(' ', '-')}-EDITORIAL-SPOILERS.zip", editorial_directory),
+        ):
+            archive_path = package_root / archive_name
+            with zipfile.ZipFile(
+                archive_path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                for source_file in sorted(source_directory.iterdir()):
+                    if source_file.is_file():
+                        archive.write(
+                            source_file,
+                            f"{source_directory.name}/{source_file.name}",
+                        )
+            exported.append(archive_path)
+    return exported
 
 
 def build_solution_export(case):
@@ -628,6 +978,53 @@ def build_review_scorecard(label):
         "overall_recommendation": None,
         "reviewer": "",
     }
+
+
+def build_audio_listening_scorecard():
+    return {
+        "title": "Short owner audio listening scorecard",
+        "instructions": (
+            "Listen only to the core scene first. Around five minutes total per "
+            "paired comparison is a target, not a required adventure duration. "
+            "Use telephone-quality audio by default. Scores are subjective owner "
+            "observations, not automatic acceptance."
+        ),
+        "scores": [
+            {"criterion": criterion, "score_1_to_5": None, "notes": ""}
+            for criterion in (
+                "Character voices are distinct and recognizable",
+                "Dialogue and interaction feel natural",
+                "Accents, pronunciation, and speaking styles fit",
+                "Emotional and dramatic moments work",
+                "Music and sound effects suit the story",
+                "Essential spoken clues are intelligible",
+                "The listening puzzle is understandable (if present)",
+                "I enjoyed listening and would continue playing",
+            )
+        ],
+        "limitation": (
+            "Bluetooth headphone playback of an 8 kHz file does not establish "
+            "the acoustic experience of the physical rotary telephone."
+        ),
+    }
+
+
+def build_audio_listening_scorecard_markdown():
+    scorecard = build_audio_listening_scorecard()
+    lines = [
+        "# Short owner audio listening scorecard",
+        "",
+        scorecard["instructions"],
+        "",
+        "| Listening question | Score (1-5) | Notes |",
+        "| --- | ---: | --- |",
+    ]
+    lines.extend(
+        f"| {item['criterion']} |  |  |"
+        for item in scorecard["scores"]
+    )
+    lines.extend(("", scorecard["limitation"], ""))
+    return "\n".join(lines)
 
 
 def _case_measurements(case, report):
@@ -1038,6 +1435,7 @@ def run_comparison(
         _owner_comparison_report(run_manifest, reports),
         encoding="utf-8",
     )
+    export_android_review_packages(run_directory, private_profile)
     return run_directory, reports, run_manifest
 
 
@@ -1143,6 +1541,7 @@ def resume_saved_comparison(run_directory, private_profile=None):
             "resumption": "Saved responses revalidated offline; no API requests made.",
         },
     )
+    export_android_review_packages(run_directory, private_profile)
     return reports, manifest
 
 
@@ -1171,6 +1570,9 @@ def representative_scene_candidates(case):
             "scene_id": f"stage-{index:02d}",
             "speakers": speakers,
             "suggested_purposes": purposes,
+            "estimated_duration_seconds": round(
+                len(engine._stage_spoken_text(stage).split()) / 150 * 60
+            ),
             "audio_cue_count": len(
                 stage.get("audio_cue_snapshots")
                 if isinstance(stage.get("audio_cue_snapshots"), list)
@@ -1189,6 +1591,16 @@ def representative_scene_candidates(case):
                 if isinstance(turn, dict) and isinstance(turn.get("speaker"), str)
             }),
             "suggested_purposes": ["Multi-character resolution and closing music"],
+            "estimated_duration_seconds": round(
+                len(" ".join(
+                    turn.get("text", "")
+                    for turn in case["success_ending_dialogue"]
+                    if isinstance(turn, dict)
+                    and isinstance(turn.get("text"), str)
+                ).split()) / 150 * 60
+            ),
+            "audio_cue_count": len(case.get("success_audio_cues", [])),
+            "listening_puzzle": False,
         })
     return scenes
 
@@ -2091,6 +2503,23 @@ def _run_text_comparison(results_root):
     )[pipeline_choice]
     _print_selected_creative_context(context, private_profile)
     plan = comparison_plan(theme_code, difficulty, pipelines)
+    library = diagnostic_audio_library(results_root)
+    catalogue = _asset_catalogue_revision(library)
+    print("\nFreeze the shared audio catalogue before paired text generation")
+    print(
+        f"  Available assets: {catalogue['available_asset_count']}; "
+        f"catalogue SHA-256: {catalogue['sha256']}"
+    )
+    print(
+        "  Prepare relevant procedural and free recordings first. Optional "
+        "music is separate; only explicitly approved music already present in "
+        "this catalogue will be shared with both pipelines."
+    )
+    if input(
+        "After reviewing the catalogue, type AUDIO FROZEN to continue: "
+    ).strip() != "AUDIO FROZEN":
+        print("No provider request was made.")
+        return
     print("\nPaid text-generation plan")
     print(f"  Theme: {plan['theme']} (requested dial code {requested_theme_code})")
     print(f"  Difficulty: {difficulty}")
@@ -2122,6 +2551,11 @@ def _run_text_comparison(results_root):
         "  No external project, billing, or API credential will be created or "
         "enabled by this tool."
     )
+    print(
+        "  Recommended first step: run one Save Santa / Level 1 paired "
+        "comparison, then stop and check provider usage and actual billing "
+        "before approving another pair."
+    )
     print(f"  {plan['cost_note']}")
     if not _confirm_reverified_pricing(TEXT_PRICING, "text-generation"):
         print("No provider request was made.")
@@ -2132,7 +2566,6 @@ def _run_text_comparison(results_root):
         print("No provider request was made.")
         return
     api_key = _owner_api_key()
-    library = diagnostic_audio_library(results_root)
 
     def continue_after_failure(reports):
         failures = [
@@ -2192,6 +2625,34 @@ def _resume_text_comparison():
         print(f"  {pipeline}: {report.get('status')}")
 
 
+def _export_android_review_action():
+    run_directory = Path(
+        input("Comparison folder to export: ").strip()
+    ).expanduser()
+    manifest = _read_json(run_directory / "run-manifest.json")
+    private_profile = None
+    if manifest.get("personalisation_selected"):
+        private_profile = _choose_private_profile()
+        if private_profile is None:
+            print(
+                "No packages were exported. The same local private profile is "
+                "needed to remove its exact details from portable files."
+            )
+            return
+    packages = export_android_review_packages(run_directory, private_profile)
+    if not packages:
+        print("No completed case was ready for export.")
+        return
+    print("Created three separate portable packages for each completed case:")
+    for package in packages:
+        print(f"  {package}")
+    print(
+        "Upload the ANSWER-BLIND package's Markdown evidence and scorecard "
+        "to ChatGPT first. Keep EDITORIAL-SPOILERS separate until the independent "
+        "written review is complete."
+    )
+
+
 def _select_scene(run_directory):
     manifest = _read_json(Path(run_directory) / "run-manifest.json")
     completed = []
@@ -2210,16 +2671,31 @@ def _select_scene(run_directory):
         Path(run_directory) / "pipelines" / pipeline
     )
     scenes = representative_scene_candidates(state.get("case", {}))
+    shortlist = recommended_listening_shortlist(state.get("case", {}))
+    short_ids = [item["scene_id"] for item in shortlist]
+    recommended = [scene for scene in scenes if scene["scene_id"] in short_ids]
+    other_scenes = [scene for scene in scenes if scene["scene_id"] not in short_ids]
     scene_index = _choose(
-        "Select only the scene you want to audition:",
+        "Recommended listening shortlist (no other scenes are required):",
         [
-            f"{scene['scene_id']}: "
+            f"{scene['scene_id']} ({next(item['priority'] for item in shortlist if item['scene_id'] == scene['scene_id'])}, about "
+            f"{scene['estimated_duration_seconds']} sec): "
             f"{', '.join(scene.get('suggested_purposes', [])) or 'story scene'} "
             f"— {', '.join(scene.get('speakers', []))}"
-            for scene in scenes
-        ],
+            for scene in recommended
+        ] + (["Choose a different scene"] if other_scenes else []),
     )
-    return manifest, pipeline, scenes[scene_index]
+    if scene_index == len(recommended):
+        extra_index = _choose(
+            "Choose one additional scene only if useful:",
+            [
+                f"{scene['scene_id']} (about {scene['estimated_duration_seconds']} sec): "
+                f"{', '.join(scene.get('suggested_purposes', [])) or 'story scene'}"
+                for scene in other_scenes
+            ],
+        )
+        return manifest, pipeline, other_scenes[extra_index]
+    return manifest, pipeline, recommended[scene_index]
 
 
 def _run_audio_scene(results_root):
@@ -2263,6 +2739,14 @@ def _run_audio_scene(results_root):
         )
         for item in report["output_files"].values():
             print(f"  {item['filename']} — {item['size_bytes']} bytes")
+        if not manifest.get("personalisation_selected"):
+            packages = export_android_review_packages(run_directory)
+            print(f"Updated {len(packages)} Android review packages.")
+        else:
+            print(
+                "The run used a private profile. Use the Android export action "
+                "and select the same local profile to refresh review packages safely."
+            )
         return
     turns = []
     state, _runtime = _load_state_for_pipeline(
@@ -2367,6 +2851,14 @@ def _run_audio_scene(results_root):
         "The original 24 kHz dialogue, telephone speech-only mix, and telephone "
         "full mix are in the selected pipeline's AUDIO folder."
     )
+    if not manifest.get("personalisation_selected"):
+        packages = export_android_review_packages(run_directory)
+        print(f"Updated {len(packages)} Android review packages.")
+    else:
+        print(
+            "The run used a private profile. Use the Android export action "
+            "and select the same local profile to refresh review packages safely."
+        )
 
 
 def _wait_for_preparation_job(manager, job_id):
@@ -2475,41 +2967,102 @@ def _prepare_paid_music(results_root):
     )
     plan = plans[selected]
     missing_clips = plan["counts"]["optional_paid_music_clips"]
-    if not plan["music_price_per_clip_usd"]:
+    prices = plan["music_prices_usd_per_generation"]
+    if not prices:
         print(
-            "The verified price validity date has passed. Recheck current "
+            "The recorded pricing check has expired. Recheck current "
             "model availability, project eligibility, and pricing first."
         )
         return
     print(
-        f"Model: {audio_preparation.LYRIA_MODEL}; pricing checked "
-        f"{plan['music_pricing_verified_date']}, valid through "
-        f"{plan['music_pricing_valid_through_date']}."
+        f"Last checked {plan['music_pricing_verified_date']}: "
+        + "; ".join(
+            f"{model} US${price:.2f}/generation"
+            for model, price in prices.items()
+        )
+        + "."
     )
     print(
-        f"List-price estimate: US${plan['music_price_per_clip_usd']:.2f} per "
-        f"30-second clip; {missing_clips} currently missing, before tax."
+        "Current model assignment, duration and price estimate for missing assets:"
     )
+    existing_specs = [
+        item for item in plan["assets"] if item["state"] == "existing"
+    ]
+    print(f"Existing valid recordings: {len(existing_specs)}")
+    for asset in existing_specs:
+        print(f"  - {asset['display_name']} (retained; not regenerated)")
+    missing_specs = [
+        item for item in plan["assets"]
+        if item["state"] == "optional_paid_generation"
+    ]
+    for index, asset in enumerate(missing_specs, start=1):
+        model = asset["model"]
+        print(
+            f"  {index}. {asset['display_name']} — {model}; "
+            f"intended usable duration {asset['intended_duration_seconds']}s; "
+            f"purpose: {asset['intended_use']}; US${prices[model]:.2f}; "
+            f"{asset['model_selection_policy']}"
+        )
     print(
-        "Lyria 3 Clip preview requires an eligible paid project. Confirm current "
-        "availability, billing tier, and balance in the existing AI Studio "
-        "project. This tool will not create a project, enable billing, or "
-        "convert USD to GBP."
+        "Clip is selected below 20 seconds; Pro at 20 seconds or longer. "
+        "Lyria 3.5 is intentionally unsupported. Availability, API execution "
+        "and promotional-credit eligibility are account/model-specific and "
+        "not verified by this tool. Check the existing project's dashboard, "
+        "current official model/pricing documentation and current billing "
+        "before each request. No project, billing, or credentials are changed."
     )
     count_text = input(
-        f"How many missing clips to authorize (1-{missing_clips})? "
+        f"How many specific missing music assets to authorize (1-{missing_clips})? "
     ).strip()
     if not count_text.isdigit() or not 1 <= int(count_text) <= missing_clips:
         print("No provider request was made.")
         return
     request_count = int(count_text)
+    selected_specs = missing_specs[:request_count]
+    print("This batch will attempt each selected asset at most once:")
+    for index, asset in enumerate(selected_specs, start=1):
+        print(
+            f"  {index}. {asset['id']} — {asset['model']} — "
+            f"{asset['intended_duration_seconds']}s usable; "
+            f"purpose: {asset['intended_use']}; "
+            f"estimate US${prices[asset['model']]:.2f}"
+        )
+    model_overrides = {}
+    if input(
+        "Explicitly override one selected asset's model? Type OVERRIDE; "
+        "press Enter to keep all recommended models: "
+    ).strip() == "OVERRIDE":
+        override_index = _choose(
+            "Choose one selected asset to override:",
+            [
+                f"{item['display_name']} ({item['model']})"
+                for item in selected_specs
+            ],
+        )
+        override_model = _choose(
+            "Choose the explicit model (no automatic substitution):",
+            list(prices),
+        )
+        model_overrides[selected_specs[override_index]["id"]] = list(prices)[
+            override_model
+        ]
+    estimate = sum(
+        prices.get(model_overrides.get(item["id"], item["model"]), 0)
+        for item in selected_specs
+    )
     print(
-        f"Maximum authorized requests: {request_count}; output list-price "
-        f"exposure: US${request_count * plan['music_price_per_clip_usd']:.2f} "
-        "before taxes or any uncertain failed attempts."
+        f"Maximum authorized generation requests: {request_count}; "
+        f"list-price estimate US${estimate:.2f} before tax. "
+        "An uncertain or failed paid attempt is not automatically retried."
     )
     if input(
-        "After verifying the existing project's billing eligibility, type "
+        "After checking the official model/pricing page and existing project's "
+        "eligibility, type PRICES VERIFIED: "
+    ).strip() != "PRICES VERIFIED":
+        print("No provider request was made.")
+        return
+    if input(
+        "To explicitly authorize this optional music batch, type "
         "RUN MUSIC to approve this batch: "
     ).strip() != "RUN MUSIC":
         print("No provider request was made.")
@@ -2522,6 +3075,7 @@ def _prepare_paid_music(results_root):
             plan["id"],
             max_approved_music_requests=request_count,
             confirm_paid_music=True,
+            model_overrides=model_overrides,
         )
         print(f"Optional music preparation job: {job['id']}")
         result = _wait_for_preparation_job(manager, job["id"])
@@ -2533,8 +3087,8 @@ def _prepare_paid_music(results_root):
     print(
         f"Preparation finished: {result['status']}; "
         f"{result.get('actual_attempted_paid_requests', 0)} paid provider "
-        "attempts recorded. "
-        "Successful clips remain in the isolated diagnostic library."
+        "attempts recorded. Successful masters remain in the isolated "
+        "diagnostic library; failed attempts require separate approval."
     )
     usage_records = [
         item["provider_usage"]
@@ -2686,16 +3240,21 @@ def _retry_audio_preparation_item(results_root):
         plan = audio_preparation.AudioPreparationManager(
             library, engine
         ).collection_plan(job["collection_id"])
-        if not plan["music_price_per_clip_usd"]:
+        if not plan["music_prices_usd_per_generation"]:
             print(
-                "The Lyria pricing validity date has passed. Reverify model "
+                "The Lyria pricing check has expired. Reverify model "
                 "availability and pricing before retrying."
             )
             return
+        model = item.get("model")
+        if model not in plan["music_prices_usd_per_generation"]:
+            print("The retry's approved model and price could not be verified.")
+            return
+        unit_price = plan["music_prices_usd_per_generation"][model]
         print(
-            f"One optional Lyria retry is estimated at "
-            f"US${plan['music_price_per_clip_usd']:.2f} before tax. Verify "
-            "the existing project's eligibility and balance."
+            f"One optional Lyria retry uses {model}; estimate "
+            f"US${unit_price:.2f} per generation before tax. Verify the "
+            "existing project's eligibility and current pricing."
         )
         confirmation = "RUN MUSIC RETRY"
     if input(
@@ -2734,6 +3293,71 @@ def _retry_audio_preparation_item(results_root):
     )
 
 
+def _create_music_derivative(results_root):
+    library = diagnostic_audio_library(results_root, library_id="default")
+    manager = audio_preparation.AudioPreparationManager(library, engine)
+    masters = [
+        asset for asset in library.list_assets()
+        if asset.get("category") in {"music", "musical_transition"}
+        and asset.get("technical_metadata", {}).get("validation_status") == "valid"
+    ]
+    if not masters:
+        print("No validated music masters are available for local editing.")
+        return
+    source = masters[_choose(
+        "Choose an existing master; it will remain unchanged:",
+        [
+            f"{asset['display_name']} — "
+            f"{asset['technical_metadata']['duration_seconds']:.1f} sec, "
+            f"revision {asset['revision']}"
+            for asset in masters
+        ],
+    )]
+    source_duration = float(source["technical_metadata"]["duration_seconds"])
+    duration_options = [
+        seconds for seconds in (8, 12, 18, 30)
+        if seconds <= source_duration
+    ]
+    if not duration_options:
+        print("The selected recording is too short for a useful derivative.")
+        return
+    duration = duration_options[_choose(
+        "Choose a local telephone cue length; no provider request is made:",
+        [f"{seconds} seconds" for seconds in duration_options],
+    )]
+    maximum_start = max(0.0, source_duration - duration)
+    start_text = input(
+        f"Start time in seconds [0; maximum {maximum_start:.1f}]: "
+    ).strip() or "0"
+    try:
+        start = float(start_text)
+    except ValueError:
+        print("No derivative was created; enter a number of seconds.")
+        return
+    suffix = input(
+        "Short stable suffix for the new asset ID (for example opening): "
+    ).strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", suffix):
+        print("No derivative was created; the asset ID suffix is invalid.")
+        return
+    asset_id = f"{source['id']}.edit.{suffix}"
+    result = manager.create_music_derivative(
+        source["id"],
+        asset_id,
+        f"{source['display_name']} — {duration}s {suffix}",
+        start_seconds=start,
+        duration_seconds=duration,
+        fade_in_seconds=min(0.2, duration / 10),
+        fade_out_seconds=min(0.8, duration / 8),
+        gain_db=-6.0,
+        expected_source_revision=source["revision"],
+    )
+    print(
+        f"Created local derivative {result['id']} revision {result['revision']}; "
+        "the source master remains unchanged and telephone WAV was validated."
+    )
+
+
 def main(argv=None):
     import argparse
 
@@ -2756,9 +3380,11 @@ def main(argv=None):
         "Resume interrupted text-response validation offline",
         "Selectively synthesize a reviewed representative scene",
         "Prepare a curated free/procedural or Commons audio collection",
-        "Prepare selected optional Lyria music clips",
+        "Prepare selected optional Lyria music",
         "Prepare a small paid Kore Operator sample",
         "Separately approve one failed/uncertain audio retry",
+        "Export Android review packages",
+        "Create a local music derivative",
         "Export validated diagnostic audio assets for later transfer",
         "Import a validated audio bundle into isolated test storage",
         "Exit",
@@ -2780,6 +3406,10 @@ def main(argv=None):
         elif action == 6:
             _retry_audio_preparation_item(results_root)
         elif action == 7:
+            _export_android_review_action()
+        elif action == 8:
+            _create_music_derivative(results_root)
+        elif action == 9:
             library = diagnostic_audio_library(results_root, library_id="default")
             destination = results_root / "transfer" / "audio-library-a23.zip"
             destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2792,7 +3422,7 @@ def main(argv=None):
                 "The archive includes stable IDs, revisions, source rights, and "
                 "attribution; it contains no generated cases or game state."
             )
-        elif action == 8:
+        elif action == 10:
             library = diagnostic_audio_library(results_root, library_id="default")
             source = Path(
                 input("Path to validated audio-library ZIP bundle: ").strip()

@@ -359,24 +359,41 @@ def answer_blind_sequence_summary(
         or any(type(value) is not int or not 1 <= value <= MAX_COUNT_PER_GROUP for value in groups)
     ):
         raise SoundPuzzleError("The answer-blind sequence summary is invalid.")
+    if asset_description is not None and (
+        not isinstance(asset_description, str)
+        or not asset_description.strip()
+        or len(asset_description) > 500
+    ):
+        raise SoundPuzzleError("The audible sound description is invalid.")
     summary = {
         "audible_evidence": (
             "One identical, countable sound repeated in "
             f"{len(groups)} clearly separated group"
             f"{'' if len(groups) == 1 else 's'}. "
-            "Each event is clearly separated; group boundaries use a longer pause."
+            "Each event is clearly separated; ordinary event gaps are "
+            f"{HIT_GAP_SECONDS:g} seconds and group boundaries use a "
+            f"{GROUP_GAP_SECONDS:g}-second pause. All groups contain at least "
+            "one event; silence is not a zero group."
+        ),
+        "sound_type": (
+            asset_description.strip()
+            if isinstance(asset_description, str) and asset_description.strip()
+            else "One repeated, locally validated single sound event."
         ),
         "audible_group_counts": list(groups),
+        "groups_in_order": [
+            {"group": index, "event_count": count}
+            for index, count in enumerate(groups, start=1)
+        ],
         "event_gap_seconds": HIT_GAP_SECONDS,
         "group_gap_seconds": GROUP_GAP_SECONDS,
+        "text_review_limit": (
+            "These scheduled counts establish logical evidence only. They do "
+            "not establish human audibility, sound recognition, or listening "
+            "difficulty; assess those only after listening to the rendered audio."
+        ),
     }
     if asset_description is not None:
-        if (
-            not isinstance(asset_description, str)
-            or not asset_description.strip()
-            or len(asset_description) > 500
-        ):
-            raise SoundPuzzleError("The audible sound description is invalid.")
         summary["sound_description"] = asset_description.strip()
     if spoken_recovery is not None:
         if (
@@ -386,6 +403,10 @@ def answer_blind_sequence_summary(
         ):
             raise SoundPuzzleError("The spoken audio recovery is invalid.")
         summary["spoken_recovery"] = spoken_recovery.strip()
+        summary["spoken_recovery_availability"] = (
+            "Used only when the scheduled recording cannot be played; it is "
+            "not additional evidence in the ordinary successful audio path."
+        )
     return summary
 
 

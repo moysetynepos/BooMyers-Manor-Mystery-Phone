@@ -1319,6 +1319,117 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         self.assertNotIn('"answer"', solving_input)
         self.assertNotIn("2468", solving_input)
         self.assertNotIn("solvability_proof", solving_input)
+        self.assertIn('"groups_in_order"', solving_input)
+        self.assertIn("event_gap_seconds", solving_input)
+        self.assertIn("group_gap_seconds", solving_input)
+        self.assertIn("not establish human audibility", solving_input)
+        self.assertIn("spoken_recovery_availability", solving_input)
+
+    def test_sound_puzzle_contract_rejects_leading_internal_and_trailing_zeros(self):
+        recovery = "Listen to each of the four groups."
+        for answer, groups in (
+            ("0123", [1, 2, 3, 4]),
+            ("1023", [1, 2, 3, 4]),
+            ("1230", [1, 2, 3, 4]),
+        ):
+            with self.subTest(answer=answer), self.assertRaises(
+                audio_puzzles.SoundPuzzleError
+            ):
+                audio_puzzles.validate_sound_puzzle(
+                    {
+                        "asset_id": "save_santa.puzzle.clock",
+                        "groups": groups,
+                        "spoken_recovery": recovery,
+                    },
+                    answer,
+                )
+        for groups in ([0, 1, 2, 3], [1, 2, 3], [1, 2, 3, 4, 5]):
+            with self.subTest(groups=groups), self.assertRaises(
+                audio_puzzles.SoundPuzzleError
+            ):
+                audio_puzzles.validate_sound_puzzle(
+                    {
+                        "asset_id": "save_santa.puzzle.clock",
+                        "groups": groups,
+                        "spoken_recovery": recovery,
+                    },
+                    "1234",
+                )
+        self.assertEqual(
+            audio_puzzles.validate_sound_puzzle(
+                {
+                    "asset_id": "save_santa.puzzle.clock",
+                    "groups": [1, 2, 1, 1],
+                    "spoken_recovery": recovery,
+                },
+                "1211",
+            )["groups"],
+            [1, 2, 1, 1],
+        )
+
+    def test_supplementary_count_evidence_is_not_a_zero_digit_encoding(self):
+        clue = audio_puzzles.validate_countable_audio_clue({
+            "asset_id": "save_santa.puzzle.clock",
+            "groups": [7],
+            "spoken_recovery": (
+                "Seven evening clock strikes; use the other spoken evidence "
+                "to determine the full code."
+            ),
+        })
+        self.assertEqual(clue["groups"], [7])
+        from test_engine import valid_case
+
+        structurally_valid = valid_case(
+            ["1900", "3210", "6543", "7890", "2468"]
+        )
+        structurally_valid["stages"][0]["solvability_proof"] = (
+            "Evening establishes PM, seven strikes establish hour seven, "
+            "and the security system is four-digit 24-hour time, giving 1900."
+        )
+        structurally_valid["stages"][0]["countable_audio_clue"] = clue
+        self.assertIs(
+            engine.validate_case_data(structurally_valid, max_lives=5),
+            structurally_valid,
+        )
+        case = {
+            "stages": [{
+                "stage": 1,
+                "answer": "1900",
+                "solvability_proof": (
+                    "Evening establishes PM, seven strikes establish hour seven, "
+                    "and the security system is four-digit 24-hour time."
+                ),
+                "puzzle_style": next(iter(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY)),
+                "reasoning_pattern": next(iter(puzzle_quality.REASONING_PATTERN_TAXONOMY)),
+                "earlier_clue_dependencies": [],
+                "dialogue_turns": [
+                    {"speaker": "Keeper", "text": "The clock strikes seven."},
+                    {"speaker": "Guard", "text": "The system uses 24-hour time."},
+                    {"speaker": "Keeper", "text": "The incident occurred in the evening."},
+                ],
+                "recap": "",
+                "hints": ["Listen closely.", "Use the clock.", "Use the time format."],
+                "sound_puzzle": None,
+                "countable_audio_clue": clue,
+            }],
+        }
+        reviewer_prompt = engine._case_review_prompt(
+            case, 3, rng=random.Random(8)
+        )
+        self.assertIn("each zero's exact digit position", reviewer_prompt)
+        self.assertIn("unsupported AM/PM", reviewer_prompt)
+        self.assertIn("arbitrary zero padding", reviewer_prompt)
+        self.assertIn("bare count of seven", reviewer_prompt)
+        self.assertIn("1900", reviewer_prompt)
+        from test_modular_generation import valid_foundation
+
+        modular_prompt = modular_generation.puzzle_designer_prompt(
+            valid_foundation(difficulty=3), 3, []
+        )
+        self.assertIn(
+            "structural validation cannot prove every natural-language deduction unique",
+            modular_prompt,
+        )
 
     def test_modular_blueprint_rejects_multiple_listening_puzzles(self):
         from test_modular_generation import (

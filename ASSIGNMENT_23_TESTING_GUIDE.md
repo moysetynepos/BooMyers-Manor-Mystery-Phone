@@ -78,6 +78,13 @@ interpretation, cast, voice compatibility, profile selection, model
 configuration and audio-catalogue revision. The two adventures remain
 independent. Randomness is not claimed to be reproducible.
 
+**Recommended first owner test:** prepare and freeze the relevant free audio
+first, then run only Save Santa / Level 1 as one paired comparison. Stop after
+that pair and inspect provider-reported usage and the actual project billing
+before approving any other comparison. The Windows menu requires `AUDIO FROZEN`
+after showing the shared catalogue revision. Both pipelines then receive that
+same catalogue; changing the catalogue requires a new comparison.
+
 Before each paid text comparison, the menu shows the selected actions,
 per-pipeline and pair request ceilings, model, thinking level and a maximum
 output-token list-price exposure estimate. At the pricing check date shown in
@@ -87,10 +94,13 @@ comparison, or **US$2.5805** for all three pairs. This assumes every request
 uses the full 32,768-token output limit at the listed Gemini 3.8 Flash output
 rate; it is deliberately conservative, excludes variable input tokens, and is
 not an invoice or an exact monetary cap. Rates are listed in USD and are not
-converted to the owner's approximately £4.80 available balance. Actual
-eligibility, free-tier use, project billing, tax, other project traffic and
-provider billing are account-specific. Do not treat the estimate as a spending
-target or assume the available balance covers the full matrix.
+converted to GBP. Actual eligibility, free-tier use, project billing, tax,
+other project traffic and provider billing are account-specific. Promotional
+credits shown in AI Studio may be consumed before prepaid funds when eligible,
+but their application to this account and to each model (especially music
+generation) is unverified. Keep the original test allowance until provider
+usage and billing confirm otherwise; do not treat credits as unrestricted
+cash or the estimate as a spending target.
 
 Current planning prices are dated and shown in the menu and machine-readable
 reports. They are only used through their displayed validity date; recheck the
@@ -104,14 +114,39 @@ regenerating them.
 
 ## Review without spoilers
 
-The comparison produces a spoiler-free owner summary, independent blind review
-materials, a scorecard, measurements and `OWNER-COMPARISON-REPORT.md`. Begin in
-the run's `BLIND` folder. Give a reviewer
-`PLAYER-AVAILABLE-PUZZLE-EVIDENCE.json` and the scorecard, not the `SPOILERS`
-folder. It includes only stage-by-stage player evidence, telephone conventions
-and intended difficulty. Listening evidence describes the scheduled sequence,
-not confirmed human audibility. Ask the independent reviewer to derive an
-answer and proof before opening the separately labelled hints or solutions.
+The comparison produces three separate portable packages for each completed
+blind case in `ANDROID-REVIEW-PACKAGES/Case-A` (and `Case-B` for a pair):
+
+- `Case-A-OWNER-LISTENING.zip` has a spoiler-free summary, a short audio
+  shortlist, a simple listening scorecard, and only selected 8 kHz telephone
+  mixed/speech-only recordings already synthesized by explicit approval.
+- `Case-A-ANSWER-BLIND.zip` has the readable Markdown and JSON player-evidence
+  exports, earlier recoverable evidence, scheduled sound groups and pauses,
+  intended difficulty, blind case label and a written-review scorecard. It has
+  no answers, proofs, hints, hidden story facts, or future transitions.
+- `Case-A-EDITORIAL-SPOILERS.zip` is clearly labelled as spoilers and includes
+  the full written adventure, theme and character references, intended answers
+  and proofs, hints, audio direction and validation/comparison information.
+
+The folders beside the ZIPs retain individually readable Markdown, JSON and WAV
+files. When a private profile was used, select the same local profile for export
+so exact household details can be removed; the profile itself is never included.
+Start independent ChatGPT review with
+`ANSWER-BLIND/PLAYER-AVAILABLE-PUZZLE-EVIDENCE.md` and `SCORECARD.json`. Do not
+send the editorial spoiler package until independent answers and proofs are
+recorded. The blind evidence describes scheduled sound counts and grouping;
+textual representation establishes logical evidence only, not audibility or
+human listening difficulty. Earlier success-transition dialogue is included
+only after that earlier stage has been solved. Current-stage transitions and
+later revelations are excluded.
+
+To transfer from Windows, use Quick Share for Windows or copy the three ZIPs
+from File Explorer to the Android phone by USB. Android's built-in Files app
+can extract the ZIPs; no specialist app is required. In ChatGPT on Android,
+attach the two answer-blind files above first. If ZIP handling is inconvenient,
+transfer or upload those individual Markdown and JSON files from their retained
+folders. Bluetooth headphone playback is private, but does not prove the
+physical rotary telephone will sound identical.
 
 Answers and proofs are in `SPOILERS/SPOILERS-answers-and-proofs.json`; hints are
 in `SPOILERS/HINTS-OPEN-AFTER-FIRST-SOLVE.json`. The complete story, character
@@ -128,7 +163,13 @@ causes are not stated as confirmed facts.
 
 After reading the written adventure, choose **Selectively synthesize a reviewed
 representative scene**. Select one successful pipeline and one available
-scene. The tool displays the maximum TTS request count and the current
+scene. The tool recommends a short shortlist with estimated durations and
+marks one core scene; optional samples are only for a missing quality dimension.
+The target is approximately five minutes of initial listening per paired
+comparison, not a limit on adventure length. Do not synthesize every scene or
+audition every established character. Choose one core representative per blind
+case first; add an optional listening-puzzle or ending sample only when needed.
+The tool displays the maximum TTS request count and the current
 per-10-second output-rate estimate before asking for a bounded request count,
 `REVIEWED`, and a separate `RUN AUDIO` approval. This is not a monetary cap:
 duration and text input vary, project billing eligibility must be checked, and
@@ -141,7 +182,12 @@ report. Each selected scene uses the production TTS and mixer and saves:
 
 Speech is synthesized once; the two telephone versions reuse the same speech.
 Listen to both telephone versions, especially puzzle evidence, before recording
-subjective judgements. The tool records request and duration metadata and
+subjective judgements. The owner pack defaults to the 8 kHz telephone mixed
+recording, with telephone speech-only audio for comparison. The tool reuses
+already generated speech and does not synthesize the shortlist automatically.
+The scorecard focuses on voice distinction, natural interaction, style,
+emotion, music/effects, clue intelligibility and enjoyment. The tool records
+request and duration metadata and
 available token usage, but does not claim subjective audio quality without
 owner listening. `AUDIO-COMPARISON-REPORT.md` supplies blind-label rows and
 listening-note fields. It is not a final pipeline recommendation.
@@ -153,19 +199,44 @@ generation and audio mixing do not originate a call or webhook.
 
 ## Audio preparation and transfer
 
-- **Free preparation:** choose **Prepare a curated free/procedural or Commons
-  audio collection**. Procedural assets are local. Commons acquisition requires
-  internet access and verifies source, licence, attribution and audio format.
-  The manifest may include unresolved or rights-review-only items; those are
-  not represented as obtained recordings.
-- **Optional Lyria music:** choose **Prepare selected optional Lyria music
-  clips** only if wanted. The menu displays the checked model/rate, missing
-  clips and an estimate before a separate `RUN MUSIC` approval. As of the
-  displayed pricing check, the estimate is US$0.04 per 30-second clip before
-  tax. Eligibility is account-specific and the preview requires an eligible
-  paid project; do not assume an existing balance can be used. This prepares
-  generic local music clips only, never a Christmas Eve adventure. Existing
-  successful recordings are retained.
+- **Before text generation:** first prepare relevant free procedural assets,
+  then attempt owner-authorized free Commons acquisition. Review the results;
+  optionally approve one small music sample, then complete a relevant music
+  collection only if useful. Freeze the resulting shared audio catalogue before
+  paired generation. No individual external recordings need to be sourced by
+  hand. Audio assets and revision SHA are captured for both pipelines.
+- **Optional Lyria music:** choose **Prepare selected optional Lyria music**
+  only if wanted. The existing preparation manager supports
+  `lyria-3-clip-preview` and `lyria-3-pro-preview`, using the existing Gemini
+  project, credentials, approvals and attempt journal. The current planning
+  rates last checked on 5 December 2026 are US$0.04 per Clip generation and
+  US$0.08 per Pro generation before tax; recheck current official
+  [pricing](https://ai.google.dev/gemini-api/docs/pricing) and model details
+  ([Clip](https://ai.google.dev/gemini-api/docs/models/lyria-3-clip-preview),
+  [Pro](https://ai.google.dev/gemini-api/docs/models/lyria-3-pro-preview))
+  before every paid request. Clip is selected below 20 seconds of intended
+  usable music; Pro is selected at 20 seconds or longer. The owner can
+  explicitly override one selected item after seeing its model and estimate.
+  Clip produces a 30-second recording; Pro produces a longer full composition
+  (up to about three minutes). Official model material identifies MP3; Pro
+  specifies 48 kHz stereo. The exact bitrate and identical source fidelity
+  claims are not relied upon. Audio is locally edited only when musically
+  appropriate, then converted and validated for 8 kHz mono telephone delivery.
+  Original masters remain untouched; new derivatives record source ID, revision,
+  hash and edit settings. Existing valid recordings are not regenerated.
+- **Start small:** after confirming the existing project dashboard and pricing,
+  prepare one Clip sample first. Review its telephone-quality result. Approve a
+  Pro sample only if a longer structured composition would add value. There is
+  no automatic model substitution or automatic paid retry. Promotional-credit
+  eligibility, project-level API execution and actual billing remain
+  unverified. No new project or billing is enabled. Paid music preparation is
+  optional and must happen before the paired generation if it is to be part of
+  the shared catalogue.
+- **Christmas priority:** `Christmas Essentials` remains first in the
+  collection manifest; seven short planned cues use Clip and the extended
+  North Pole orchestral passage uses Pro. These are optional reusable recordings
+  only. No Christmas Eve adventure, schedule or automation is prepared or
+  changed.
 - **Operator:** choose **Prepare a small paid Kore Operator sample** and enter
   the number of missing phrases to attempt. It uses the existing 52-phrase
   manifest and Kore voice, reuses successful recordings, and makes at most one
@@ -183,6 +254,33 @@ generation and audio mixing do not originate a call or webhook.
   After independent review and deployment approval, an operator can transfer
   the bundle and use the audio-library bundle importer in the production
   installation; inspect its manifest and rights first.
+- **Local music edits:** choose **Create a local music derivative** to trim a
+  prepared master, apply short fades, gain and peak limiting, and create a
+  separately identified validated telephone asset. FFmpeg is required. This is
+  local-only and never replaces the master.
+
+## Exact first comparison workflow
+
+1. In the Windows menu, prepare `Christmas Essentials` free/procedural audio
+   and attempt the relevant free Commons acquisition; review its report.
+2. If useful, separately approve one Clip music generation. Verify the existing
+   project, model and current rate first. Review the resulting recording; only
+   consider one Pro test where an extended composition is needed.
+3. Freeze the available audio catalogue, then choose **Run one approved text
+   comparison** → **Save Santa / Level 1** → **Both**. Keep the selected
+   interpretation and shared character/cast settings. Authorize only that
+   pair. This requests at most two production and five modular text calls;
+   no TTS is automatically generated.
+4. Transfer `Case-A-ANSWER-BLIND.zip` and `Case-B-ANSWER-BLIND.zip` to Android.
+   Upload each Markdown evidence file and scorecard to ChatGPT before opening
+   any editorial package. ChatGPT and Copilot can independently solve and
+   assess the written adventures.
+5. After written review, selectively synthesize the recommended core scene for
+   each case only when speech approval is appropriate. Listen privately to the
+   telephone-quality mixes and record the scorecard. Add samples only to cover
+   an unassessed dimension.
+6. Stop and compare actual provider usage and project billing before approving
+   another pair, more TTS, Operator preparation, music generation or retry.
 
 ## Resume and reports
 

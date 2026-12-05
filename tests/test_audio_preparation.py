@@ -17,10 +17,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mystery_phone.audio_collections import (
+    LYRIA_3_CLIP_MODEL,
+    LYRIA_3_PRO_MODEL,
+    LYRIA_MODEL_PRICES_USD,
     OPERATOR_SPEECH_MESSAGES,
     SHARED_PROCEDURAL_ASSETS,
     collection_manifest,
     operator_phrase_manifest,
+    select_lyria_model,
 )
 from mystery_phone.audio_library import (
     AudioLibrary,
@@ -473,7 +477,7 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(plan["counts"]["optional_paid_music_clips"], 8)
         self.assertEqual(plan["counts"]["rights_review_required"], 2)
         self.assertEqual(plan["counts"]["external_recordings_obtained"], 0)
-        self.assertEqual(plan["counts"]["estimated_optional_music_cost_usd"], 0.32)
+        self.assertEqual(plan["counts"]["estimated_optional_music_cost_usd"], 0.36)
         self.assertEqual(plan["music_price_per_clip_usd"], 0.04)
         music = next(
             asset for asset in plan["assets"]
@@ -482,6 +486,192 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(music["state"], "rights_review_required")
         self.assertFalse(music["source_query"])
         self.assertEqual(self.library.list_assets(), [])
+
+    def test_lyria_models_follow_duration_policy_and_have_separate_estimates(self):
+        self.assertEqual(select_lyria_model(19.99), LYRIA_3_CLIP_MODEL)
+        self.assertEqual(select_lyria_model(20), LYRIA_3_PRO_MODEL)
+        self.assertEqual(
+            select_lyria_model(30, model_override=LYRIA_3_CLIP_MODEL),
+            LYRIA_3_CLIP_MODEL,
+        )
+        self.assertEqual(
+            select_lyria_model(8, model_override=LYRIA_3_PRO_MODEL),
+            LYRIA_3_PRO_MODEL,
+        )
+        with self.assertRaises(ValueError):
+            select_lyria_model(True)
+        with self.assertRaises(ValueError):
+            select_lyria_model(10, model_override="lyria-3.5")
+
+        music = [
+            item
+            for item in collection_manifest()["christmas_essentials"]["assets"]
+            if item.get("source_kind") == "google_lyria"
+        ]
+        long_form = next(
+            item for item in music if item["model"] == LYRIA_3_PRO_MODEL
+        )
+        self.assertEqual(long_form["id"], "save_santa.music.lyria.north_pole_wonder")
+        self.assertEqual(long_form["intended_duration_seconds"], 30)
+        self.assertEqual(LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL], 0.04)
+        self.assertEqual(LYRIA_MODEL_PRICES_USD[LYRIA_3_PRO_MODEL], 0.08)
+
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=FakeOpener([]), request_interval=0
+        )
+        plan = manager.collection_plan("christmas_essentials")
+        self.assertEqual(
+            plan["counts"]["optional_paid_music_by_model"],
+            {LYRIA_3_CLIP_MODEL: 7, LYRIA_3_PRO_MODEL: 1},
+        )
+        self.assertEqual(
+            plan["counts"]["estimated_optional_music_cost_by_model_usd"],
+            {LYRIA_3_CLIP_MODEL: 0.28, LYRIA_3_PRO_MODEL: 0.08},
+        )
+
+    def test_lyria_pro_request_uses_selected_model_and_interaction_audio_response(self):
+        response_audio = b"synthetic Pro audio"
+        opener = FakeOpener([
+            json.dumps({
+                "output_audio": {
+                    "data": base64.b64encode(response_audio).decode("ascii"),
+                    "mime_type": "audio/mpeg",
+                },
+                "usageMetadata": {"totalTokenCount": 17},
+            }).encode("utf-8")
+        ])
+        source = GoogleLyriaMusicSource(opener=opener, timeout=1)
+        spec = {
+            "id": "test.music.pro",
+            "source_kind": "google_lyria",
+            "model": LYRIA_3_PRO_MODEL,
+            "prompt": "An original extended instrumental passage.",
+            "display_name": "Test Pro music",
+        }
+        response_events = []
+        result = source.generate(
+            spec,
+            self.engine,
+            before_request=lambda: response_events.append("requested"),
+            after_response=lambda usage: response_events.append(usage),
+        )
+        self.assertEqual(json.loads(opener.requests[0].data)["model"], LYRIA_3_PRO_MODEL)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(response_events[0], "requested")
+        self.assertEqual(response_events[1]["totalTokenCount"], 17)
+        self.assertEqual(result["content"], response_audio)
+        self.assertIn("lyria-3-pro-preview", result["source_url"])
+        self.assertIn("Lyria 3 Pro Preview", result["source"])
+
+    def test_paid_model_override_needs_approval_and_is_not_silently_substituted(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        opener = FakeOpener([])
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=GoogleLyriaMusicSource(opener=opener, timeout=1),
+            request_interval=0,
+        )
+        manager._launch = lambda _job_id: None
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value={collection["id"]: collection},
+        ):
+            with self.assertRaises(AudioPreparationError):
+                manager.start_collection(
+                    collection["id"],
+                    max_approved_music_requests=1,
+                    confirm_paid_music=False,
+                    model_overrides={spec["id"]: LYRIA_3_PRO_MODEL},
+                )
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+                model_overrides={spec["id"]: LYRIA_3_PRO_MODEL},
+            )
+        item = job["items"][0]
+        self.assertEqual(item["model"], LYRIA_3_PRO_MODEL)
+        self.assertEqual(item["estimated_cost_usd_per_request"], 0.08)
+        self.assertEqual(item["status"], "pending")
+        self.assertEqual(opener.requests, [])
+
+    def test_local_music_derivative_preserves_master_and_records_edit_provenance(self):
+        source = self.library.add_recording(
+            "test.music.master",
+            make_wav(seconds=1.0),
+            "master.wav",
+            {
+                "display_name": "Test music master",
+                "category": "music",
+                "description": "Original master.",
+                "intended_use": "Optional short story music.",
+                "source": "Google Gemini API — Lyria 3 Pro Preview",
+                "source_url": "https://ai.google.dev/gemini-api/docs/models/lyria-3-pro-preview",
+                "source_creator": "Generated using Google Lyria 3 Pro Preview",
+                "attribution": "Generated music.",
+                "licence": "Review provider terms.",
+                "owner_supplied": False,
+                "suggested_duration_limits": {
+                    "minimum_seconds": 0.1,
+                    "maximum_seconds": 120,
+                },
+            },
+        )
+        self.library.ffmpeg_path = "ffmpeg"
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=FakeOpener([]), request_interval=0
+        )
+        added = {}
+
+        def fake_ffmpeg(command, **_kwargs):
+            Path(command[-1]).write_bytes(b"synthetic mp3 derivative")
+            return type("Result", (), {"returncode": 0})()
+
+        def capture_add(asset_id, content, filename, metadata):
+            added.update(metadata)
+            self.assertEqual(asset_id, "test.music.master.edit.opening")
+            self.assertEqual(filename, "test.music.master.edit.opening.mp3")
+            self.assertEqual(content, b"synthetic mp3 derivative")
+            return {"id": asset_id, "revision": 1}
+
+        with (
+            patch("mystery_phone.audio_preparation.subprocess.run", side_effect=fake_ffmpeg) as ffmpeg,
+            patch.object(
+                self.library,
+                "validate_audio_candidate",
+                return_value={
+                    "duration_seconds": 0.5,
+                    "quality": {"status": "valid"},
+                },
+            ) as validate,
+            patch.object(self.library, "add_recording", side_effect=capture_add),
+        ):
+            result = manager.create_music_derivative(
+                source["id"],
+                "test.music.master.edit.opening",
+                "Test opening",
+                start_seconds=0.1,
+                duration_seconds=0.5,
+                fade_in_seconds=0.05,
+                fade_out_seconds=0.1,
+                gain_db=-6,
+                expected_source_revision=1,
+            )
+        self.assertEqual(result["id"], "test.music.master.edit.opening")
+        ffmpeg_command = ffmpeg.call_args.args[0]
+        filter_chain = ffmpeg_command[ffmpeg_command.index("-af") + 1]
+        self.assertIn("alimiter=limit=0.95", filter_chain)
+        self.assertIn("afade=t=in", filter_chain)
+        self.assertIn("afade=t=out", filter_chain)
+        self.assertIn("volume=-6.00dB", filter_chain)
+        validate.assert_called_once()
+        self.assertIn(source["content_sha256"], added["source_description"])
+        self.assertIn("revision 1", added["source_description"])
+        self.assertEqual(self.library.get_asset(source["id"])["revision"], 1)
+
 
     def test_collection_plan_reports_seeded_recordings_separately_from_unverified_candidates(self):
         seeded_library = AudioLibrary(
@@ -1087,6 +1277,7 @@ class AudioPreparationTests(unittest.TestCase):
                 collection["id"],
                 max_approved_music_requests=1,
                 confirm_paid_music=True,
+                model_overrides={spec["id"]: LYRIA_3_PRO_MODEL},
             )
             uncertain = self._wait_for_job(manager, job["id"])
             self.assertEqual(uncertain["items"][0]["status"], "uncertain")
@@ -1118,6 +1309,14 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(completed["approved_paid_music_requests"], 2)
         self.assertEqual(completed["actual_attempted_paid_requests"], 2)
         self.assertEqual(completed["items"][0]["paid_request_attempt_count"], 2)
+        self.assertEqual(completed["items"][0]["model"], LYRIA_3_PRO_MODEL)
+        self.assertEqual(
+            [json.loads(request.data)["model"] for request in opener.requests],
+            [LYRIA_3_PRO_MODEL, LYRIA_3_PRO_MODEL],
+        )
+        self.assertEqual(
+            completed["items"][0]["estimated_cost_usd_per_request"], 0.08
+        )
         self.assertEqual(
             completed["items"][0]["provider_usage"]["promptTokenCount"], 17
         )

@@ -7,9 +7,11 @@ import html
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,24 +22,40 @@ import uuid
 import wave
 
 if __package__:
-    from .audio_collections import collection_manifest, operator_phrase_manifest
+    from .audio_collections import (
+        LYRIA_3_CLIP_MODEL,
+        LYRIA_3_PRO_MODEL,
+        LYRIA_MODEL_PRICES_USD,
+        collection_manifest,
+        operator_phrase_manifest,
+        select_lyria_model,
+    )
     from .audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
+        MAX_CUE_DURATION_SECONDS,
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
         reusable_speech_text_sha256,
     )
 else:
-    from audio_collections import collection_manifest, operator_phrase_manifest
+    from audio_collections import (
+        LYRIA_3_CLIP_MODEL,
+        LYRIA_3_PRO_MODEL,
+        LYRIA_MODEL_PRICES_USD,
+        collection_manifest,
+        operator_phrase_manifest,
+        select_lyria_model,
+    )
     from audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
+        MAX_CUE_DURATION_SECONDS,
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
@@ -56,14 +74,19 @@ MAX_SOURCE_CATEGORIES = 20
 SOURCE_TIMEOUT_SECONDS = 20
 LYRIA_TIMEOUT_SECONDS = 180
 LYRIA_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-LYRIA_MODEL = "lyria-3-clip-preview"
+LYRIA_MODEL = LYRIA_3_CLIP_MODEL
 LYRIA_API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 LYRIA_DOCUMENTATION_URL = "https://ai.google.dev/gemini-api/docs/music-generation"
 LYRIA_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
 LYRIA_PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
-LYRIA_PRICE_PER_CLIP_USD = 0.04
+LYRIA_PRICE_PER_CLIP_USD = LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL]
+LYRIA_PRICE_PER_PRO_SONG_USD = LYRIA_MODEL_PRICES_USD[LYRIA_3_PRO_MODEL]
 LYRIA_PRICING_VERIFIED_DATE = "2026-12-05"
-LYRIA_PRICING_VALID_THROUGH_DATE = "2026-12-31"
+LYRIA_PRICING_VALID_THROUGH_DATE = "2026-12-05"
+LYRIA_MODEL_DOCUMENTATION_URLS = {
+    LYRIA_3_CLIP_MODEL: "https://ai.google.dev/gemini-api/docs/models/lyria-3-clip-preview",
+    LYRIA_3_PRO_MODEL: "https://ai.google.dev/gemini-api/docs/models/lyria-3-pro-preview",
+}
 SOURCE_USER_AGENT = (
     "BooMyersManorMysteryPhone/1.0 "
     "(owner-initiated local audio preparation; Wikimedia Commons API)"
@@ -621,7 +644,7 @@ class WikimediaCommonsSource:
 
 
 class GoogleLyriaMusicSource:
-    """Single-request, explicitly approved Lyria clip generation adapter."""
+    """Single-request, explicitly approved Lyria music generation adapter."""
 
     def __init__(self, opener=None, timeout=LYRIA_TIMEOUT_SECONDS):
         self.opener = opener or urllib.request.build_opener(_NoRedirect)
@@ -639,12 +662,15 @@ class GoogleLyriaMusicSource:
             or not ASSET_ID_PATTERN.fullmatch(asset["id"])
         ):
             raise SourceAcquisitionError("The curated Lyria preparation prompt is invalid.")
+        model = asset.get("model", LYRIA_3_CLIP_MODEL)
+        if model not in LYRIA_MODEL_PRICES_USD:
+            raise SourceAcquisitionError("The selected Lyria model is unsupported.")
         api_key = engine.get_api_key()
         if not isinstance(api_key, str) or not api_key.strip():
             raise AudioPreparationError("The configured Gemini API key is unavailable.")
 
         payload = json.dumps(
-            {"model": LYRIA_MODEL, "input": prompt.strip()},
+            {"model": model, "input": prompt.strip()},
             ensure_ascii=False,
         ).encode("utf-8")
         request = urllib.request.Request(
@@ -716,7 +742,21 @@ class GoogleLyriaMusicSource:
                 "The Lyria provider returned invalid JSON; provider billing is uncertain."
             ) from None
         audio_data = None
+        output_audio = data.get("output_audio") if isinstance(data, dict) else None
+        if isinstance(output_audio, dict) and isinstance(
+            output_audio.get("data"), str
+        ):
+            try:
+                audio_data = base64.b64decode(
+                    output_audio["data"], validate=True
+                )
+            except (ValueError, base64.binascii.Error):
+                raise PaidRequestUncertain(
+                    "The Lyria provider returned invalid encoded audio."
+                ) from None
         for step in data.get("steps", []) if isinstance(data, dict) else []:
+            if audio_data is not None:
+                break
             if not isinstance(step, dict) or step.get("type") != "model_output":
                 continue
             for block in step.get("content", []):
@@ -746,18 +786,23 @@ class GoogleLyriaMusicSource:
         after_response(provider_usage)
 
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        provider_name = (
+            "Google Gemini API — Lyria 3 Clip Preview"
+            if model == LYRIA_3_CLIP_MODEL
+            else "Google Gemini API — Lyria 3 Pro Preview"
+        )
         return {
             "content": audio_data,
             "filename": f"{asset['id']}.mp3",
-            "source": "Google Gemini API — Lyria 3 Clip Preview",
-            "source_url": LYRIA_DOCUMENTATION_URL,
+            "source": provider_name,
+            "source_url": LYRIA_MODEL_DOCUMENTATION_URLS[model],
             "source_title": f"Original generated music — {asset['display_name']}",
             "source_description": (
                 "Generated from an owner-approved original prompt using the "
-                "Lyria 3 Clip Preview model; the output may vary between requests."
+                f"{model} model; the output may vary between requests."
             ),
             "source_categories": [],
-            "source_creator": "Generated using Google Lyria 3 Clip Preview",
+            "source_creator": f"Generated using Google {model}",
             "source_licence": (
                 "Gemini API Additional Terms of Service; not a Creative Commons "
                 f"licence. Review {LYRIA_TERMS_URL} and {LYRIA_PRICING_URL} "
@@ -782,7 +827,7 @@ class GoogleLyriaMusicSource:
                 "Provider MP3 converted to mono 8 kHz 16-bit PCM for telephone "
                 "compatibility; the original MP3 master is retained."
             ),
-            "attribution": "Generated using Google Lyria 3 Clip Preview.",
+            "attribution": f"Generated using Google {model}.",
             "licence": "Gemini API terms; review before redistribution.",
         }
 
@@ -1105,6 +1150,192 @@ class AudioPreparationManager:
             for asset in library.list_assets(include_disabled=True)
         }
 
+    def create_music_derivative(
+        self,
+        source_asset_id,
+        derivative_asset_id,
+        display_name,
+        *,
+        start_seconds,
+        duration_seconds,
+        fade_in_seconds=0.15,
+        fade_out_seconds=0.6,
+        gain_db=-6.0,
+        expected_source_revision,
+    ):
+        """Create a new, locally edited music asset without replacing its source."""
+        source = self.library.get_asset(source_asset_id)
+        if (
+            source is None
+            or source.get("category") not in {"music", "musical_transition"}
+            or source.get("technical_metadata", {}).get("validation_status")
+            != "valid"
+        ):
+            raise AudioPreparationError(
+                "Choose an existing, validated music master recording."
+            )
+        if (
+            type(expected_source_revision) is not int
+            or source.get("revision") != expected_source_revision
+        ):
+            raise AudioPreparationError(
+                "The source music changed; reload its current revision before editing."
+            )
+        if not isinstance(derivative_asset_id, str) or not ASSET_ID_PATTERN.fullmatch(
+            derivative_asset_id
+        ):
+            raise AudioPreparationError("The derivative needs a stable asset ID.")
+        if any(
+            asset["id"] == derivative_asset_id
+            for asset in self.library.list_assets(include_disabled=True)
+        ):
+            raise AudioPreparationError(
+                "That derivative ID already exists; existing assets are never overwritten."
+            )
+        numeric_values = (
+            start_seconds,
+            duration_seconds,
+            fade_in_seconds,
+            fade_out_seconds,
+            gain_db,
+        )
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in numeric_values
+        ):
+            raise AudioPreparationError("Music edit values must be finite numbers.")
+        start_seconds = float(start_seconds)
+        duration_seconds = float(duration_seconds)
+        fade_in_seconds = float(fade_in_seconds)
+        fade_out_seconds = float(fade_out_seconds)
+        gain_db = float(gain_db)
+        source_duration = float(
+            source.get("technical_metadata", {}).get("duration_seconds", 0)
+        )
+        if (
+            start_seconds < 0
+            or duration_seconds < 0.1
+            or duration_seconds > 120
+            or start_seconds + duration_seconds > source_duration + 0.05
+            or fade_in_seconds < 0
+            or fade_out_seconds < 0
+            or fade_in_seconds + fade_out_seconds > duration_seconds
+            or gain_db < -36
+            or gain_db > 6
+        ):
+            raise AudioPreparationError(
+                "The trim, fade, or gain settings exceed the supported audio limits."
+            )
+        if not self.library.ffmpeg_path:
+            raise AudioPreparationError(
+                "FFmpeg is required for local music editing. Install FFmpeg for "
+                "your user and add its bin folder to PATH."
+            )
+        source_path = self.library._safe_path(source["file_reference"])
+        self.library._check_storage(MAX_UPLOAD_BYTES)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix="music-derivative-", suffix=".mp3",
+            dir=self.library.root / "temporary",
+        )
+        os.close(descriptor)
+        filters = [
+            f"atrim=start={start_seconds:.3f}:duration={duration_seconds:.3f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        if fade_in_seconds:
+            filters.append(f"afade=t=in:st=0:d={fade_in_seconds:.3f}")
+        if fade_out_seconds:
+            fade_start = max(0.0, duration_seconds - fade_out_seconds)
+            filters.append(
+                f"afade=t=out:st={fade_start:.3f}:d={fade_out_seconds:.3f}"
+            )
+        filters.extend((f"volume={gain_db:.2f}dB", "alimiter=limit=0.95"))
+        try:
+            try:
+                result = subprocess.run(
+                    [
+                        self.library.ffmpeg_path,
+                        "-v", "error",
+                        "-nostdin",
+                        "-y",
+                        "-i", os.fspath(source_path),
+                        "-map", "0:a:0",
+                        "-vn",
+                        "-af", ",".join(filters),
+                        "-t", f"{duration_seconds:.3f}",
+                        "-ar", "44100",
+                        "-ac", "2",
+                        "-b:a", "192k",
+                        temporary_name,
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=90,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise AudioPreparationError(
+                    "FFmpeg could not create the local music derivative."
+                ) from error
+            if result.returncode != 0:
+                raise AudioPreparationError(
+                    "FFmpeg could not create the local music derivative."
+                )
+            content = Path(temporary_name).read_bytes()
+            self.library.validate_audio_candidate(
+                content, f"{derivative_asset_id}.mp3"
+            )
+            metadata = copy.deepcopy(source)
+            metadata.update({
+                "display_name": str(display_name).strip(),
+                "description": (
+                    f"Local edit of {source['display_name']}; "
+                    "trimmed, faded, gain-adjusted and peak-limited."
+                ),
+                "intended_use": source["intended_use"],
+                "source": "Local derivative of an existing audio-library master",
+                "source_description": (
+                    f"Derived locally from {source_asset_id} revision "
+                    f"{source['revision']} (SHA-256 {source['content_sha256']}); "
+                    f"trim {start_seconds:.3f}s for {duration_seconds:.3f}s, "
+                    f"fades {fade_in_seconds:.3f}s/{fade_out_seconds:.3f}s, "
+                    f"gain {gain_db:.2f} dB, peak limited."
+                ),
+                "source_prompt": "",
+                "source_prompt_sha256": "",
+                "default_playback_duration_seconds": min(
+                    duration_seconds, MAX_CUE_DURATION_SECONDS
+                ),
+                "suggested_duration_limits": {
+                    "minimum_seconds": 0.1,
+                    "maximum_seconds": duration_seconds + 0.1,
+                },
+                "owner_supplied": False,
+            })
+            metadata.pop("id", None)
+            metadata.pop("revision", None)
+            metadata.pop("metadata_revision", None)
+            metadata.pop("content_sha256", None)
+            metadata.pop("file_reference", None)
+            metadata.pop("telephone_file_reference", None)
+            metadata.pop("technical_metadata", None)
+            metadata.pop("created_at", None)
+            metadata.pop("updated_at", None)
+            metadata.pop("revisions", None)
+            return self.library.add_recording(
+                derivative_asset_id,
+                content,
+                f"{derivative_asset_id}.mp3",
+                metadata,
+            )
+        finally:
+            try:
+                os.remove(temporary_name)
+            except FileNotFoundError:
+                pass
+
     def collection_plan(self, collection_id):
         collections = collection_manifest()
         collection = collections.get(collection_id)
@@ -1139,7 +1370,7 @@ class AudioPreparationManager:
             elif spec.get("source_kind") == "google_lyria":
                 state = "optional_paid_generation"
                 reason = (
-                    "A single original 30-second clip can be generated only after "
+                    "One original music generation is available only after "
                     "explicit approval; no request is made during preview."
                 )
             elif spec.get("category") in {"music", "musical_transition"}:
@@ -1166,6 +1397,13 @@ class AudioPreparationManager:
                     "intended_use": spec.get("intended_use", ""),
                     "licence_requirement": spec.get("licence_requirement", ""),
                     "prompt": spec.get("prompt", ""),
+                    "model": spec.get("model"),
+                    "intended_duration_seconds": spec.get(
+                        "intended_duration_seconds"
+                    ),
+                    "model_selection_policy": spec.get(
+                        "model_selection_policy", ""
+                    ),
                     "estimated_cost_usd_per_request": spec.get(
                         "estimated_cost_usd_per_request"
                     ) if lyria_pricing_current else None,
@@ -1244,6 +1482,14 @@ class AudioPreparationManager:
             "optional_paid_music_clips": sum(
                 item["state"] == "optional_paid_generation" for item in items
             ),
+            "optional_paid_music_by_model": {
+                model: sum(
+                    item["state"] == "optional_paid_generation"
+                    and item.get("model") == model
+                    for item in items
+                )
+                for model in LYRIA_MODEL_PRICES_USD
+            },
             "estimated_optional_music_cost_usd": (
                 round(
                     sum(
@@ -1253,6 +1499,22 @@ class AudioPreparationManager:
                     ),
                     2,
                 )
+                if lyria_pricing_current
+                else None
+            ),
+            "estimated_optional_music_cost_by_model_usd": (
+                {
+                    model: round(
+                        sum(
+                            float(item.get("estimated_cost_usd_per_request") or 0)
+                            for item in items
+                            if item["state"] == "optional_paid_generation"
+                            and item.get("model") == model
+                        ),
+                        2,
+                    )
+                    for model in LYRIA_MODEL_PRICES_USD
+                }
                 if lyria_pricing_current
                 else None
             ),
@@ -1289,6 +1551,9 @@ class AudioPreparationManager:
             "music_price_per_clip_usd": (
                 LYRIA_PRICE_PER_CLIP_USD if lyria_pricing_current else None
             ),
+            "music_prices_usd_per_generation": (
+                dict(LYRIA_MODEL_PRICES_USD) if lyria_pricing_current else None
+            ),
             "music_pricing_verified_date": LYRIA_PRICING_VERIFIED_DATE,
             "music_pricing_valid_through_date": (
                 LYRIA_PRICING_VALID_THROUGH_DATE
@@ -1296,19 +1561,21 @@ class AudioPreparationManager:
             "music_pricing_source": LYRIA_PRICING_URL,
             "music_cost_note": (
                 (
-                    "The listed price for one 30-second Lyria 3 Clip preview is "
-                    "US$0.04 per clip, before tax. Pricing was checked "
-                    f"{LYRIA_PRICING_VERIFIED_DATE} and is treated as valid through "
-                    f"{LYRIA_PRICING_VALID_THROUGH_DATE}. The preview requires an "
-                    "eligible paid project; availability and billing are account-"
-                    "specific. Provider errors and final charges can differ; the "
-                    "application request cap is not a guaranteed billing cap."
+                    "The last checked list prices are US$0.04 per Lyria 3 Clip "
+                    "generation and US$0.08 per Lyria 3 Pro generation, before "
+                    f"tax (checked {LYRIA_PRICING_VERIFIED_DATE}; this estimate "
+                    "expires after that date). Verify current price, model "
+                    "availability and project eligibility in official provider "
+                    "information before each paid request. Promotional credit "
+                    "eligibility is account- and model-specific and remains "
+                    "unverified. Provider errors and final charges can differ; "
+                    "the application request cap is not a billing cap."
                 )
                 if lyria_pricing_current
                 else (
-                    "The recorded Lyria price validity date has passed. Reverify "
+                    "The recorded Lyria pricing check has expired. Reverify "
                     "model availability, project eligibility, and current pricing "
-                    "before any paid request; this estimate is intentionally hidden."
+                    "before any paid request; estimates are intentionally hidden."
                 )
             ),
             "eligible_existing_recordings": eligible_existing,
@@ -1332,6 +1599,9 @@ class AudioPreparationManager:
                     "manifest_version": plan["manifest_version"],
                     "counts": plan["counts"],
                     "music_price_per_clip_usd": plan["music_price_per_clip_usd"],
+                    "music_prices_usd_per_generation": plan[
+                        "music_prices_usd_per_generation"
+                    ],
                     "music_pricing_verified_date": plan[
                         "music_pricing_verified_date"
                     ],
@@ -1493,6 +1763,14 @@ class AudioPreparationManager:
             spec = item.get("spec")
             if isinstance(spec, dict):
                 item["source_kind"] = spec.get("source_kind", "")
+                if spec.get("source_kind") == "google_lyria":
+                    item["model"] = spec.get("model")
+                    item["estimated_cost_usd_per_request"] = (
+                        spec.get("estimated_cost_usd_per_request")
+                    )
+                    item["intended_duration_seconds"] = spec.get(
+                        "intended_duration_seconds"
+                    )
             item.pop("spec", None)
             item.pop("phrase", None)
         return result
@@ -1547,6 +1825,7 @@ class AudioPreparationManager:
         collection_id,
         max_approved_music_requests=0,
         confirm_paid_music=False,
+        model_overrides=None,
     ):
         collection = collection_manifest().get(collection_id)
         if not collection:
@@ -1578,9 +1857,42 @@ class AudioPreparationManager:
             raise AudioPreparationError(
                 "Approve at least one Lyria request when confirming paid music preparation."
             )
+        if model_overrides is None:
+            model_overrides = {}
+        if (
+            not isinstance(model_overrides, dict)
+            or any(not isinstance(key, str) for key in model_overrides)
+        ):
+            raise AudioPreparationError("The Lyria model overrides are invalid.")
+        approved_asset_ids = {
+            spec["id"] for spec in missing_music[:max_approved_music_requests]
+        }
+        if not set(model_overrides).issubset(approved_asset_ids):
+            raise AudioPreparationError(
+                "A Lyria model override must target a missing asset included in "
+                "this batch's approved request count."
+            )
+        for asset_id, model in model_overrides.items():
+            spec = next(item for item in missing_music if item["id"] == asset_id)
+            try:
+                select_lyria_model(
+                    spec.get("intended_duration_seconds", 8),
+                    model_override=model,
+                )
+            except ValueError as error:
+                raise AudioPreparationError(
+                    "A Lyria model override is unsupported."
+                ) from error
         remaining_approved_music = max_approved_music_requests
         items = []
-        for spec in collection.get("assets", []):
+        for original_spec in collection.get("assets", []):
+            spec = copy.deepcopy(original_spec)
+            if spec.get("id") in model_overrides:
+                spec["model"] = model_overrides[spec["id"]]
+                spec["model_override"] = model_overrides[spec["id"]]
+                spec["estimated_cost_usd_per_request"] = LYRIA_MODEL_PRICES_USD[
+                    model_overrides[spec["id"]]
+                ]
             if spec["id"] in existing:
                 state = "existing"
                 reason = "Existing stable asset IDs are never overwritten."

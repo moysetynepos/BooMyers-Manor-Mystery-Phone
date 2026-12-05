@@ -595,11 +595,24 @@ notes, or other distinct events as if it were one event.
 Audio evidence is optional. When an asset is available, choose at most one
 count-based audio form in the entire adventure:
 - "sound_puzzle" is a simple exact-count puzzle: its four group counts
-  concatenate to that stage's four-digit answer.
+  concatenate to that stage's four-digit answer. Use it only when each answer
+  digit is 1 through 9; it cannot encode zero or an empty group.
 - "countable_audio_clue" is one evidence component within a wider spoken
   reasoning puzzle. The answer must also require at least two spoken facts;
   its one to four counts must not concatenate to the answer or reveal it by
   themselves. Do not replace the required spoken reasoning with sound counting.
+Direct-count groups must each contain one to nine events; silence is never a
+zero group. The event gaps and longer inter-group pauses are distinct and
+fixed by the local renderer. For supplementary clues, do not assume silence,
+arbitrary zero padding, or an unexplained pause establishes a zero or its digit
+position. If the answer contains zero, player-available story evidence must
+uniquely establish each zero's value and position. Do not assume AM/PM,
+24-hour time, or event ordering without natural evidence establishing it.
+Seven sounds alone do not distinguish 7000, 0700, 0070, 0007, or 1900.
+Evening, seven clock strikes, and an established four-digit 24-hour system
+can jointly support 1900; never infer that from the count alone.
+These requirements are semantic fairness checks for the independent reviewer;
+structural validation cannot prove every natural-language deduction unique.
 In either form, provide a concise spoken recovery that communicates the same
 player-available clue if the local recording cannot be played. The Writer will
 not alter this evidence; its validated asset, groups, and recovery are merged
@@ -607,7 +620,7 @@ locally after the Writer responds. The grouped sound is appended after the
 scene's speech, so prepare the player to listen for its one to four groups
 after the dialogue; do not design a clue around exact timestamps or alignment
 with a combined recording. The direct-answer "sound_puzzle" still requires
-exactly four groups, one per answer digit. Keep audio puzzles occasional:
+exactly four groups, one per nonzero answer digit. Keep audio puzzles occasional:
 leave both audio fields null in every other stage, and use an ordinary spoken
 puzzle when no suitable approved sound fits.
 
@@ -631,6 +644,9 @@ answer format; it need not represent a literal lock.
 Every answer must be uniquely supported by spoken evidence, with a precise
 private derivation. No visual-only information, obscure knowledge, hidden
 mapping, unstated assumptions, or answer copied directly from a clue.
+For answers containing zero, explain in the private derivation how the
+player-visible evidence establishes the exact zero position; never rely on
+padding or an unstated time convention.
 Earlier facts are permitted only when they are necessary; every required
 earlier stage must be listed. The current clue or its recap must repeat any
 earlier fact needed to solve the puzzle.
