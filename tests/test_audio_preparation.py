@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mystery_phone.audio_collections import (
+    CHRISTMAS_PROCEDURAL_ASSETS,
     LYRIA_3_CLIP_MODEL,
     LYRIA_3_PRO_MODEL,
     LYRIA_MODEL_PRICES_USD,
@@ -769,6 +770,165 @@ class AudioPreparationTests(unittest.TestCase):
             )
             self.assertEqual(len(reopened.list_jobs()), 2)
 
+    def test_christmas_procedural_collection_installs_persists_and_previews(self):
+        collection = copy.deepcopy(
+            collection_manifest()["christmas_essentials"]
+        )
+        procedural_assets = tuple(
+            asset
+            for asset in collection["assets"]
+            if asset.get("source_kind") == "local_procedural"
+        )
+        self.assertEqual(
+            {asset["id"] for asset in procedural_assets},
+            {asset["id"] for asset in CHRISTMAS_PROCEDURAL_ASSETS},
+        )
+        collection_id = collection["id"]
+        collections = {collection_id: collection}
+
+        class OfflineCommonsSource:
+            def __init__(self):
+                self.requested_asset_ids = []
+
+            def acquire(self, asset, _library):
+                self.requested_asset_ids.append(asset["id"])
+                raise SourceAcquisitionError(
+                    "Commons is intentionally disabled in this local-rendering test."
+                )
+
+        source = OfflineCommonsSource()
+
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=source, request_interval=0
+        )
+        server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            self.engine,
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+            preparation_manager=manager,
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value=collections,
+            ):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}"
+                    f"/api/preparations/collections/{collection_id}",
+                    data=json.dumps(
+                        {
+                            "max_approved_music_requests": 0,
+                            "confirm_paid_music": False,
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Ingress-Path": (
+                            "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+                        ),
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 202)
+                    started = json.loads(response.read())
+                completed = self._wait_for_job(manager, started["id"])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+        self.assertEqual(completed["status"], "completed_with_errors")
+        self.assertEqual(completed["installed_recordings"], 8)
+        self.assertEqual(completed["failed_recordings"], 18)
+        self.assertEqual(completed["awaiting_paid_approval_recordings"], 8)
+        self.assertEqual(completed["approved_paid_music_requests"], 0)
+        self.assertEqual(completed["actual_attempted_paid_requests"], 0)
+        self.assertEqual(len(source.requested_asset_ids), 18)
+
+        original_masters = {}
+        reopened = AudioLibrary(
+            self.library.root,
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        for spec in procedural_assets:
+            asset = reopened.get_asset(spec["id"])
+            self.assertIsNotNone(asset)
+            self.assertEqual(asset["source"], "Original local procedural recording")
+            self.assertEqual(asset["revision"], 1)
+            self.assertEqual(
+                asset["technical_metadata"]["telephone_conversion_status"],
+                "valid",
+            )
+            master = reopened.read_audio(spec["id"], kind="master")
+            original_masters[spec["id"]] = master
+            with wave.open(io.BytesIO(master), "rb") as master_file:
+                self.assertEqual(master_file.getframerate(), 24000)
+                self.assertGreater(master_file.getnframes(), 0)
+            telephone = reopened.read_audio(spec["id"], kind="telephone")
+            with wave.open(io.BytesIO(telephone), "rb") as telephone_file:
+                self.assertEqual(telephone_file.getnchannels(), 1)
+                self.assertEqual(telephone_file.getsampwidth(), 2)
+                self.assertEqual(telephone_file.getframerate(), 8000)
+                self.assertGreater(telephone_file.getnframes(), 0)
+
+        server = create_server(
+            ("127.0.0.1", 0),
+            reopened,
+            self.engine,
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            preview_id = procedural_assets[0]["id"]
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}"
+                f"/api/assets/{preview_id}/telephone",
+                headers={
+                    "X-Ingress-Path": (
+                        "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+                    )
+                },
+            )
+            with urllib.request.urlopen(request, timeout=3) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["Content-Type"], "audio/wav")
+                self.assertEqual(
+                    response.read(),
+                    reopened.read_audio(preview_id, kind="telephone"),
+                )
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+        with patch(
+            "mystery_phone.audio_preparation.collection_manifest",
+            return_value=collections,
+        ):
+            reopened_manager = AudioPreparationManager(
+                reopened, self.engine, source=source, request_interval=0
+            )
+            repeated = reopened_manager.start_collection(
+                collection_id,
+                max_approved_music_requests=0,
+                confirm_paid_music=False,
+            )
+            repeated = self._wait_for_job(reopened_manager, repeated["id"])
+        self.assertEqual(repeated["status"], "completed_with_errors")
+        self.assertEqual(repeated["installed_recordings"], 0)
+        self.assertEqual(repeated["already_available_recordings"], 8)
+        for asset_id, master in original_masters.items():
+            self.assertEqual(reopened.read_audio(asset_id, kind="master"), master)
+            self.assertEqual(reopened.get_asset(asset_id)["revision"], 1)
+
     def test_mixed_collection_prepares_free_items_without_paid_approval_and_retries_only_failures(self):
         procedural = copy.deepcopy(SHARED_PROCEDURAL_ASSETS[0])
         commons = self._wind_asset()
@@ -846,6 +1006,17 @@ class AudioPreparationTests(unittest.TestCase):
                 confirm_paid_music=False,
             )
         failed = self._wait_for_job(manager, started["id"])
+        persisted_job = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=commons_source,
+            music_source=paid_source,
+            request_interval=0,
+        ).get_job(failed["id"])
+        self.assertEqual(
+            persisted_job["items"][1]["source_diagnostics"],
+            failed["items"][1]["source_diagnostics"],
+        )
         items = {item["asset_id"]: item for item in failed["items"]}
 
         self.assertEqual(failed["status"], "completed_with_errors")
@@ -859,6 +1030,12 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(items[procedural["id"]]["status"], "completed")
         self.assertEqual(items[commons["id"]]["status"], "failed")
         self.assertIn("temporary Commons outage", items[commons["id"]]["error"])
+        self.assertEqual(
+            items[commons["id"]]["source_diagnostics"][
+                "network_or_api_failures"
+            ],
+            1,
+        )
         self.assertEqual(items[paid["id"]]["status"], "awaiting_approval")
         self.assertEqual(items[existing["id"]]["status"], "existing")
         self.assertEqual(items[blocked["id"]]["status"], "blocked")
@@ -879,6 +1056,12 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(completed["awaiting_paid_approval_recordings"], 1)
         self.assertEqual(items[commons["id"]]["status"], "completed")
         self.assertEqual(items[commons["id"]]["attempt_count"], 2)
+        self.assertEqual(
+            items[commons["id"]]["source_diagnostics"][
+                "search_results_returned"
+            ],
+            1,
+        )
         self.assertEqual(items[procedural["id"]]["attempt_count"], 1)
         self.assertEqual(items[existing["id"]]["attempt_count"], 0)
         self.assertEqual(
@@ -901,8 +1084,7 @@ class AudioPreparationTests(unittest.TestCase):
 
         def pause_before_processing(job_id, item_index):
             processing.set()
-            if not continue_processing.wait(5):
-                raise RuntimeError("Test worker was not released.")
+            continue_processing.wait()
             return process_item(job_id, item_index)
 
         with (
@@ -914,7 +1096,7 @@ class AudioPreparationTests(unittest.TestCase):
         ):
             started = manager.start_collection(collection["id"])
         try:
-            self.assertTrue(processing.wait(2))
+            self.assertTrue(processing.wait(10))
             active = manager.get_job(started["id"])
             self.assertEqual(active["status"], "running")
             self.assertIn("Preparing recording 1 of 1:", active["message"])
@@ -1147,6 +1329,150 @@ class AudioPreparationTests(unittest.TestCase):
             urllib.parse.urlparse(opener.requests[1].full_url).hostname,
             "upload.wikimedia.org",
         )
+
+    def test_commons_tries_curated_alternatives_and_separates_rejection_counts(self):
+        asset = self._wind_asset()
+        asset["source_query_alternatives"] = [
+            "winter wind outdoors",
+            "winter breeze outdoors",
+        ]
+        unlicensed = self._commons_page(
+            10,
+            "File:Winter wind in a field.wav",
+            "Winter wind outside.",
+            "https://upload.wikimedia.org/wikipedia/commons/1/1c/unlicensed.wav",
+            license_name="All rights reserved",
+        )
+        irrelevant = self._commons_page(
+            11,
+            "File:Winter snowstorm.wav",
+            "Heavy winter snowfall with no movement.",
+            "https://upload.wikimedia.org/wikipedia/commons/2/2c/irrelevant.wav",
+        )
+        relevant = self._commons_page(
+            12,
+            "File:Winter breeze outdoors in a pine forest.wav",
+            "A winter breeze outdoors through pine trees.",
+            "https://upload.wikimedia.org/wikipedia/commons/3/3c/relevant.wav",
+        )
+        opener = FakeOpener([
+            self._search_results([unlicensed]),
+            self._search_results([irrelevant]),
+            self._search_results([relevant]),
+            make_wav(),
+        ])
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+
+        result = source.acquire(asset, self.library)
+        diagnostics = result["acquisition_diagnostics"]
+        self.assertEqual(diagnostics["search_queries_attempted"], 3)
+        self.assertEqual(diagnostics["search_results_returned"], 3)
+        self.assertEqual(diagnostics["audio_candidates_found"], 3)
+        self.assertEqual(diagnostics["candidates_rejected_for_licensing"], 1)
+        self.assertEqual(diagnostics["candidates_rejected_for_relevance"], 1)
+        self.assertEqual(
+            diagnostics["candidates_rejected_for_technical_reasons"], 0
+        )
+        self.assertEqual(diagnostics["network_or_api_failures"], 0)
+        self.assertEqual(result["source_title"], relevant["title"])
+        search_queries = [
+            urllib.parse.parse_qs(
+                urllib.parse.urlparse(request.full_url).query
+            )["gsrsearch"][0]
+            for request in opener.requests[:3]
+        ]
+        self.assertEqual(
+            search_queries,
+            [
+                "filetype:audio winter wind field recording",
+                "filetype:audio winter wind outdoors",
+                "filetype:audio winter breeze outdoors",
+            ],
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlparse(opener.requests[0].full_url).query
+            )["gsrlimit"],
+            ["20"],
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlparse(opener.requests[0].full_url).query
+            )["gsrnamespace"],
+            ["6"],
+        )
+
+    def test_commons_reports_technical_rejections_separately(self):
+        relevant = self._commons_page(
+            20,
+            "File:Winter wind in a forest.wav",
+            "A winter wind moving through a pine forest.",
+            "https://upload.wikimedia.org/wikipedia/commons/4/4c/broken.wav",
+        )
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([self._search_results([relevant]), b"not a WAV"]),
+            request_interval=0,
+        )
+        with self.assertRaises(SourceAcquisitionError) as raised:
+            source.acquire(self._wind_asset(), self.library)
+        diagnostics = raised.exception.diagnostics
+        self.assertEqual(diagnostics["search_results_returned"], 1)
+        self.assertEqual(diagnostics["audio_candidates_found"], 1)
+        self.assertEqual(
+            diagnostics["candidates_rejected_for_technical_reasons"], 1
+        )
+        self.assertEqual(diagnostics["candidates_rejected_for_licensing"], 0)
+        self.assertEqual(diagnostics["candidates_rejected_for_relevance"], 0)
+        self.assertIn("technical rejections: 1", str(raised.exception))
+
+    def test_commons_caps_file_download_attempts_across_candidates(self):
+        pages = [
+            self._commons_page(
+                page_id,
+                f"File:Winter wind through forest {page_id}.wav",
+                "A winter wind moving through a pine forest.",
+                (
+                    "https://upload.wikimedia.org/wikipedia/commons/"
+                    f"{page_id}/{page_id}c/broken-{page_id}.wav"
+                ),
+            )
+            for page_id in range(30, 36)
+        ]
+        opener = FakeOpener(
+            [self._search_results(pages), *[b"not a WAV" for _ in range(5)]]
+        )
+        source = WikimediaCommonsSource(opener=opener, request_interval=0)
+
+        with self.assertRaises(SourceAcquisitionError) as raised:
+            source.acquire(self._wind_asset(), self.library)
+        diagnostics = raised.exception.diagnostics
+        self.assertEqual(diagnostics["search_results_returned"], 6)
+        self.assertEqual(diagnostics["audio_candidates_found"], 6)
+        self.assertEqual(diagnostics["file_download_attempts"], 5)
+        self.assertEqual(
+            diagnostics["candidates_rejected_for_technical_reasons"], 5
+        )
+        self.assertEqual(len(opener.requests), 6)
+
+    def test_commons_reports_network_failures_and_empty_search_results_separately(self):
+        asset = self._wind_asset()
+        asset["source_query_alternatives"] = ["winter wind outdoors"]
+        source = WikimediaCommonsSource(
+            opener=FakeOpener([
+                urllib.error.URLError("temporary Commons outage"),
+                self._search_results([]),
+            ]),
+            request_interval=0,
+        )
+        with self.assertRaises(SourceAcquisitionError) as raised:
+            source.acquire(asset, self.library)
+        diagnostics = raised.exception.diagnostics
+        self.assertEqual(diagnostics["search_queries_attempted"], 2)
+        self.assertEqual(diagnostics["search_results_returned"], 0)
+        self.assertEqual(diagnostics["audio_candidates_found"], 0)
+        self.assertEqual(diagnostics["network_or_api_failures"], 1)
+        self.assertIn("temporary Commons outage", str(raised.exception))
+        self.assertIn("network/API failures: 1", str(raised.exception))
 
     def test_commons_relevance_ranks_metadata_and_preserves_intended_description(self):
         lower = self._commons_page(

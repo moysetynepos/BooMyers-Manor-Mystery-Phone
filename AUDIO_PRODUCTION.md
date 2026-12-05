@@ -176,14 +176,40 @@ added as simple names; the category field does not require a code change.
    outbound internet only while an owner-started preparation job is running.
 
 The collection manifest uses fixed, curated queries from the existing theme
-sound metadata rather than unrestricted web search. Freesound is not used by
-the initial adapter because it requires a registered API key and has
-asset-specific access/licensing terms; OpenGameArt is also not automatically
-queried. No account, provider key, paid generation, or individual manual
-download is required for the local procedural starter batch. Metadata ranking
-reduces irrelevant downloads but cannot guarantee audible accuracy; the manager
-shows the assessment and preserves original source details, so the owner can
-inspect a recording without being required to audition every accepted item.
+sound metadata rather than unrestricted web search. A Commons attempt now
+checks up to three curated query variants and up to 20 results per query,
+deduplicating pages and capping file downloads at five per item before applying
+the existing audio-format, licence, relevance, incompatible-concept, duration,
+and signal-quality checks. Each preparation item records separate counts for
+results, audio candidates, licence/relevance/technical rejections, and
+network/API failures; the manager shows those counts for both successful and
+failed acquisitions. These larger bounded searches and query synonyms do not
+relax the CC0/public-domain/CC BY allowlist or semantic relevance rules.
+
+Openverse was investigated as a possible free search fallback. Its API can
+return per-item licence and attribution metadata, but the audio itself is
+hosted by multiple third parties; those download hosts and redirects need
+verification before they can safely be added to this library's explicit
+source-host allowlist. The development environment could not resolve external
+hosts, so no live Openverse acquisition or host verification was possible and
+it is not enabled as an unverified fallback. The reported owner test reached
+Commons but found no acceptable candidates, so Commons remains the supported
+automatic source for owner retesting with the new bounded queries and rejection
+diagnostics.
+No account, provider key, paid generation, or individual manual download is
+required for the local procedural starter batch. Metadata ranking reduces
+irrelevant downloads but cannot guarantee audible accuracy; the manager shows
+the assessment and preserves original source details, so the owner can inspect
+a recording without being required to audition every accepted item.
+
+The shared recording installer now flushes FFmpeg-generated telephone WAVs
+through a writable file handle, as required by Windows file synchronization.
+It retains the existing file fsync and atomic replacement; catalogue and
+preparation-journal directory synchronization remains guarded off on Windows
+while their atomic replacements stay enabled. Windows CI exercises the normal
+Christmas collection preparation flow with Commons acquisition disabled and
+paid music unapproved, then checks all eight generated recordings after a
+library reopen and through the telephone preview route.
 The Resident Evil starter manifest keeps ordinary human footsteps, military
 boots, zombie shuffling, Mr. X's Resident Evil 2 approach, Nemesis's Resident
 Evil 3 pursuit, and laboratory alarms separate by stable ID and use. These are

@@ -162,6 +162,7 @@ def _asset(
     gain=-18.0,
     max_duration=30.0,
     alternative_group="",
+    source_query_alternatives=(),
     fade_in=0.05,
     fade_out=0.1,
     required_concepts=None,
@@ -187,6 +188,7 @@ def _asset(
         "source_kind": "wikimedia_commons",
         "provider": "Wikimedia Commons public API",
         "source_query": query,
+        "source_query_alternatives": list(source_query_alternatives),
         "source_relevance": {
             "required_concepts": concepts,
             "preferred_concepts": [
@@ -572,6 +574,10 @@ CHRISTMAS_ASSETS = (
         "A sleigh or sled moving across snow with approaching motion.",
         "A distant approach or arrival in a general Christmas adventure; not an authentic Santa recording.",
         ("save_santa",),
+        source_query_alternatives=(
+            "sled runners moving across snow",
+            "sleigh arriving bells winter",
+        ),
         loop_suitable=False,
         max_duration=20,
         required_concepts=(("sleigh", "sled"), ("approach", "arrival", "runner", "runners", "moving", "departing")),
@@ -586,6 +592,10 @@ CHRISTMAS_ASSETS = (
         "A sleigh or sled receding over snow.",
         "A departure transition after a scene; do not use as a continuous bed.",
         ("save_santa",),
+        source_query_alternatives=(
+            "sled runners departing snow",
+            "sleigh receding across snow",
+        ),
         max_duration=20,
         required_concepts=(("sleigh", "sled"), ("depart", "receding", "runner", "runners", "moving")),
         preferred_concepts=(("snow", "winter", "ice"),),
@@ -599,6 +609,10 @@ CHRISTMAS_ASSETS = (
         "Clearly described reindeer vocalizations, if the file source identifies the animal.",
         "A restrained animal detail in a general Christmas setting; never imply a named character is present.",
         ("save_santa",),
+        source_query_alternatives=(
+            "caribou call reindeer vocalization",
+            "rangifer reindeer call",
+        ),
         max_duration=12,
         required_concepts=(
             ("reindeer", "rangifer", "caribou"),
@@ -614,6 +628,10 @@ CHRISTMAS_ASSETS = (
         "Hoofbeats walking or trotting over a snow-like surface.",
         "Reindeer movement only when the story establishes it; source may be a horse and must be described honestly.",
         ("save_santa",),
+        source_query_alternatives=(
+            "horse hoofbeats packed snow",
+            "horse hooves walking winter",
+        ),
         max_duration=20,
         required_concepts=(
             ("hoof", "hooves", "hoofbeat", "hoofbeats"),
@@ -638,6 +656,10 @@ CHRISTMAS_ASSETS = (
         "Human footsteps crunching across snow.",
         "Outdoor winter movement; not animal hooves or sleigh movement.",
         ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "boots crunching snow footsteps",
+            "walking in snow boots",
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=30,
@@ -655,6 +677,15 @@ CHRISTMAS_ASSETS = (
         "A described outdoor winter wind without intelligible speech.",
         "A brief outdoor transition or quiet bed beneath dialogue.",
         ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "winter breeze outdoor wind gust",
+            "cold winter wind outdoors",
+        ),
+        required_concepts=(
+            ("winter", "snow", "cold weather", "winter weather", "blizzard"),
+            ("wind", "breeze", "gust", "howling"),
+            ("outdoor", "outside", "exterior", "open air"),
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=60,
@@ -667,6 +698,14 @@ CHRISTMAS_ASSETS = (
         "Wind and snowstorm ambience as described by its source.",
         "A bounded storm scene; duck beneath all speech.",
         ("save_santa", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "blizzard wind snow ambience",
+            "snow storm wind outdoors",
+        ),
+        required_concepts=(
+            ("snowstorm", "snow storm", "blizzard"),
+            ("snow", "wind", "snowfall", "gust"),
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=60,
@@ -679,6 +718,10 @@ CHRISTMAS_ASSETS = (
         "A workshop interior with the audible activity described by the source.",
         "A brief North Pole workshop bed; do not claim elf voices unless clearly present and licensed.",
         ("save_santa",),
+        source_query_alternatives=(
+            "workshop room tone interior",
+            "quiet workshop room ambience",
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=60,
@@ -691,6 +734,10 @@ CHRISTMAS_ASSETS = (
         "A mechanical tool or small machine operating, not a synthesized machinery tone.",
         "A short toy-workshop action; avoid looping if there are distinct starts or stops.",
         ("save_santa",),
+        source_query_alternatives=(
+            "small workshop machine mechanism",
+            "toy workshop machinery working",
+        ),
         max_duration=30,
     ),
     _asset(
@@ -701,6 +748,10 @@ CHRISTMAS_ASSETS = (
         "Hand tools working with wood or small objects.",
         "An occasional workshop action between dialogue turns.",
         ("save_santa",),
+        source_query_alternatives=(
+            "hand tools woodworking workshop",
+            "woodworking tools sawing hammering",
+        ),
         max_duration=20,
     ),
     _asset(
@@ -711,6 +762,14 @@ CHRISTMAS_ASSETS = (
         "A natural fire crackle suitable for a warm indoor scene.",
         "A quiet indoor bed, ducked under dialogue and used sparingly.",
         ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "fireplace crackling hearth fire",
+            "wood fire crackling fireplace",
+        ),
+        required_concepts=(
+            ("fireplace", "hearth"),
+            ("crackle", "crackling", "popping"),
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=60,
@@ -723,6 +782,10 @@ CHRISTMAS_ASSETS = (
         "A quiet indoor room tone without intelligible speech.",
         "A warm indoor scene where silence would feel unnatural.",
         ("save_santa", "christmas_murder_mystery"),
+        source_query_alternatives=(
+            "cozy warm indoor room ambience",
+            "quiet interior room tone",
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=60,
@@ -735,6 +798,10 @@ CHRISTMAS_ASSETS = (
         "Paper being handled or folded, as identified by its source.",
         "A brief gift-wrapping action; do not use as generic footsteps.",
         ("save_santa",),
+        source_query_alternatives=(
+            "gift wrap paper rustling crinkle",
+            "paper crinkling handling",
+        ),
         max_duration=12,
     ),
     _asset(
@@ -745,6 +812,10 @@ CHRISTMAS_ASSETS = (
         "A wooden door moving with its latch or hinge audible.",
         "A workshop entrance or exit; use between spoken lines.",
         ("save_santa",),
+        source_query_alternatives=(
+            "wooden door workshop open close",
+            "door hinge latch opening",
+        ),
         max_duration=12,
     ),
     _asset(
@@ -755,6 +826,10 @@ CHRISTMAS_ASSETS = (
         "A short, clearly described bell-like chime sequence.",
         "A restrained magical transition; not a substitute for dialogue or puzzle evidence.",
         ("save_santa", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "bells chimes jingling small",
+            "small bell chime sound",
+        ),
         max_duration=8,
         required_concepts=(("bell", "bells", "chime", "chimes"),),
     ),
@@ -766,6 +841,14 @@ CHRISTMAS_ASSETS = (
         "A short, nonverbal and non-musical supernatural sound as described by the source.",
         "A brief disturbance only when supported by the story.",
         ("save_santa", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "eerie magical sound effect subtle",
+            "mystical shimmer sound effect",
+        ),
+        required_concepts=(
+            ("eerie", "unsettling", "magical", "supernatural"),
+            ("disturbance", "shimmer", "sound effect"),
+        ),
         max_duration=8,
     ),
     _asset(
@@ -776,6 +859,10 @@ CHRISTMAS_ASSETS = (
         "A real recording of bells, if the individual source page identifies them as sleigh bells.",
         "An occasional Christmas detail; not the recognisable recording or music of a commercial work.",
         ("save_santa",),
+        source_query_alternatives=(
+            "jingle bells jingling close",
+            "sleigh bells ringing",
+        ),
         max_duration=12,
         required_concepts=(("sleigh bell", "sleigh bells", "jingle bell", "jingle bells"),),
         incompatible_concepts=("carol", "song", "soundtrack", "official theme"),
@@ -788,6 +875,10 @@ CHRISTMAS_ASSETS = (
         "Footsteps on wooden boards.",
         "Movement inside a workshop or manor, distinct from snow, hooves, or pursuit.",
         ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "footsteps wooden floor walking",
+            "boots on wooden boards footsteps",
+        ),
         loop_suitable=True,
         overlap="duck_under_dialogue",
         max_duration=30,
@@ -805,6 +896,10 @@ CHRISTMAS_ASSETS = (
         "Wind audible around a chimney or building.",
         "A brief exterior-to-interior transition.",
         ("save_santa", "christmas_ghost_story"),
+        source_query_alternatives=(
+            "wind around chimney winter building",
+            "wind howling at chimney",
+        ),
         max_duration=20,
     ),
 )
