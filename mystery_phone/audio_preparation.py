@@ -69,8 +69,13 @@ TTS_MAX_ATTEMPTS = 4
 MAX_COLLECTION_ITEMS = 300
 MAX_SPEECH_REQUEST_BUDGET = 1000
 MAX_MUSIC_REQUEST_BUDGET = 20
-MAX_SOURCE_CANDIDATES = 5
+MAX_SOURCE_CANDIDATES = 20
+MAX_SOURCE_QUERY_VARIANTS = 3
+MAX_SOURCE_DOWNLOAD_ATTEMPTS = 5
 MAX_SOURCE_CATEGORIES = 20
+SOURCE_AUDIO_EXTENSIONS = frozenset(
+    {".wav", ".mp3", ".ogg", ".oga", ".flac", ".m4a"}
+)
 SOURCE_TIMEOUT_SECONDS = 20
 LYRIA_TIMEOUT_SECONDS = 180
 LYRIA_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -148,6 +153,33 @@ class AudioPreparationError(ValueError):
 
 class SourceAcquisitionError(AudioPreparationError):
     """A curated source could not provide a usable, properly licensed file."""
+
+    def __init__(self, message, diagnostics=None):
+        self.diagnostics = copy.deepcopy(diagnostics)
+        if isinstance(diagnostics, dict):
+            message = (
+                f"{message} "
+                f"[{self._format_diagnostics(diagnostics)}]"
+            )
+        super().__init__(message)
+
+    @staticmethod
+    def _format_diagnostics(diagnostics):
+        labels = (
+            ("search_results_returned", "search results"),
+            ("audio_candidates_found", "audio candidates"),
+            ("candidates_rejected_for_licensing", "licence rejections"),
+            ("candidates_rejected_for_relevance", "relevance rejections"),
+            (
+                "candidates_rejected_for_technical_reasons",
+                "technical rejections",
+            ),
+            ("network_or_api_failures", "network/API failures"),
+        )
+        return "; ".join(
+            f"{label}: {diagnostics.get(field, 0)}"
+            for field, label in labels
+        )
 
 
 class PaidRequestUncertain(SourceAcquisitionError):
@@ -365,6 +397,51 @@ class WikimediaCommonsSource:
         return pages
 
     @staticmethod
+    def _candidate_queries(asset):
+        primary = asset.get("source_query")
+        if not isinstance(primary, str) or not primary.strip() or len(primary) > 200:
+            raise SourceAcquisitionError("The curated source query is invalid.")
+        alternatives = asset.get("source_query_alternatives", [])
+        if (
+            not isinstance(alternatives, (list, tuple))
+            or len(alternatives) > MAX_SOURCE_QUERY_VARIANTS - 1
+            or any(
+                not isinstance(query, str)
+                or not query.strip()
+                or len(query) > 200
+                for query in alternatives
+            )
+        ):
+            raise SourceAcquisitionError(
+                "The curated alternative source queries are invalid."
+            )
+        queries = []
+        seen = set()
+        for query in (primary, *alternatives):
+            normalized = " ".join(query.split())
+            if normalized.casefold() in seen:
+                continue
+            seen.add(normalized.casefold())
+            queries.append(normalized)
+            if len(queries) >= MAX_SOURCE_QUERY_VARIANTS:
+                break
+        return queries
+
+    @staticmethod
+    def _new_diagnostics():
+        return {
+            "search_queries_attempted": 0,
+            "file_download_attempts": 0,
+            "search_results_returned": 0,
+            "audio_candidates_found": 0,
+            "candidates_rejected_for_licensing": 0,
+            "candidates_rejected_for_relevance": 0,
+            "candidates_rejected_for_technical_reasons": 0,
+            "network_or_api_failures": 0,
+            "network_or_api_error_details": [],
+        }
+
+    @staticmethod
     def _page_url(page):
         title = page.get("title", "")
         if isinstance(title, str) and title.startswith("File:"):
@@ -528,150 +605,218 @@ class WikimediaCommonsSource:
             raise SourceAcquisitionError(
                 "Music requires separate composition and recording rights review."
             )
-        pages = self._search_candidates(asset.get("source_query"))
-        eligible = []
-        for page in pages:
-            if not isinstance(page, dict):
-                continue
-            title = page.get("title", "")
-            if not isinstance(title, str) or _UNSUPPORTED_MEDIA_TERMS.search(title):
-                continue
-            imageinfo = page.get("imageinfo")
-            if not isinstance(imageinfo, list) or not imageinfo:
-                continue
-            info = imageinfo[0]
-            if not isinstance(info, dict):
-                continue
-            metadata = info.get("extmetadata", {})
-            if not isinstance(metadata, dict):
-                metadata = {}
-            descriptive_text = " ".join(
-                [
-                    title,
-                    _plain_metadata(
-                        (metadata.get("ImageDescription") or {}).get("value", ""),
-                        500,
-                    ),
-                    _plain_metadata(
-                        (metadata.get("ObjectName") or {}).get("value", ""),
-                        200,
-                    ),
-                ]
-            )
-            if _UNSUPPORTED_MEDIA_TERMS.search(descriptive_text):
-                continue
-            mime = str(info.get("mime", "")).lower()
-            file_url = info.get("url")
-            if not isinstance(file_url, str):
-                continue
-            url_parts = self._validate_url(file_url, WIKIMEDIA_FILE_HOST)
-            filename = Path(urllib.parse.unquote(url_parts.path)).name
-            extension = Path(filename).suffix.lower()
-            if extension == ".oga":
-                extension = ".ogg"
-                filename = f"{Path(filename).stem}.ogg"
-            if extension not in {".wav", ".mp3", ".ogg", ".flac", ".m4a"}:
-                continue
-            if mime and not mime.startswith("audio/"):
-                continue
-            licence = self._license_metadata(info.get("extmetadata", {}))
-            if not licence:
-                continue
-            relevance, source_fields, categories = self._relevance_assessment(
-                asset, page, info, licence
-            )
-            if relevance["status"] != "metadata_match":
-                continue
-            licence_priority = (
-                2 if licence["license_kind"] == "public domain / CC0" else 1
-            )
-            eligible.append(
-                (
-                    relevance["score"],
-                    licence_priority,
-                    page,
-                    info,
-                    filename,
-                    licence,
-                    relevance,
-                    source_fields,
-                    categories,
-                )
-            )
-        if not eligible:
-            raise SourceAcquisitionError(
-                "No candidate matched the curated query and approved licence allowlist."
-            )
-
-        rejected = 0
-        for (
-            relevance_score,
-            licence_priority,
-            page,
-            info,
-            filename,
-            licence,
-            relevance,
-            source_fields,
-            categories,
-        ) in sorted(
-            eligible,
-            key=lambda item: (-item[0], -item[1]),
-        ):
+        diagnostics = self._new_diagnostics()
+        seen_pages = set()
+        successful_searches = 0
+        downloads_attempted = 0
+        for query in self._candidate_queries(asset):
+            diagnostics["search_queries_attempted"] += 1
             try:
-                content = self._get_bytes(
-                    info["url"], WIKIMEDIA_FILE_HOST, MAX_UPLOAD_BYTES
-                )
-                technical = library.validate_audio_candidate(content, filename)
-                limits = asset.get("suggested_duration_limits", {})
-                duration = technical["duration_seconds"]
-                if (
-                    duration < float(limits.get("minimum_seconds", 0.0))
-                    or duration > float(limits.get("maximum_seconds", 600.0))
-                ):
-                    raise AudioLibraryError(
-                        "The recording is outside the curated duration limits."
+                pages = self._search_candidates(query)
+            except SourceAcquisitionError as error:
+                diagnostics["network_or_api_failures"] += 1
+                if len(diagnostics["network_or_api_error_details"]) < 3:
+                    diagnostics["network_or_api_error_details"].append(
+                        _sanitized_error_message(error, maximum=120)
                     )
-                if technical.get("quality", {}).get("status") != "valid":
-                    raise AudioLibraryError(
-                        "The telephone derivative needs audio-quality review."
-                    )
-            except (AudioLibraryError, SourceAcquisitionError):
-                rejected += 1
                 continue
-            source_url = self._page_url(page)
-            if len(source_url) > 176:
+            successful_searches += 1
+            diagnostics["search_results_returned"] += len(pages)
+            eligible = []
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                title = page.get("title", "")
+                imageinfo = page.get("imageinfo")
+                if not isinstance(title, str) or not isinstance(imageinfo, list) or not imageinfo:
+                    continue
+                info = imageinfo[0]
+                if not isinstance(info, dict):
+                    continue
+                file_url = info.get("url")
+                mime = str(info.get("mime", "")).lower()
+                try:
+                    filename = (
+                        Path(
+                            urllib.parse.unquote(
+                                urllib.parse.urlsplit(file_url).path
+                            )
+                        ).name
+                        if isinstance(file_url, str)
+                        else ""
+                    )
+                except ValueError:
+                    filename = ""
+                extension = Path(filename).suffix.lower()
+                if not (
+                    extension in SOURCE_AUDIO_EXTENSIONS
+                    or mime.startswith("audio/")
+                ):
+                    continue
                 page_id = page.get("pageid")
-                source_url = (
-                    f"https://commons.wikimedia.org/?curid={page_id}"
-                    if isinstance(page_id, int) and page_id > 0
-                    else "https://commons.wikimedia.org/"
+                identity = (
+                    ("pageid", page_id)
+                    if type(page_id) is int and page_id > 0
+                    else ("title", title.casefold())
                 )
-            source = f"Wikimedia Commons: {source_url}"
-            attribution = licence["attribution"]
-            return {
-                "content": content,
-                "filename": filename,
-                "source": source[:200],
-                "source_url": source_url,
-                "source_title": source_fields["title"],
-                "source_description": source_fields["description"],
-                "source_categories": categories[:MAX_SOURCE_CATEGORIES],
-                "source_creator": attribution,
-                "source_licence": licence["licence"],
-                "source_relevance": relevance,
-                "modification_notice": (
-                    "Converted to mono 8 kHz 16-bit PCM for telephone delivery; "
-                    "the source master is retained unchanged."
-                ),
-                "attribution": attribution,
-                "licence": licence["licence"],
-                "technical_validation_status": "valid",
-                "technical_metadata": technical,
-            }
-        raise SourceAcquisitionError(
-            f"No licensed candidate passed audio validation ({rejected} rejected)."
-        )
+                if identity in seen_pages:
+                    continue
+                seen_pages.add(identity)
+                diagnostics["audio_candidates_found"] += 1
+                if extension == ".oga":
+                    extension = ".ogg"
+                    filename = f"{Path(filename).stem}.ogg"
+                if extension not in {".wav", ".mp3", ".ogg", ".flac", ".m4a"} or (
+                    mime and not mime.startswith("audio/")
+                ):
+                    diagnostics["candidates_rejected_for_technical_reasons"] += 1
+                    continue
+                try:
+                    self._validate_url(file_url, WIKIMEDIA_FILE_HOST)
+                except SourceAcquisitionError:
+                    diagnostics["candidates_rejected_for_technical_reasons"] += 1
+                    continue
+
+                metadata = info.get("extmetadata", {})
+                if not isinstance(metadata, dict):
+                    metadata = {}
+
+                def metadata_value(key, maximum):
+                    entry = metadata.get(key)
+                    return _plain_metadata(
+                        entry.get("value", "") if isinstance(entry, dict) else "",
+                        maximum,
+                    )
+
+                descriptive_text = " ".join(
+                    [
+                        title,
+                        metadata_value("ImageDescription", 500),
+                        metadata_value("ObjectName", 200),
+                    ]
+                )
+                if _UNSUPPORTED_MEDIA_TERMS.search(descriptive_text):
+                    diagnostics["candidates_rejected_for_relevance"] += 1
+                    continue
+                licence = self._license_metadata(metadata)
+                if not licence:
+                    diagnostics["candidates_rejected_for_licensing"] += 1
+                    continue
+                relevance, source_fields, categories = self._relevance_assessment(
+                    asset, page, info, licence
+                )
+                if relevance["status"] != "metadata_match":
+                    diagnostics["candidates_rejected_for_relevance"] += 1
+                    continue
+                licence_priority = (
+                    2 if licence["license_kind"] == "public domain / CC0" else 1
+                )
+                eligible.append(
+                    (
+                        relevance["score"],
+                        licence_priority,
+                        page,
+                        info,
+                        filename,
+                        licence,
+                        relevance,
+                        source_fields,
+                        categories,
+                    )
+                )
+
+            for (
+                relevance_score,
+                licence_priority,
+                page,
+                info,
+                filename,
+                licence,
+                relevance,
+                source_fields,
+                categories,
+            ) in sorted(eligible, key=lambda item: (-item[0], -item[1])):
+                if downloads_attempted >= MAX_SOURCE_DOWNLOAD_ATTEMPTS:
+                    break
+                downloads_attempted += 1
+                diagnostics["file_download_attempts"] = downloads_attempted
+                try:
+                    content = self._get_bytes(
+                        info["url"], WIKIMEDIA_FILE_HOST, MAX_UPLOAD_BYTES
+                    )
+                except SourceAcquisitionError as error:
+                    diagnostics["network_or_api_failures"] += 1
+                    if len(diagnostics["network_or_api_error_details"]) < 3:
+                        diagnostics["network_or_api_error_details"].append(
+                            _sanitized_error_message(error, maximum=120)
+                        )
+                    continue
+                try:
+                    technical = library.validate_audio_candidate(content, filename)
+                    limits = asset.get("suggested_duration_limits", {})
+                    duration = technical["duration_seconds"]
+                    if (
+                        duration < float(limits.get("minimum_seconds", 0.0))
+                        or duration > float(limits.get("maximum_seconds", 600.0))
+                    ):
+                        raise AudioLibraryError(
+                            "The recording is outside the curated duration limits."
+                        )
+                    if technical.get("quality", {}).get("status") != "valid":
+                        raise AudioLibraryError(
+                            "The telephone derivative needs audio-quality review."
+                        )
+                except (AudioLibraryError, TypeError, ValueError):
+                    diagnostics["candidates_rejected_for_technical_reasons"] += 1
+                    continue
+                source_url = self._page_url(page)
+                if len(source_url) > 176:
+                    page_id = page.get("pageid")
+                    source_url = (
+                        f"https://commons.wikimedia.org/?curid={page_id}"
+                        if isinstance(page_id, int) and page_id > 0
+                        else "https://commons.wikimedia.org/"
+                    )
+                attribution = licence["attribution"]
+                return {
+                    "content": content,
+                    "filename": filename,
+                    "source": f"Wikimedia Commons: {source_url}"[:200],
+                    "source_url": source_url,
+                    "source_title": source_fields["title"],
+                    "source_description": source_fields["description"],
+                    "source_categories": categories[:MAX_SOURCE_CATEGORIES],
+                    "source_creator": attribution,
+                    "source_licence": licence["licence"],
+                    "source_relevance": relevance,
+                    "acquisition_diagnostics": copy.deepcopy(diagnostics),
+                    "modification_notice": (
+                        "Converted to mono 8 kHz 16-bit PCM for telephone delivery; "
+                        "the source master is retained unchanged."
+                    ),
+                    "attribution": attribution,
+                    "licence": licence["licence"],
+                    "technical_validation_status": "valid",
+                    "technical_metadata": technical,
+                }
+            if downloads_attempted >= MAX_SOURCE_DOWNLOAD_ATTEMPTS:
+                break
+
+        if successful_searches == 0:
+            message = "Wikimedia Commons search failed before returning search results."
+        elif diagnostics["candidates_rejected_for_technical_reasons"]:
+            message = "No licensed candidate passed technical audio validation."
+        else:
+            message = (
+                "No candidate matched the curated queries, relevance requirements, "
+                "and approved licence allowlist."
+            )
+        if diagnostics["network_or_api_error_details"]:
+            message = (
+                f"{message} Network/API detail: "
+                f"{diagnostics['network_or_api_error_details'][0]}"
+            )
+        raise SourceAcquisitionError(message, diagnostics=diagnostics)
 
 
 class GoogleLyriaMusicSource:
@@ -2310,6 +2455,7 @@ class AudioPreparationManager:
         spec,
         before_paid_request=None,
         after_paid_response=None,
+        acquisition_diagnostics_callback=None,
     ):
         if spec.get("source_kind") == "local_procedural":
             content = _pcm_wav_bytes(_procedural_samples(spec["id"]))
@@ -2327,6 +2473,14 @@ class AudioPreparationManager:
                     "Music requires separate composition and recording rights review."
                 )
             source = self.source.acquire(spec, self.library)
+            acquisition_diagnostics = source.pop(
+                "acquisition_diagnostics", None
+            )
+            if (
+                acquisition_diagnostics is not None
+                and acquisition_diagnostics_callback is not None
+            ):
+                acquisition_diagnostics_callback(acquisition_diagnostics)
             relevance = source.get("source_relevance", {})
             if not isinstance(relevance, dict) or relevance.get("status") != "metadata_match":
                 raise SourceAcquisitionError(
@@ -2483,8 +2637,22 @@ class AudioPreparationManager:
                         job_id, item_index, provider_usage
                     )
                 ),
+                acquisition_diagnostics_callback=lambda diagnostics: (
+                    self._save_source_diagnostics(
+                        job_id, item_index, diagnostics
+                    )
+                ),
             )
         return "completed" if _audio_is_usable(asset, self.library) else "needs_review"
+
+    def _save_source_diagnostics(self, job_id, item_index, diagnostics):
+        with self._lock:
+            job = self._jobs[job_id]
+            job["items"][item_index]["source_diagnostics"] = copy.deepcopy(
+                diagnostics
+            )
+            job["updated_at"] = self._now()
+            self._save_jobs()
 
     def _run_job(self, job_id):
         try:
@@ -2594,6 +2762,7 @@ class AudioPreparationManager:
                     item["status"] = "running"
                     item["attempt_count"] = item.get("attempt_count", 0) + 1
                     item["error"] = None
+                    item["source_diagnostics"] = None
                     job["status"] = "running"
                     if job.get("kind") == "collection":
                         eligible_count = sum(
@@ -2626,11 +2795,13 @@ class AudioPreparationManager:
                     result = self._process_item(job_id, pending_index)
                     status = result
                     error_message = None
+                    source_diagnostics = None
                 except PaidRequestUncertain as error:
                     status = "uncertain"
                     error_message = _sanitized_error_message(error) or (
                         "The paid request result and billing are uncertain."
                     )
+                    source_diagnostics = getattr(error, "diagnostics", None)
                 except (
                     AudioLibraryError,
                     AudioStorageLow,
@@ -2640,6 +2811,7 @@ class AudioPreparationManager:
                     ValueError,
                 ) as error:
                     status = "failed"
+                    source_diagnostics = getattr(error, "diagnostics", None)
                     if job.get("kind") == "operator_speech":
                         with self._lock:
                             failed_item = self._jobs[job_id]["items"][pending_index]
@@ -2668,6 +2840,7 @@ class AudioPreparationManager:
                         type(error).__name__,
                     )
                     status = "failed"
+                    source_diagnostics = None
                     error_message = (
                         "Unexpected local preparation error: "
                         f"{type(error).__name__}."
@@ -2677,6 +2850,10 @@ class AudioPreparationManager:
                     item = job["items"][pending_index]
                     item["status"] = status
                     item["error"] = error_message
+                    if source_diagnostics is not None:
+                        item["source_diagnostics"] = copy.deepcopy(
+                            source_diagnostics
+                        )
                     if status == "completed":
                         item["provider_request_state"] = (
                             "recording_saved"

@@ -30,3 +30,27 @@ jobs:
 
       - name: Check patch whitespace
         run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+
+  windows-procedural-audio:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.2"
+
+      - name: Install FFmpeg
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Verify FFmpeg tools
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Run real procedural collection preparation
+        run: python -m unittest discover -s tests -p test_audio_preparation.py -k christmas_procedural_collection_installs_persists_and_previews -v

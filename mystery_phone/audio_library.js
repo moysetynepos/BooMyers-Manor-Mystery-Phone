@@ -529,10 +529,14 @@ function renderJobs(jobs) {
     const itemList = document.createElement("ul");
     for (const jobItem of job.items || []) {
       const child = document.createElement("li");
+      const sourceDiagnostics = jobItem.source_diagnostics;
       child.textContent =
         `${jobItem.asset_id}: ${jobItem.status}` +
         `${jobItem.provider_attempt_count ? ` (${jobItem.provider_attempt_count} TTS request attempts)` : ""}` +
         `${jobItem.paid_request_attempt_count ? ` (${jobItem.paid_request_attempt_count} paid music request attempts)` : ""}` +
+        `${sourceDiagnostics
+          ? ` — Commons: ${sourceDiagnostics.search_queries_attempted || 0} queries; ${sourceDiagnostics.search_results_returned || 0} results; ${sourceDiagnostics.audio_candidates_found || 0} audio candidates; rejected for licensing ${sourceDiagnostics.candidates_rejected_for_licensing || 0}, relevance ${sourceDiagnostics.candidates_rejected_for_relevance || 0}, technical reasons ${sourceDiagnostics.candidates_rejected_for_technical_reasons || 0}; network/API failures ${sourceDiagnostics.network_or_api_failures || 0}.`
+          : ""}` +
         `${jobItem.error ? ` — ${jobItem.error}` : ""}`;
       if (["failed", "uncertain"].includes(jobItem.status)) {
         appendJobAction(child, "Retry this item", async () => {

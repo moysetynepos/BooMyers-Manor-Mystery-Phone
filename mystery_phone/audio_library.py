@@ -1139,7 +1139,7 @@ class AudioLibrary:
                 )
                 os.close(descriptor)
                 self._convert_telephone(temp_master, temp_telephone)
-                with open(temp_telephone, "rb") as telephone_file:
+                with open(temp_telephone, "r+b") as telephone_file:
                     os.fsync(telephone_file.fileno())
                 os.replace(temp_telephone, telephone_path)
                 temp_telephone = None
