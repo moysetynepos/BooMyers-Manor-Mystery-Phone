@@ -6,6 +6,8 @@ Runs in the Home Assistant add-on worker (Python standard library only).
 
 import base64
 import copy
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -86,11 +88,114 @@ GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
 MAX_NOTIFICATION_RECOVERY_REPLAYS = 1
+DEFAULT_PREPARATION_DEADLINE_SECONDS = 1800
+MIN_PREPARATION_DEADLINE_SECONDS = 900
+MAX_PREPARATION_DEADLINE_SECONDS = 3600
 MAX_DIALOGUE_TURNS = 6
 PRODUCTION_DIALOGUE_MIN_WORDS = 50
 PRODUCTION_DIALOGUE_MAX_WORDS = 200
 PRODUCTION_DIALOGUE_RECOMMENDED_MIN_WORDS = 70
 PRODUCTION_DIALOGUE_RECOMMENDED_MAX_WORDS = 130
+_PREPARATION_OPERATION = contextvars.ContextVar(
+    "mystery_phone_preparation_operation", default=None
+)
+
+
+def _preparation_operation_path(job_id):
+    safe_job_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id))[:100]
+    return os.path.join(BASE_DIR, "preparation-progress", f"{safe_job_id}.json")
+
+
+def operation_remaining_seconds():
+    operation = _PREPARATION_OPERATION.get()
+    if operation is None:
+        return None
+    return max(0.0, operation["deadline_monotonic"] - time.monotonic())
+
+
+def emit_preparation_progress(stage, status="in_progress", **details):
+    operation = _PREPARATION_OPERATION.get()
+    if operation is None:
+        return
+    snapshot = {
+        "schema_version": 1,
+        "job_id": operation["job_id"],
+        "status": status,
+        "stage": str(stage)[:100],
+        "elapsed_seconds": round(time.monotonic() - operation["started_monotonic"], 1),
+        "deadline_seconds": operation["deadline_seconds"],
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    snapshot.update(details)
+    try:
+        _atomic_write_json(_preparation_operation_path(operation["job_id"]), snapshot)
+    except OSError:
+        LOGGER.exception(
+            "Could not persist preparation progress for job %s at stage %s",
+            operation["job_id"],
+            stage,
+        )
+    callback = operation.get("progress_callback")
+    if callback is not None:
+        callback(copy.deepcopy(snapshot))
+
+
+@contextmanager
+def preparation_operation(job_id, deadline_seconds, progress_callback=None):
+    if (
+        type(deadline_seconds) is not int
+        or not MIN_PREPARATION_DEADLINE_SECONDS
+        <= deadline_seconds
+        <= MAX_PREPARATION_DEADLINE_SECONDS
+    ):
+        raise ValueError(
+            "Preparation deadline must be an integer between "
+            f"{MIN_PREPARATION_DEADLINE_SECONDS} and "
+            f"{MAX_PREPARATION_DEADLINE_SECONDS} seconds."
+        )
+    started_monotonic = time.monotonic()
+    operation = {
+        "job_id": str(job_id),
+        "started_monotonic": started_monotonic,
+        "deadline_seconds": deadline_seconds,
+        "deadline_monotonic": started_monotonic + deadline_seconds,
+        "progress_callback": progress_callback,
+    }
+    token = _PREPARATION_OPERATION.set(operation)
+    emit_preparation_progress("queued", request_ceiling=None)
+    try:
+        yield
+    except Exception as error:
+        category = getattr(error, "category", None)
+        if not isinstance(category, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_]{0,63}", category
+        ):
+            category = "preparation_failed"
+        emit_preparation_progress(
+            getattr(error, "processing_stage", None)
+            or "preparation",
+            status="failed",
+            failure_category=category,
+            recovery_attempted=getattr(error, "recovery_attempted", False),
+            report_reference=getattr(error, "report_reference", None),
+        )
+        raise
+    finally:
+        _PREPARATION_OPERATION.reset(token)
+
+
+def _require_preparation_time(stage):
+    remaining = operation_remaining_seconds()
+    if remaining is not None and remaining <= 0:
+        emit_preparation_progress(
+            stage,
+            status="failed",
+            failure_category="preparation_deadline_exhausted",
+        )
+        raise GeminiGenerationError(
+            "preparation_deadline_exhausted",
+            processing_stage=stage,
+        )
 
 
 @dataclass(frozen=True)
@@ -3137,15 +3242,51 @@ def _case_voice_profiles(
 # GEMINI REST HELPERS (Standard Library Only — No pip installs required)
 # =============================================================================
 class GeminiRequestError(RuntimeError):
-    def __init__(self, category, status_code=None):
+    def __init__(
+        self,
+        category,
+        status_code=None,
+        provider_reason=None,
+        response_text=None,
+        request_submitted=True,
+    ):
         self.category = category
         self.status_code = status_code
+        self.provider_reason = provider_reason
+        self.response_text = response_text
+        self.request_submitted = request_submitted
         super().__init__(category)
 
 
+def _billing_status_uncertain(error):
+    return isinstance(error, GeminiRequestError) and error.request_submitted and (
+        error.category in {
+            "timeout",
+            "provider_timeout",
+            "network_error",
+            "provider_response_truncated",
+        }
+        or error.status_code in {408, 504}
+    )
+
+
 class GeminiGenerationError(RuntimeError):
-    def __init__(self, category):
+    def __init__(
+        self,
+        category,
+        *,
+        processing_stage=None,
+        request_count=None,
+        request_ceiling=None,
+        recovery_attempted=False,
+        report_reference=None,
+    ):
         self.category = category
+        self.processing_stage = processing_stage
+        self.request_count = request_count
+        self.request_ceiling = request_ceiling
+        self.recovery_attempted = recovery_attempted
+        self.report_reference = report_reference
         super().__init__(f"Generated case failed validation ({category}).")
 
 
@@ -3168,6 +3309,49 @@ def get_api_key():
                 if m:
                     return m.group(1).strip()
     raise RuntimeError("Missing gemini_mystery_api_key in /config/secrets.yaml")
+
+
+def _safe_provider_error(error):
+    try:
+        body = error.read(16384)
+        payload = json.loads(body.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    finally:
+        if error.fp is not None:
+            error.close()
+    details = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(details, dict):
+        return None
+    reason = details.get("status")
+    if not isinstance(reason, str) or re.fullmatch(
+        r"[A-Za-z0-9_.-]{1,80}", reason
+    ) is None:
+        reason = None
+    if not reason:
+        for detail in details.get("details", []):
+            if not isinstance(detail, dict):
+                continue
+            candidate = detail.get("reason")
+            if isinstance(candidate, str) and re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,80}", candidate
+            ):
+                reason = candidate
+                break
+    message = details.get("message", "")
+    if isinstance(message, str):
+        folded = message.casefold()
+        if "invalid json payload" in folded or "invalid argument" in folded:
+            reason = reason or "INVALID_REQUEST_PAYLOAD"
+        elif "model" in folded and (
+            "not found" in folded or "not supported" in folded
+        ):
+            reason = reason or "MODEL_CONFIGURATION"
+        elif "permission" in folded or "access" in folded:
+            reason = reason or "ACCESS_CONFIGURATION"
+        elif "quota" in folded or "resource exhausted" in folded:
+            reason = reason or "QUOTA_EXHAUSTED"
+    return reason
 
 
 def _api_post_once(model, payload, api_key, timeout):
@@ -3196,9 +3380,10 @@ def _api_post_once(model, payload, api_key, timeout):
             if error.code == 429
             else "provider_error"
         )
-        if error.fp is not None:
-            error.close()
-        raise GeminiRequestError(category, status_code=error.code) from None
+        reason = _safe_provider_error(error)
+        raise GeminiRequestError(
+            category, status_code=error.code, provider_reason=reason
+        ) from None
     except http.client.IncompleteRead:
         raise GeminiRequestError("provider_response_truncated") from None
     except urllib.error.URLError as error:
@@ -3217,8 +3402,15 @@ def _api_post_once(model, payload, api_key, timeout):
 
 
 def api_post(model, payload, api_key, timeout=55, before_provider_request=None):
+    remaining = operation_remaining_seconds()
+    if remaining is not None:
+        if remaining <= 0:
+            raise GeminiRequestError(
+                "preparation_deadline_exhausted", request_submitted=False
+            )
+        timeout = min(timeout, max(1, int(remaining)))
     if not GEMINI_REQUEST_SLOT.acquire(blocking=False):
-        raise GeminiRequestError("request_in_progress")
+        raise GeminiRequestError("request_in_progress", request_submitted=False)
 
     outcome = {}
     completed = threading.Event()
@@ -3243,7 +3435,9 @@ def api_post(model, payload, api_key, timeout=55, before_provider_request=None):
         worker.start()
     except RuntimeError:
         GEMINI_REQUEST_SLOT.release()
-        raise GeminiRequestError("request_worker_unavailable") from None
+        raise GeminiRequestError(
+            "request_worker_unavailable", request_submitted=False
+        ) from None
 
     if not completed.wait(timeout):
         raise GeminiRequestError("timeout")
@@ -3324,13 +3518,14 @@ def _log_gemini_text_request(
         LOGGER.warning(
             "Gemini text request failed model=%s thinking_level=%s "
             "purpose=%s duration_seconds=%.3f category=%s status_code=%s "
-            "token_usage=%s",
+            "provider_reason=%s token_usage=%s",
             GEMINI_TEXT_CONFIG.model,
             GEMINI_TEXT_CONFIG.thinking_level,
             request_purpose,
             duration,
             getattr(error, "category", "unexpected_error"),
             getattr(error, "status_code", None),
+            getattr(error, "provider_reason", None),
             _response_token_counts(response),
         )
         return
@@ -3377,7 +3572,9 @@ def gemini_text_json(prompt, api_key, request_purpose="story_generation"):
         try:
             result = json.loads(raw)
         except json.JSONDecodeError:
-            raise GeminiRequestError("response_json_invalid") from None
+            raise GeminiRequestError(
+                "response_json_invalid", response_text=raw
+            ) from None
     except GeminiRequestError as error:
         _log_gemini_text_request(
             request_purpose, started_at, response=response, error=error
@@ -5016,6 +5213,7 @@ def _apply_transition_updates(state, updates):
 
 
 def _render_pending_gameplay_audio(state, pending, output_path):
+    _require_preparation_time("callback_audio_rendering")
     target = copy.deepcopy(state)
     _apply_transition_updates(target, pending.get("updates", {}))
     audio = pending.get("audio", {})
@@ -5049,6 +5247,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             sound_puzzle_recipe=audio.get("sound_puzzle"),
             mix_settings=audio.get("mix_settings"),
         )
+        _require_preparation_time("telephone_audio_processing")
         if audio_mix_key:
             audio["mix_key"] = audio_mix_key
         return
@@ -5075,6 +5274,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
             mix_settings=audio.get("mix_settings"),
             **dialogue_options,
         )
+        _require_preparation_time("telephone_audio_processing")
         if audio_mix_key:
             audio["mix_key"] = audio_mix_key
         return
@@ -6483,7 +6683,7 @@ Post-solve audit (do not consult until after deriving answers):
 def _case_validation_failure_category(error):
     if isinstance(error, json.JSONDecodeError):
         return "response_json_invalid"
-    if isinstance(error, (KeyError, IndexError, TypeError)):
+    if isinstance(error, (AttributeError, KeyError, IndexError, TypeError)):
         return "response_shape_invalid"
 
     message = str(error).casefold()
@@ -6573,6 +6773,283 @@ def _case_validation_failure_category(error):
     return "structural_validation_failed"
 
 
+class GenerationRequestBudget:
+    """Counts every submitted adventure-text request and preserves its response."""
+
+    STANDARD_LIMITS = {"production": 2, "modular": 5}
+    RECOVERY_LIMITS = {"production": 4, "modular": 7}
+
+    def __init__(self, pipeline, maximum_requests=None, report_id=None):
+        if pipeline not in self.STANDARD_LIMITS:
+            raise ValueError("Unsupported adventure generation pipeline.")
+        if maximum_requests is None:
+            maximum_requests = self.RECOVERY_LIMITS[pipeline]
+        if maximum_requests not in {
+            self.STANDARD_LIMITS[pipeline],
+            self.RECOVERY_LIMITS[pipeline],
+        }:
+            raise ValueError("The selected request ceiling is not authorized.")
+        self.pipeline = pipeline
+        self.standard_limit = self.STANDARD_LIMITS[pipeline]
+        self.maximum_requests = maximum_requests
+        self.report_id = report_id or uuid.uuid4().hex
+        self.report_reference = os.path.join(
+            "generation-recovery", f"{self.report_id}.json"
+        )
+        self.report_path = os.path.join(BASE_DIR, self.report_reference)
+        self.request_count = 0
+        self.recovery_count = 0
+        self.attempts = []
+        self.local_corrections = []
+        self.started_at = datetime.now(timezone.utc).isoformat()
+        self.status = "in_progress"
+        self.failure = None
+        directory = os.path.dirname(self.report_path)
+        os.makedirs(directory, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(directory, 0o700)
+        self._save()
+
+    @property
+    def recovery_enabled(self):
+        return self.maximum_requests > self.standard_limit
+
+    def can_request(self, reserve_after=0):
+        return self.request_count + 1 + reserve_after <= self.maximum_requests
+
+    def _save(self):
+        value = {
+            "schema_version": 1,
+            "report_id": self.report_id,
+            "pipeline": self.pipeline,
+            "status": self.status,
+            "started_at": self.started_at,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "standard_request_limit": self.standard_limit,
+            "maximum_authorized_requests": self.maximum_requests,
+            "submitted_request_count": self.request_count,
+            "recovery_request_count": self.recovery_count,
+            "failure": self.failure,
+            "attempts": self.attempts,
+            "local_corrections": self.local_corrections,
+        }
+        try:
+            _atomic_write_json(self.report_path, value)
+            if os.name == "posix":
+                os.chmod(self.report_path, 0o600)
+        except OSError as error:
+            raise GeminiGenerationError(
+                "recovery_archive_write_failed",
+                processing_stage="generation_response_archive",
+                request_count=self.request_count,
+                request_ceiling=self.maximum_requests,
+                recovery_attempted=self.recovery_count > 0,
+                report_reference=self.report_reference,
+            ) from error
+
+    def request(
+        self,
+        prompt,
+        api_key,
+        request_purpose,
+        *,
+        recovery=False,
+        reserve_after=0,
+        retry_transient=True,
+    ):
+        if not self.can_request(reserve_after):
+            raise GeminiGenerationError(
+                "request_budget_exhausted",
+                processing_stage=request_purpose,
+                request_count=self.request_count,
+                request_ceiling=self.maximum_requests,
+                recovery_attempted=self.recovery_count > 0,
+                report_reference=self.report_reference,
+            )
+        _require_preparation_time(request_purpose)
+        self.request_count += 1
+        if recovery:
+            self.recovery_count += 1
+        attempt = {
+            "request_number": self.request_count,
+            "request_purpose": request_purpose,
+            "request_kind": "recovery" if recovery else "standard",
+            "status": "in_progress",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.attempts.append(attempt)
+        self._save()
+        emit_preparation_progress(
+            request_purpose,
+            request_count=self.request_count,
+            recovery_request_count=self.recovery_count,
+            request_ceiling=self.maximum_requests,
+            recovery_attempted=self.recovery_count > 0,
+            report_reference=self.report_reference,
+        )
+        try:
+            response = gemini_text_json(
+                prompt, api_key, request_purpose=request_purpose
+            )
+        except GeminiRequestError as error:
+            attempt.update({
+                "status": "failed",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "failure_category": error.category,
+                "status_code": error.status_code,
+                "provider_reason": error.provider_reason,
+                "billing_status_uncertain": _billing_status_uncertain(error),
+            })
+            if error.response_text is not None:
+                attempt["response_text"] = error.response_text
+            if not error.request_submitted:
+                self.request_count -= 1
+                if recovery:
+                    self.recovery_count -= 1
+                self.attempts.remove(attempt)
+            self._save()
+            emit_preparation_progress(
+                request_purpose,
+                status="request_failed",
+                request_count=self.request_count,
+                recovery_request_count=self.recovery_count,
+                request_ceiling=self.maximum_requests,
+                failure_category=error.category,
+                status_code=error.status_code,
+                recovery_attempted=self.recovery_count > 0,
+                report_reference=self.report_reference,
+            )
+            retryable = (
+                retry_transient
+                and error.request_submitted
+                and error.category == "provider_error"
+                and error.status_code in {500, 502, 503}
+                and self.can_request(reserve_after)
+            )
+            if retryable:
+                return self.request(
+                    prompt,
+                    api_key,
+                    request_purpose,
+                    recovery=True,
+                    reserve_after=reserve_after,
+                    retry_transient=False,
+                )
+            raise
+        except GeminiGenerationError:
+            raise
+        except Exception as error:
+            attempt.update({
+                "status": "failed",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "failure_category": "unexpected_error",
+            })
+            self._save()
+            raise GeminiGenerationError(
+                "generation_request_failed",
+                processing_stage=request_purpose,
+                request_count=self.request_count,
+                request_ceiling=self.maximum_requests,
+                recovery_attempted=self.recovery_count > 0,
+                report_reference=self.report_reference,
+            ) from error
+        attempt.update({
+            "status": "response_received",
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "response": copy.deepcopy(response),
+        })
+        self._save()
+        emit_preparation_progress(
+            request_purpose,
+            request_count=self.request_count,
+            recovery_request_count=self.recovery_count,
+            request_ceiling=self.maximum_requests,
+            recovery_attempted=self.recovery_count > 0,
+            report_reference=self.report_reference,
+        )
+        return response
+
+    def record_local_correction(
+        self, request_purpose, category, original_response, corrected_response
+    ):
+        self.local_corrections.append({
+            "request_purpose": request_purpose,
+            "category": category,
+            "original_response": copy.deepcopy(original_response),
+            "corrected_response": copy.deepcopy(corrected_response),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        self._save()
+
+    def finish(self, status="completed", failure=None, final_stage=None):
+        self.status = status
+        self.failure = failure
+        try:
+            self._save()
+        finally:
+            emit_preparation_progress(
+                final_stage or "adventure_generation",
+                status=status,
+                request_count=self.request_count,
+                recovery_request_count=self.recovery_count,
+                request_ceiling=self.maximum_requests,
+                recovery_attempted=self.recovery_count > 0,
+                failure_category=(
+                    failure.get("category") if isinstance(failure, dict) else None
+                ),
+                report_reference=self.report_reference,
+            )
+
+    def generation_error(self, category, stage):
+        return GeminiGenerationError(
+            category,
+            processing_stage=stage,
+            request_count=self.request_count,
+            request_ceiling=self.maximum_requests,
+            recovery_attempted=self.recovery_count > 0,
+            report_reference=self.report_reference,
+        )
+
+
+def _case_correction_prompt(original, category, diagnostic, stage, difficulty):
+    content_json = json.dumps(original, ensure_ascii=False)
+    return f"""
+You are correcting one failed adventure-generation response. Return ONLY the
+complete corrected JSON object in the same schema; do not add commentary.
+Pipeline stage: {stage}
+Precise validation category: {category}
+Validation diagnostic: {diagnostic}
+Selected puzzle difficulty: {difficulty}
+
+Original response (preserve its story, characters, continuity, puzzle
+dependencies, answers, and all unaffected valid fields):
+{content_json}
+
+Make the smallest necessary correction. Do not invent missing evidence,
+unstated facts, clues, or private details. If the defect concerns a hint, keep
+it useful and progressive but do not state the answer or provide values or
+ordering that uniquely determines it; leave one meaningful final inference or
+action for the player. If the response is malformed, return a complete valid
+object with the original content preserved wherever possible.
+""".strip()
+
+
+def _review_format_correction_prompt(original, category, review_prompt):
+    return f"""
+You are correcting the JSON structure of an independent, answer-blind puzzle
+review response. Return ONLY the complete corrected review JSON object in the
+same schema. Do not change or invent any review finding, stage assessment,
+reasoning, or recommendation. Do not request or infer puzzle answers.
+Precise validation category: {category}
+
+Original answer-blind review instructions:
+{review_prompt}
+
+Original review response:
+{json.dumps(original, ensure_ascii=False)}
+""".strip()
+
+
 def _history_context(history=None):
     rows = []
     cases = history if history is not None else _recent_case_history()
@@ -6615,7 +7092,8 @@ def _configured_generation_path(generation_path, christmas):
 
 def _generate_modular_case_state(
     theme_code, theme, difficulty, diff, api_key, persist_active,
-    selected_creative_context=None, selected_private_profile=None
+    selected_creative_context=None, selected_private_profile=None,
+    max_text_requests=None,
 ):
     private_profile = (
         validate_private_profile(selected_private_profile)
@@ -6691,6 +7169,9 @@ def _generate_modular_case_state(
         return snapshots
 
     private_context = _profile_prompt_context(private_profile, theme_code)
+    request_budget = GenerationRequestBudget(
+        "modular", maximum_requests=max_text_requests
+    )
     previous_state = load_state()
     recent_history = _recent_case_history()
     if previous_state and isinstance(previous_state.get("case"), dict):
@@ -6748,19 +7229,76 @@ def _generate_modular_case_state(
             audio_catalog=audio_catalog,
             puzzle_audio_catalog=puzzle_audio_catalog,
             validate_puzzle_audio=validate_puzzle_audio,
+            generation_request_budget=request_budget,
         )
     except modular_generation.ModularGenerationError as error:
-        raise GeminiGenerationError(error.category) from None
+        request_budget.finish(
+            "failed",
+            {
+                "category": error.category,
+                "processing_stage": "modular_generation",
+                "diagnostics": error.diagnostics,
+            },
+            final_stage="modular_generation",
+        )
+        raise request_budget.generation_error(
+            error.category, "modular_generation"
+        ) from None
+    except GeminiGenerationError as error:
+        request_budget.finish(
+            "failed",
+            {
+                "category": error.category,
+                "processing_stage": error.processing_stage
+                or "modular_generation",
+            },
+            final_stage=error.processing_stage or "modular_generation",
+        )
+        raise request_budget.generation_error(
+            error.category, error.processing_stage or "modular_generation"
+        ) from error
+    except GeminiRequestError as error:
+        category = (
+            f"provider_http_{error.status_code}_{error.provider_reason.lower()}"
+            if error.status_code and error.provider_reason
+            else error.category
+        )
+        request_budget.finish(
+            "failed",
+            {
+                "category": category,
+                "processing_stage": "modular_generation",
+                "status_code": error.status_code,
+                "provider_reason": error.provider_reason,
+                "billing_status_uncertain": _billing_status_uncertain(error),
+            },
+            final_stage="modular_generation",
+        )
+        raise request_budget.generation_error(
+            category, "modular_generation"
+        ) from None
+    except Exception as error:
+        request_budget.finish(
+            "failed",
+            {
+                "category": "unexpected_generation_error",
+                "processing_stage": "modular_generation",
+            },
+            final_stage="modular_generation",
+        )
+        raise request_budget.generation_error(
+            "unexpected_generation_error", "modular_generation"
+        ) from error
 
-    opposition = case_data["story_foundation"]["opposing_force"]
-    villain_name = opposition["name"]
-    _validate_comparison_antagonist(creative_context, opposition)
-    case_data["creative_selection"] = creative_resources.selection_metadata(
-        creative_context
-    )
-    case_id = uuid.uuid4().hex
-    scene_audio_catalog = audio_catalog(case_data["story_foundation"])
     try:
+        opposition = case_data["story_foundation"]["opposing_force"]
+        villain_name = opposition["name"]
+        _validate_comparison_antagonist(creative_context, opposition)
+        case_data["creative_selection"] = creative_resources.selection_metadata(
+            creative_context
+        )
+        case_id = uuid.uuid4().hex
+        scene_audio_catalog = audio_catalog(case_data["story_foundation"])
         _pin_generated_audio_cues(
             case_data,
             scene_audio_catalog,
@@ -6769,13 +7307,42 @@ def _generate_modular_case_state(
             audio_selection["interpretation_id"],
             deterministic_key=case_id,
         )
-    except audio_library.AudioLibraryError as error:
-        raise GeminiGenerationError(
-            "stage_audio_cue_validation_failed"
+        case_data["voice_profiles"] = _case_voice_profiles(
+            case_data,
+            villain_name,
+            recent_history,
+            creative_context,
+            private_profile,
+        )
+    except (audio_library.AudioLibraryError, GeminiGenerationError) as error:
+        category = (
+            error.category
+            if isinstance(error, GeminiGenerationError)
+            else "stage_audio_cue_validation_failed"
+        )
+        request_budget.finish(
+            "failed",
+            {
+                "category": category,
+                "processing_stage": "modular_case_finalization",
+            },
+            final_stage="modular_case_finalization",
+        )
+        raise request_budget.generation_error(
+            category, "modular_case_finalization"
         ) from error
-    case_data["voice_profiles"] = _case_voice_profiles(
-        case_data, villain_name, recent_history, creative_context, private_profile
-    )
+    except Exception as error:
+        request_budget.finish(
+            "failed",
+            {
+                "category": "modular_case_finalization_failed",
+                "processing_stage": "modular_case_finalization",
+            },
+            final_stage="modular_case_finalization",
+        )
+        raise request_budget.generation_error(
+            "modular_case_finalization_failed", "modular_case_finalization"
+        ) from error
     state = {
         "active": True,
         "theme_code": theme_code,
@@ -6791,7 +7358,12 @@ def _generate_modular_case_state(
         "hint_index": 0,
         "villain_name": villain_name,
         "case": case_data,
+        "generation_recovery_report": request_budget.report_reference,
+        "generation_request_count": request_budget.request_count,
+        "generation_request_ceiling": request_budget.maximum_requests,
+        "generation_recovery_attempted": request_budget.recovery_count > 0,
     }
+    request_budget.finish(final_stage="modular_generation")
     if persist_active:
         save_state(state)
     return state
@@ -6870,7 +7442,7 @@ def _validate_comparison_creative_context(theme_code, context):
 def generate_full_case(
     theme_code, difficulty, api_key, stage_count=None, persist_active=True,
     christmas=False, generation_path=None, creative_context=None,
-    private_profile=None
+    private_profile=None, max_text_requests=None
 ):
     if theme_code == "50" and creative_context is not None:
         theme_code = creative_context.get("dial_code")
@@ -6893,6 +7465,12 @@ def generate_full_case(
             raise ValueError(
                 "The modular experimental pipeline supports exactly five stages."
             )
+        modular_options = {
+            "selected_creative_context": creative_context,
+            "selected_private_profile": private_profile,
+        }
+        if max_text_requests is not None:
+            modular_options["max_text_requests"] = max_text_requests
         return _generate_modular_case_state(
             theme_code,
             theme,
@@ -6900,8 +7478,7 @@ def generate_full_case(
             diff,
             api_key,
             persist_active,
-            selected_creative_context=creative_context,
-            selected_private_profile=private_profile,
+            **modular_options,
         )
     if stage_count is None:
         stage_count = choose_stage_count(difficulty)
@@ -7284,11 +7861,14 @@ each failure ending is dramatic and faithful to the theme.
 {calibration_prompt}
 """
 
-    try:
-        case_data = validate_case_data(
-            gemini_text_json(
-                prompt, api_key, request_purpose="story_generation"
-            ),
+    request_budget = GenerationRequestBudget(
+        "production", maximum_requests=max_text_requests
+    )
+    generated_case_id = uuid.uuid4().hex
+
+    def validate_generated_response(response):
+        return validate_case_data(
+            copy.deepcopy(response),
             max_lives,
             expected_stage_count=stage_count,
             require_speaker_dialogue=True,
@@ -7304,44 +7884,262 @@ each failure ending is dramatic and faithful to the theme.
             require_puzzle_metadata=True,
             require_character_voice_directions=True,
         )
-        case_data["creative_selection"] = creative_resources.selection_metadata(
+
+    def enrich_generated_case(value):
+        value["creative_selection"] = creative_resources.selection_metadata(
             creative_context
         )
-        generated_case_id = uuid.uuid4().hex
         _pin_generated_audio_evidence(
-            case_data,
+            value,
             puzzle_audio_catalog,
             creative_context["theme_id"],
             creative_context["character_ids"],
             creative_context["interpretation_id"],
         )
         _pin_generated_audio_cues(
-            case_data,
+            value,
             audio_prompt_catalog,
             creative_context["theme_id"],
             creative_context["character_ids"],
             creative_context["interpretation_id"],
             deterministic_key=generated_case_id,
         )
-        case_data["voice_profiles"] = _case_voice_profiles(
-            case_data,
+        value["voice_profiles"] = _case_voice_profiles(
+            value,
             villain["name"],
             recent_history,
             creative_context,
             private_profile,
         )
-        review = gemini_text_json(
-            _case_review_prompt(case_data, difficulty, christmas=christmas),
-            api_key,
-            request_purpose="puzzle_review",
+        return value
+
+    def repair_generated_response(
+        original_response, error, reserve_after, initial_category=None
+    ):
+        category = initial_category or _case_validation_failure_category(error)
+        current_response = original_response
+        last_error = error
+        while request_budget.can_request(reserve_after):
+            correction_prompt = _case_correction_prompt(
+                current_response,
+                category,
+                str(last_error)[:1200],
+                "production_story_generation",
+                difficulty,
+            )
+            try:
+                corrected = request_budget.request(
+                    correction_prompt,
+                    api_key,
+                    "story_generation",
+                    recovery=True,
+                    reserve_after=reserve_after,
+                )
+            except GeminiRequestError as request_error:
+                if (
+                    request_error.response_text is not None
+                    and request_budget.can_request(reserve_after)
+                ):
+                    current_response = request_error.response_text
+                    last_error = request_error
+                    category = request_error.category
+                    continue
+                else:
+                    raise
+            try:
+                return validate_generated_response(corrected)
+            except (
+                AttributeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ) as correction_error:
+                current_response = corrected
+                last_error = correction_error
+                category = _case_validation_failure_category(
+                    correction_error
+                )
+        raise last_error
+
+    try:
+        _require_preparation_time("production_story_generation")
+        try:
+            response = request_budget.request(
+                prompt,
+                api_key,
+                "story_generation",
+                reserve_after=1,
+            )
+        except GeminiRequestError as request_error:
+            if (
+                request_error.response_text is None
+                or not request_budget.can_request(1)
+            ):
+                raise
+            case_data = repair_generated_response(
+                request_error.response_text,
+                request_error,
+                reserve_after=1,
+                initial_category=request_error.category,
+            )
+        else:
+            try:
+                case_data = validate_generated_response(response)
+            except (
+                AttributeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ) as validation_error:
+                case_data = repair_generated_response(
+                    response, validation_error, reserve_after=1
+                )
+        case_data = enrich_generated_case(case_data)
+
+        review_prompt = _case_review_prompt(
+            case_data, difficulty, christmas=christmas
         )
-        validate_puzzle_review(
-            review, case_data, difficulty=difficulty, christmas=christmas
+        try:
+            review = request_budget.request(
+                review_prompt, api_key, "puzzle_review"
+            )
+        except GeminiRequestError as request_error:
+            if request_error.response_text is None or not request_budget.can_request():
+                raise
+            review = request_budget.request(
+                _review_format_correction_prompt(
+                    request_error.response_text,
+                    request_error.category,
+                    review_prompt,
+                ),
+                api_key,
+                "puzzle_review",
+                recovery=True,
+            )
+        try:
+            validate_puzzle_review(
+                review, case_data, difficulty=difficulty, christmas=christmas
+            )
+        except (
+            AttributeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as review_error:
+            if not request_budget.can_request(1):
+                raise
+            category = _case_validation_failure_category(review_error)
+            corrected_response = request_budget.request(
+                _case_correction_prompt(
+                    case_data,
+                    category,
+                    str(review_error)[:1200],
+                    "independent_puzzle_review_correction",
+                    difficulty,
+                ),
+                api_key,
+                "story_generation",
+                recovery=True,
+                reserve_after=1,
+            )
+            try:
+                case_data = enrich_generated_case(
+                    validate_generated_response(corrected_response)
+                )
+            except (
+                AttributeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ) as correction_error:
+                raise GeminiGenerationError(
+                    _case_validation_failure_category(correction_error),
+                    processing_stage="puzzle_review_correction_validation",
+                    request_count=request_budget.request_count,
+                    request_ceiling=request_budget.maximum_requests,
+                    recovery_attempted=request_budget.recovery_count > 0,
+                    report_reference=request_budget.report_reference,
+                ) from None
+            review_prompt = _case_review_prompt(
+                case_data, difficulty, christmas=christmas
+            )
+            review = request_budget.request(
+                review_prompt,
+                api_key,
+                "puzzle_review",
+                recovery=True,
+            )
+            validate_puzzle_review(
+                review, case_data, difficulty=difficulty, christmas=christmas
+            )
+    except GeminiGenerationError as error:
+        LOGGER.warning(
+            "Generated case failed validation category=%s stage=%s "
+            "requests=%s/%s recovery_attempted=%s",
+            error.category,
+            error.processing_stage or "production_generation",
+            request_budget.request_count,
+            request_budget.maximum_requests,
+            request_budget.recovery_count > 0,
         )
+        request_budget.finish(
+            "failed",
+            {
+                "category": error.category,
+                "processing_stage": error.processing_stage
+                or "production_generation",
+            },
+            final_stage=error.processing_stage or "production_generation",
+        )
+        raise request_budget.generation_error(
+            error.category,
+            error.processing_stage or "production_generation",
+        ) from error
+    except GeminiRequestError as error:
+        stage = "puzzle_review" if request_budget.request_count >= 2 else "story_generation"
+        category = (
+            f"provider_http_{error.status_code}_{error.provider_reason.lower()}"
+            if error.status_code and error.provider_reason
+            else error.category
+        )
+        request_budget.finish(
+            "failed",
+            {
+                "category": category,
+                "processing_stage": stage,
+                "status_code": error.status_code,
+                "provider_reason": error.provider_reason,
+                "billing_status_uncertain": _billing_status_uncertain(error),
+            },
+            final_stage=stage,
+        )
+        raise request_budget.generation_error(category, stage) from None
     except (KeyError, IndexError, TypeError, ValueError) as error:
         category = _case_validation_failure_category(error)
-        LOGGER.warning("Generated case failed validation category=%s", category)
-        raise GeminiGenerationError(category) from None
+        LOGGER.warning(
+            "Generated case failed validation category=%s requests=%s/%s "
+            "recovery_attempted=%s",
+            category,
+            request_budget.request_count,
+            request_budget.maximum_requests,
+            request_budget.recovery_count > 0,
+        )
+        request_budget.finish(
+            "failed",
+            {
+                "category": category,
+                "processing_stage": "production_validation",
+            },
+            final_stage="production_validation",
+        )
+        raise request_budget.generation_error(
+            category, "production_validation"
+        ) from None
+    request_budget.finish(final_stage="production_generation")
 
     state = {
         "active": True,
@@ -7358,6 +8156,10 @@ each failure ending is dramatic and faithful to the theme.
         "hint_index": 0,
         "villain_name": villain["name"],
         "case": case_data,
+        "generation_recovery_report": request_budget.report_reference,
+        "generation_request_count": request_budget.request_count,
+        "generation_request_ceiling": request_budget.maximum_requests,
+        "generation_recovery_attempted": request_budget.recovery_count > 0,
     }
     if persist_active:
         save_state(state)

@@ -130,6 +130,7 @@ class ProductionLiveTestControls(unittest.TestCase):
             confirmation="RUN",
             request_timeout_seconds=120,
             generation_path="production",
+            request_policy="strict",
             progress_callback=production_live_test._print_progress_update,
         )
 
@@ -179,6 +180,7 @@ class ProductionLiveTestControls(unittest.TestCase):
             confirmation="RUN",
             request_timeout_seconds=120,
             generation_path="modular_experimental",
+            request_policy="strict",
             progress_callback=production_live_test._print_progress_update,
         )
 
@@ -468,15 +470,19 @@ class ProductionLiveTestControls(unittest.TestCase):
 
             self.assertEqual(report["status"], "failed")
             self.assertEqual(report["actual_request_count"], 1)
+            self.assertEqual(len(report["errors"]), 1)
             self.assertEqual(
-                report["errors"],
-                [
-                    {
-                        "category": "case_response_not_object",
-                        "exception_type": "GeminiGenerationError",
-                    }
-                ],
+                report["errors"][0]["category"], "case_response_not_object"
             )
+            self.assertEqual(
+                report["errors"][0]["exception_type"], "GeminiGenerationError"
+            )
+            self.assertEqual(
+                report["errors"][0]["processing_stage"],
+                "production_validation",
+            )
+            self.assertEqual(report["errors"][0]["request_count"], 1)
+            self.assertEqual(report["errors"][0]["request_ceiling"], 2)
             self.assertEqual(report["error_category"], "case_response_not_object")
             self.assertEqual(
                 report["validation_failures"], ["case_response_not_object"]
@@ -593,7 +599,18 @@ class ProductionLiveTestControls(unittest.TestCase):
                 }
                 if status_code is not None:
                     expected_error["status_code"] = status_code
-                self.assertEqual(report["errors"], [expected_error])
+                    expected_error["billing_status_uncertain"] = status_code == 504
+                self.assertEqual(len(report["errors"]), 1)
+                for field, value in expected_error.items():
+                    self.assertEqual(report["errors"][0][field], value)
+                self.assertEqual(
+                    report["errors"][0]["generation_failure"]["category"],
+                    category,
+                )
+                self.assertEqual(
+                    report["errors"][0]["generation_failure"]["exception_type"],
+                    "GeminiGenerationError",
+                )
                 self.assertEqual(post.call_count, 1)
                 self.assertEqual(len(report["request_durations_seconds"]), 1)
                 self.assertEqual(

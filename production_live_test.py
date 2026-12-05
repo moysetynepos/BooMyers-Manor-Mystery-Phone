@@ -24,6 +24,11 @@ PIPELINE_REQUEST_BUDGETS = {
     "production": MAX_API_REQUESTS,
     "modular_experimental": engine.modular_generation.MAX_REQUESTS,
 }
+PIPELINE_RECOVERY_REQUEST_BUDGETS = {
+    "production": 4,
+    "modular_experimental": 7,
+}
+REQUEST_POLICIES = ("strict", "recovery-enabled")
 REVIEW_CHECKS = {
     "answer_follows",
     "sufficient_information",
@@ -175,6 +180,22 @@ def _sanitized_error(error):
             and error.status_code is not None
         ):
             sanitized["status_code"] = error.status_code
+            if error.provider_reason:
+                sanitized["provider_reason"] = error.provider_reason
+            sanitized["billing_status_uncertain"] = (
+                engine._billing_status_uncertain(error)
+            )
+        if isinstance(error, engine.GeminiGenerationError):
+            for name in (
+                "processing_stage",
+                "request_count",
+                "request_ceiling",
+                "recovery_attempted",
+                "report_reference",
+            ):
+                value = getattr(error, name, None)
+                if value is not None:
+                    sanitized[name] = value
         return sanitized
     if isinstance(error, urllib.error.HTTPError):
         return {
@@ -518,6 +539,7 @@ def run_confirmed_live_test(
     confirmation=None,
     request_timeout_seconds=None,
     generation_path="production",
+    request_policy="strict",
     theme_code="11",
     difficulty=1,
     creative_context=None,
@@ -534,6 +556,8 @@ def run_confirmed_live_test(
         or generation_path not in PIPELINE_REQUEST_BUDGETS
     ):
         raise ValueError("Unsupported generation pipeline.")
+    if request_policy not in REQUEST_POLICIES:
+        raise ValueError("Unsupported request ceiling policy.")
     if (
         not isinstance(theme_code, str)
         or theme_code != "50" and theme_code not in engine.THEMES
@@ -543,7 +567,12 @@ def run_confirmed_live_test(
         raise ValueError("Unsupported adventure difficulty.")
     if progress_callback is not None and not callable(progress_callback):
         raise ValueError("Progress callback must be callable.")
-    maximum_request_count = PIPELINE_REQUEST_BUDGETS[generation_path]
+    request_limits = (
+        PIPELINE_REQUEST_BUDGETS
+        if request_policy == "strict"
+        else PIPELINE_RECOVERY_REQUEST_BUDGETS
+    )
+    maximum_request_count = request_limits[generation_path]
 
     base_config = engine.GEMINI_TEXT_CONFIG
     config = engine.GeminiTextConfig(
@@ -642,6 +671,7 @@ def run_confirmed_live_test(
             {
                 "schema_version": 1,
                 "pipeline": generation_path,
+                "request_policy": request_policy,
                 "model": config.model,
                 "maximum_authorized_requests": maximum_request_count,
                 "attempted_provider_requests": metrics["request_count"],
@@ -981,6 +1011,7 @@ def run_confirmed_live_test(
                 generation_path=generation_path,
                 creative_context=creative_context,
                 private_profile=private_profile,
+                max_text_requests=maximum_request_count,
             )
             generation_duration = round(
                 time.monotonic() - generation_started_at, 3
@@ -1000,8 +1031,19 @@ def run_confirmed_live_test(
         generation_duration = round(time.monotonic() - generation_started_at, 3)
 
     errors = list(metrics["errors"])
-    if failure and failure not in errors:
-        errors.append(failure)
+    if failure:
+        matching_error = next(
+            (
+                error
+                for error in reversed(errors)
+                if error.get("category") == failure.get("category")
+            ),
+            None,
+        )
+        if matching_error is None:
+            errors.append(failure)
+        elif matching_error != failure:
+            matching_error["generation_failure"] = failure
     error_category = (
         metrics["validation_failures"][0]
         if metrics["validation_failures"]
@@ -1123,6 +1165,7 @@ def run_confirmed_live_test(
         if failure.get("category") == "cancelled"
         else "failed",
         "generation_path": generation_path,
+        "request_policy": request_policy,
         "theme_code": theme_code,
         "difficulty": difficulty,
         "creative_selection": (
@@ -1135,6 +1178,9 @@ def run_confirmed_live_test(
         "thinking_level": config.thinking_level,
         "request_timeout_seconds": config.request_timeout_seconds,
         "maximum_request_count": maximum_request_count,
+        "recovery_request_allowance": (
+            maximum_request_count - PIPELINE_REQUEST_BUDGETS[generation_path]
+        ),
         "actual_request_count": metrics["request_count"],
         "successful_request_count": metrics["successful_request_count"],
         "failed_request_count": metrics["failed_request_count"],
@@ -1210,8 +1256,16 @@ def main(argv=None):
         choices=tuple(PIPELINE_REQUEST_BUDGETS),
         default="production",
         help=(
-            "select production (2-request default) or the explicitly experimental "
-            "modular path (up to 5 requests)"
+            "select production or the modular experimental path"
+        ),
+    )
+    parser.add_argument(
+        "--request-policy",
+        choices=REQUEST_POLICIES,
+        default="strict",
+        help=(
+            "strict keeps the existing 2/5-request ceiling; recovery-enabled "
+            "allows up to 4/7 requests for targeted recovery"
         ),
     )
     args = parser.parse_args([] if argv is None else argv)
@@ -1239,11 +1293,26 @@ def main(argv=None):
     print(f"Model: {request_config.model}")
     print(f"Thinking level: {request_config.thinking_level}")
     print(f"Request timeout: {request_config.request_timeout_seconds} seconds")
-    maximum_request_count = PIPELINE_REQUEST_BUDGETS[args.pipeline]
+    request_limits = (
+        PIPELINE_REQUEST_BUDGETS
+        if args.request_policy == "strict"
+        else PIPELINE_RECOVERY_REQUEST_BUDGETS
+    )
+    maximum_request_count = request_limits[args.pipeline]
     print(f"Generation pipeline: {args.pipeline}")
+    print(f"Request policy: {args.request_policy}")
     print(
         f"Maximum requests: {maximum_request_count} Gemini text requests "
-        "(one request per pipeline step; no retries or model fallback)."
+        "including failed and billing-uncertain submitted attempts."
+    )
+    print(
+        "Targeted recovery allowance: "
+        f"{maximum_request_count - PIPELINE_REQUEST_BUDGETS[args.pipeline]}"
+    )
+    print(
+        "Eligible confirmed HTTP 500/502/503 failures may receive one retry "
+        "within this ceiling; billing-uncertain requests and unchanged "
+        "validation failures are never repeated."
     )
     print("No TTS, Home Assistant, Asterisk, or telephone actions are used.")
     print(
@@ -1269,6 +1338,7 @@ def main(argv=None):
         confirmation="RUN",
         request_timeout_seconds=request_config.request_timeout_seconds,
         generation_path=args.pipeline,
+        request_policy=args.request_policy,
         progress_callback=_print_progress_update,
     )
     print("Spoiler-free live validation report:")

@@ -34,6 +34,7 @@ if __package__:
     from .audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryError,
+        AudioQualityError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
         MAX_CUE_DURATION_SECONDS,
@@ -54,6 +55,7 @@ else:
     from audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryError,
+        AudioQualityError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
         MAX_CUE_DURATION_SECONDS,
@@ -1303,12 +1305,21 @@ def _recording_origin(asset):
 
 def _audio_is_usable(asset, library=None):
     technical = asset.get("technical_metadata", {})
+    if not isinstance(technical, dict):
+        return False
+    approval_status = technical.get("approval_status")
     if (
         technical.get("validation_status") != "valid"
         or technical.get("telephone_conversion_status") != "valid"
+        or approval_status in ("needs_review", "rejected")
     ):
         return False
-    quality = technical.get("quality", {}).get("status")
+    quality_data = technical.get("quality")
+    quality = (
+        quality_data.get("status")
+        if isinstance(quality_data, dict)
+        else None
+    )
     if quality not in {None, "valid"}:
         return False
     if library is None:
@@ -1318,6 +1329,44 @@ def _audio_is_usable(asset, library=None):
         return path.is_file() and path.stat().st_size > 44
     except (AudioLibraryError, OSError, KeyError, TypeError):
         return False
+
+
+def _audio_review_reason(asset, library=None):
+    technical = asset.get("technical_metadata", {})
+    if not isinstance(technical, dict):
+        return "Technical recording validation metadata is missing."
+    if technical.get("validation_status") != "valid":
+        return "The master recording has not passed technical validation."
+    if technical.get("telephone_conversion_status") != "valid":
+        return "The telephone derivative has not passed WAV conversion validation."
+    quality = technical.get("quality")
+    if isinstance(quality, dict) and quality.get("status") not in {None, "valid"}:
+        return (
+            "Telephone audio quality needs review: "
+            f"{quality.get('status')}; peak {quality.get('peak_dbfs')} dBFS, "
+            f"RMS {quality.get('rms_dbfs')} dBFS, clipped fraction "
+            f"{quality.get('clipped_fraction')}. Expected peak at least "
+            "-54.19 and below -0.46 dBFS, RMS at least -66.23 and below "
+            "-6.23 dBFS, and clipped fraction at most 0.001."
+        )
+    approval_status = technical.get("approval_status")
+    if approval_status in ("needs_review", "rejected"):
+        reason = technical.get("quality_review_reason")
+        if isinstance(reason, str) and reason.strip():
+            return f"Owner review required: {reason.strip()}"
+        return (
+            "This recording is marked as needing owner approval. Review the "
+            "saved telephone derivative, then replace it with an approved "
+            "recording before it can enter the playable catalogue."
+        )
+    if library is not None:
+        try:
+            path = library._safe_path(asset["telephone_file_reference"])
+            if not path.is_file() or path.stat().st_size <= 44:
+                return "The saved telephone derivative is missing or empty."
+        except (AudioLibraryError, OSError, KeyError, TypeError):
+            return "The saved telephone derivative cannot be safely read."
+    return "The recording is not approved for telephone playback."
 
 
 def prepare_operator_phrase(
@@ -2221,6 +2270,11 @@ class AudioPreparationManager:
                         if needs_review
                         else None
                     ),
+                    "review_reason": (
+                        _audio_review_reason(needs_review, self.library)
+                        if needs_review
+                        else None
+                    ),
                 }
             )
         missing = sum(item["state"] == "missing" for item in items)
@@ -3007,6 +3061,40 @@ class AudioPreparationManager:
                 "The manifest entry has no automatic preparation adapter."
             )
         technical = self.library.validate_audio_candidate(content, filename)
+        telephone_gain_db = 0.0
+        initial_quality = technical.get("quality", {})
+        quality_status = initial_quality.get("status")
+        if quality_status in {"high_level_review", "silent_or_near_silent"}:
+            peak_dbfs = float(initial_quality.get("peak_dbfs", -120.0))
+            rms_dbfs = float(initial_quality.get("rms_dbfs", -120.0))
+            if quality_status == "high_level_review":
+                telephone_gain_db = min(
+                    -2.0 - peak_dbfs,
+                    -12.0 - rms_dbfs,
+                )
+            else:
+                telephone_gain_db = min(
+                    18.0,
+                    -26.0 - rms_dbfs,
+                    -3.0 - peak_dbfs,
+                )
+            telephone_gain_db = round(
+                max(-24.0, min(24.0, telephone_gain_db)), 3
+            )
+            if telephone_gain_db:
+                recovered_technical = self.library.validate_audio_candidate(
+                    content,
+                    filename,
+                    telephone_gain_db=telephone_gain_db,
+                )
+                technical = recovered_technical
+                source["telephone_quality_local_recovery"] = {
+                    "method": "deterministic_telephone_gain_adjustment",
+                    "gain_db": telephone_gain_db,
+                    "original_quality": initial_quality,
+                    "recovered_quality": technical.get("quality", {}),
+                    "provider_request_made": False,
+                }
         limits = spec.get("suggested_duration_limits", {})
         duration = technical["duration_seconds"]
         minimum_duration = float(limits.get("minimum_seconds", 0.0))
@@ -3056,15 +3144,86 @@ class AudioPreparationManager:
                 "The recording exceeds the curated maximum "
                 f"({duration:.3f}s measured; {maximum_duration:.3f}s expected)."
             )
-        if technical.get("quality", {}).get("status") != "valid":
-            raise AudioLibraryError("The telephone derivative needs audio-quality review.")
+        quality = technical.get("quality", {})
+        with self._lock:
+            if item is not None:
+                item["processing_stage"] = "telephone_quality_validation"
+                item["telephone_quality_diagnostics"] = {
+                    "quality_status": quality.get("status"),
+                    "peak_dbfs": quality.get("peak_dbfs"),
+                    "rms_dbfs": quality.get("rms_dbfs"),
+                    "clipped_fraction": quality.get("clipped_fraction"),
+                    "sample_count": quality.get("sample_count"),
+                    "acceptable_ranges": {
+                        "peak_dbfs": "at least -54.19 dBFS and below -0.46 dBFS",
+                        "rms_dbfs": "at least -66.23 dBFS and below -6.23 dBFS",
+                        "clipped_fraction": "at most 0.001",
+                    },
+                    "quality_measurement": quality.get("measurement"),
+                    "local_gain_recovery_db": telephone_gain_db,
+                }
+                self._save_jobs()
+        if quality.get("status") != "valid":
+            master_reference = None
+            if item is not None:
+                saved_response = self._response_path(item)
+                if saved_response is not None:
+                    master_reference = saved_response.relative_to(
+                        self.root
+                    ).as_posix()
+            diagnostic = {
+                "processing_stage": "telephone_quality_validation",
+                "failed_quality_check": quality.get("status", "quality_measurement_missing"),
+                "measured": {
+                    "peak_dbfs": quality.get("peak_dbfs"),
+                    "rms_dbfs": quality.get("rms_dbfs"),
+                    "clipped_fraction": quality.get("clipped_fraction"),
+                    "sample_count": quality.get("sample_count"),
+                },
+                "expected": {
+                    "peak_dbfs": "at least -54.19 dBFS and below -0.46 dBFS",
+                    "rms_dbfs": "at least -66.23 dBFS and below -6.23 dBFS",
+                    "clipped_fraction": "at most 0.001",
+                },
+                "master_duration_seconds": duration,
+                "master_reference": master_reference,
+                "deterministic_local_recovery_possible": False,
+                "local_gain_recovery_attempted": telephone_gain_db != 0.0,
+                "local_gain_recovery_db": telephone_gain_db,
+                "human_listening_review_required": True,
+                "provider_request_made_for_recovery": False,
+            }
+            message = (
+                "The telephone derivative failed quality check "
+                f"{quality.get('status', 'unknown')} "
+                f"(peak {quality.get('peak_dbfs')} dBFS, RMS "
+                f"{quality.get('rms_dbfs')} dBFS, clipped fraction "
+                f"{quality.get('clipped_fraction')}; expected peak "
+                "-54.19 to below -0.46 dBFS, RMS -66.23 to below -6.23 "
+                "dBFS, and clipped fraction at most 0.001). "
+            )
+            if master_reference:
+                message += f"Saved master recovery reference: {master_reference}. "
+            message += (
+                "A safe local gain adjustment was attempted; "
+                if telephone_gain_db != 0.0
+                else "No safe local correction is available; "
+            )
+            message += "human listening review is required."
+            raise AudioQualityError(message, diagnostics=diagnostic)
         with self._lock:
             if item is not None:
                 item["processing_stage"] = "asset_registration"
                 self._save_jobs()
         source["technical_validation_status"] = "valid"
         metadata = _asset_metadata(spec, source)
-        asset = self.library.add_recording(spec["id"], content, filename, metadata)
+        asset = self.library.add_recording(
+            spec["id"],
+            content,
+            filename,
+            metadata,
+            telephone_gain_db=telephone_gain_db,
+        )
         with self._lock:
             if item is not None:
                 item["processing_stage"] = "asset_registered"
@@ -3173,10 +3332,30 @@ class AudioPreparationManager:
             phrase = copy.deepcopy(item.get("phrase"))
             asset_id = item["asset_id"]
             recovered_paid_response = self._load_paid_response(item)
-        if self.library.get_asset(asset_id):
+        existing_asset = self.library.get_asset(asset_id)
+        if existing_asset:
             if recovered_paid_response is not None:
-                self._discard_paid_response(job_id, item_index)
-            return "already_present"
+                if _audio_is_usable(existing_asset, self.library):
+                    self._discard_paid_response(job_id, item_index)
+            if (
+                existing_asset.get("enabled", True) is True
+                and _audio_is_usable(existing_asset, self.library)
+            ):
+                return "already_present"
+            review_reason = _audio_review_reason(
+                existing_asset, self.library
+            )
+            diagnostics = {
+                "processing_stage": "existing_asset_review",
+                "asset_id": asset_id,
+                "approval_status": existing_asset.get("technical_metadata", {}).get(
+                    "approval_status", "not_approved"
+                ),
+                "review_reason": review_reason,
+                "deterministic_local_recovery_possible": False,
+                "human_listening_review_required": True,
+            }
+            return "needs_review", review_reason, diagnostics
         if phrase:
             asset = prepare_operator_phrase(
                 self.library,
@@ -3209,7 +3388,22 @@ class AudioPreparationManager:
             )
             if spec.get("source_kind") == "google_lyria":
                 self._discard_paid_response(job_id, item_index)
-        return "completed" if _audio_is_usable(asset, self.library) else "needs_review"
+        if asset.get("enabled", True) is True and _audio_is_usable(
+            asset, self.library
+        ):
+            return "completed"
+        review_reason = _audio_review_reason(asset, self.library)
+        diagnostics = {
+            "processing_stage": "asset_eligibility_review",
+            "asset_id": asset_id,
+            "approval_status": asset.get("technical_metadata", {}).get(
+                "approval_status", "not_approved"
+            ),
+            "review_reason": review_reason,
+            "deterministic_local_recovery_possible": False,
+            "human_listening_review_required": True,
+        }
+        return "needs_review", review_reason, diagnostics
 
     def _save_source_diagnostics(self, job_id, item_index, diagnostics):
         with self._lock:
@@ -3348,15 +3542,24 @@ class AudioPreparationManager:
                     self._save_jobs()
                 try:
                     result = self._process_item(job_id, pending_index)
-                    status = result
-                    error_message = None
-                    source_diagnostics = None
+                    if isinstance(result, tuple) and len(result) == 3:
+                        status, error_message, source_diagnostics = result
+                    else:
+                        status = result
+                        error_message = None
+                        source_diagnostics = None
                 except PaidRequestUncertain as error:
                     status = "uncertain"
                     error_message = _sanitized_error_message(error) or (
                         "The paid request result and billing are uncertain."
                     )
                     source_diagnostics = getattr(error, "diagnostics", None)
+                except AudioQualityError as error:
+                    status = "needs_review"
+                    source_diagnostics = getattr(error, "diagnostics", None)
+                    error_message = _sanitized_error_message(error) or (
+                        "The telephone derivative failed an audio-quality check."
+                    )
                 except (
                     AudioLibraryError,
                     AudioStorageLow,

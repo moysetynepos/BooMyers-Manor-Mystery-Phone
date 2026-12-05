@@ -329,12 +329,41 @@ class DeliveryJournal:
             raise ValueError("Invalid delivery recording type.")
         if operational_failure is not None and (
             not isinstance(operational_failure, dict)
-            or set(operational_failure)
-            != {"processing_stage", "failure_category"}
-            or any(
-                not isinstance(value, str)
-                or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value)
-                for value in operational_failure.values()
+            or set(operational_failure) not in (
+                {"processing_stage", "failure_category"},
+                {
+                    "processing_stage",
+                    "failure_category",
+                    "recovery_attempted",
+                    "diagnostic_reference",
+                },
+            )
+            or not isinstance(operational_failure.get("processing_stage"), str)
+            or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}",
+                operational_failure.get("processing_stage", ""),
+            )
+            or not isinstance(operational_failure.get("failure_category"), str)
+            or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}",
+                operational_failure.get("failure_category", ""),
+            )
+            or (
+                "recovery_attempted" in operational_failure
+                and type(operational_failure["recovery_attempted"]) is not bool
+            )
+            or (
+                "diagnostic_reference" in operational_failure
+                and (
+                    not isinstance(
+                        operational_failure["diagnostic_reference"], str
+                    )
+                    or not re.fullmatch(
+                        r"(?:generation-recovery|preparation-progress)/"
+                        r"[A-Za-z0-9._-]{1,120}\.json",
+                        operational_failure["diagnostic_reference"],
+                    )
+                )
             )
             or not fallback
         ):

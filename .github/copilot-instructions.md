@@ -2,6 +2,12 @@
 
 These standards apply to every change in this repository:
 
+- **ANTICIPATE FAILURES. DIAGNOSE FAILURES. RECOVER FROM FAILURES. REPORT THE
+  FINAL OUTCOME.** Design for unattended operation: identify foreseeable
+  failure modes, retain useful secret-safe evidence, recover deterministically
+  where safe, bound provider expenditure and elapsed time, and leave a clear
+  final success, recoverable, or permanent-failure outcome with an actionable
+  next step.
 - Anticipate foreseeable failures while implementing each feature; make useful
   diagnostics and recovery part of the feature rather than a later add-on.
 - When something fails, report what failed, where it failed, why it failed when

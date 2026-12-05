@@ -378,7 +378,9 @@ class ComparativeTestTests(unittest.TestCase):
             with (
                 patch(
                     "builtins.input",
-                    side_effect=["1", "2", "", "1", "1", "AUDIO FROZEN", "RUN"],
+                    side_effect=[
+                        "1", "2", "", "1", "1", "1", "AUDIO FROZEN", "RUN"
+                    ],
                 ),
                 patch.object(
                     comparative_test,
@@ -408,7 +410,7 @@ class ComparativeTestTests(unittest.TestCase):
                     str(results_root),
                 ])
 
-            self.assertEqual(result, 0)
+            self.assertEqual(result, 0, output.getvalue())
             self.assertEqual(text_provider.call_count, 7)
             run_directories = list((results_root / "comparisons").iterdir())
             self.assertEqual(len(run_directories), 1)

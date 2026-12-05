@@ -233,7 +233,10 @@ def _lyria_music_asset(
     intended_duration_seconds=8,
     model_override=None,
     short_signature=False,
+    style_guidance=None,
 ):
+    if style_guidance:
+        prompt = f"{prompt} {style_guidance}"
     model = select_lyria_model(
         intended_duration_seconds, model_override=model_override
     )
@@ -314,6 +317,15 @@ def _lyria_music_asset(
     }
 
 
+CHRISTMAS_LYRIA_STYLE_DIRECTION = (
+    "Favor warm piano and orchestral strings, traditional Christmas and sleigh "
+    "bells, and celesta or glockenspiel where appropriate. Make a recognizable "
+    "festive instrument audible early in short cues, use natural musical "
+    "phrasing and endings, and avoid prominent panpipe-like leads or generic "
+    "fantasy-game styling unless specifically right for the scene."
+)
+
+
 CHRISTMAS_LYRIA_MUSIC = (
     _lyria_music_asset(
         "save_santa.music.lyria.magical_opening",
@@ -327,6 +339,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "Optional owner-generated instrumental with a bright celesta and strings.",
         "A short, selective opening signature for a magical Christmas story.",
         short_signature=True,
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.north_pole_wonder",
@@ -339,6 +352,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "An extended North Pole orchestral passage with multiple reusable moments; "
         "review edits musically before use.",
         intended_duration_seconds=30,
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.warm_festive",
@@ -349,6 +363,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "ending. No vocals, lyrics, carol quotation, or soundtrack imitation.",
         "Optional warm instrumental palette for a cosy indoor scene.",
         "A short transition or quiet scene punctuation, not dialogue underscoring.",
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.mystery",
@@ -359,6 +374,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "No horror impact, vocals, lyrics, or recognizable existing melody.",
         "Optional restrained low-string and celesta suspense cue.",
         "A brief clue discovery or suspense transition; keep dialogue clear.",
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.revelation",
@@ -369,6 +385,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "No vocals, lyrics, or borrowed Christmas or film themes.",
         "Optional rising harp and celesta reveal with a gentle resolution.",
         "A short magical revelation or discovery, only when supported by the scene.",
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.gentle_danger",
@@ -379,6 +396,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "percussion bursts, vocals, lyrics, or recognizable borrowed music.",
         "Optional quiet cello-and-string tension cue.",
         "A brief gentle-danger transition; never under essential speech.",
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.triumphant",
@@ -390,6 +408,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "Optional warm orchestral ending with a clear triumphant cadence.",
         "A short successful ending when earned by the story.",
         short_signature=True,
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
     _lyria_music_asset(
         "save_santa.music.lyria.emotional_closing",
@@ -401,6 +420,7 @@ CHRISTMAS_LYRIA_MUSIC = (
         "Optional intimate piano-and-strings ending.",
         "A warm, short closing after a meaningful resolution.",
         short_signature=True,
+        style_guidance=CHRISTMAS_LYRIA_STYLE_DIRECTION,
     ),
 )
 

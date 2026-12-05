@@ -81,6 +81,24 @@ class MysteryPhoneServerTests(unittest.TestCase):
             server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
         )
 
+    def test_preparation_deadline_defaults_to_thirty_minutes_and_is_bounded(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["preparation_deadline_seconds"], 1800)
+
+        for invalid in (899, 3601, True, "1800"):
+            with self.subTest(value=invalid):
+                configured_options["preparation_deadline_seconds"] = invalid
+                self.options_path.write_text(
+                    json.dumps(configured_options), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "from 900 to 3600 seconds"
+                ):
+                    server.load_options(str(self.options_path))
+
     def test_generation_pipeline_option_defaults_to_production_and_is_validated(self):
         configured_options = json.loads(
             self.options_path.read_text(encoding="utf-8")
@@ -120,6 +138,9 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         options, _ = server.load_options(str(self.options_path))
         self.assertFalse(options["owner_failure_notifications_enabled"])
+        self.assertFalse(options["owner_mobile_notifications_enabled"])
+        self.assertEqual(options["owner_mobile_notification_service"], "")
+        self.assertEqual(options["owner_mobile_notification_target"], "")
 
         configured_options["owner_failure_notifications_enabled"] = "true"
         self.options_path.write_text(
@@ -130,6 +151,48 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "owner_failure_notifications_enabled must be enabled or disabled",
         ):
             server.load_options(str(self.options_path))
+
+    def test_mobile_notification_route_requires_an_owner_supplied_service(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options.update({
+            "owner_mobile_notifications_enabled": True,
+            "owner_failure_notifications_enabled": True,
+        })
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "configure the Companion App notify.mobile_app"
+        ):
+            server.load_options(str(self.options_path))
+
+        configured_options["owner_mobile_notification_service"] = (
+            "notify.invalid_service"
+        )
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "notify.mobile_app_\\* service"
+        ):
+            server.load_options(str(self.options_path))
+
+        configured_options["owner_mobile_notification_service"] = (
+            "notify.mobile_app_owner_phone"
+        )
+        configured_options["owner_mobile_notification_target"] = "owner_phone"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertTrue(options["owner_mobile_notifications_enabled"])
+        self.assertEqual(
+            options["owner_mobile_notification_service"],
+            "notify.mobile_app_owner_phone",
+        )
+        self.assertEqual(options["owner_mobile_notification_target"], "owner_phone")
 
     def test_handset_safety_delay_defaults_to_five_and_rejects_shorter_values(self):
         configured_options = json.loads(
@@ -445,6 +508,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
             {
                 "processing_stage": "adventure_preparation",
                 "failure_category": "quota_limit",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
             },
         )
 
@@ -485,6 +552,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
             {
                 "processing_stage": "adventure_preparation",
                 "failure_category": "quota_limit",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
             },
         )
         self.assertEqual(attempt["status"], "ready_webhook_accepted")
@@ -542,6 +613,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
             {
                 "processing_stage": "fallback_audio_preparation",
                 "failure_category": "offline_fallback_unavailable",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789012.json"
+                ),
             },
         )
 
@@ -571,7 +646,12 @@ class MysteryPhoneServerTests(unittest.TestCase):
             patch.object(server, "WEBHOOK_ID", self.webhook_id),
             patch.dict(
                 server.OPTIONS,
-                {"owner_failure_notifications_enabled": False},
+                {
+                    "owner_failure_notifications_enabled": False,
+                    "owner_mobile_notifications_enabled": False,
+                    "owner_mobile_notification_service": "",
+                    "owner_mobile_notification_target": "",
+                },
             ),
             patch.object(
                 server.urllib.request,
@@ -604,13 +684,36 @@ class MysteryPhoneServerTests(unittest.TestCase):
                     operational_failure=failure,
                 )
             )
+            server.OPTIONS.update({
+                "owner_mobile_notifications_enabled": True,
+                "owner_mobile_notification_service": (
+                    "notify.mobile_app_owner_phone"
+                ),
+                "owner_mobile_notification_target": "owner_phone",
+            })
+            self.assertTrue(
+                server.send_ready_webhook(
+                    "123456789015",
+                    False,
+                    operational_failure=failure,
+                    callback_requested=False,
+                )
+            )
 
-        self.assertEqual(len(payloads), 3)
+        self.assertEqual(len(payloads), 4)
         self.assertTrue(payloads[1]["operational_failure"])
         self.assertFalse(payloads[1]["callback_requested"])
         self.assertEqual(payloads[1]["failure_stage"], "adventure_preparation")
         self.assertEqual(payloads[1]["failure_category"], "quota_limit")
         self.assertTrue(payloads[2]["callback_requested"])
+        self.assertNotIn("mobile_notification_service", payloads[1])
+        self.assertEqual(
+            payloads[3]["mobile_notification_service"],
+            "notify.mobile_app_owner_phone",
+        )
+        self.assertEqual(payloads[3]["mobile_notification_target"], "owner_phone")
+        self.assertFalse(payloads[3]["callback_requested"])
+        self.assertNotIn(self.token, json.dumps(payloads))
         self.assertNotIn(self.token, json.dumps(payloads))
         automation = (ROOT / "mystery_phone_automation.yaml").read_text(
             encoding="utf-8"
@@ -625,6 +728,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "trigger.json.callback_requested | default(true)",
             automation,
         )
+        self.assertIn("tag: boomyers_operational_failure", automation)
 
     def test_dial_endpoint_rejects_malformed_codes_without_queueing(self):
         response = self.post({"code": "0001;drop"}, self.token)
@@ -875,6 +979,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
             {
                 "processing_stage": "callback_delivery",
                 "failure_category": "unanswered",
+                "recovery_attempted": False,
+                "diagnostic_reference": (
+                    "preparation-progress/123456789013.json"
+                ),
             },
         )
         self.assertFalse(failure_handoff.call_args.kwargs["callback_requested"])

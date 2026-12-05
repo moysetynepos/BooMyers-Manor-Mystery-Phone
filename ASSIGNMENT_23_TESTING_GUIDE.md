@@ -170,11 +170,46 @@ Current planning prices are dated and shown in the menu and machine-readable
 reports. They are only used through their displayed validity date; recheck the
 official [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
 before any later paid test. Each text run requires you to type `RUN`. There are
-no automatic retries. If a provider attempt is interrupted, its billing may be
-uncertain; do not start a replacement automatically. A failed pipeline is
-recorded and the menu asks separately whether to continue the independent
-other pipeline. Saved responses can be reopened or revalidated offline without
-regenerating them.
+no automatic repeat of an uncertain or permanently rejected request. One
+confirmed transient HTTP 500/502/503 failure may receive one retry when the
+selected ceiling has room; that attempt is included in the ceiling.
+
+## Assignment 23G-A recovery and preparation deadline
+
+The comparison menu defaults to **Strict standard ceilings** and separately
+offers **Recovery-enabled ceilings**. Before `RUN`, it displays the selected
+per-pipeline and combined submitted-request ceilings:
+
+| Policy | Production | Modular | Paired comparison |
+| --- | ---: | ---: | ---: |
+| Strict standard | 2 | 5 | 7 |
+| Recovery-enabled | 4 | 7 | 11 |
+
+Failed, rejected, and billing-uncertain submitted attempts count. Recovery
+requests are reserved for a specific correctable defect, not routine
+generation. The pipelines preserve valid earlier stages, revalidate corrected
+content, and complete both required independent reviews before accepting an
+adventure. A review rejection that cannot safely be corrected within the
+remaining ceiling is a final failure; the tool does not silently change
+pipelines or start another adventure under a fresh budget. Interrupted
+billing-uncertain requests are never retried automatically. Existing
+comparison manifests and authorizations are not retrospectively expanded.
+
+Home Assistant's default overall preparation deadline is **30 minutes**
+(`preparation_deadline_seconds: 1800`; configurable from 15 to 60 minutes).
+This bounds generation, mandatory reviews, approved corrections, speech
+preparation, local audio processing, and callback readiness as one operation.
+Thirty minutes allows the five-stage modular pipeline and speech/audio work to
+finish without combining unbounded provider waits. Progress and the final
+failure stage are saved locally. If the deadline expires, the operation stops;
+a telephone callback can still use the validated offline message only if that
+fallback is ready. Mobile or persistent owner notices remain inactive until
+the owner configures and approves them during deployment.
+
+If a provider attempt is interrupted, its billing may be uncertain; do not start
+a replacement automatically. A failed pipeline is recorded and the menu asks
+separately whether to continue the independent other pipeline. Saved responses
+can be reopened or revalidated offline without regenerating them.
 
 ## Review without spoilers
 

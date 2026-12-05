@@ -23,6 +23,10 @@ from mystery_phone.audio_library import (
     reusable_speech_text_sha256,
     validate_cue_specification,
 )
+from mystery_phone.audio_preparation import (
+    _audio_is_usable,
+    _audio_review_reason,
+)
 from mystery_phone import engine
 from mystery_phone.audio_management import create_server
 from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
@@ -88,6 +92,25 @@ class AudioLibraryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_local_telephone_gain_adjustment_recovers_high_level_master(self):
+        master = make_wav(amplitude=30000)
+
+        original = self.library.validate_audio_candidate(master, "master.wav")
+        recovered = self.library.validate_audio_candidate(
+            master,
+            "master.wav",
+            telephone_gain_db=-8.0,
+        )
+
+        self.assertEqual(original["quality"]["status"], "high_level_review")
+        quality = recovered["quality"]
+        self.assertEqual(quality["status"], "valid")
+        self.assertGreaterEqual(quality["peak_dbfs"], -54.19)
+        self.assertLess(quality["peak_dbfs"], -0.46)
+        self.assertGreaterEqual(quality["rms_dbfs"], -66.23)
+        self.assertLess(quality["rms_dbfs"], -6.23)
+        self.assertLessEqual(quality["clipped_fraction"], 0.001)
 
     def test_default_seeded_library_contains_playable_save_santa_signature(self):
         library = AudioLibrary(
@@ -161,6 +184,21 @@ class AudioLibraryTests(unittest.TestCase):
                 {"description": "A stale edit."},
                 expected_metadata_revision=asset["metadata_revision"],
             )
+
+    def test_owner_review_required_recording_is_not_playable_or_catalogue_eligible(self):
+        asset = make_asset(
+            self.library,
+            "save_santa.review_required",
+            themes=["save_santa"],
+        )
+        asset["technical_metadata"]["approval_status"] = "needs_review"
+        asset["technical_metadata"]["quality_review_reason"] = ""
+
+        self.assertFalse(self.library._has_valid_recording(asset))
+        self.assertFalse(_audio_is_usable(asset, self.library))
+        self.assertIn("owner approval", _audio_review_reason(asset, self.library))
+        with patch.object(self.library, "list_assets", return_value=[asset]):
+            self.assertEqual(self.library.prompt_catalog("save_santa"), [])
 
     def test_local_selection_respects_theme_character_interpretation_and_enabled(self):
         make_asset(

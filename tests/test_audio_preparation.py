@@ -2385,6 +2385,86 @@ class AudioPreparationTests(unittest.TestCase):
         )
         self.assertEqual(metadata["default_playback_duration_seconds"], 8)
 
+    def test_unrepaired_telephone_quality_failure_keeps_measurements_and_master_reference(self):
+        collection = self._single_lyria_collection()
+        spec = collection["assets"][0]
+        response_audio = make_wav(seconds=2.0)
+
+        class FixedMusicSource:
+            def generate(self, _asset, _engine, before_request, after_response):
+                before_request()
+                after_response({}, response_audio)
+                return {
+                    "content": response_audio,
+                    "filename": "retained-master.wav",
+                    "source": "Controlled offline fixture",
+                }
+
+        manager = AudioPreparationManager(
+            self.library,
+            self.engine,
+            source=FakeOpener([]),
+            music_source=FixedMusicSource(),
+            request_interval=0,
+        )
+        initial_technical = {
+            "duration_seconds": 2.0,
+            "quality": {
+                "status": "high_level_review",
+                "peak_dbfs": -2.0,
+                "rms_dbfs": -10.0,
+                "clipped_fraction": 0.0,
+                "sample_count": 48000,
+            },
+        }
+        recovered_technical = {
+            "duration_seconds": 2.0,
+            "quality": {
+                "status": "clipping",
+                "peak_dbfs": -2.0,
+                "rms_dbfs": -10.0,
+                "clipped_fraction": 0.002,
+                "sample_count": 48000,
+            },
+        }
+        with (
+            patch(
+                "mystery_phone.audio_preparation.collection_manifest",
+                return_value={collection["id"]: collection},
+            ),
+            patch.object(
+                self.library,
+                "validate_audio_candidate",
+                side_effect=[initial_technical, recovered_technical],
+            ) as validate_audio,
+        ):
+            job = manager.start_collection(
+                collection["id"],
+                max_approved_music_requests=1,
+                confirm_paid_music=True,
+                selected_asset_ids=[spec["id"]],
+            )
+            failed = self._wait_for_job(manager, job["id"])
+
+        item = failed["items"][0]
+        diagnostic = item["source_diagnostics"]
+        self.assertEqual(item["status"], "needs_review")
+        self.assertEqual(item["processing_stage"], "telephone_quality_validation")
+        self.assertEqual(diagnostic["failed_quality_check"], "clipping")
+        self.assertEqual(diagnostic["measured"]["clipped_fraction"], 0.002)
+        self.assertEqual(
+            diagnostic["expected"]["clipped_fraction"], "at most 0.001"
+        )
+        self.assertTrue(diagnostic["local_gain_recovery_attempted"])
+        self.assertFalse(diagnostic["deterministic_local_recovery_possible"])
+        self.assertTrue(diagnostic["human_listening_review_required"])
+        self.assertFalse(diagnostic["provider_request_made_for_recovery"])
+        self.assertTrue(
+            (manager.root / diagnostic["master_reference"]).is_file()
+        )
+        self.assertEqual(validate_audio.call_count, 2)
+        self.assertEqual(failed["actual_attempted_paid_requests"], 1)
+
     def test_interrupted_lyria_request_is_not_replayed_after_restart(self):
         collection = self._single_lyria_collection()
         spec = collection["assets"][0]

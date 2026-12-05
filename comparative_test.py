@@ -42,6 +42,15 @@ PIPELINE_BUDGETS = {
         "modular_experimental"
     ],
 }
+PIPELINE_RECOVERY_BUDGETS = {
+    "production": production_live_test.PIPELINE_RECOVERY_REQUEST_BUDGETS[
+        "production"
+    ],
+    "modular_experimental": production_live_test.PIPELINE_RECOVERY_REQUEST_BUDGETS[
+        "modular_experimental"
+    ],
+}
+REQUEST_POLICIES = production_live_test.REQUEST_POLICIES
 TEXT_PRICING = {
     "verified_date": production_live_test.TEXT_PRICING_VERIFIED_DATE,
     "valid_through_date": production_live_test.TEXT_PRICING_VALID_THROUGH_DATE,
@@ -576,7 +585,12 @@ def creative_context_from_selection(selection):
     return context
 
 
-def comparison_plan(theme_code, difficulty, pipelines=("production", "modular_experimental")):
+def comparison_plan(
+    theme_code,
+    difficulty,
+    pipelines=("production", "modular_experimental"),
+    request_policy="strict",
+):
     if theme_code == "50":
         theme_name = "Random Surprise (one theme selected before the pair)"
     else:
@@ -587,7 +601,14 @@ def comparison_plan(theme_code, difficulty, pipelines=("production", "modular_ex
         raise ComparativeTestError("Select an adventure difficulty from 1 to 5.")
     if not pipelines or any(pipeline not in PIPELINE_BUDGETS for pipeline in pipelines):
         raise ComparativeTestError("The selected pipeline set is invalid.")
-    requests = sum(PIPELINE_BUDGETS[pipeline] for pipeline in pipelines)
+    if request_policy not in REQUEST_POLICIES:
+        raise ComparativeTestError("The selected request policy is invalid.")
+    budgets = (
+        PIPELINE_BUDGETS
+        if request_policy == "strict"
+        else PIPELINE_RECOVERY_BUDGETS
+    )
+    requests = sum(budgets[pipeline] for pipeline in pipelines)
     output_tokens = requests * engine.GEMINI_TEXT_CONFIG.max_output_tokens
     pricing_current = _pricing_is_current(TEXT_PRICING)
     output_token_cost = (
@@ -604,11 +625,16 @@ def comparison_plan(theme_code, difficulty, pipelines=("production", "modular_ex
         "theme": theme_name,
         "difficulty": difficulty,
         "pipelines": list(pipelines),
+        "request_policy": request_policy,
         "planned_generation_actions": [
             {
                 "pipeline": pipeline,
-                "maximum_text_requests": PIPELINE_BUDGETS[pipeline],
-                "automatic_retries": 0,
+                "maximum_text_requests": budgets[pipeline],
+                "transient_retry_attempts_per_failure": 1,
+                "uncertain_attempt_retries": 0,
+                "recovery_requests_allowed": (
+                    budgets[pipeline] - PIPELINE_BUDGETS[pipeline]
+                ),
             }
             for pipeline in pipelines
         ],
@@ -631,7 +657,8 @@ def comparison_plan(theme_code, difficulty, pipelines=("production", "modular_ex
             "other project use are not controlled by this tool. Reverify rates "
             "after the pricing validity date."
         ),
-        "automatic_retries": 0,
+        "transient_retry_attempts_per_failure": 1,
+        "uncertain_attempt_retries": 0,
         "tts_requests": 0,
         "telephone_or_home_assistant_actions": 0,
     }
@@ -1546,6 +1573,7 @@ def run_comparison(
     requested_theme_code=None,
     progress_callback=None,
     creative_context=None,
+    request_policy="strict",
 ):
     if confirmation != "RUN":
         raise PermissionError("Explicit RUN confirmation is required.")
@@ -1558,6 +1586,8 @@ def run_comparison(
         raise ComparativeTestError("The pipeline list contains duplicates.")
     if progress_callback is not None and not callable(progress_callback):
         raise ComparativeTestError("Progress callback must be callable.")
+    if request_policy not in REQUEST_POLICIES:
+        raise ComparativeTestError("Select the strict or recovery-enabled request policy.")
     if creative_context is None:
         resolved_theme_code, context = _creative_context(
             theme_code, interpretation_id, private_profile
@@ -1607,7 +1637,9 @@ def run_comparison(
                 "The approved creative selection requires a different private profile."
             )
     theme_id = context["theme_id"]
-    plan = comparison_plan(resolved_theme_code, difficulty, pipelines)
+    plan = comparison_plan(
+        resolved_theme_code, difficulty, pipelines, request_policy=request_policy
+    )
     results_root = Path(results_root).expanduser().resolve()
     run_id = run_id or _new_run_id()
     if not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", run_id):
@@ -1660,6 +1692,7 @@ def run_comparison(
         "requested_theme_code": requested_theme_code or theme_code,
         "resolved_theme_code": resolved_theme_code,
         "difficulty": difficulty,
+        "request_policy": request_policy,
         "creative_selection": selection,
         "personalisation_selected": private_profile is not None,
         "audio_catalogue_sha256": catalogue["sha256"],
@@ -1682,8 +1715,13 @@ def run_comparison(
         "estimated_total_cost_usd": None,
         "authorization": {
             "owner_confirmation": "RUN",
+            "approved_request_policy": request_policy,
+            "approved_maximum_authorized_text_requests": plan[
+                "maximum_authorized_text_requests"
+            ],
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "automatic_retries": 0,
+            "transient_retry_attempts_per_failure": 1,
+            "uncertain_attempt_retries": 0,
             "tts_requests": 0,
             "telephone_calls": 0,
             "home_assistant_webhooks": 0,
@@ -1719,6 +1757,7 @@ def run_comparison(
         live_test_options = {
             "confirmation": "RUN",
             "generation_path": pipeline,
+            "request_policy": request_policy,
             "theme_code": resolved_theme_code,
             "difficulty": difficulty,
             "creative_context": context,
@@ -2898,8 +2937,23 @@ def _run_text_comparison(results_root):
         ("production",),
         ("modular_experimental",),
     )[pipeline_choice]
+    request_policy_choice = _choose(
+        "Select the request ceiling for this comparison:",
+        [
+            "Strict standard ceilings: production 2, modular 5",
+            "Recovery-enabled ceilings: production 4, modular 7",
+        ],
+    )
+    request_policy = (
+        "strict" if request_policy_choice == 0 else "recovery-enabled"
+    )
     _print_selected_creative_context(context, private_profile)
-    plan = comparison_plan(theme_code, difficulty, pipelines)
+    plan = comparison_plan(
+        theme_code,
+        difficulty,
+        pipelines,
+        request_policy=request_policy,
+    )
     library = diagnostic_audio_library(results_root)
     catalogue = _asset_catalogue_revision(library)
     print("\nFreeze the shared audio catalogue before paired text generation")
@@ -2921,12 +2975,22 @@ def _run_text_comparison(results_root):
     print(f"  Theme: {plan['theme']} (requested dial code {requested_theme_code})")
     print(f"  Difficulty: {difficulty}")
     print(f"  Model: {plan['model']} / thinking {plan['thinking_level']}")
+    print(f"  Request policy: {plan['request_policy']}")
     for action in plan["planned_generation_actions"]:
         print(
             f"  {action['pipeline']}: maximum "
-            f"{action['maximum_text_requests']} requests"
+            f"{action['maximum_text_requests']} submitted requests; "
+            f"{action['recovery_requests_allowed']} recovery requests allowed"
         )
-    print(f"  Total maximum: {plan['maximum_authorized_text_requests']} requests")
+    print(
+        f"  Total authorized ceiling: "
+        f"{plan['maximum_authorized_text_requests']} submitted requests"
+    )
+    print(
+        "  Recovery uses targeted corrections and may retry one confirmed "
+        "HTTP 500/502/503 failure; billing-uncertain requests and unchanged "
+        "validation failures are never repeated."
+    )
     if plan["maximum_output_token_exposure_usd"] is None:
         print(
             "  Output-token list-price exposure estimate: unavailable; "
@@ -2989,6 +3053,7 @@ def _run_text_comparison(results_root):
         continue_after_failure=continue_after_failure,
         progress_callback=production_live_test._print_progress_update,
         creative_context=context,
+        request_policy=request_policy,
     )
     print(f"\nComparison saved locally: {run_directory}")
     for pipeline, report in reports.items():

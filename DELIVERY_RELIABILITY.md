@@ -171,7 +171,23 @@ story text, profile data, credential, or provider response. A stable
 notification ID updates the same notice on duplicate/repeated handoffs. A
 failure-only handoff sets `callback_requested: false`, so it cannot start a
 telephone call. Successful preparation and playback send no failure notice,
-and no paid request or callback is retried by this feature.
+and no paid request or callback is retried by this feature. Failure handoffs
+include whether generation recovery was attempted and a local progress-report
+reference; the message does not include story content, answers, or provider
+response bodies.
+
+An optional Home Assistant Companion App route is also available and defaults
+off. The owner must first identify the actual `notify.mobile_app_*` service
+created by their Companion App device and enter that exact service in the
+add-on's `owner_mobile_notification_service` option; an optional owner-chosen
+target can be entered in `owner_mobile_notification_target`. Do not guess or
+copy a service name from another Home Assistant installation. Enabling
+`owner_mobile_notifications_enabled` also requires the persistent failure
+handoff to be enabled. The automation sends the same spoiler-free outcome,
+uses a stable notification tag for deduplication, and marks notification
+actions `continue_on_error` so a mobile-service failure cannot block the
+callback action or alter gameplay. Both routes remain disabled until the owner
+reviews and approves the deployment configuration.
 
 If Home Assistant is unavailable, the handoff itself can fail; the delivery
 journal retains the audio-preparation or webhook-failure outcome, but a
@@ -204,7 +220,9 @@ approving the pull request:
    options (valid range: 5–120 seconds). Leave
    `owner_failure_notifications_enabled: false` unless the owner separately
    approves the persistent Home Assistant notification handoff and its matching
-   automation.
+   automation. Keep `owner_mobile_notifications_enabled: false` unless the
+   owner has also configured and verified their own Companion App service and
+   optional target.
 3. Merge the `mystery_phone_delivery_claim` and
    `mystery_phone_delivery_event` REST commands from
    `configuration_snippet.yaml` into Home Assistant's existing
