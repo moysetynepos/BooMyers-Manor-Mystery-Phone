@@ -53,6 +53,17 @@ def christmas_case():
 
 class ChristmasPreparationTests(unittest.TestCase):
     def setUp(self):
+        experimental_patcher = patch.dict(
+            "os.environ",
+            {"MYSTERY_EXPERIMENTAL_GENERATION_ENABLED": "true"},
+        )
+        experimental_patcher.start()
+        self.addCleanup(experimental_patcher.stop)
+        route_patcher = patch.object(
+            engine, "handle_dial", engine.handle_dial_experimental
+        )
+        route_patcher.start()
+        self.addCleanup(route_patcher.stop)
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary_directory.cleanup)
         directory = Path(self.temporary_directory.name)
@@ -442,14 +453,12 @@ class ChristmasConfigurationTests(unittest.TestCase):
         self.assertIn("now().year == 2026", call)
         self.assertIn("state: ready", call)
 
-    def test_initial_off_defaults_and_native_restore_arming_steps_are_documented(self):
+    def test_installation_documentation_does_not_authorize_christmas_activation(self):
         installation = (ROOT / "INSTALLATION.md").read_text(encoding="utf-8")
-        self.assertIn("remove their `initial_state: false` lines", installation)
-        self.assertIn("Reload automations, confirm both still show **Off**", installation)
-        self.assertIn("explicitly turn both on", installation)
-        self.assertIn("Home Assistant Core 2026.11.3", installation)
-        self.assertIn("restores each automation's last state", installation)
-        self.assertIn("turn both automations **Off**", installation)
+        baseline = (ROOT / "DEVELOPMENT_BASELINE.md").read_text(encoding="utf-8")
+        self.assertIn("Do not treat these instructions as authorization", installation)
+        self.assertIn("do not activate special delivery schedules", baseline)
+        self.assertNotIn("explicitly turn both on", installation)
 
     def test_ring_window_is_serial_bounded_and_uses_answer_state(self):
         retry = (ROOT / "christmas_call_window.yaml").read_text(encoding="utf-8")

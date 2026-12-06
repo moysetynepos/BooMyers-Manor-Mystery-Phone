@@ -10,12 +10,14 @@ from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass
 import hashlib
+import hmac
 import http.client
 import io
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import random
 import re
 import shutil
@@ -39,6 +41,7 @@ if __package__:
         audio_puzzles,
         creative_resources,
         modular_generation,
+        prepared_adventures,
         puzzle_calibration,
         puzzle_quality,
     )
@@ -48,6 +51,7 @@ else:
     import audio_puzzles
     import creative_resources
     import modular_generation
+    import prepared_adventures
     import puzzle_calibration
     import puzzle_quality
 
@@ -5041,6 +5045,24 @@ def save_state(state):
         outcome,
         state.get("terminal_completed_at") if outcome in {"success", "failure"} else None,
     )
+    if (
+        state.get("game_mode") == "prepared"
+        and outcome in {"success", "failure"}
+    ):
+        try:
+            _prepared_store().mark_played(
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            LOGGER.error(
+                "Could not persist prepared played history adventure_id=%s "
+                "revision=%s category=%s; terminal game state remains saved.",
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+                error.code,
+            )
+            _write_prepared_failure_report(error, state)
 
 
 def clear_state():
@@ -5084,10 +5106,14 @@ def _has_notification_job(metadata):
 
 def _is_new_game_code(code):
     match = re.fullmatch(r"(\d{2})0([1-5])", code)
-    return bool(
-        match
-        and (match.group(1) in THEMES or match.group(1) == "50")
-    )
+    if not match:
+        return False
+    theme_code = match.group(1)
+    if theme_code == "50":
+        return True
+    theme_id = creative_resources.THEME_ID_BY_DIAL_CODE.get(theme_code)
+    profile = creative_resources.THEME_PROFILES.get(theme_id)
+    return bool(theme_code in THEMES and isinstance(profile, dict) and profile.get("selectable"))
 
 
 def _is_active_case_answer(state, code):
@@ -5393,12 +5419,169 @@ def _apply_transition_updates(state, updates):
     state.update(updates)
 
 
+def _validate_prepared_pending_transition(state, pending):
+    audio = pending.get("audio") if isinstance(pending, dict) else None
+    expected_event = None
+    actual_event = audio.get("event_id") if isinstance(audio, dict) else None
+    action = pending.get("action") if isinstance(pending, dict) else None
+    updates = pending.get("updates") if isinstance(pending, dict) else None
+    stage_index = state.get("current_stage")
+    case = state.get("case")
+    stages = case.get("stages") if isinstance(case, dict) else None
+    if (
+        not isinstance(pending, dict)
+        or not isinstance(audio, dict)
+        or set(audio) != {"kind", "event_id"}
+        or audio.get("kind") != "prepared"
+        or not isinstance(stages, list)
+        or type(stage_index) is not int
+        or not 0 <= stage_index < len(stages)
+        or not isinstance(stages[stage_index], dict)
+        or not isinstance(updates, dict)
+        or pending.get("case_id") != state.get("case_id")
+        or type(pending.get("source_stage")) is not int
+        or pending["source_stage"] != stage_index
+        or not isinstance(pending.get("action_code"), str)
+        or not isinstance(pending.get("transition_id"), str)
+        or not re.fullmatch(r"[0-9a-f]{32}", pending["transition_id"])
+        or pending.get("recording_file")
+        != f"transition-{pending.get('transition_id')}.wav"
+    ):
+        raise prepared_adventures.PreparedAdventureError(
+            "prepared_transition_corrupt",
+            "A saved prepared-game transition is incomplete or invalid.",
+            field="pending_transition",
+            expected="valid pinned local event and transaction metadata",
+            actual="corrupt prepared transition",
+            adventure_id=state.get("prepared_adventure_id"),
+            revision=state.get("prepared_revision"),
+            stage="transaction_recovery",
+            retry_possible=False,
+            next_action="Preserve the save and support report; restore the pending recording or a known-good save.",
+        )
+    stage_number = stage_index + 1
+    expected_updates = None
+    if action == "case_opening":
+        expected_event = "opening"
+        expected_updates = {"active": True}
+    elif action == "correct_answer":
+        answer = stages[stage_index].get("answer")
+        if pending.get("action_code") != answer:
+            expected_updates = None
+        elif stage_index + 1 == len(stages):
+            expected_event = "ending:success"
+            expected_updates = {
+                "active": False,
+                "terminal_outcome": "success",
+            }
+        else:
+            expected_event = f"correct:{stage_number}"
+            expected_updates = {
+                "current_stage": stage_index + 1,
+                "lives_left": state.get("max_lives"),
+                "hint_index": 0,
+            }
+    elif action == "incorrect_answer":
+        answer = stages[stage_index].get("answer")
+        remaining = state.get("lives_left")
+        if (
+            pending.get("action_code") == answer
+            or not isinstance(pending.get("action_code"), str)
+            or not re.fullmatch(r"\d{4}", pending["action_code"])
+            or type(remaining) is not int
+            or remaining < 1
+        ):
+            expected_updates = None
+        elif remaining == 1:
+            expected_event = f"ending:failure:{stage_number}"
+            expected_updates = {
+                "lives_left": 0,
+                "active": False,
+                "terminal_outcome": "failure",
+            }
+        else:
+            expected_event = f"wrong:{remaining - 1}"
+            expected_updates = {"lives_left": remaining - 1}
+    elif action == "hint":
+        hints = stages[stage_index].get("hints", [])
+        hint_index = state.get("hint_index", 0)
+        if (
+            not isinstance(hints, list)
+            or not hints
+            or type(hint_index) is not int
+            or hint_index < 0
+        ):
+            expected_updates = None
+        else:
+            next_hint = min(hint_index + 1, len(hints) - 1)
+            expected_event = f"hint:{stage_number}:{hint_index + 1}"
+            expected_updates = {"hint_index": next_hint}
+    elif action == "pause":
+        expected_event = "pause"
+        expected_updates = {"active": False}
+    elif action == "resume":
+        expected_event = f"resume:{stage_number}"
+        expected_updates = {"active": True} if not state.get("active") else {}
+    elif action == "give_up":
+        expected_event = f"give_up:{stage_number}"
+        expected_updates = {
+            "active": False,
+            "terminal_outcome": "failure",
+        }
+    elif action == "directory":
+        expected_event = "directory"
+        expected_updates = {"active": False}
+
+    def updates_match():
+        if expected_updates is None:
+            return False
+        expected = dict(expected_updates)
+        actual = dict(updates)
+        terminal_time = actual.get("terminal_completed_at")
+        if "terminal_outcome" in expected:
+            expected["terminal_completed_at"] = terminal_time
+            if not isinstance(terminal_time, str) or not terminal_time:
+                return False
+        return actual == expected
+
+    if (
+        expected_event is None
+        or actual_event != expected_event
+        or not updates_match()
+    ):
+        raise prepared_adventures.PreparedAdventureError(
+            "prepared_transition_mismatch",
+            "The saved prepared-game transition does not match its gameplay action.",
+            field="pending_transition.audio.event_id",
+            expected=expected_event or "event derived from the pinned game state",
+            actual=actual_event if isinstance(actual_event, str) else "invalid event ID",
+            adventure_id=state.get("prepared_adventure_id"),
+            revision=state.get("prepared_revision"),
+            stage="transaction_recovery",
+            retry_possible=False,
+            next_action="Preserve the save and restore its exact pending transition; do not replay a different action.",
+        )
+
+
 def _render_pending_gameplay_audio(state, pending, output_path):
-    _require_preparation_time("callback_audio_rendering")
+    if state.get("game_mode") == "prepared":
+        _validate_prepared_pending_transition(state, pending)
+    else:
+        _require_preparation_time("callback_audio_rendering")
     target = copy.deepcopy(state)
     _apply_transition_updates(target, pending.get("updates", {}))
     audio = pending.get("audio", {})
     kind = audio.get("kind")
+    if kind == "prepared":
+        recording_path = _prepared_store().resolve_event(
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            audio.get("event_id"),
+        )
+        copy_audio(os.fspath(recording_path), os.fspath(output_path))
+        if not _validate_asterisk_wav(output_path):
+            raise RuntimeError("Prepared adventure recording failed WAV validation.")
+        return
     if kind == "stage":
         opening_turns = []
         if (
@@ -5612,9 +5795,25 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         "notification_job_id": pending.get("job_id"),
         "recovery_replay_count": 0,
     }
+    pending_audio = pending.get("audio")
+    if not isinstance(pending_audio, dict):
+        pending_audio = {}
+    prepared_event = pending_audio.get("event_id")
+    if not isinstance(prepared_event, str):
+        prepared_event = ""
+    prepared_stage_audio = (
+        pending_audio.get("kind") == "prepared"
+        and (
+            prepared_event == "opening"
+            or prepared_event.startswith(("stage:", "correct:", "resume:"))
+        )
+    )
     if (
         action in {"case_opening", "correct_answer", "resume"}
-        and pending.get("audio", {}).get("kind") == "stage"
+        and (
+            pending_audio.get("kind") == "stage"
+            or prepared_stage_audio
+        )
         and committed.get("active")
     ):
         committed["current_stage_recording_file"] = pending["recording_file"]
@@ -5633,6 +5832,8 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
 
 def _finish_pending_gameplay_transition(state, output_wav=None):
     pending = state.get("pending_transition")
+    if state.get("game_mode") == "prepared":
+        _validate_prepared_pending_transition(state, pending)
     recording_path = _gameplay_recording_path(
         pending.get("recording_file") if isinstance(pending, dict) else None
     )
@@ -5643,7 +5844,26 @@ def _finish_pending_gameplay_transition(state, output_wav=None):
         pending["job_id"] = job_id
         save_state(state)
 
-    if not _validate_asterisk_wav(recording_path):
+    recording_is_valid = _validate_asterisk_wav(recording_path)
+    if state.get("game_mode") == "prepared":
+        event_id = pending["audio"]["event_id"]
+        source_path = _prepared_store().resolve_event(
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            event_id,
+        )
+        try:
+            recording_is_valid = (
+                recording_is_valid
+                and hmac.compare_digest(
+                    hashlib.sha256(Path(recording_path).read_bytes()).digest(),
+                    hashlib.sha256(Path(source_path).read_bytes()).digest(),
+                )
+            )
+        except OSError:
+            recording_is_valid = False
+
+    if not recording_is_valid:
         temporary_path = f"{recording_path}.tmp"
         os.makedirs(MEDIA_DIR, exist_ok=True)
         for stale_path in (recording_path, temporary_path):
@@ -5713,7 +5933,15 @@ def _begin_gameplay_transition(
             "superseded_by_new_transition",
         )
     transition_id = uuid.uuid4().hex
-    audio_recipe = copy.deepcopy(audio)
+    if pending_state.get("game_mode") == "prepared":
+        event_id = audio.get("event_id")
+        if not isinstance(event_id, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9:_-]{0,95}", event_id
+        ):
+            raise RuntimeError("Prepared gameplay transition has no valid event ID.")
+        audio_recipe = {"kind": "prepared", "event_id": event_id}
+    else:
+        audio_recipe = copy.deepcopy(audio)
     if audio_recipe.get("kind") in {"stage", "call"}:
         audio_recipe["mix_settings"] = dict(AUDIO_MIX_SETTINGS)
     if audio_recipe.get("kind") == "stage":
@@ -6423,14 +6651,21 @@ def validate_case_data(
     max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
     minimum_distinct_styles=0, difficulty=None, christmas=False,
     require_puzzle_metadata=False, max_dialogue_turns=MAX_DIALOGUE_TURNS,
-    require_character_voice_directions=False,
+    require_character_voice_directions=False, prepared=False,
 ):
     if not isinstance(case_data, dict):
         raise ValueError("the response must be a JSON object")
     if type(max_dialogue_turns) is not int or max_dialogue_turns < 1:
         raise ValueError("max_dialogue_turns must be a positive integer")
     stages = case_data.get("stages")
-    if not isinstance(stages, list) or not 5 <= len(stages) <= 10:
+    minimum_stages = 1 if prepared else 5
+    maximum_stages = 10
+    if (
+        not isinstance(stages, list)
+        or not minimum_stages <= len(stages) <= maximum_stages
+    ):
+        if prepared:
+            raise ValueError("the prepared case must contain between one and ten puzzle stages")
         raise ValueError("the case must contain between five and ten stages")
     if expected_stage_count is not None and len(stages) != expected_stage_count:
         raise ValueError(f"the case must contain exactly {expected_stage_count} stages")
@@ -6537,7 +6772,12 @@ def validate_case_data(
             if require_speaker_dialogue:
                 raise ValueError(f"stage {index} must use speaker-tagged dialogue")
             speech = stage.get("caller_speech")
-        if not isinstance(speech, str) or not (
+        if prepared:
+            if not isinstance(speech, str) or not speech.strip() or len(speech) > 4000:
+                raise ValueError(
+                    f"stage {index} dialogue must be non-empty and at most 4000 characters"
+                )
+        elif not isinstance(speech, str) or not (
             min_dialogue_words <= len(speech.split()) <= max_dialogue_words
         ):
             raise ValueError(
@@ -6688,6 +6928,7 @@ def validate_case_data(
         christmas=christmas,
         require_dependencies=require_puzzle_metadata,
         require_reasoning_patterns=require_puzzle_metadata,
+        check_variety=not (prepared and len(stages) < 4),
     )
     if diagnostics:
         raise ValueError(diagnostics[0])
@@ -7492,6 +7733,7 @@ def _generate_modular_case_state(
             available_private_character_ids=_private_profile_character_ids(
                 private_profile
             ),
+            allow_retired=True,
         )
     )
     audio_selection = creative_resources.selection_metadata(creative_context)
@@ -8002,6 +8244,7 @@ def generate_full_case(
             available_private_character_ids=_private_profile_character_ids(
                 private_profile
             ),
+            allow_retired=True,
         )
     max_lives = diff["lives"]
     style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
@@ -8925,12 +9168,27 @@ def _terminal_ending_dialogue_options(state, outcome, ending_text=None):
 # =============================================================================
 # MAIN DIAL HANDLER
 # =============================================================================
-def handle_dial(raw_code, output_wav=None):
+def handle_dial_experimental(raw_code, output_wav=None):
+    """Run the retained live-generation path; never used by the normal server."""
+    enabled = os.environ.get(
+        "MYSTERY_EXPERIMENTAL_GENERATION_ENABLED", "false"
+    ).strip().casefold() in {"1", "true", "yes"}
+    if not enabled:
+        return _prepared_unavailable(
+            output_wav or OUTPUT_WAV,
+            code="experimental_generation_disabled",
+            expected="explicit experimental-generation opt-in",
+            actual="experimental generation is disabled",
+            next_action=(
+                "Use a reviewed prepared adventure for normal gameplay. "
+                "Experimental generation requires a deliberate owner-enabled configuration."
+            ),
+        )
     with GAMEPLAY_STATE_LOCK:
-        return _handle_dial(raw_code, output_wav)
+        return _handle_dial_experimental(raw_code, output_wav)
 
 
-def _handle_dial(raw_code, output_wav=None):
+def _handle_dial_experimental(raw_code, output_wav=None):
     output_wav = output_wav or OUTPUT_WAV
     def render_response(*args, **kwargs):
         return render_call(*args, output_wav=output_wav, **kwargs)
@@ -9526,6 +9784,810 @@ def _handle_dial(raw_code, output_wav=None):
                     },
                     output_wav,
                 )
+
+
+def _prepared_store():
+    return prepared_adventures.PreparedAdventureStore(
+        os.path.join(BASE_DIR, "prepared_adventures")
+    )
+
+
+def _prepared_failure_result(error, state=None):
+    result = error.as_result(1)
+    if isinstance(state, dict):
+        result["gameplay_state"] = (
+            "active" if state.get("active") else "paused_or_terminal"
+        )
+        result["adventure_id"] = state.get(
+            "prepared_adventure_id", result.get("adventure_id")
+        )
+        result["revision"] = state.get(
+            "prepared_revision", result.get("revision")
+        )
+        result["package_id"] = (
+            f"{result['adventure_id']}@{result['revision']}"
+            if result.get("adventure_id") and result.get("revision")
+            else result.get("package_id", "unknown")
+        )
+    return result
+
+
+def _write_prepared_failure_report(error, state=None):
+    result = _prepared_failure_result(error, state)
+    try:
+        prepared_adventures.support_report(
+            [result],
+            os.path.join(BASE_DIR, "prepared-adventure-support-report.txt"),
+            operation="prepared gameplay",
+        )
+    except OSError as report_error:
+        LOGGER.error(
+            "Prepared-adventure support report could not be saved "
+            "category=%s error_type=%s",
+            error.code,
+            type(report_error).__name__,
+        )
+
+
+def _prepared_unavailable(
+    output_wav,
+    *,
+    code="prepared_content_unavailable",
+    next_action="Import and validate a matching prepared adventure, then retry.",
+    field=None,
+    expected=None,
+    actual=None,
+    state=None,
+    error=None,
+):
+    if error is None:
+        error = prepared_adventures.PreparedAdventureError(
+            code,
+            "Prepared local gameplay content is unavailable; no provider fallback was attempted.",
+            field=field,
+            expected=expected or "a ready local adventure or system recording",
+            actual=actual or "no eligible local content",
+            next_action=next_action,
+            adventure_id=(
+                state.get("prepared_adventure_id")
+                if isinstance(state, dict)
+                else None
+            ),
+            revision=state.get("prepared_revision") if isinstance(state, dict) else None,
+            stage="gameplay_selection",
+        )
+    _write_prepared_failure_report(error, state)
+    if not _validate_asterisk_wav(UNAVAILABLE_AUDIO):
+        raise RuntimeError(
+            "The bundled local unavailable response is missing or invalid; "
+            "prepared gameplay did not call an external provider."
+        )
+    copy_audio(UNAVAILABLE_AUDIO, output_wav)
+    if not _validate_asterisk_wav(output_wav):
+        raise RuntimeError(
+            "The local unavailable response failed output WAV validation."
+        )
+    if output_wav != OUTPUT_WAV:
+        copy_audio(output_wav, OUTPUT_WAV)
+    return False
+
+
+def _play_prepared_event(state, event_id, output_wav):
+    try:
+        recording_path = _prepared_store().resolve_event(
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            event_id,
+        )
+        copy_audio(os.fspath(recording_path), output_wav)
+        if not _validate_asterisk_wav(output_wav):
+            raise RuntimeError("output WAV validation failed")
+        if output_wav != OUTPUT_WAV:
+            copy_audio(output_wav, OUTPUT_WAV)
+    except prepared_adventures.PreparedAdventureError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise prepared_adventures.PreparedAdventureError(
+            "prepared_playback_io_failure",
+            "The pinned local recording could not be delivered to the telephone media path.",
+            field=f"playback_events.{event_id}",
+            expected="validated local WAV copied to the playback destination",
+            actual=type(error).__name__,
+            adventure_id=state.get("prepared_adventure_id"),
+            revision=state.get("prepared_revision"),
+            stage="playback_delivery",
+            next_action="Close any application holding the playback file, then retry; the game state was not advanced.",
+        ) from error
+    return True
+
+
+def select_prepared_adventure(
+    *,
+    adventure_id=None,
+    theme_id=None,
+    difficulty=None,
+    random_surprise=False,
+    allow_played=False,
+):
+    """Select a validated, published ordinary adventure without provider access."""
+    selection = _prepared_store().select(
+        adventure_id=adventure_id,
+        theme_id=theme_id,
+        difficulty=difficulty,
+        random_surprise=random_surprise,
+        allow_played=allow_played,
+    )
+    if selection is None:
+        return None
+    profile = creative_resources.THEME_PROFILES.get(selection["theme_id"])
+    if not isinstance(profile, dict) or not profile.get("selectable"):
+        return None
+    return selection
+
+
+def _prepared_state(selection):
+    profile = creative_resources.THEME_PROFILES[selection["theme_id"]]
+    theme_code = str(profile.get("dial_code", ""))
+    if (
+        len(theme_code) != 2
+        or theme_code not in THEMES
+        or selection["difficulty"] not in DIFFICULTY_PROFILES
+    ):
+        raise prepared_adventures.PreparedAdventureError(
+            "selection_metadata_invalid",
+            "The selected adventure does not map to a supported gameplay identity.",
+            field="metadata.theme_id",
+            expected="active theme and difficulty mapping",
+            actual="mapping unavailable",
+            adventure_id=selection.get("adventure_id"),
+            revision=selection.get("revision"),
+            stage="gameplay_selection",
+            retry_possible=False,
+            next_action="Correct the canonical theme/difficulty metadata in a new revision.",
+        )
+    difficulty_profile = DIFFICULTY_PROFILES[selection["difficulty"]]
+    return {
+        "case_id": uuid.uuid4().hex,
+        "started_at": _utc_now(),
+        "active": False,
+        "game_mode": "prepared",
+        "prepared_adventure_id": selection["adventure_id"],
+        "prepared_revision": selection["revision"],
+        "theme_code": theme_code,
+        "theme_name": profile["display_name"],
+        "difficulty": selection["difficulty"],
+        "difficulty_name": difficulty_profile["name"],
+        "stage_count": len(selection["case"]["stages"]),
+        "max_lives": 5,
+        "lives_left": 5,
+        "current_stage": 0,
+        "hint_index": 0,
+        "case": copy.deepcopy(selection["case"]),
+    }
+
+
+def _start_prepared_selection(selection, dial_code, output_wav):
+    state = _prepared_state(selection)
+    try:
+        _begin_gameplay_transition(
+            state,
+            "case_opening",
+            dial_code,
+            {"active": True},
+            {"kind": "prepared", "event_id": "opening"},
+            output_wav,
+        )
+    except prepared_adventures.PreparedAdventureError as error:
+        _write_prepared_failure_report(error, state)
+        raise
+    return True
+
+
+def start_prepared_adventure(
+    adventure_id,
+    *,
+    output_wav=None,
+    allow_replay=False,
+):
+    """Named-selection entry point for future authenticated clients."""
+    output_wav = output_wav or OUTPUT_WAV
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if isinstance(state, dict) and state.get("terminal_outcome") not in {
+            "success", "failure"
+        }:
+            return _prepared_unavailable(
+                output_wav,
+                code="active_adventure_conflict",
+                next_action=(
+                    "Resume the saved adventure with 0505 or explicitly end it "
+                    "with 9999 before selecting another."
+                ),
+                field="gameplay_state",
+                expected="no active or paused adventure",
+                actual="an adventure is already in progress",
+                state=state,
+            )
+        selection = select_prepared_adventure(
+            adventure_id=adventure_id,
+            allow_played=allow_replay,
+        )
+        if selection is None:
+            return _prepared_unavailable(
+                output_wav,
+                code="adventure_not_eligible",
+                field="adventure_id",
+                expected="published, ready, enabled ordinary adventure",
+                actual="unavailable, played, or not found",
+                next_action="Choose an eligible adventure or explicitly request replay.",
+            )
+        return _start_prepared_selection(
+            selection,
+            f"{creative_resources.THEME_PROFILES[selection['theme_id']]['dial_code']}0"
+            f"{selection['difficulty']}",
+            output_wav,
+        )
+
+
+def reconcile_prepared_played_history():
+    """Recover a terminal played marker if the process stopped after saving state."""
+    state = load_state()
+    if (
+        isinstance(state, dict)
+        and state.get("game_mode") == "prepared"
+        and state.get("terminal_outcome") in {"success", "failure"}
+    ):
+        try:
+            _prepared_store().mark_played(
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            LOGGER.error(
+                "Could not reconcile terminal prepared history category=%s; "
+                "saved game state was preserved.",
+                error.code,
+            )
+            _write_prepared_failure_report(error, state)
+
+
+def _prepared_selection_for_dial(theme_code, difficulty):
+    theme_id = creative_resources.THEME_ID_BY_DIAL_CODE.get(theme_code)
+    random_surprise = theme_id == creative_resources.RANDOM_SURPRISE_ID
+    profile = creative_resources.THEME_PROFILES.get(theme_id)
+    if not random_surprise and (
+        not isinstance(profile, dict) or not profile.get("selectable")
+    ):
+        return None, prepared_adventures.PreparedAdventureError(
+            "theme_not_selectable",
+            "The requested theme is retired or disabled.",
+            field="metadata.theme_id",
+            expected="active canonical theme",
+            actual="retired or disabled theme",
+            next_action="Choose an active theme code; reserved retired codes are not reassigned.",
+            stage="gameplay_selection",
+        )
+    selection = select_prepared_adventure(
+        theme_id=None if random_surprise else theme_id,
+        difficulty=difficulty,
+        random_surprise=random_surprise,
+    )
+    if selection is None:
+        return None, prepared_adventures.PreparedAdventureError(
+            "no_eligible_adventure",
+            "No matching unplayed prepared adventure is available.",
+            field="theme_id/difficulty",
+            expected=f"{theme_id}, difficulty {difficulty}, unplayed and published",
+            actual="no eligible local adventure",
+            next_action="Import a reviewed, validated adventure matching the requested theme and difficulty.",
+            stage="gameplay_selection",
+        )
+    return selection, None
+
+
+def _handle_prepared_dial(raw_code, output_wav):
+    code = str(raw_code).strip().upper()
+    if code == "0001":
+        if not _validate_asterisk_wav(DEMO_AUDIO):
+            return _prepared_unavailable(
+                output_wav,
+                code="demo_recording_invalid",
+                field="bundled demo recording",
+                expected="valid local telephone WAV",
+                actual="missing or invalid recording",
+                next_action="Restore the bundled demo recording and retry.",
+            )
+        copy_audio(DEMO_AUDIO, output_wav)
+        if not _validate_asterisk_wav(output_wav):
+            raise RuntimeError("The bundled demo output failed WAV validation.")
+        if output_wav != OUTPUT_WAV:
+            copy_audio(output_wav, OUTPUT_WAV)
+        return True
+
+    state = load_state()
+    if code == "SURPRISE_CHRISTMAS":
+        if (
+            isinstance(state, dict)
+            and state.get("game_mode") != "christmas"
+            and state.get("terminal_outcome") not in {"success", "failure"}
+        ):
+            return _prepared_unavailable(
+                output_wav,
+                code="active_adventure_conflict",
+                next_action=(
+                    "Resume the saved adventure with 0505 or explicitly end it "
+                    "with 9999 before starting a special event."
+                ),
+                field="gameplay_state",
+                expected="no active or paused adventure",
+                actual="an adventure is already in progress",
+                state=state,
+            )
+        return _prepared_unavailable(
+            output_wav,
+            code="special_event_not_ready",
+            field="special_event",
+            expected="separately reviewed and explicitly activated prepared event",
+            actual="Christmas Eve is not enabled for normal gameplay",
+            next_action=(
+                "Do not activate Christmas delivery until its prepared package "
+                "and fail-closed status recovery have passed the dedicated readiness review."
+            ),
+        )
+    if isinstance(state, dict) and state.get("game_mode") == "christmas":
+        return _prepared_unavailable(
+            output_wav,
+            code="legacy_special_event_unavailable",
+            field="gameplay_state",
+            expected="a prepared ordinary adventure",
+            actual="a legacy Christmas session is saved",
+            next_action=(
+                "The saved Christmas state was preserved. Do not start or resume "
+                "special delivery until its dedicated readiness review."
+            ),
+            state=state,
+        )
+    if (
+        isinstance(state, dict)
+        and state.get("game_mode") != "prepared"
+        and state.get("terminal_outcome") not in {"success", "failure"}
+    ):
+        return _prepared_unavailable(
+            output_wav,
+            code="legacy_game_state_unavailable",
+            next_action=(
+                "The saved legacy game was preserved. Resume only after its "
+                "recordings have been validated as a prepared adventure."
+            ),
+            field="gameplay_state",
+            expected="a ready pinned prepared revision",
+            actual="legacy or unpinned game state",
+            state=state,
+        )
+
+    pending = state.get("pending_transition") if isinstance(state, dict) else None
+    if isinstance(pending, dict) and code != "0202":
+        try:
+            _finish_pending_gameplay_transition(state, output_wav)
+            return True
+        except (OSError, RuntimeError, ValueError) as error:
+            if isinstance(error, prepared_adventures.PreparedAdventureError):
+                _write_prepared_failure_report(error, state)
+            return _prepared_unavailable(
+                output_wav,
+                code="pending_transition_audio_unavailable",
+                next_action=(
+                    "Restore the pinned local recording, then repeat the same "
+                    "dial action. No life or progression was consumed."
+                ),
+                field="pending_transition.audio",
+                expected="the pending revision's validated local recording",
+                actual=type(error).__name__,
+                state=state,
+            )
+
+    try:
+        if _replay_unnotified_transition(state, code, output_wav):
+            return True
+        if code not in {"0202", "0505"} and _replay_duplicate_gameplay_action(
+            state, code, output_wav
+        ):
+            return True
+    except (OSError, RuntimeError, ValueError) as error:
+        return _prepared_unavailable(
+            output_wav,
+            code="gameplay_recovery_recording_unavailable",
+            field="last_transition.recording_file",
+            expected="retained validated transition recording",
+            actual=type(error).__name__,
+            next_action="Restore the pinned revision or transition recording; do not retry an unrelated action.",
+            state=state,
+        )
+
+    if code == "0202":
+        if _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
+            OUTPUT_WAV
+        ):
+            copy_audio(OUTPUT_WAV, output_wav)
+            if output_wav != OUTPUT_WAV:
+                copy_audio(output_wav, OUTPUT_WAV)
+            return True
+        if isinstance(state, dict) and state.get("game_mode") == "prepared":
+            stage_number = state.get("current_stage", 0) + 1
+            try:
+                return _play_prepared_event(
+                    state, f"replay:{stage_number}", output_wav
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                return _prepared_unavailable(
+                    output_wav,
+                    state=state,
+                    error=error,
+                )
+        return _prepared_unavailable(
+            output_wav,
+            code="replay_unavailable",
+            field="last_transition",
+            expected="retained local recording",
+            actual="no recent prepared recording",
+        )
+
+    if code == "0000":
+        if isinstance(state, dict) and state.get("game_mode") == "prepared":
+            stage_number = state.get("current_stage", 0) + 1
+            if state.get("active"):
+                try:
+                    _begin_gameplay_transition(
+                        state,
+                        "directory",
+                        code,
+                        {"active": False},
+                        {"kind": "prepared", "event_id": "directory"},
+                        output_wav,
+                    )
+                    return True
+                except prepared_adventures.PreparedAdventureError as error:
+                    _write_prepared_failure_report(error, state)
+                    raise
+            try:
+                return _play_prepared_event(state, "directory", output_wav)
+            except prepared_adventures.PreparedAdventureError as error:
+                return _prepared_unavailable(
+                    output_wav,
+                    state=state,
+                    error=error,
+                )
+        return _prepared_unavailable(
+            output_wav,
+            code="no_active_adventure",
+            field="gameplay_state",
+            expected="active prepared adventure",
+            actual="no adventure is active",
+        )
+
+    if code == "0404":
+        if (
+            isinstance(state, dict)
+            and state.get("game_mode") == "prepared"
+            and state.get("active")
+        ):
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "pause",
+                    code,
+                    {"active": False},
+                    {"kind": "prepared", "event_id": "pause"},
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+        return _prepared_unavailable(
+            output_wav,
+            code="no_active_adventure",
+            field="gameplay_state",
+            expected="active prepared adventure",
+            actual="no active adventure to pause",
+            state=state,
+        )
+
+    if code == "0505":
+        if (
+            isinstance(state, dict)
+            and state.get("game_mode") == "prepared"
+            and state.get("terminal_outcome") not in {"success", "failure"}
+        ):
+            stage_number = state.get("current_stage", 0) + 1
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "resume",
+                    code,
+                    {"active": True} if not state.get("active") else {},
+                    {"kind": "prepared", "event_id": f"resume:{stage_number}"},
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+        return _prepared_unavailable(
+            output_wav,
+            code="no_resumable_adventure",
+            field="gameplay_state",
+            expected="pinned non-terminal prepared adventure",
+            actual="no resumable adventure",
+            state=state,
+        )
+
+    if code == "9999":
+        if (
+            isinstance(state, dict)
+            and state.get("game_mode") == "prepared"
+            and state.get("terminal_outcome") not in {"success", "failure"}
+        ):
+            stage_number = state.get("current_stage", 0) + 1
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "give_up",
+                    code,
+                    {
+                        "active": False,
+                        "terminal_outcome": "failure",
+                        "terminal_completed_at": _utc_now(),
+                    },
+                    {"kind": "prepared", "event_id": f"give_up:{stage_number}"},
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+        return _prepared_unavailable(
+            output_wav,
+            code="no_adventure_to_end",
+            field="gameplay_state",
+            expected="non-terminal prepared adventure",
+            actual="no adventure can be ended",
+            state=state,
+        )
+
+    if (
+        isinstance(state, dict)
+        and state.get("game_mode") == "prepared"
+        and state.get("active")
+    ):
+        stage_number = state.get("current_stage", 0) + 1
+        stages = state.get("case", {}).get("stages", [])
+        if not 1 <= stage_number <= len(stages):
+            return _prepared_unavailable(
+                output_wav,
+                code="saved_stage_invalid",
+                field="current_stage",
+                expected=f"stage 1 through {len(stages)}",
+                actual="invalid saved stage",
+                state=state,
+            )
+        if code == "0101":
+            stage = stages[stage_number - 1]
+            hints = stage["hints"]
+            hint_index = min(state.get("hint_index", 0), len(hints) - 1)
+            next_hint = min(hint_index + 1, len(hints) - 1)
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "hint",
+                    code,
+                    {"hint_index": next_hint},
+                    {
+                        "kind": "prepared",
+                        "event_id": f"hint:{stage_number}:{hint_index + 1}",
+                    },
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+        if code == "0303":
+            try:
+                return _play_prepared_event(
+                    state, f"recap:{stage_number}", output_wav
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                return _prepared_unavailable(
+                    output_wav,
+                    state=state,
+                    error=error,
+                )
+        if _is_new_game_code(code):
+            return _prepared_unavailable(
+                output_wav,
+                code="active_adventure_conflict",
+                next_action=(
+                    "Resume this adventure with 0505 or explicitly end it with "
+                    "9999 before selecting another."
+                ),
+                field="gameplay_state",
+                expected="no active adventure",
+                actual="the current adventure is active",
+                state=state,
+            )
+        stage = stages[stage_number - 1]
+        if code == stage["answer"]:
+            next_index = state["current_stage"] + 1
+            if next_index >= len(stages):
+                event_id = "ending:success"
+                updates = {
+                    "active": False,
+                    "terminal_outcome": "success",
+                    "terminal_completed_at": _utc_now(),
+                }
+            else:
+                event_id = f"correct:{stage_number}"
+                updates = {
+                    "current_stage": next_index,
+                    "lives_left": state["max_lives"],
+                    "hint_index": 0,
+                }
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "correct_answer",
+                    code,
+                    updates,
+                    {"kind": "prepared", "event_id": event_id},
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+        if re.fullmatch(r"\d{4}", code):
+            next_lives = state["lives_left"] - 1
+            if next_lives <= 0:
+                event_id = f"ending:failure:{stage_number}"
+                updates = {
+                    "lives_left": next_lives,
+                    "active": False,
+                    "terminal_outcome": "failure",
+                    "terminal_completed_at": _utc_now(),
+                }
+            else:
+                event_id = f"wrong:{next_lives}"
+                updates = {"lives_left": next_lives}
+            try:
+                _begin_gameplay_transition(
+                    state,
+                    "incorrect_answer",
+                    code,
+                    updates,
+                    {"kind": "prepared", "event_id": event_id},
+                    output_wav,
+                )
+                return True
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                raise
+
+    match = re.fullmatch(r"(\d{2})0([1-5])", code)
+    if match:
+        if isinstance(state, dict) and state.get("terminal_outcome") not in {
+            "success", "failure"
+        }:
+            return _prepared_unavailable(
+                output_wav,
+                code="active_adventure_conflict",
+                next_action=(
+                    "Resume the saved adventure with 0505 or explicitly end it "
+                    "with 9999 before selecting another."
+                ),
+                field="gameplay_state",
+                expected="no active or paused adventure",
+                actual="an adventure is already in progress",
+                state=state,
+            )
+        theme_code, difficulty = match.group(1), int(match.group(2))
+        selection, selection_error = _prepared_selection_for_dial(
+            theme_code, difficulty
+        )
+        if selection is None:
+            _write_prepared_failure_report(selection_error)
+            return _prepared_unavailable(
+                output_wav,
+                code=selection_error.code,
+                field=selection_error.field,
+                expected=selection_error.expected,
+                actual=selection_error.actual,
+                next_action=selection_error.next_action,
+            )
+        return _start_prepared_selection(selection, code, output_wav)
+
+    return _prepared_unavailable(
+        output_wav,
+        code="unsupported_gameplay_action",
+        field="dial_code",
+        expected="supported prepared-gameplay action",
+        actual="unsupported action",
+        state=state,
+    )
+
+
+def handle_dial(raw_code, output_wav=None):
+    """Normal gameplay always uses locally prepared adventures."""
+    output_wav = output_wav or OUTPUT_WAV
+    with GAMEPLAY_STATE_LOCK:
+        try:
+            return _handle_prepared_dial(raw_code, output_wav)
+        except prepared_adventures.PreparedAdventureError as error:
+            try:
+                state = load_state()
+            except Exception as state_error:
+                state = None
+                LOGGER.error(
+                    "Prepared gameplay failed while loading state category=%s "
+                    "state_error_type=%s",
+                    error.code,
+                    type(state_error).__name__,
+                )
+            LOGGER.error(
+                "Prepared gameplay stopped category=%s stage=%s retry_possible=%s",
+                error.code,
+                error.stage,
+                error.retry_possible,
+            )
+            return _prepared_unavailable(
+                output_wav,
+                state=state,
+                error=error,
+            )
+        except Exception as error:
+            try:
+                state = load_state()
+            except Exception as state_error:
+                state = None
+                LOGGER.error(
+                    "Prepared gameplay failed while loading state "
+                    "failure_type=%s state_error_type=%s",
+                    type(error).__name__,
+                    type(state_error).__name__,
+                )
+            LOGGER.error(
+                "Prepared gameplay stopped unexpectedly stage=gameplay "
+                "error_type=%s",
+                type(error).__name__,
+            )
+            failure = prepared_adventures.PreparedAdventureError(
+                "prepared_gameplay_failure",
+                "Prepared gameplay stopped before a safe completion.",
+                expected="a local recording and successful transactional playback",
+                actual=type(error).__name__,
+                stage="gameplay",
+                retry_possible=isinstance(error, OSError),
+                next_action=(
+                    "Review the local support report. If the file was in use, "
+                    "close applications holding it and retry; otherwise preserve "
+                    "the save and request support."
+                ),
+                adventure_id=(
+                    state.get("prepared_adventure_id")
+                    if isinstance(state, dict)
+                    else None
+                ),
+                revision=(
+                    state.get("prepared_revision")
+                    if isinstance(state, dict)
+                    else None
+                ),
+            )
+            return _prepared_unavailable(
+                output_wav,
+                state=state,
+                error=failure,
+            )
 
 
 if __name__ == "__main__":

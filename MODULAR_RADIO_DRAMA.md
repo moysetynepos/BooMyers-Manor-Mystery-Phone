@@ -1,6 +1,14 @@
-# Assignment 20 — modular storytelling and interactive radio drama
+# Historical implementation — modular storytelling and interactive radio drama
 
-**Status:** opt-in experimental generation path; production remains the default.
+**Status:** retained experimental generation implementation; disabled by
+default and not a normal gameplay route.
+
+**Architecture supersession:** Assignment 24 makes prepared, locally validated
+adventures the only ordinary gameplay content. The historical production
+default and comparison workflow described below do not authorize live story,
+puzzle, speech, or music generation during gameplay. See
+[`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md) for the current
+architecture and phased requirements.
 
 This design builds on the adult puzzle-quality contract in
 [`PUZZLE_QUALITY.md`](PUZZLE_QUALITY.md) and preserves the gameplay and

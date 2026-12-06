@@ -404,10 +404,11 @@ class MysteryPhoneServerTests(unittest.TestCase):
 
     def test_four_digit_dial_plan_preserves_theme_codes_and_leading_zero_answers(self):
         dialplan = (ROOT / "extensions.conf").read_text(encoding="utf-8")
-        installation = (ROOT / "INSTALLATION.md").read_text(encoding="utf-8")
+        baseline = (ROOT / "DEVELOPMENT_BASELINE.md").read_text(encoding="utf-8")
         self.assertIn("exten => _XXXX,1,", dialplan)
         self.assertIn('"code":"${EXTEN}"', dialplan)
-        self.assertIn("four-digit dial plan `(xxxxS0)`", installation)
+        self.assertIn("four-digit controls", baseline)
+        self.assertIn("Puzzle answers preserve leading zeroes", baseline)
 
         with patch.object(
             server.secrets,

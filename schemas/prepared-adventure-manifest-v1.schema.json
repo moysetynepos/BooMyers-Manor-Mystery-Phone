@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone/schemas/prepared-adventure-manifest-v1.schema.json",
+  "title": "BooMyers prepared-adventure package manifest, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "package_schema_version",
+    "files"
+  ],
+  "properties": {
+    "package_schema_version": {
+      "const": 1
+    },
+    "files": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 255,
+      "required": [
+        "adventure.json"
+      ],
+      "propertyNames": {
+        "pattern": "^(adventure\\.json|audio/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.wav|artwork/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(jpg|jpeg|png|webp)|sources/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(csv|json|md|txt)|masters/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(flac|m4a|mp3|ogg|wav|webm))$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    }
+  }
+}

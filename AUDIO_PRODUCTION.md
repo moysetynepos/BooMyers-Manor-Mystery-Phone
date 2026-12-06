@@ -1,5 +1,13 @@
 # Local audio production and library guide
 
+> **Scope:** This document describes retained advance-production and audio
+> library capabilities. Its historical generated-dialogue examples do not
+> describe normal gameplay. Ordinary play uses complete local prepared
+> adventures and makes no provider request or external sound acquisition.
+> Assignment 24 does not implement the complete authored-script workflow;
+> future adaptation is scoped to Assignment 26. See
+> [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
+
 ## What this feature does
 
 BooMyers separates generated dialogue from reusable recordings and locally

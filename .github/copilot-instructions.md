@@ -1,5 +1,29 @@
 # Repository development standards
 
+## Current product architecture
+
+[`DEVELOPMENT_BASELINE.md`](../DEVELOPMENT_BASELINE.md) is the authoritative
+project specification. Normal gameplay is prepared-adventure-only: use
+reviewed, validated local packages through the existing transactional engine.
+Never route ordinary play, hints, wrong-answer reactions, transitions,
+recaps, endings, pause/resume, or missing-content paths to a provider. Live
+generation and synthesis are retained only as disabled-by-default experimental
+or advance-production tooling.
+
+Keep package schemas, import validation, registry revisions, and readiness
+states explicit and fail closed. Never replace a valid revision after a failed
+import; pin active games to their selected revision; keep special events
+inactive unless a separately approved readiness phase explicitly activates
+them. Preserve existing Asterisk/DeliveryJournal safeguards and do not make
+live calls, paid requests, Home Assistant changes, deployments, or Christmas
+automation changes during development.
+
+The current theme profile and historical dial assignments remain stable.
+Classic Pirates code 21 is retired from normal selection and Random Surprise
+and must not be reassigned. Avoid adding the deferred Android player, complete
+dashboards, authored-script production workflow, large adventure library, or
+Christmas content to Assignment 24.
+
 These standards apply to every change in this repository:
 
 - **ANTICIPATE FAILURES. DIAGNOSE FAILURES. RECOVER FROM FAILURES. REPORT THE

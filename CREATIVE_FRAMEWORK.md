@@ -1,28 +1,33 @@
 # Assignment 21: Theme, Character, Voice and Personalisation Framework
 
+> **Scope:** This is the retained canonical creative-resource catalogue and
+> historical generation-context reference. Normal gameplay selects prepared
+> adventures from the registry; this document does not authorize live
+> generation. Classic Pirates, code 21, remains reserved but is retired from
+> active selection and Random Surprise. Assignment 24's current architecture
+> is in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
+
 The local, provider-independent creative catalogue is implemented in
 `mystery_phone/creative_resources.py` (`CREATIVE_BIBLE_VERSION` 1.0.0,
 schema version 1). Theme and character identifiers are stable machine keys;
 display names and legacy display names are descriptive, not identifiers.
 The catalogue is versioned source data, not a content-library service.
 
-## Complete selectable catalogue
+## Canonical theme identities and legacy codes
 
-After Assignment 21, the repository had **16 coded adventure themes plus
-Random Surprise: 17 selectable options**. Assignment 21A adds the nine agreed
-themes to the dial-code registry and generation paths. The final catalogue is
-**25 selectable adventure themes plus Random Surprise: 26 selectable options**.
-Every adventure has the five established difficulty choices, `TT01` through
-`TT05`; `TT` below is the two-digit theme code. For example, Silent Hill Level
-1 is `2801`, Resident Evil Level 3 is `2903`, and The Last Shift Level 2 is
-`4602`.
+The historical Assignment 21 catalogue contains 25 theme profiles plus
+Random Surprise. Current normal selection has 24 active theme identities plus
+Random Surprise; Classic Pirates is retired. The table preserves canonical
+identities and code assignments, not a guarantee that an adventure package is
+available. Each active theme keeps its five established difficulty choices,
+`TT01` through `TT05`; `TT` below is the two-digit theme code.
 
 | Theme code | Difficulty codes | Selectable theme and profile |
 | --- | --- | --- |
 | `11` | `1101`–`1105` | Save Santa — `save_santa`: American Santa (70) or British Father Christmas (30) |
 | `12` | `1201`–`1205` | Christmas Murder Mystery — `christmas_murder_mystery`: period or modern |
 | `13` | `1301`–`1305` | Christmas Ghost Story — `christmas_ghost_story`: Dickensian Victorian, classic British supernatural, or American supernatural |
-| `21` | `2101`–`2105` | Classic Pirates — `classic_pirates`: Treasure Island, historical Golden Age piracy, or Disney attraction |
+| `21` | `2101`–`2105` | **Retired: Classic Pirates** — `classic_pirates`; code preserved and never reassigned |
 | `22` | `2201`–`2205` | Ghost Ship Pirates / The Fog — `ghost_ship_pirates_the_fog`: original 1980 film continuity or fictionalized North East original |
 | `23` | `2301`–`2305` | Stephen King Horror — `stephen_king_horror`: one eligible work/continuity, published under King's own name through *Cell* (2006) |
 | `24` | `2401`–`2405` | The League of Gentlemen / Psychoville — `league_of_gentlemen_psychoville`: choose one programme; no crossover |
@@ -44,10 +49,12 @@ Every adventure has the five established difficulty choices, `TT01` through
 | `45` | `4501`–`4505` | The House Is Calling — `the_house_is_calling`: fictionalized manor telephone mystery |
 | `46` | `4601`–`4605` | The Last Shift — `the_last_shift`: historical mining shift or later impossible transmission |
 | `47` | `4701`–`4705` | Midnight Conservatory — `midnight_conservatory`: historical or modern conservatory |
-| `50` | `5001`–`5005` | Random Surprise — `random_surprise`: randomly selects one of the 25 adventure themes |
+| `50` | `5001`–`5005` | Random Surprise — `random_surprise`: selects an eligible unplayed prepared ordinary adventure from active themes |
 
-All 16 pre-existing adventure codes and `50` are preserved. The nine new
-allocations are `26`, `27`, `28`, `29`, `35`, `36`, `45`, `46`, and `47`.
+All canonical theme identities and existing dial-code assignments are
+preserved. The nine allocations made by Assignment 21A are `26`, `27`, `28`,
+`29`, `35`, `36`, `45`, `46`, and `47`. A code remains reserved even when its
+theme is retired or no prepared adventure is available.
 The 130 adventure/difficulty combinations and five Random Surprise choices
 were checked against system/replay/Christmas commands and Easter-egg codes;
 there are no conflicts. New theme choices are also reserved against puzzle

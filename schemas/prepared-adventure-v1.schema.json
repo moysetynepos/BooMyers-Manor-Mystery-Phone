@@ -1,0 +1,472 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone/schemas/prepared-adventure-v1.schema.json",
+  "title": "BooMyers prepared-adventure source, package schema version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "adventure_id",
+    "revision",
+    "event_kind",
+    "metadata",
+    "characters",
+    "case",
+    "playback_events",
+    "reviews"
+  ],
+  "properties": {
+    "adventure_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 999999
+    },
+    "event_kind": {
+      "enum": [
+        "ordinary",
+        "special"
+      ]
+    },
+    "metadata": {
+      "type": "object",
+      "required": [
+        "title",
+        "description",
+        "theme_id",
+        "difficulty",
+        "length_category",
+        "estimated_duration_minutes"
+      ],
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "theme_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+        },
+        "difficulty": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "length_category": {
+          "enum": [
+            "short",
+            "standard",
+            "extended",
+            "feature_special"
+          ]
+        },
+        "estimated_duration_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 180
+        },
+        "season": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "episode": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "collection": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "additionalProperties": true
+    },
+    "characters": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "performance_direction"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "role": {
+            "enum": [
+              "operator",
+              "narrator",
+              "character"
+            ]
+          },
+          "performance_direction": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "voice_id": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "case": {
+      "$ref": "#/$defs/case"
+    },
+    "playback_events": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9:_-]{0,95}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "pattern": "^audio/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.wav$"
+          },
+          "content_refs": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "reviews": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "editorial",
+            "puzzle"
+          ],
+          "properties": {
+            "editorial": {
+              "$ref": "#/$defs/review"
+            },
+            "puzzle": {
+              "$ref": "#/$defs/review"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "maxProperties": 0
+        }
+      ]
+    },
+    "written_only": {
+      "type": "boolean"
+    },
+    "shared_assets": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "revision",
+          "purpose"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "purpose": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "cover_art": {
+      "type": "string",
+      "pattern": "^artwork/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(jpg|jpeg|png|webp)$"
+    },
+    "original_masters": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^masters/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(flac|m4a|mp3|ogg|wav|webm)$"
+      }
+    },
+    "season": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "episode": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "collection": {
+      "type": "string",
+      "maxLength": 120
+    }
+  },
+  "$defs": {
+    "case": {
+      "type": "object",
+      "required": [
+        "case_title",
+        "operator_intro",
+        "victory_operator",
+        "victory_caller",
+        "bad_ending_villain",
+        "failure_endings",
+        "stages"
+      ],
+      "properties": {
+        "case_title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "operator_intro": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "victory_operator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "victory_caller": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "bad_ending_villain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "failure_endings": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        },
+        "stages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/stage"
+          }
+        },
+        "narrative_scenes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/narrativeScene"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "stage": {
+      "type": "object",
+      "required": [
+        "stage",
+        "answer",
+        "solvability_proof",
+        "puzzle_style",
+        "hints",
+        "wrong_reactions"
+      ],
+      "properties": {
+        "stage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "answer": {
+          "type": "string",
+          "pattern": "^[0-9]{4}$"
+        },
+        "caller_speech": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "dialogue_turns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/dialogueTurn"
+          }
+        },
+        "solvability_proof": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "puzzle_style": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "hints": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "wrong_reactions": {
+          "type": "array",
+          "minItems": 4,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "recap": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "success_transition": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/dialogueTurn"
+          }
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "caller_speech"
+          ]
+        },
+        {
+          "required": [
+            "dialogue_turns"
+          ]
+        }
+      ],
+      "additionalProperties": true
+    },
+    "dialogueTurn": {
+      "type": "object",
+      "required": [
+        "speaker",
+        "text"
+      ],
+      "properties": {
+        "speaker": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        }
+      },
+      "additionalProperties": false
+    },
+    "narrativeScene": {
+      "type": "object",
+      "required": [
+        "id",
+        "position",
+        "dialogue_turns"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+        },
+        "position": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "dialogue_turns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/dialogueTurn"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "required": [
+        "status",
+        "reviewer_id",
+        "reviewed_at",
+        "scope"
+      ],
+      "properties": {
+        "status": {
+          "const": "approved"
+        },
+        "reviewer_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "reviewed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

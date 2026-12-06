@@ -1,88 +1,71 @@
 # BooMyers Manor Mystery Phone
 
-This repository contains a Home Assistant OS add-on and Asterisk/automation configuration for the Steepletone STP1960 telephone connected through a Linksys PAP2 adapter.
+BooMyers is an interactive audio-adventure platform. Ordinary gameplay uses
+complete, reviewed, validated, locally prepared adventures. It does not need
+an AI provider, API key, or Internet connection. The current authoritative
+architecture, phased requirements, safety decisions, and unverified
+installation assumptions are in
+[`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
 
-The original Gemini setup guide is preserved as `ORIGINAL_GEMINI_SETUP_GUIDE.docx`. Its code examples are reference material only; use the corrected files and installation steps in [`INSTALLATION.md`](INSTALLATION.md).
+## Current Assignment 24 foundation
 
-The authoritative owner-reported physical rehearsal and revised next-phase
-requirements are recorded in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
-The installation guide records the verified PAP2 configuration and current
-safe playtest guidance. The selectable catalogue now contains 25 adventure
-themes plus Random Surprise, each with five difficulty choices; the complete
-dial-code directory is in [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md).
+- `mystery_phone/`: Home Assistant add-on, existing transactional game engine,
+  local prepared-adventure registry, and Asterisk/telephone delivery.
+- `schemas/`: versioned prepared-adventure package contracts.
+- `mystery_phone/prepared_fixture.py`: reproducible synthetic technical fixture;
+  its tones are not production dialogue or accepted sound quality.
+- `prepared_adventure_acceptance.py` and
+  `Run-Assignment24-PreparedAcceptance.bat`: provider-free owner rehearsal.
+- `tests/`: offline Python `unittest` suite.
 
-## What is included
+The package contract is described in
+[`schemas/prepared-adventure-manifest-v1.schema.json`](schemas/prepared-adventure-manifest-v1.schema.json)
+and
+[`schemas/prepared-adventure-v1.schema.json`](schemas/prepared-adventure-v1.schema.json).
+Imports are staged and validated before publication. Revisions are immutable;
+ordinary play pins its selected revision. A missing or invalid adventure
+produces a local unavailable-content response, never a generation fallback.
 
-- `mystery_phone/`: locally built Home Assistant add-on with the original game engine, serialized background processing, audio generation and bundled prerecorded messages.
-- `extensions.conf`: Asterisk dial and ring-back contexts. Merge these into the Asterisk add-on's custom dialplan; do not replace unrelated configuration.
-- `mystery_phone_automation.yaml` and `ring_mystery_phone.yaml`: return-call automation and script.
-- `configuration_snippet.yaml` and the `christmas_*.yaml` files: optional Home Assistant request commands, private status sensor, disabled Christmas Eve schedule, rehearsal and retry/cancel scripts.
-- `tests/`: standard-library unit tests for puzzle validation, variable-length cases, game state, audio playback and add-on startup.
-- `production_live_test.py`: optional, owner-confirmed live validation of the production story generator; it is separate from Home Assistant and never calls TTS.
-- `comparative_test.py` and `Run-Assignment23-ComparativeTest.bat`: owner-controlled, isolated Windows comparisons that reuse production and modular generation, export answer-blind reviews, and support selected audio only after separate approval. See [`ASSIGNMENT_23_TESTING_GUIDE.md`](ASSIGNMENT_23_TESTING_GUIDE.md).
-- `windows_audio_readiness_test.py`: isolated offline checks for saved-case dialogue, voice assignment, caching, replay, conversion and WAV readiness.
-- `production_tts_live_test.py`: optional one-request-at-a-time TTS test; it requires `RUN` confirmation and saves only a short sample plus a sanitized report.
-- [`DEPLOYMENT_READINESS.md`](DEPLOYMENT_READINESS.md): Assignment 15's repository audit, safe `0.1.6` upgrade checklist and attended Wednesday telephone rehearsal.
-- [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md): Assignment 18's ordinary-call journal, caller-disconnect limits, event meanings, retry policy, and coordinated deployment/rollback checklist.
-- [`PUZZLE_QUALITY.md`](PUZZLE_QUALITY.md): adult difficulty standards, validated calibration examples, mechanism and reasoning-pattern taxonomies, deterministic checks, bounded review design, benchmark, and known limits.
-- [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md): Assignment 21's reconciled theme catalogue, creative-resource rules, character/voice selection, private-profile updates, and deferred sound metadata.
+The retained production and modular generation code is optional experimental
+or advance-production infrastructure. It is disabled by default and is not an
+ordinary gameplay route. Its earlier architecture notes remain for historical
+context; [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md) labels their scope.
+The local Sound Archive and audio production tools are likewise not required
+for gameplay.
 
-For a new installation, `0001` is the prerecorded first-test code and does not need an internet connection or Gemini key. The current owner's physical test is complete; the STP1960/PAP2 remain disconnected, so use Linphone for initial private playtests. After a separately approved test, add a Gemini API key to the add-on options and start a theme with its existing theme/difficulty code. The game retains its themes, characters, Easter eggs, lives, hints and endings; household-specific details are optional and private.
+## Offline owner acceptance
 
-New cases contain 5–10 stages, with stage length weighted by difficulty and saved when the case is created. The engine uses a curated set of 18 synthetic calibration puzzles, with at least three per level, exhaustive formal-model solvers, and an editorial audit that traces every model to spoken clues and recoverable recaps. The offline checks do not prove natural-language entailment. Production prompts select a shuffled subset, and recent history tracks broad reasoning patterns alongside mechanisms. It applies deterministic structure, answer, reserved-code, mechanism/pattern-variety, audio-text, proof-format, and earlier-clue-dependency checks. The independent reviewer receives player-visible clues and conventions before separately labelled post-solve hints and metadata, but all are in one request: the answer-blind workflow is instructional, not technically isolated. It does not receive candidate answers, proofs, success dialogue, or ending summaries. This fallible AI assessment is not a proof of correctness or enjoyable human play. An illustrative Level 4 puzzle was successfully solved and its difficulty/experience rated positively; Level 5 received positive feedback on its multi-variable format, but the reviewed illustration had contradictory constraints and was not successfully solved, so its actual difficulty remains unverified. Each generation makes at most one case request and one review request; failures do not silently regenerate or spend on another pair of requests. Calibration increases prompt size and potential per-case cost without changing the model or request cap; see `PUZZLE_QUALITY.md` for measured size and limitations. An existing active or paused case is only replaced after the new case passes validation. The separate `case_history.json` archive keeps recent non-solution case metadata, including puzzle styles and reasoning patterns, while `case_state.json` remains the active save; unfinished cases omit their antagonist from the archive, and history errors are logged without blocking game-state saves. Existing five-stage saves remain playable.
+On Windows, run `Run-Assignment24-PreparedAcceptance.bat`. It needs Python
+available through the `py` launcher but no Gemini key. It imports deterministic
+valid and invalid packages through the real import path, exercises prepared
+gameplay through the shared engine, forces provider boundaries to fail if
+called, and writes a spoiler-conscious report under
+`Desktop\BooMyers-Test-Results`.
 
-The change preserves the current add-on startup configuration, including `init: false`. Automated tests do not establish compatibility with a particular Home Assistant OS/Supervisor installation or telephone hardware; validate there before upgrading.
+For development, from the repository root run:
 
-The Christmas Eve exception prepares a fresh Save Santa case at adult difficulty 1 with exactly five stages; its final puzzle may reach level 2, and no puzzle may exceed level 2. Preparation validates the puzzle review and writes all 38 required recordings as persistent 8 kHz mono WAV files before the call window: the opening and stage prompts, hints, recaps, four reusable wrong-answer responses, success/failure endings, and short pause/directory/Easter-egg responses. Once preparation succeeds, correct answers, wrong answers, hints, recap, replay, pause, resume, menu, and endings all use those local recordings; no gameplay interaction contacts Gemini. The Christmas case becomes the ordinary active save in `case_state.json`, so progress and pause/resume survive add-on or Home Assistant restarts with the same answers and prepared audio. Preparation is queued without ringing, is cached when already valid, and is limited to three generation attempts. The owner can run it manually days before Christmas; the 19:40 schedule reuses a valid prepared case and only generates if none is valid. The call request is rejected unless all prepared audio is still valid. A private Home Assistant REST sensor reports readiness and call state without exposing the case or answers.
+```powershell
+py -3 -m unittest discover -s tests -q
+py -3 -m compileall -q .
+```
 
-The Christmas date and retry workflows are disabled by default. The automation YAML keeps `initial_state: false` for first installation; after approval, remove those two overrides, reload, verify both remain off, then explicitly arm or disarm them in Home Assistant. With the override omitted, Core restores the owner's last state across restarts and automation reloads. The scheduled call is accepted only during the 20:00–20:59 UK-local window on 24 December 2026 and only once; each individual Originate also needs an authenticated, single-use server claim for its current job, so manually starting the ring script, a duplicate callback, or a concurrent rehearsal cannot create an overlapping call. Retries stop on an authenticated Asterisk answer acknowledgement, manual cancellation, six attempts, or 21:00. Each attempt rings for 75 seconds, then waits 85 seconds before a five-minute retry interval and confirms Home Assistant has observed the ready state before starting another call. TECH7Fox's `asterisk.send_action` does not report whether an Originate was answered, and its current sensors do not provide a reliable per-call completion result. The Christmas-only dialplan callback therefore positively acknowledges the handset answer before playing audio; unanswered/failure is treated as no acknowledgement after Asterisk's 75-second ring timeout, followed by a longer wait to prevent overlap. A failed acknowledgement withholds the opening. A restart during an attempt stops automatic retries rather than risking a duplicate call; an add-on restart marks interrupted work failed, while the persistent one-time latch blocks another scheduled call.
+CI runs the offline suite on Linux and Windows. CI, fixture playback, and
+repository tests are not proof of creative quality, human listening, owner
+machine acceptance, Home Assistant deployment, Android playback, or physical
+telephone acceptance. No owner installation or configuration is changed by
+these checks.
 
-The add-on version is `0.1.7`. Production case generation and puzzle review share a validated `gemini-3.8-flash` / `medium` configuration. The JSON MIME type and thinking-level fields are supported by Google's current [Gemini 3.8 Flash documentation](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash); these two requests use no response schema, deprecated sampling settings, or alternate-model fallback. Each request has a 120-second wall-clock deadline, configurable in add-on options as `gemini_request_timeout_seconds` from 30 to 300 seconds. If an HTTP request outlives its deadline, its single bounded worker remains isolated and later API requests fail fast until it exits, preventing overlapping requests. The provider may still finish and bill that one timed-out request; the client does not retry it. The one-shot response limit is 32,768 tokens (including thinking tokens), below the model's documented 65,536-token maximum. The client uses Google's `x-goog-api-key` header and records sanitized request purpose, duration, token usage and failure category without logging prompts, responses, answers or credentials. A rejected case is not regenerated automatically. The separate Easter-egg text path and TTS models retain their existing configuration.
+## Historical references
 
-Before this change, the production JSON client used Gemini 3.5 Flash Lite / High thinking and a 55-second request timeout. The checked-in standalone Gemini 3.8 diagnostic instead uses a small JSON prompt at Low thinking; its default all-in-one diagnostic run uses a 60-second timeout and its story-only mode uses 120 seconds. It is not the production case prompt. No request logs or provider response bodies for the reported Gemini 3.8 production timeouts are present in this checkout, so the cause cannot be attributed to the old production timeout, network transport, provider latency, or response parsing from the available evidence.
+The following documents describe retained systems or decisions that remain
+useful within their clearly labeled scope. They do not override the current
+prepared-only gameplay architecture:
 
-The offline suite uses mocked Gemini and TTS responses; from the repository root, run `py -3 -m unittest discover -s tests -v` on Windows. For Assignment 23 comparisons, use the isolated workflow in [`ASSIGNMENT_23_TESTING_GUIDE.md`](ASSIGNMENT_23_TESTING_GUIDE.md), not separate direct live-test runs. The optional `py -3 production_live_test.py` remains a standalone, owner-confirmed production-pipeline check: it displays the model, thinking level, timeout and two-request cap, requires exact `RUN` confirmation, never retries or switches models, and makes no TTS, Home Assistant, Asterisk or telephone calls. It saves its private response and isolated game state separately from Assignment 23 test results. A saved response can be rechecked offline with `py -3 production_live_test.py --validate-response "<path-to-model-response-01.txt>"`. The owner separately reports a successful physical rehearsal on 2 December 2026; this confirms only the listed setup and tests, not every code path or later repository update. See [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md) and [`INSTALLATION.md`](INSTALLATION.md) for the record and scope.
-
-The production proof check remains a format check, not a reasoning proof. It accepts the exact answer digits contiguously, in order with common separators, or as spoken digit words; reordered, incomplete, and digit-boundary-crossing values remain invalid. Accepted separated forms are normalized in the private proof without exposing the answer. The previously documented `1, 2, 3, and 4` false negative is now accepted, as it already was after the earlier fix; this assignment extends tolerance for other explicit formats while retaining exact order. The proof category alone cannot establish whether an individual generation failure was a formatting false negative or a genuine derivation defect. The earlier saved response is not available, so the specific repeated live failures cannot be reconstructed.
-
-The Windows three-stage Story Architect → Puzzle Designer → Radio Drama Writer experiment and its separate story-foundation diagnostic remain prior art under `windows_gemini_diagnostic/`. Assignment 20 adds a runtime modular path with structured intermediate validation, an answer-blind puzzle review, and a separate full-story editor. It is selected by the add-on's `generation_pipeline` option (default `production`), `MYSTERY_GENERATION_PIPELINE=modular_experimental`, or an explicit `generation_path` argument; Christmas preparation remains on production. The modular path supports exactly five stages and makes at most five sequential Gemini text requests. See [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md) for contracts, boundaries, and Assignment 23's owner-controlled comparison workflow. Synthetic tests do not establish creative quality; a production-default change requires owner approval.
-
-Ordinary production investigation dialogue has a hard limit of 50–200 spoken words per scene; the generation prompt recommends 70–130 and permits naturally shorter or longer scenes without padding. Count only whitespace-separated words in each stage's `dialogue_turns[*].text`; speaker labels, transitions, hints and recaps are excluded. The Christmas preparation exception remains separately limited to 50–80 spoken words.
-
-Speech uses `gemini-3.8-flash-tts` with `gemini-3.8-flash-lite-tts` as the existing fallback. The Operator always uses Kore; production case speaker profiles are selected once across the whole case and saved with it, so a character retains the same prebuilt voice between scenes. One- or two-speaker dialogue uses the documented multi-speaker request when supported; larger casts are segmented by dialogue turn. All segments are assembled before conversion to mono, 8 kHz, 16-bit PCM WAV. The add-on image installs FFmpeg for filtering and resampling; a pure-Python downsample fallback is available. The final normal-call WAV must pass a format/non-empty check before the ready webhook is sent; if it is absent or invalid, a validated prerecorded unavailable message is tried, and no webhook is sent if that also fails. Technical fallback audio is stored separately in `last_notification.wav` and does not replace the meaningful replay in `last_call.wav`.
-
-Single-speaker calls can make up to four TTS attempts (primary/fallback model and speech-style metadata variants); multi-speaker calls can try both models, then use per-turn/single-voice fallbacks. Quota (HTTP 429), authorization/invalid-request (400/401/403), and timeouts now stop additional attempts to avoid compounding cost or starting duplicate work that may already be billable. Other failures retain the existing fallback path. The current [Google pricing page](https://ai.google.dev/gemini-api/docs/pricing) lists output-audio prices through 31 December 2026 of about $0.00225 per 10 seconds on Flash TTS and $0.0015 per 10 seconds on Flash-Lite TTS; listed 2027 rates double those amounts. Text input is billed separately. Actual rate limits and charges depend on the owner's project and billing tier. See the official [TTS model details](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash-tts) and [speech-generation schema](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation).
-
-Stage dialogue PCM is cached separately from the Operator's action-specific line in `/data`, keyed by case, stage, dialogue, voice assignment and current Operator text. Replays copy the latest complete recording without TTS when available; the current stage can be rendered from the saved case and cache if its replay file is missing. Run `py -3 windows_audio_readiness_test.py` on Windows for offline synthetic-audio checks; optionally pass the successful private `case_state.json` from `Desktop\BooMyers-Test-Results` to exercise its dialogue read-only. The optional `py -3 production_tts_live_test.py` makes one short Operator request after displaying the exact model, one-request cap and billing note and receiving `RUN`; listen to that WAV before deciding whether to run a separate `py -3 production_tts_live_test.py --character`. Neither test contacts Home Assistant or Asterisk. The owner reports natural Gemini-generated speech and successful replay during the 2 December 2026 rehearsal; no live TTS request was made for Assignment 16's documentation work. See [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md) for the observation and its limits.
-
-## Ordinary gameplay recovery
-
-Ordinary answer, hint, life, pause/resume and ending changes are journaled in the existing `case_state.json`. Progress commits only after its intended audio has been retained and validated; if preparation fails, retry the same dial action after service recovery. A prepared-but-uncommitted transition is completed locally on restart without starting a telephone call. Terminal outcomes and their recordings remain available until the caller explicitly starts another case. A committed transition with an uncertain notification may be replayed once automatically before a different gameplay action is accepted; explicit replay `0202`, current-stage recovery `0505`, give-up `9999`, and a new-game code remain available. Dial `0202` to replay the latest meaningful recording or `0505` to replay the current stage; neither replays the generic technical notification.
-
-Home Assistant accepting the ready webhook does not prove that the telephone rang or the recording was heard. Ordinary callback timing, authenticated attempt outcomes, recovery limits, mobile switching, and manual deployment steps are documented in [`DELIVERY_RELIABILITY.md`](DELIVERY_RELIABILITY.md); transaction and restart behavior remains in [`GAMEPLAY_RECOVERY.md`](GAMEPLAY_RECOVERY.md).
-
-## Optional private personalisation
-
-The add-on can read an optional `private_profile.json` from its persistent `/data` directory. Use the fictional template in [`mystery_phone/private_profile.example.json`](mystery_phone/private_profile.example.json) as a schema guide; create the real file directly in the add-on's persistent data directory, never in the repository. The template contains only invented placeholder details.
-
-The profile is validated and bounded before use. If it is missing or malformed, the game continues without personalization rather than inventing household details. Only theme-approved, story-relevant fields are sent in a Gemini prompt; profile contents are not logged or returned by the HTTP API. Do not put addresses, neighbours' identities, credentials, or sensitive personal histories in the profile. It is not populated from external sources.
-
-Schema version 1 remains supported; version 2 adds stable private-cat identifiers, optional age descriptions/relationships, and owner-controlled voice assignments. The loader also accepts the legacy `boomyers_private_profile.json` filename when `private_profile.json` is absent. See [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md) for private migration guidance and theme-specific projection rules; keep both real profile files in `/data`, never in the repository.
-
-Existing saved cases remain playable without conversion. New cases use speaker-tagged dialogue and store their selected voice assignments in the private case save. Stage cache keys include the case, stage, dialogue, voice profiles, and (for the Operator) the exact current line.
-
-## Important
-
-- Home Assistant shell commands are not used to run the game. The add-on queues requests so Gemini calls do not block an automation or lose progress to a short execution timeout.
-- The add-on and TECH7Fox Asterisk add-on both use Home Assistant's shared `/media/asterisk` directory. Audio is written as mono 8 kHz, 16-bit PCM WAV, which Asterisk can play.
-- The local HTTP endpoint is protected by a random bearer token. Set the same token in the add-on options and Asterisk dialplan; never commit your actual token or Gemini key.
-- No changes are deployed to a Home Assistant installation by this repository.
-
-See [`INSTALLATION.md`](INSTALLATION.md) for a plain-English setup and first-test checklist.
-
-For a separate Windows-only Gemini model and character-voice diagnostic, see
-[`windows_gemini_diagnostic/README.md`](windows_gemini_diagnostic/README.md).
-Its modular-generation foundation and future telephone-readiness design are
-documented in
-[`windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md`](windows_gemini_diagnostic/MODULAR_GENERATION_FOUNDATION.md).
-The utility is independent of the installed Home Assistant system.
+- [`CREATIVE_FRAMEWORK.md`](CREATIVE_FRAMEWORK.md): canonical creative resource
+  identities and retired theme compatibility.
+- [`AUDIO_PRODUCTION.md`](AUDIO_PRODUCTION.md): existing advance-production
+  and audio-library capabilities; not a runtime gameplay dependency.
+- [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md): retained experimental
+  generation implementation.
+- [`INSTALLATION.md`](INSTALLATION.md): read-only preflight and Assignment 24
+  acceptance instructions; it does not authorize deployment.

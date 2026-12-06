@@ -48,7 +48,15 @@ class CreativeResourceTests(unittest.TestCase):
             {**expected, "50": creative_resources.RANDOM_SURPRISE_ID},
         )
         self.assertEqual(set(engine.THEMES), set(expected))
-        self.assertEqual(set(creative_resources.random_theme_candidates()), set(expected))
+        self.assertEqual(
+            set(creative_resources.random_theme_candidates()),
+            set(expected) - {"21"},
+        )
+        self.assertFalse(
+            creative_resources.THEME_PROFILES["classic_pirates"]["selectable"]
+        )
+        self.assertIn("2101", engine.RESERVED_CODES)
+        self.assertFalse(engine._is_new_game_code("2101"))
         self.assertEqual(len(expected) + 1, 26)
         self.assertEqual(
             creative_resources.get_theme_profile("50")["display_name"],
@@ -75,7 +83,7 @@ class CreativeResourceTests(unittest.TestCase):
             with self.subTest(theme=theme_id):
                 profile = creative_resources.get_theme_profile(theme_id)
                 self.assertEqual(profile["dial_code"], dial_code)
-                self.assertTrue(profile["selectable"])
+                self.assertEqual(profile["selectable"], theme_id != "classic_pirates")
                 expected_difficulty_codes = [
                     f"{dial_code}0{difficulty}" for difficulty in range(1, 6)
                 ]
@@ -90,9 +98,20 @@ class CreativeResourceTests(unittest.TestCase):
                 self.assertTrue(set(expected_difficulty_codes).issubset(
                     engine.RESERVED_CODES
                 ))
-                context = creative_resources.select_theme_context(
-                    dial_code, rng=random.Random(2101)
-                )
+                if profile["selectable"]:
+                    context = creative_resources.select_theme_context(
+                        dial_code, rng=random.Random(2101)
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "retired"):
+                        creative_resources.select_theme_context(
+                            dial_code, rng=random.Random(2101)
+                        )
+                    context = creative_resources.select_theme_context(
+                        dial_code,
+                        rng=random.Random(2101),
+                        allow_retired=True,
+                    )
                 self.assertEqual(context["theme_id"], theme_id)
                 self.assertTrue(context["interpretation_id"])
 
@@ -100,7 +119,7 @@ class CreativeResourceTests(unittest.TestCase):
         for theme_id, profile in creative_resources.THEME_PROFILES.items():
             with self.subTest(theme_id=theme_id):
                 self.assertEqual(len(profile["difficulty_dial_codes"]), 5)
-                self.assertTrue(profile["selectable"])
+                self.assertEqual(profile["selectable"], theme_id != "classic_pirates")
                 self.assertNotIn(
                     "No dial code is currently implemented",
                     " ".join(profile["explicit_exclusions"]),
@@ -114,13 +133,14 @@ class CreativeResourceTests(unittest.TestCase):
         all_selectable_codes = {
             dial_code
             for profile in creative_resources.THEME_PROFILES.values()
+            if profile["selectable"]
             for dial_code in profile["difficulty_dial_codes"]
         } | set(creative_resources.RANDOM_SURPRISE_PROFILE["difficulty_dial_codes"])
         system_and_easter_egg_codes = {
             "0000", "0001", "0101", "0202", "0303",
             "0404", "0505", "9999", *engine.EASTER_EGGS,
         }
-        self.assertEqual(len(all_selectable_codes), 130)
+        self.assertEqual(len(all_selectable_codes), 125)
         self.assertFalse(all_selectable_codes & system_and_easter_egg_codes)
         self.assertTrue(all(
             re.fullmatch(r"\d{4}", code)
@@ -148,6 +168,9 @@ class CreativeResourceTests(unittest.TestCase):
 
         interpretation_count = 0
         for theme_id, profile in creative_resources.THEME_PROFILES.items():
+            if not profile["selectable"]:
+                self.assertEqual(theme_id, "classic_pirates")
+                continue
             theme_code = profile["dial_code"]
             theme = engine.THEMES[theme_code]
             for variant in profile["variants"]:
@@ -202,6 +225,7 @@ class CreativeResourceTests(unittest.TestCase):
         self.assertEqual(interpretation_count, sum(
             len(profile["variants"])
             for profile in creative_resources.THEME_PROFILES.values()
+            if profile["selectable"]
         ))
 
     def test_defining_principals_are_required_but_standalone_mysteries_remain_open(self):
@@ -316,7 +340,7 @@ class CreativeResourceTests(unittest.TestCase):
 
         chooser = CaptureChoices()
         context = creative_resources.select_theme_context(
-            "21", rng=chooser, max_characters=2
+            "21", rng=chooser, max_characters=2, allow_retired=True
         )
         self.assertEqual(context["interpretation_id"], "treasure_island")
         self.assertEqual(

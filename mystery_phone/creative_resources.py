@@ -3840,6 +3840,9 @@ VILLAIN_VARIANT_PREFERENCES = {
 EXPLICIT_CHARACTER_NAME_EXCLUSIONS = {
     "agatha_christie_whodunnit": {"hercule poirot", "poirot"},
 }
+# Code 21 remains reserved for historical compatibility, but is no longer an
+# active theme selection or Random Surprise candidate.
+THEME_PROFILES["classic_pirates"]["selectable"] = False
 
 
 THEME_ID_BY_DIAL_CODE = {
@@ -3993,6 +3996,7 @@ def select_theme_context(
     rng=None,
     max_characters=4,
     available_private_character_ids=(),
+    allow_retired=False,
 ):
     """Choose one compatible theme interpretation and a weighted, small cast."""
     theme_id = resolve_theme_id(theme_id_or_code)
@@ -4000,9 +4004,11 @@ def select_theme_context(
         raise ValueError("Select an eligible theme before building its creative context.")
     if type(max_characters) is not int or not 1 <= max_characters <= 8:
         raise ValueError("max_characters must be between one and eight.")
+    if type(allow_retired) is not bool:
+        raise ValueError("allow_retired must be a boolean.")
     profile = THEME_PROFILES[theme_id]
-    if not profile["selectable"]:
-        raise ValueError("This theme has no assigned dial code and is not selectable.")
+    if not profile["selectable"] and not allow_retired:
+        raise ValueError("This theme is retired from active selection.")
     if not isinstance(available_private_character_ids, (list, tuple, set, frozenset)) or any(
         not isinstance(item, str) for item in available_private_character_ids
     ):
@@ -4215,10 +4221,18 @@ def validate_creative_resources():
         if profile["dial_code"] is not None
     ]
     if len(dial_codes) != 25 or any(
-        not profile["selectable"] or profile["dial_code"] is None
+        profile["dial_code"] is None
+        or type(profile["selectable"]) is not bool
         for profile in THEME_PROFILES.values()
     ):
-        raise ValueError("Every individual theme must be selectable.")
+        raise ValueError("Every individual theme must retain its dial identity.")
+    selectable_theme_ids = {
+        theme_id
+        for theme_id, profile in THEME_PROFILES.items()
+        if profile["selectable"]
+    }
+    if selectable_theme_ids != set(THEME_PROFILES) - {"classic_pirates"}:
+        raise ValueError("Only Classic Pirates may be retired from selection.")
     if len(dial_codes) != len(set(dial_codes)):
         raise ValueError("Theme dial codes must be unique.")
     for theme_id, profile in THEME_PROFILES.items():

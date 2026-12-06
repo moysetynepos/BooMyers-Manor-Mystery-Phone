@@ -66,6 +66,9 @@ jobs:
       - name: Run complete offline test suite on Windows
         run: python -m unittest discover -s tests -v
 
+      - name: Run provider-free prepared-adventure acceptance on Windows
+        run: python prepared_adventure_acceptance.py
+
       - name: Check Python compilation on Windows
         run: python -m compileall -q .
 
