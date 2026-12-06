@@ -18,6 +18,7 @@ from mystery_phone.mobile_interface import (
     MobileInterfaceError,
 )
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
+from mystery_phone.delivery import DeliveryJournal
 
 
 FIXTURE_ANSWERS = ("2846", "7319")
@@ -64,7 +65,7 @@ def _create_report_path(results_root=None):
 
 
 def _write_report(path, results, outcome, checks, failure, provider_calls):
-    operation = f"Assignment 25 provider-free mobile acceptance ({outcome})"
+    operation = f"Assignment 25/25B provider-free acceptance ({outcome})"
     prepared_adventures.support_report(
         results, path, operation=operation
     )
@@ -72,7 +73,8 @@ def _write_report(path, results, outcome, checks, failure, provider_calls):
         f"Outcome: {outcome.upper()}",
         f"Application version: {APPLICATION_VERSION}",
         "Coverage: prepared package import, spoiler-safe catalog, local audio, "
-        "mobile actions, Random Surprise, played status, and abandonment.",
+        "mobile actions, Random Surprise, three destinations, and paused "
+        "transport handover.",
         "Provider calls: " + (
             ", ".join(provider_calls) if provider_calls else "0"
         ),
@@ -412,9 +414,142 @@ def run_acceptance(results_root=None):
                     "abandoned",
                     abandoned["state"]["active_adventure"]["status"],
                 )
+
+                stage = "assignment_25b_destination_handover"
+                delivery_root = root / "assignment-25b-delivery"
+                (delivery_root / "media").mkdir(parents=True, exist_ok=True)
+                delivery_store = prepared_adventures.PreparedAdventureStore(
+                    delivery_root / "prepared_adventures"
+                )
+                delivery_store.import_packages([valid_package])
+                delivery_journal = DeliveryJournal(
+                    delivery_root / "delivery_attempts.json"
+                )
+                dispatched = []
+
+                def simulated_dispatch(attempt):
+                    dispatched.append(attempt)
+                    delivery_journal.record_event(
+                        attempt["job_id"],
+                        attempt["attempt_id"],
+                        attempt["transition_id"],
+                        "ready_webhook_accepted",
+                    )
+
+                with ExitStack() as delivery_stack:
+                    for name, value in {
+                        "BASE_DIR": str(delivery_root),
+                        "STATE_FILE": str(delivery_root / "case_state.json"),
+                        "HISTORY_FILE": str(delivery_root / "case_history.json"),
+                        "MEDIA_DIR": str(delivery_root / "media"),
+                        "OUTPUT_WAV": str(delivery_root / "media" / "delivery.wav"),
+                        "FALLBACK_TXT": str(delivery_root / "last_fallback.txt"),
+                    }.items():
+                        delivery_stack.enter_context(
+                            patch.object(engine, name, value)
+                        )
+                    delivery_stack.enter_context(
+                        patch.object(
+                            engine,
+                            "_prepared_store",
+                            return_value=delivery_store,
+                        )
+                    )
+                    delivery_application = BooMyersApplication(
+                        engine,
+                        delivery_journal,
+                        options={
+                            "dashboard_telephone_delivery_enabled": True,
+                            "physical_telephone_extension": "8000",
+                            "linphone_extension": "8002",
+                        },
+                        delivery_dispatcher=simulated_dispatch,
+                    )
+                    destinations = delivery_application.state()[
+                        "delivery_destinations"
+                    ]
+                    require(
+                        destinations["home_assistant"]["availability"] == "available"
+                        and destinations["linphone"]["availability"] == "unknown"
+                        and destinations["physical_telephone"]["availability"] == "unknown",
+                        "Local Home Assistant play remains independent of unknown SIP endpoints",
+                        "visual available; both telephone endpoints unknown",
+                        str({
+                            name: item["availability"]
+                            for name, item in destinations.items()
+                        }),
+                    )
+                    visual_state = delivery_application.state()
+                    incoming = delivery_application.reserve_visual_delivery({
+                        "action": "start",
+                        "action_id": uuid.uuid4().hex,
+                        "state_version": visual_state["state_version"],
+                        "destination": "home_assistant",
+                        "adventure_id": FIXTURE_ID,
+                        "revision": store.public_adventure(FIXTURE_ID)["revision"],
+                    })
+                    answered = delivery_application.answer_visual_delivery({
+                        "delivery_id": incoming["delivery"]["delivery_id"],
+                        "attempt_id": incoming["delivery"]["attempt_id"],
+                    })
+                    hinted = delivery_application.act({
+                        "action": "hint",
+                        "action_id": uuid.uuid4().hex,
+                        "state_version": answered["state"]["state_version"],
+                    })
+                    paused = delivery_application.act({
+                        "action": "pause",
+                        "action_id": uuid.uuid4().hex,
+                        "state_version": hinted["state"]["state_version"],
+                    })
+                    before_handoff = engine.load_state()
+                    preserved = {
+                        key: before_handoff.get(key)
+                        for key in (
+                            "prepared_adventure_id",
+                            "prepared_revision",
+                            "current_stage",
+                            "hint_index",
+                            "lives_left",
+                        )
+                    }
+                    handoff = delivery_application.initiate_telephone_delivery({
+                        "action": "resume",
+                        "action_id": uuid.uuid4().hex,
+                        "state_version": paused["state"]["state_version"],
+                        "destination": "linphone",
+                    })
+                    after_handoff = engine.load_state()
+                    actual = {
+                        key: after_handoff.get(key)
+                        for key in preserved
+                    }
+                    require(
+                        handoff["delivery"]["destination"] == "linphone"
+                        and dispatched[-1]["destination_extension"] == "8002"
+                        and dispatched[-1]["origin_channel_id"] is None,
+                        "Linphone uses its independent allowlisted endpoint without a Linksys origin channel",
+                        "Linphone extension 8002; no fabricated origin channel",
+                        str({
+                            "destination": handoff["delivery"]["destination"],
+                            "extension": dispatched[-1]["destination_extension"],
+                            "origin_channel": dispatched[-1]["origin_channel_id"],
+                        }),
+                    )
+                    require(
+                        actual == preserved
+                        and after_handoff.get("active") is True
+                        and delivery_journal.get(
+                            incoming["delivery"]["delivery_id"]
+                        )["status"] == "cancelled",
+                        "Paused transport handover preserves gameplay state and revokes visual authority",
+                        str(preserved),
+                        str(actual),
+                    )
+
                 require(
                     not provider_calls,
-                    "No external provider or network boundary was reached",
+                    "No external provider or network boundary was reached during gameplay or delivery",
                     "0 calls",
                     str(provider_calls),
                 )

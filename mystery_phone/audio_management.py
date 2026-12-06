@@ -325,6 +325,7 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
         preparation_manager=None,
         delivery_journal=None,
+        delivery_dispatcher=None,
     ):
         super().__init__(address, handler_class)
         self.library = library
@@ -333,11 +334,17 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.max_upload_bytes = max_upload_bytes
         self.trusted_proxy_ip = trusted_proxy_ip
         self.enabled = options.get("audio_library_management_enabled", True)
+        self.delivery_dispatcher = delivery_dispatcher
         self.preparation = preparation_manager or AudioPreparationManager(
             library, engine
         )
         self.mobile_application = (
-            BooMyersApplication(engine, delivery_journal)
+            BooMyersApplication(
+                engine,
+                delivery_journal,
+                options=options,
+                delivery_dispatcher=delivery_dispatcher,
+            )
             if hasattr(engine, "BASE_DIR")
             and callable(getattr(engine, "_prepared_store", None))
             else None
@@ -546,7 +553,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return None
         return application
 
-    def _mobile_error(self, error):
+    def _mobile_error(self, error, diagnostic_warning=None):
         body = {
             "error": str(error),
             "code": getattr(error, "code", "mobile_interface_failure"),
@@ -555,7 +562,42 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         details = getattr(error, "details", None)
         if isinstance(details, dict):
             body["details"] = details
+        if diagnostic_warning:
+            body["diagnostic_warning"] = diagnostic_warning
         self._send_json(getattr(error, "status", 400), body)
+
+    def _save_delivery_report(self, application, failure=None):
+        try:
+            application.record_report(failure=failure)
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Delivery diagnostic report save failed stage=dashboard_delivery "
+                "error_type=%s.",
+                type(error).__name__,
+            )
+            return False
+        return True
+
+    def _delivery_response(self, application, operation, *, persist_success=True):
+        try:
+            result = operation()
+        except MobileInterfaceError as error:
+            saved = self._save_delivery_report(application, error)
+            warning = (
+                None
+                if saved
+                else "Automatic diagnostics could not be saved; use Export Delivery Report."
+            )
+            return self._mobile_error(error, diagnostic_warning=warning)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._save_delivery_report(application, error)
+            raise
+        if persist_success and not self._save_delivery_report(application):
+            result["diagnostic_warning"] = (
+                "The delivery operation succeeded, but its automatic report "
+                "could not be saved. Export a support report."
+            )
+        return self._send_json(200, result)
 
     def _read_prepared_uploads(self):
         content_type = self.headers.get("Content-Type", "")
@@ -959,6 +1001,42 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if path == "/api/boomyers/actions":
                 body = self._json_body()
                 return self._send_json(200, application.act(body))
+            if path == "/api/boomyers/deliveries":
+                body = self._json_body()
+                if body.get("destination") == "home_assistant":
+                    return self._delivery_response(
+                        application,
+                        lambda: application.reserve_visual_delivery(body),
+                    )
+                return self._delivery_response(
+                    application,
+                    lambda: application.initiate_telephone_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/answer":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.answer_visual_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/decline":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.decline_visual_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/status":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.delivery_status(body),
+                    persist_success=False,
+                )
+            if path == "/api/boomyers/deliveries/cancel":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.cancel_telephone_delivery(body),
+                )
             if path == "/api/boomyers/test-dial":
                 body = self._json_body()
                 return self._send_json(200, application.direct_dial(body))
@@ -1712,6 +1790,7 @@ def create_server(
     trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
     preparation_manager=None,
     delivery_journal=None,
+    delivery_dispatcher=None,
 ):
     return AudioLibraryManagementServer(
         address,
@@ -1723,6 +1802,7 @@ def create_server(
         trusted_proxy_ip=trusted_proxy_ip,
         preparation_manager=preparation_manager,
         delivery_journal=delivery_journal,
+        delivery_dispatcher=delivery_dispatcher,
     )
 
 

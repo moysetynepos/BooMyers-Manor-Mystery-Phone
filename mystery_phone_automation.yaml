@@ -12,7 +12,17 @@ condition:
   - condition: template
     value_template: >-
       {% set job_id = trigger.json.job_id | default('') | string %}
-      {{ job_id | length == 12 and job_id.isdigit() }}
+      {% set destination = trigger.json.destination | default('physical_telephone') | string %}
+      {% set destination_extension = trigger.json.destination_extension | default('') | string %}
+      {% set valid_job = job_id | length == 12 and job_id.isdigit() %}
+      {% if trigger.json.christmas | default(false) or trigger.json.rehearsal | default(false) %}
+      {{ valid_job }}
+      {% else %}
+      {{ valid_job and destination in ['physical_telephone', 'linphone']
+         and destination_extension | length >= 3
+         and destination_extension | length <= 5
+         and destination_extension.isdigit() }}
+      {% endif %}
 action:
   - if:
       - condition: template
@@ -121,3 +131,5 @@ action:
               job_id: "{{ trigger.json.job_id }}"
               attempt_id: "{{ trigger.json.attempt_id }}"
               transition_id: "{{ trigger.json.transition_id | default('') }}"
+              destination: "{{ trigger.json.destination | default('physical_telephone') }}"
+              destination_extension: "{{ trigger.json.destination_extension }}"

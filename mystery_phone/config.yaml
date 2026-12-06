@@ -30,6 +30,9 @@ options:
   home_assistant_url: http://homeassistant:8123
   webhook_id: ""
   handset_safety_delay_seconds: 5
+  dashboard_telephone_delivery_enabled: false
+  physical_telephone_extension: "8000"
+  linphone_extension: ""
   audio_production_enabled: true
   audio_music_enabled: true
   audio_ambience_enabled: true
@@ -54,6 +57,9 @@ schema:
   home_assistant_url: str
   webhook_id: password
   handset_safety_delay_seconds: int(5,120)
+  dashboard_telephone_delivery_enabled: bool
+  physical_telephone_extension: str
+  linphone_extension: str
   audio_production_enabled: bool
   audio_music_enabled: bool
   audio_ambience_enabled: bool

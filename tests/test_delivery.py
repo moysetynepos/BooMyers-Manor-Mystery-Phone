@@ -475,6 +475,8 @@ class DeliveryJournalTests(unittest.TestCase):
             ("busy", "ringing"),
             ("unanswered", "ringing"),
             ("unavailable", "origination_requested"),
+            ("unregistered", "origination_requested"),
+            ("unreachable", "origination_requested"),
             ("origination_failed", "origination_requested"),
             ("playback_failed", "playback_started"),
             ("playback_interrupted", "playback_started"),
@@ -524,6 +526,17 @@ class DeliveryJournalTests(unittest.TestCase):
                 )
                 self.assertTrue(applied)
                 self.assertEqual(updated["status"], outcome)
+
+    def test_corrupted_delivery_journal_fails_closed_without_reset(self):
+        path = Path(self.temporary_directory.name) / "corrupted.json"
+        path.write_text("{invalid", encoding="utf-8")
+
+        with self.assertRaisesRegex(
+            RuntimeError, "Delivery journal could not be loaded"
+        ):
+            DeliveryJournal(path, clock=self.clock)
+
+        self.assertEqual(path.read_text(encoding="utf-8"), "{invalid")
 
     def test_unknown_attempt_identifiers_are_rejected(self):
         attempt = self.create_attempt(transition_id="b" * 32)

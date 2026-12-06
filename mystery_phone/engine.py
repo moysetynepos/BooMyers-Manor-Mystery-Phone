@@ -6314,6 +6314,7 @@ def record_gameplay_delivery(job_id, transition_id, outcome):
         "playback_interrupted",
         "busy",
         "unanswered",
+        "declined",
         "unavailable",
         "origination_failed",
         "ready_webhook_failed",
@@ -6335,6 +6336,7 @@ def record_gameplay_delivery(job_id, transition_id, outcome):
         "playback_interrupted",
         "busy",
         "unanswered",
+        "declined",
         "unavailable",
         "origination_failed",
         "ready_webhook_failed",
@@ -6380,7 +6382,7 @@ def record_gameplay_delivery(job_id, transition_id, outcome):
         }:
             minimum_rank = (
                 3 if outcome == "origination_failed"
-                else 4 if outcome in {"busy", "unanswered", "unavailable"}
+                else 4 if outcome in {"busy", "unanswered", "declined", "unavailable"}
                 else 7
             )
             if rank[current] < minimum_rank:

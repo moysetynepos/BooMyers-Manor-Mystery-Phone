@@ -115,7 +115,7 @@
   let busy = false;
   let currentPage = "dashboard";
   let lastNotificationTimer = null;
-  let randomChoices = { theme: "", difficulty: "" };
+  let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
   let currentAudioUrl = "";
   let libraryRequestId = 0;
   let librarySearchTimer = null;
@@ -124,6 +124,14 @@
   let playbackMessage = "";
   let playbackErrorMessage = "";
   let playbackSeeked = false;
+  let pendingDelivery = null;
+  let deliveryAvailability = "unknown";
+  let deliveryPollTimer = null;
+  let deliveryPollCount = 0;
+  let ringtoneContext = null;
+  let ringtoneTimer = null;
+  let ringtoneOscillators = [];
+  let ringtoneMessage = "";
 
   const node = (tag, className, text) => {
     const element = document.createElement(tag);
@@ -448,6 +456,14 @@
   }
 
   function goto(page, options = {}) {
+    if (
+      currentPage === "incoming"
+      && page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
     if (currentPage === "player" && page !== "player" && page !== "keypad") {
       pauseForNavigation();
     }
@@ -471,7 +487,7 @@
       return { page: "theme", id: value.slice("theme:".length) };
     }
     return { page: sections.some(([id]) => id === value) || [
-      "archives", "player", "keypad", "dial-keypad",
+      "archives", "player", "keypad", "dial-keypad", "incoming", "delivery",
     ].includes(value) ? value : "dashboard" };
   }
 
@@ -506,7 +522,299 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
+    pendingDelivery = state.current_delivery || null;
     return state;
+  }
+
+  function destinationStatus(destination) {
+    if (
+      state?.delivery_simulation === true
+      && ["linphone", "physical_telephone"].includes(destination?.destination)
+    ) {
+      if (destination.availability === "unavailable") {
+        return "Preview only · simulated unavailable";
+      }
+      if (destination.availability === "available") {
+        return "Preview only · simulated available";
+      }
+      return "Preview only · availability unknown";
+    }
+    if (!destination?.enabled) {
+      return destination?.reason || "Not configured";
+    }
+    if (destination.availability === "unknown") {
+      return "Configured · availability unknown";
+    }
+    return destination.availability === "available"
+      ? "Available on this local interface"
+      : destination.availability;
+  }
+
+  function destinationCards(action, extra = {}, selected = "home_assistant", compact = false) {
+    const destinations = state?.delivery_destinations || {};
+    const choices = [
+      destinations.home_assistant,
+      destinations.linphone,
+      destinations.physical_telephone,
+    ].filter(Boolean);
+    const grid = node("div", `destination-grid${compact ? " destination-grid-compact" : ""}`);
+    for (const destination of choices) {
+      const usable = destination.destination === "home_assistant"
+        ? destination.enabled === true
+        : destination.enabled === true;
+      const control = button(
+        "",
+        `destination-card${selected === destination.destination ? " destination-selected" : ""}`,
+        () => {
+          if (compact) {
+            randomChoices.destination = destination.destination;
+            drawRandomDialog();
+          } else {
+            void requestDelivery(destination.destination, action, extra);
+          }
+        },
+        { disabled: !usable },
+      );
+      control.setAttribute("aria-pressed", selected === destination.destination ? "true" : "false");
+      const heading = node("span", "destination-card-heading");
+      heading.append(
+        svgIcon(destination.icon || "phone", 25),
+        node("strong", "", destination.title),
+      );
+      control.append(
+        heading,
+        node("span", "destination-card-copy", destination.subtitle),
+        node(
+          "span",
+          `destination-state ${destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-muted"}`,
+          destinationStatus(destination),
+        ),
+      );
+      grid.append(control);
+    }
+    return grid;
+  }
+
+  function prepareRingtone() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      ringtoneMessage = "Local ringtone is not supported by this browser.";
+      return;
+    }
+    try {
+      ringtoneContext ||= new AudioContextClass();
+      const resumed = ringtoneContext.resume();
+      if (resumed?.catch) {
+        resumed.catch(() => {
+          ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+        });
+      }
+    } catch {
+      ringtoneMessage = "Local ringtone could not start. Use the on-screen Answer control.";
+    }
+  }
+
+  function playRingtonePulse() {
+    if (!ringtoneContext || ringtoneContext.state !== "running") {
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      return;
+    }
+    const startTone = (when, frequency) => {
+      const oscillator = ringtoneContext.createOscillator();
+      const gain = ringtoneContext.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.exponentialRampToValueAtTime(0.035, when + 0.04);
+      gain.gain.setValueAtTime(0.035, when + 0.38);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.45);
+      oscillator.connect(gain);
+      gain.connect(ringtoneContext.destination);
+      oscillator.start(when);
+      oscillator.stop(when + 0.46);
+      ringtoneOscillators.push(oscillator);
+      oscillator.addEventListener("ended", () => {
+        ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
+        oscillator.disconnect();
+        gain.disconnect();
+      }, { once: true });
+    };
+    const now = ringtoneContext.currentTime;
+    startTone(now, 440);
+    startTone(now + 0.5, 480);
+  }
+
+  function startRingtone() {
+    prepareRingtone();
+    stopRingtone(false);
+    const showBlocked = () => {
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      if (currentPage === "incoming") render();
+    };
+    if (ringtoneContext?.resume) {
+      ringtoneContext.resume().then(() => {
+        if (currentPage !== "incoming") return;
+        ringtoneMessage = "Local ringtone is playing on this device.";
+        playRingtonePulse();
+        render();
+      }).catch(showBlocked);
+    } else {
+      showBlocked();
+    }
+    ringtoneTimer = window.setInterval(playRingtonePulse, 3000);
+  }
+
+  function stopRingtone(clearMessage = true) {
+    if (ringtoneTimer !== null) {
+      window.clearInterval(ringtoneTimer);
+      ringtoneTimer = null;
+    }
+    for (const oscillator of ringtoneOscillators) {
+      try {
+        oscillator.stop();
+      } catch {
+        // The oscillator may already have stopped at the end of its local pulse.
+      }
+    }
+    ringtoneOscillators = [];
+    if (clearMessage) ringtoneMessage = "";
+  }
+
+  function stopDeliveryPolling() {
+    if (deliveryPollTimer !== null) {
+      window.clearTimeout(deliveryPollTimer);
+      deliveryPollTimer = null;
+    }
+  }
+
+  function isDeliveryTerminal(status) {
+    return [
+      "audio_preparation_failed",
+      "playback_completed",
+      "playback_failed",
+      "playback_interrupted",
+      "busy",
+      "unanswered",
+      "declined",
+      "unavailable",
+      "origination_failed",
+      "ready_webhook_failed",
+      "cancelled",
+      "expired",
+    ].includes(status);
+  }
+
+  function scheduleDeliveryPoll() {
+    stopDeliveryPolling();
+    if (!pendingDelivery || isDeliveryTerminal(pendingDelivery.status) || deliveryPollCount >= 120) {
+      return;
+    }
+    deliveryPollTimer = window.setTimeout(async () => {
+      deliveryPollTimer = null;
+      deliveryPollCount += 1;
+      try {
+        const result = await api("api/boomyers/deliveries/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            delivery_id: pendingDelivery.delivery_id,
+            attempt_id: pendingDelivery.attempt_id,
+          }),
+        });
+        pendingDelivery = result.delivery;
+        deliveryAvailability = result.availability || "unknown";
+        state = result.state;
+        render();
+      } catch (error) {
+        notify(`Delivery status could not be refreshed: ${error.message}`, "error", true);
+      }
+      scheduleDeliveryPoll();
+    }, 2500);
+  }
+
+  async function requestDelivery(destination, action, extra = {}) {
+    if (busy) return null;
+    stopDeliveryPolling();
+    busy = true;
+    if (destination === "home_assistant") prepareRingtone();
+    notify("Preparing the selected local delivery…", "processing", true);
+    try {
+      if (!state) await loadState();
+      const result = await api("api/boomyers/deliveries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          action_id: createActionId(),
+          state_version: state.state_version,
+          destination,
+          ...extra,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      deliveryAvailability = result.availability || "unknown";
+      deliveryPollCount = 0;
+      if (destination === "home_assistant" && result.status === "incoming") {
+        currentPage = "incoming";
+        window.history.pushState({ page: "incoming" }, "", "#incoming");
+        startRingtone();
+      } else {
+        currentPage = "delivery";
+        window.history.pushState({ page: "delivery" }, "", "#delivery");
+      }
+      if (dialog.open) dialog.close();
+      notify(
+        result.status === "incoming"
+          ? "The local incoming-call presentation is ready."
+          : result.message
+            || "This delivery request was already recorded; its current status is shown below.",
+        result.status === "incoming" || result.status === "requested"
+          ? "success"
+          : "info",
+      );
+      render();
+      scheduleDeliveryPoll();
+      return result;
+    } catch (error) {
+      stopRingtone();
+      const reason = error.nextAction ? `${error.message} ${error.nextAction}` : error.message;
+      if (dialog.open) showDialogError(reason);
+      else notify(reason, "error", true);
+      if (error.code === "replay_confirmation_required" && extra.adventure_id) {
+        confirmAction({
+          icon: "replay",
+          title: "Replay this adventure?",
+          message: "A deliberate replay starts the same selected revision as a new game. No destination is called until you confirm.",
+          confirm: "Continue to Destination",
+          onConfirm: () => requestDelivery(
+            destination,
+            action,
+            { ...extra, allow_replay: true },
+          ),
+        });
+      }
+      return null;
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function openDestinationDialog(action, extra = {}, title = "Choose how to play") {
+    const content = node("div");
+    content.append(
+      node("p", "body-copy", "Choose one delivery method. Telephone reachability is not observed; an unavailable destination is never redirected automatically."),
+      destinationCards(action, extra),
+    );
+    setDialog({
+      icon: "phone",
+      title,
+      content,
+      actions: [
+        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
+      ],
+    });
   }
 
   function setAudioSource(url) {
@@ -652,12 +960,21 @@
   async function render() {
     app.replaceChildren();
     const page = currentPageFromHash();
+    if (page.page !== "incoming") stopRingtone();
+    if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
       currentPage = "adventure";
       await renderAdventureDetail(page.id);
       return;
     }
     currentPage = page.page;
+    if (
+      currentPage === "incoming"
+      && pendingDelivery?.status === "visual_pending"
+      && ringtoneTimer === null
+    ) {
+      startRingtone();
+    }
     try {
       if (!state) await loadState();
     } catch (error) {
@@ -687,6 +1004,8 @@
       archives: renderArchives,
       player: renderPlayer,
       keypad: renderAnswerKeypad,
+      incoming: renderIncoming,
+      delivery: renderDelivery,
     };
     (renderers[currentPage] || renderDashboard)();
   }
@@ -758,7 +1077,7 @@
         if (tile.page === "random") {
           openRandomDialog();
         } else if (tile.page === "resume") {
-          void performAction("resume");
+          openDestinationDialog("resume", {}, "Resume Adventure");
         } else {
           goto(tile.page);
         }
@@ -1134,22 +1453,14 @@
       node("span", `state-pill ${adventure.played ? "" : "positive"}`, adventure.played ? "Played" : "Unplayed"),
     );
     const description = node("p", "detail-description", adventure.description);
-    const playButton = button(
-      adventure.played ? "Play Again on Mobile" : "Play on Mobile",
-      "button-primary button-wide",
-      () => beginAdventure(adventure),
-    );
-    prependIcon(playButton, "play", 22);
-    const availability = node("section", "physical-availability");
-    const availabilityCopy = node("div", "physical-availability-copy");
-    availability.append(svgIcon("phoneOff", 22), availabilityCopy);
-    availabilityCopy.append(
-      node("strong", "", "Physical telephone delivery is not available from mobile yet."),
-      node(
-        "p",
-        "",
-        "The existing callback path requires a correlated Asterisk-originated call. No mobile call attempt was created.",
-      ),
+    const destinations = card("Choose a delivery method", null);
+    destinations.append(
+      node("p", "muted-copy", "Telephone reachability is not observed. Choose one destination explicitly; a failed call will not be redirected."),
+      destinationCards("start", {
+        adventure_id: adventure.adventure_id,
+        revision: adventure.revision,
+        allow_replay: false,
+      }),
     );
     const statusButton = button(
       adventure.played ? "Mark as Unplayed" : "Mark as Played",
@@ -1165,9 +1476,16 @@
       description,
       node("div", "detail-actions"),
     );
-    const actions = detail.querySelector(".detail-actions");
-    actions.append(playButton);
-    detail.append(availability, node("hr"), statusButton);
+    if (adventure.played) {
+      const replay = button("Play Again", "button-quiet button-wide", () => openDestinationDialog("start", {
+        adventure_id: adventure.adventure_id,
+        revision: adventure.revision,
+        allow_replay: true,
+      }, "Play Again"));
+      prependIcon(replay, "replay", 20);
+      detail.querySelector(".detail-actions").append(replay);
+    }
+    detail.append(destinations, node("hr"), statusButton);
     app.replaceChildren(sectionHeading("library", "Adventure Information", "Prepared, local and spoiler-free."), detail);
   }
 
@@ -1262,11 +1580,6 @@
     const content = node("div");
     content.append(
       node("p", "body-copy", "Choose any eligible theme and difficulty, or narrow the local unplayed selection. No provider or live generation is used."),
-      node(
-        "p",
-        "physical-availability compact",
-        "Physical telephone delivery from this mobile selection is not available in this build. No call will be started.",
-      ),
     );
     const themeChoices = (randomCatalog?.themes || []).filter((item) => item.unplayed_count > 0);
     const availableDifficulties = [...new Set(
@@ -1299,6 +1612,11 @@
       },
     ));
     content.append(themeSelector, difficultySelector);
+    content.append(node("h3", "section-heading destination-choice-heading", "Delivery method"));
+    content.append(destinationCards("random", {
+      theme_id: randomChoices.theme || null,
+      difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
+    }, randomChoices.destination, true));
     const name = themeChoices.find((item) => item.id === randomChoices.theme)?.name || "Any eligible theme";
     const level = randomChoices.difficulty ? `Level ${randomChoices.difficulty}` : "Any available level";
     themeSelector.querySelector(".filter-current").textContent = name;
@@ -1313,20 +1631,22 @@
       actions: [
         { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
         {
-          label: "Play on Mobile",
+          label: randomChoices.destination === "home_assistant"
+            ? "Continue to Incoming Call"
+            : randomChoices.destination === "linphone"
+              ? "Call My Mobile"
+              : "Ring the Landline",
           className: "button-primary",
           disabled: !randomCatalog?.adventures?.length,
           id: "random-play-button",
-          onClick: async () => {
-            try {
-              await performAction("random", {
-                theme_id: randomChoices.theme || null,
-                difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
-              }, { closeDialog: true, throwOnError: true });
-            } catch (error) {
-              showDialogError(error.message);
-            }
-          },
+          onClick: () => requestDelivery(
+            randomChoices.destination,
+            "random",
+            {
+              theme_id: randomChoices.theme || null,
+              difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
+            },
+          ),
         },
       ],
     });
@@ -1469,6 +1789,268 @@
     const bytes = new Uint8Array(16);
     window.crypto.getRandomValues(bytes);
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function answerIncomingDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    notify("Answering the local incoming call…", "processing", true);
+    try {
+      const result = await api("api/boomyers/deliveries/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      setAudioSource(result.audio_url || result.state.current_audio_url);
+      currentPage = "player";
+      window.history.replaceState({ page: "player" }, "", "#player");
+      notify(result.message || "The prepared adventure is ready.", "success");
+      render();
+    } catch (error) {
+      notify(`${error.message} The prepared adventure remains unchanged.`, "error", true);
+      try {
+        const status = await api("api/boomyers/deliveries/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            delivery_id: pendingDelivery.delivery_id,
+            attempt_id: pendingDelivery.attempt_id,
+          }),
+        });
+        pendingDelivery = status.delivery;
+        state = status.state;
+        currentPage = "incoming";
+        render();
+      } catch {
+        render();
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function declineIncomingDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    notify("Declining the incoming call…", "processing", true);
+    try {
+      const result = await api("api/boomyers/deliveries/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      currentPage = "delivery";
+      window.history.replaceState({ page: "delivery" }, "", "#delivery");
+      notify(result.message, "warning", true);
+      render();
+    } catch (error) {
+      notify(`${error.message} No new adventure was started.`, "error", true);
+      render();
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function renderIncoming() {
+    if (pendingDelivery?.status !== "visual_pending") stopRingtone();
+    const answerRecoverable = ["visual_pending", "answer_claimed"].includes(
+      pendingDelivery?.status,
+    );
+    app.append(sectionHeading("phone", "Incoming BooMyers Call", "A local Home Assistant call presentation."));
+    const panel = node("section", "surface-card incoming-call-panel");
+    const phoneMark = node("span", "incoming-call-mark");
+    phoneMark.append(svgIcon("phone", 40));
+    panel.append(
+      phoneMark,
+      node("p", "eyebrow", "Prepared adventure"),
+      node("h2", "incoming-call-title", "A mystery is waiting"),
+      node("p", "body-copy", "Answer to open the existing local player. Declining does not start the adventure."),
+      statusRow("Destination", "Home Assistant visual player"),
+      statusRow("Delivery", pendingDelivery?.status || "unknown"),
+      node(
+        "p",
+        "ringtone-status",
+        ringtoneMessage || "Local ringtone is off. Use the on-screen controls.",
+      ),
+    );
+    const actions = node("div", "incoming-call-actions");
+    const decline = button("DECLINE", "button-danger", declineIncomingDelivery, {
+      disabled: busy || pendingDelivery?.status !== "visual_pending",
+    });
+    const answer = button("ANSWER", "button-positive", answerIncomingDelivery, {
+      disabled: busy || !answerRecoverable,
+    });
+    prependIcon(decline, "phoneOff", 20);
+    prependIcon(answer, "phone", 20);
+    actions.append(decline, answer);
+    panel.append(actions);
+    const cancel = button("Cancel and return", "button-quiet button-wide", declineIncomingDelivery, {
+      disabled: busy || pendingDelivery?.status !== "visual_pending",
+    });
+    panel.append(cancel);
+    if (pendingDelivery?.status !== "visual_pending") {
+      panel.append(
+        node("p", "delivery-warning", `${deliveryStatusText(pendingDelivery?.status)} No adventure started.`),
+        button("Return to Adventure Library", "button-quiet button-wide", () => goto("library")),
+      );
+    }
+    app.append(panel);
+  }
+
+  function deliveryStatusText(status) {
+    return ({
+      queued: "Saved; delivery has not been dispatched.",
+      audio_prepared: "Local prepared audio is ready.",
+      ready_webhook_dispatching: "Sending the request to Home Assistant.",
+      ready_webhook_accepted: "Home Assistant accepted the request; ringing is not confirmed.",
+      origination_claimed: "The one-use origination claim was accepted.",
+      origination_requested: "Asterisk was asked to call; ringing is not confirmed.",
+      ringing: "Ringing was reported by the configured transport.",
+      answered: "The endpoint answered; playback has not yet been confirmed.",
+      playback_started: "Prepared audio playback started.",
+      playback_completed: "The transport completed playback; this does not prove a person heard it.",
+      playback_failed: "Prepared audio playback failed.",
+      playback_interrupted: "The call ended before prepared playback completed.",
+      busy: "The selected endpoint reported busy.",
+      unanswered: "The selected endpoint did not answer.",
+      declined: "The selected endpoint declined the call.",
+      unavailable: "The selected endpoint is unreachable.",
+      unregistered: "The selected SIP endpoint is not registered.",
+      unreachable: "The selected endpoint cannot be reached.",
+      origination_failed: "Asterisk could not start the call.",
+      ready_webhook_failed: "Home Assistant did not accept the delivery request.",
+      audio_preparation_failed: "The local recording could not be prepared for this delivery.",
+      cancelled: "The delivery was cancelled; an already-originated call may still ring.",
+      expired: "The one-use delivery claim expired.",
+    })[status] || `Delivery state: ${status || "unknown"}.`;
+  }
+
+  async function startTransportOnDestination(destination) {
+    try {
+      await loadState();
+      if (state.active_adventure?.status === "active") {
+        const paused = await performAction("pause");
+        if (!paused) return;
+      }
+      if (state.active_adventure?.status !== "paused") {
+        notify("There is no safely paused adventure to switch. Its current state is unchanged.", "error", true);
+        return;
+      }
+      await requestDelivery(destination, "resume");
+    } catch (error) {
+      notify(`The transport switch could not start: ${error.message}`, "error", true);
+    }
+  }
+
+  async function openAlternativeDestinations() {
+    try {
+      await loadState();
+      if (state.active_adventure?.status === "active") {
+        const paused = await performAction("pause");
+        if (!paused) return;
+      }
+      if (state.active_adventure?.status !== "paused") {
+        notify("A transport switch requires a safely paused adventure.", "warning", true);
+        return;
+      }
+      openDestinationDialog("resume", {}, "Choose another destination");
+    } catch (error) {
+      notify(`The saved adventure could not be refreshed: ${error.message}`, "error", true);
+    }
+  }
+
+  async function cancelCurrentDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    try {
+      const result = await api("api/boomyers/deliveries/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      pendingDelivery = result.delivery;
+      state = result.state;
+      notify(result.message, result.delivery.call_may_still_ring ? "warning" : "success", true);
+      render();
+    } catch (error) {
+      notify(`${error.message} The delivery state was not assumed cancelled.`, "error", true);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function renderDelivery() {
+    const destination = state?.delivery_destinations?.[pendingDelivery?.destination];
+    const title = destination?.title || "Telephone delivery";
+    app.append(sectionHeading("phone", title, "Delivery status and explicit recovery controls."));
+    const panel = card("Current delivery", null);
+    if (state?.delivery_simulation === true) {
+      panel.append(node(
+        "p",
+        "delivery-warning",
+        "SIMULATED PREVIEW: no SIP request, telephone call, or endpoint registration is real.",
+      ));
+    }
+    panel.append(
+      statusRow("Destination", title),
+      statusRow("Endpoint availability", deliveryAvailability === "unknown"
+        ? "Unknown — this endpoint is not monitored"
+        : deliveryAvailability),
+      statusRow("Initiation", pendingDelivery?.initiation_type || "dashboard_originated"),
+      statusRow("Delivery state", pendingDelivery?.status || "unknown"),
+      node("p", "body-copy delivery-status-copy", deliveryStatusText(pendingDelivery?.status)),
+    );
+    if (pendingDelivery?.call_may_still_ring) {
+      panel.append(node("p", "delivery-warning", "Cancellation prevents playback authorization but cannot retract a call already accepted by Asterisk."));
+    }
+    if (pendingDelivery?.failure_condition) {
+      panel.append(node("p", "delivery-warning", `Failure: ${pendingDelivery.failure_condition}`));
+    }
+    if (pendingDelivery?.status === "playback_completed") {
+      panel.append(node("p", "muted-copy", "No Home Assistant call was played automatically; the shared gameplay state is preserved."));
+    }
+    const activeStatus = pendingDelivery?.status;
+    if (!isDeliveryTerminal(activeStatus)) {
+      panel.append(button("Cancel delivery", "button-danger button-wide", cancelCurrentDelivery, {
+        disabled: busy || activeStatus === "playback_started",
+      }));
+      panel.append(node("p", "muted-copy", "No alternate destination is called automatically. Cancel first if the outcome is uncertain."));
+    } else {
+      panel.append(
+        button("Choose another destination", "button-primary button-wide", openAlternativeDestinations, {
+          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
+        }),
+        button("Try this destination again", "button-secondary button-wide", () => {
+          void startTransportOnDestination(pendingDelivery.destination);
+        }, {
+          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
+        }),
+        button("Open Home Assistant Player", "button-quiet button-wide", () => goto("player"), {
+          disabled: !state?.active_adventure,
+        }),
+      );
+    }
+    panel.append(button("Export delivery report", "button-quiet button-wide", exportSupportReport));
+    app.append(panel);
   }
 
   function renderPlayer() {
@@ -1891,17 +2473,30 @@
       );
     }
     app.append(panel);
-    const physical = card("Physical telephone", null);
-    physical.append(
+    const transports = card("Independent delivery methods", null);
+    transports.append(
       node(
         "p",
-        "body-copy",
-        "Mobile-initiated physical delivery is not implemented. The existing callback route starts from an Asterisk-originated call and uses its correlated channel.",
+        "muted-copy",
+        state.delivery_simulation
+          ? "Home Assistant playback is local and independent. Telephone availability labels below are simulations, not real endpoint observations."
+          : "Home Assistant playback is local and does not depend on either SIP endpoint. Telephone reachability remains unknown unless an endpoint reports an outcome.",
       ),
-      statusRow("Mobile-initiated delivery", "Unavailable in this build", "state-warning"),
-      node("p", "muted-copy", "No call attempt or notification was created."),
     );
-    app.append(physical);
+    for (const destination of Object.values(state.delivery_destinations || {})) {
+      transports.append(
+        statusRow(destination.title, destinationStatus(destination),
+          destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-warning"),
+      );
+    }
+    if (active?.status === "paused") {
+      transports.append(button(
+        "Choose destination to resume",
+        "button-primary button-wide",
+        () => openDestinationDialog("resume", {}, "Resume Adventure"),
+      ));
+    }
+    app.append(transports);
   }
 
   function renderSoundArchive() {
@@ -2142,14 +2737,21 @@
       statusRow("Unplayed adventures", String(state.library.unplayed)),
       statusRow("Local gameplay", state.system_status || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
       statusRow("Local audio", state.local_playback || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
-      statusRow(
-        "Mobile-initiated physical delivery",
-        state.physical_telephone?.available
-          ? "Available"
-          : "Unavailable in this build",
-        state.physical_telephone?.available ? "state-positive" : "state-warning",
-      ),
     );
+    const destinationStatusCard = card("Delivery destinations", null);
+    for (const destination of Object.values(state.delivery_destinations || {})) {
+      destinationStatusCard.append(
+        statusRow(
+          destination.title,
+          destinationStatus(destination),
+          destination.availability === "unknown"
+            ? "state-warning"
+            : destination.enabled
+              ? "state-positive"
+              : "state-warning",
+        ),
+      );
+    }
     const active = state.active_adventure;
     if (active?.adventure_id) {
       status.append(
@@ -2161,7 +2763,16 @@
     } else {
       status.append(statusRow("Current adventure", "None"));
     }
-    app.append(status);
+    app.append(status, destinationStatusCard);
+    if (state.current_delivery) {
+      const current = card("Current delivery", null);
+      current.append(
+        statusRow("Destination", state.current_delivery.destination || "unknown"),
+        statusRow("Initiation", state.current_delivery.initiation_type || "unknown"),
+        statusRow("State", state.current_delivery.status || "unknown"),
+      );
+      app.append(current);
+    }
 
     const diagnostics = button("", "navigation-tile diagnostics-tile", exportSupportReport);
     diagnostics.append(
@@ -2220,6 +2831,14 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
+    if (
+      currentPage === "incoming"
+      && target.page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
     if (target.page === "adventure") {
       currentPage = "adventure";
       render();
@@ -2230,6 +2849,14 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
+    if (
+      currentPage === "incoming"
+      && target.page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
     currentPage = target.page;
     render();
   });

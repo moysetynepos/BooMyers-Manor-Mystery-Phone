@@ -1,9 +1,9 @@
 # BooMyers Manor Mystery Phone — current architecture
 
-**Status:** Authoritative project specification, Assignment 25
+**Status:** Authoritative project specification, Assignments 25–25B
 **Verified Assignment 24 merge:** `3867b55956e531e6e125adbabb66039ca469991f` (PR #45)
 **Assignment 24 development commit:** `ab66810d60b1fb39e03d276b790569f669b0a56d`
-**Current implementation:** Assignment 25 source branch; not an owner installation
+**Current implementation:** Assignment 25B source branch; not an owner installation
 **Last specification update:** 6 December 2026
 
 This document supersedes earlier requirements that ordinary gameplay generate
@@ -48,7 +48,7 @@ source branch:
 | Progress and delivery | Existing pending-transition recovery, persistence, Asterisk integration, DeliveryJournal, and telephone safeguards are reused. |
 | Mobile interface | Authenticated ingress application with responsive seven-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
 | Sound Archive | Assignment 25 links into the existing authenticated local audio library. Its existing preparation features remain distinct from ordinary gameplay and require their established explicit safeguards. |
-| Mobile-initiated physical delivery | Not implemented. The current callback route is created by a physical Asterisk-originated call and requires its correlated channel, recorded hangup, handset safety delay, expiring delivery claim, and authenticated origination callback. A mobile-originated ring needs a separate safe initiation and transport-handoff path; do not fabricate an originating channel or present the mobile action as available. |
+| Delivery methods | Assignment 25B adds three separately selected transports over the same prepared-adventure engine: Home Assistant visual playback, an independently configured Linphone SIP endpoint, and the existing physical telephone endpoint. The original Assignment 25/25A baseline had no dashboard-originated telephone path. |
 | Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21) is retired from normal selection and Random Surprise, not reassigned. |
 | Rehearsal media | Deterministic generated WAV tones exercise technical paths only. They are not approved dialogue, acting, music, or production-quality audio. |
 | Verification | Offline Python and local fixture-backed browser checks do not prove Home Assistant Supervisor ingress or Android Companion App behavior. |
@@ -265,20 +265,12 @@ back navigation. Editing digits cannot consume a life before submission;
 returning from the keypad preserves the adventure. No stage number,
 completion percentage, puzzle count, remaining puzzles, remaining duration,
 or other ending-proximity indicator is shown. Library selection presents
-mobile play and physical-telephone availability separately. Mobile-initiated
-physical delivery is not implemented: the existing physical callback flow
-requires an Asterisk-originated channel and hangup event, then enforces the
-handset safety interval before its one-use delivery claim. Do not fabricate an
-originating channel or claim that this is only a local-preview restriction.
-The eventual mobile-ring requirement remains open and needs a distinct,
-authenticated, expiring server-to-Home-Assistant/Asterisk initiation path,
-durable cancellation/restart recovery, and safe handoff of the same pinned
-gameplay state. Do not begin that architectural change without the explicitly
-requested design/implementation authorization and owner installation
-preflight. Do not put telephone API credentials in browser JavaScript. Do not
-assume Android autoplay, background playback, or native incoming-call
-behavior; deliberate user-gesture playback is acceptable. Both transports use
-the same engine and active-session transaction boundary.
+mobile play and telephone availability separately. This paragraph describes
+the Assignment 25/25A baseline before Assignment 25B; the current three-method
+design is specified below. Do not put telephone API credentials in browser
+JavaScript. Do not assume Android autoplay, background playback, or native
+incoming-call behavior; deliberate user-gesture playback is acceptable. All
+transports use the same engine and active-session transaction boundary.
 
 The shared antique responsive shell includes Main Dashboard, The Telephone,
 Adventure Library, The Sound Archive, The Production Office, Christmas Eve,
@@ -380,6 +372,90 @@ Christmas Eve remains unavailable and inactive. No new prepared-architecture
 special has been produced or validated. Do not show fictional readiness or
 enable start, schedule, rehearsal, or delivery controls. No Christmas story
 material is exposed by the mobile interface or its support reports.
+
+### Assignment 25B — independent delivery methods
+
+The three independently selectable destinations are:
+
+1. **Home Assistant visual player** — serves the selected pinned local
+   recording through the authenticated ingress application and uses the
+   existing keypad, hints, replay, pause, and resume controls. This path does
+   not require Linphone, Asterisk registration, or the Linksys/PAP2.
+2. **Linphone on Android** — a separate local SIP endpoint identity and
+   extension. It must not depend on Linksys registration. Registration and
+   reachability are reported as **unknown** unless an independently validated
+   observer is added; configured does not mean reachable.
+3. **Physical telephone** — the existing PJSIP/PAP2 endpoint. The compatibility
+   option defaults to extension `8000`, based on the earlier checked-in
+   dialplan; this source default is not evidence that the owner's live endpoint
+   uses extension `8000`.
+
+The Linphone extension is intentionally blank until owner preflight. The
+proposed initial setting is a distinct 3–5 digit local extension selected by
+the owner after reviewing the actual Asterisk configuration; `8001` or any
+other value must not be assumed. No SIP username, password, registrar secret,
+AMI credential, bearer token, or webhook secret is exposed to browser code or
+support reports. Telephone origination is disabled by default until the
+coordinated Home Assistant/Asterisk preflight is approved. The local preview
+uses simulated endpoint values only and never calls Asterisk.
+
+Each delivery records an explicit initiation type:
+
+- `telephone_originated` and `linphone_originated` require a configured SIP
+  origin extension, correlated Asterisk channel, recorded caller disconnect,
+  handset safety delay, current gameplay transaction, and expiring one-use
+  claim before callback origination.
+- `dashboard_originated` is created only after an authenticated,
+  same-origin dashboard selection. It has no fabricated origin channel; it
+  requires dashboard telephone delivery to be enabled, a configured
+  destination allowlist match, a current pinned game transaction, an expiring
+  one-use claim, duplicate/replay protection, and explicit cancellation and
+  recovery handling. It does not bypass telephone-originated prerequisites.
+- `scheduled_authorized` is reserved for future compatibility and is rejected
+  unless a separately approved readiness phase provides its own authorization.
+  Assignment 25B does not implement or activate scheduling.
+
+The shared DeliveryJournal state machine persists the initiation type,
+destination, configured extension, request/attempt/transaction identities,
+expiry, acknowledgement, cancellation, recovery state, and ordered outcome
+events. Delivery status distinguishes unknown availability, busy, unanswered,
+declined, unavailable, unregistered, unreachable, origination failure, playback
+failure/interruption, completion, expiry, and cancellation. A Home Assistant
+webhook acknowledgement is not ringing evidence; an Asterisk service response
+is not proof of answer; playback completion is not proof of human listening. An
+uncertain attempt is never automatically repeated, and an unavailable
+destination is never silently redirected.
+
+Dashboard-originated calls are claimed through authenticated server-side
+Home Assistant/Asterisk integration and an extension allowlist. The browser
+cannot choose an arbitrary phone number, SIP URI, endpoint command, Asterisk
+management operation, or credential. Asterisk retains the existing callback
+correlation, prepared-media validation, event ordering, one-use claim,
+restart-expiry, and playback lifecycle safeguards. Local gameplay never calls
+story, puzzle, speech, music, or audio-acquisition providers.
+
+Transport switching requires a safe pause before a different destination
+receives the same adventure. It preserves adventure identity and revision,
+gameplay transaction, puzzle position, lives, and hint state; it does not
+advance a clue or create duplicate callbacks. The current transport's
+authority is revoked before a new telephone origination claim. A failed
+handover leaves the adventure recoverable in the shared player. Conflicting
+actions are rejected; retry is a separate user action with a new attempt.
+
+Android browser audio requires a user gesture and may be blocked by browser
+policy. Home Assistant's incoming-call presentation uses the existing custom
+themed dialog/screen and local browser-generated ringtone; unavailable or
+blocked audio must leave visible Answer and Decline controls. No promise is
+made that Linphone rings while backgrounded or screen-locked; the owner must
+observe and document that behavior on the actual device. The mobile browser
+does not become a native Android call application.
+
+Repository tests and the local preview use controlled fixtures only. They do
+not prove live SIP registration, Asterisk reachability, physical ringing,
+Android Companion App background behavior, or transport switching on owner
+hardware. See `INSTALLATION.md` for the owner-only preflight and acceptance
+sequence. No endpoint configuration value has been verified on the owner's
+Home Assistant/Asterisk installation.
 
 ### Assignment 26 — authored audio production
 

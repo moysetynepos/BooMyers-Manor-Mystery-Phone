@@ -51,7 +51,10 @@ CALLBACK_FAILURE_EVENTS = {
     "origination_failed",
     "busy",
     "unanswered",
+    "declined",
     "unavailable",
+    "unregistered",
+    "unreachable",
     "playback_failed",
 }
 LOG = logging.getLogger("boomyers_mystery_phone")
@@ -108,6 +111,7 @@ def load_options(options_path=OPTIONS_PATH):
         ("audio_library_management_enabled", True),
         ("owner_failure_notifications_enabled", False),
         ("owner_mobile_notifications_enabled", False),
+        ("dashboard_telephone_delivery_enabled", False),
     ):
         options.setdefault(name, default)
         if type(options[name]) is not bool:
@@ -119,6 +123,21 @@ def load_options(options_path=OPTIONS_PATH):
         options.setdefault(name, "")
         if not isinstance(options[name], str):
             raise RuntimeError(f"{name} must be a string.")
+    options.setdefault("physical_telephone_extension", "8000")
+    options.setdefault("linphone_extension", "")
+    physical_extension = options["physical_telephone_extension"]
+    linphone_extension = options["linphone_extension"]
+    if not isinstance(physical_extension, str) or not re.fullmatch(
+        r"\d{3,5}", physical_extension
+    ):
+        raise RuntimeError("Physical telephone extension must be 3 to 5 digits.")
+    if not isinstance(linphone_extension, str) or (
+        linphone_extension
+        and not re.fullmatch(r"\d{3,5}", linphone_extension)
+    ):
+        raise RuntimeError("Linphone extension must be blank or 3 to 5 digits.")
+    if linphone_extension and linphone_extension == physical_extension:
+        raise RuntimeError("Linphone must use an extension distinct from the physical telephone.")
     mobile_service = options["owner_mobile_notification_service"].strip()
     mobile_target = options["owner_mobile_notification_target"].strip()
     if mobile_service and not re.fullmatch(
@@ -259,6 +278,7 @@ def start_audio_services():
             OPTIONS,
             max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
             delivery_journal=DELIVERY_JOURNAL,
+            delivery_dispatcher=dispatch_ready_webhook,
         )
     except OSError as error:
         AUDIO_MANAGEMENT_SERVER = None
@@ -342,6 +362,9 @@ def send_ready_webhook(
     transition_id=None,
     operational_failure=None,
     callback_requested=True,
+    initiation_type=None,
+    destination=None,
+    destination_extension=None,
 ):
     target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
     payload_data = {
@@ -359,6 +382,9 @@ def send_ready_webhook(
             {
                 "attempt_id": attempt_id,
                 "transition_id": transition_id or "",
+                "initiation_type": initiation_type or "telephone_originated",
+                "destination": destination or "physical_telephone",
+                "destination_extension": destination_extension or "",
             }
         )
     if failure_notice_enabled:
@@ -577,6 +603,11 @@ def dispatch_ready_webhook(attempt):
         attempt_id=attempt["attempt_id"],
         transition_id=attempt.get("transition_id"),
         operational_failure=attempt.get("operational_failure"),
+        initiation_type=attempt.get(
+            "initiation_type", "telephone_originated"
+        ),
+        destination=attempt.get("destination", "physical_telephone"),
+        destination_extension=attempt.get("destination_extension"),
     )
     event = "ready_webhook_accepted" if accepted else "ready_webhook_failed"
     try:
@@ -606,10 +637,13 @@ def dispatch_ready_webhook(attempt):
             used_fallback=attempt.get("fallback", False),
         )
     LOG.info(
-        "Regular ready notification job_id=%s outcome=%s "
-        "caller_disconnect_observed=true handset_state=unconfirmed",
+        "Regular ready notification job_id=%s initiation_type=%s destination=%s "
+        "outcome=%s caller_disconnect_observed=%s handset_state=unconfirmed",
         attempt["job_id"],
+        attempt.get("initiation_type", "telephone_originated"),
+        attempt.get("destination", "physical_telephone"),
         "accepted" if accepted else "failed",
+        attempt.get("origin_hung_up_at") is not None,
     )
 
 
@@ -1232,19 +1266,56 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         ):
             self.send_json(409, {"error": "stale delivery request"})
             return
+        configured_extensions = {
+            "physical_telephone": OPTIONS["physical_telephone_extension"],
+        }
+        if OPTIONS.get("linphone_extension"):
+            configured_extensions["linphone"] = OPTIONS["linphone_extension"]
+        if (
+            attempt.get("destination") not in configured_extensions
+            or attempt.get("destination_extension")
+            != configured_extensions[attempt.get("destination")]
+        ):
+            self.send_json(409, {"error": "delivery destination is not configured"})
+            return
+        initiation_type = attempt.get(
+            "initiation_type", "telephone_originated"
+        )
+        if initiation_type == "dashboard_originated":
+            if (
+                not OPTIONS.get("dashboard_telephone_delivery_enabled", False)
+                or attempt.get("origin_channel_id") is not None
+                or not isinstance(attempt.get("request_id"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", attempt["request_id"])
+            ):
+                self.send_json(
+                    403,
+                    {"error": "dashboard delivery initiation is not authorized"},
+                )
+                return
+        elif initiation_type in {
+            "telephone_originated",
+            "linphone_originated",
+        }:
+            origin_hung_up_at = attempt.get("origin_hung_up_at")
+            if (
+                attempt.get("origin_channel_id") is None
+                or not isinstance(origin_hung_up_at, (int, float))
+                or isinstance(origin_hung_up_at, bool)
+                or time.time()
+                < origin_hung_up_at + HANDSET_SAFETY_DELAY_SECONDS
+            ):
+                self.send_json(409, {"error": "handset safety interval has not elapsed"})
+                return
+        else:
+            self.send_json(403, {"error": "delivery initiation type is disabled"})
+            return
         if not _attempt_is_current(attempt):
             try:
                 DELIVERY_JOURNAL.cancel(job_id, attempt_id, transition_id)
             except DeliveryConflict:
                 pass
             self.send_json(409, {"error": "stale delivery request"})
-            return
-        if (
-            attempt.get("origin_hung_up_at") is None
-            or time.time()
-            < attempt["origin_hung_up_at"] + HANDSET_SAFETY_DELAY_SECONDS
-        ):
-            self.send_json(409, {"error": "handset safety interval has not elapsed"})
             return
         try:
             DELIVERY_JOURNAL.claim_origination(
@@ -1462,9 +1533,16 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "stale delivery request"})
             return
         try:
-            updated, _ = DELIVERY_JOURNAL.cancel(
-                job_id, attempt_id, transition_id
-            )
+            if attempt.get("initiation_type") == "dashboard_originated":
+                updated, changed = DELIVERY_JOURNAL.cancel_dashboard(
+                    job_id, attempt_id, transition_id
+                )
+                was_in_flight = updated.get("call_may_still_ring", False)
+            else:
+                was_in_flight = False
+                updated, changed = DELIVERY_JOURNAL.cancel(
+                    job_id, attempt_id, transition_id
+                )
         except DeliveryConflict:
             self.send_json(409, {"error": "delivery cannot be cancelled"})
             return
@@ -1491,7 +1569,14 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             )
             self.send_json(500, {"error": "delivery state could not be saved"})
             return
-        self.send_json(200, {"status": "cancelled"})
+        self.send_json(
+            200,
+            {
+                "status": "cancelled",
+                "changed": changed,
+                "call_may_still_ring": was_in_flight,
+            },
+        )
 
     def update_christmas_status(self, body):
         event = body.get("event")
@@ -1868,12 +1953,38 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 {"error": "originating call tracking is required for ordinary delivery"},
             )
             return
+        configured_extensions = {
+            OPTIONS["physical_telephone_extension"]: (
+                "telephone_originated",
+                "physical_telephone",
+            ),
+        }
+        if OPTIONS.get("linphone_extension"):
+            configured_extensions[OPTIONS["linphone_extension"]] = (
+                "linphone_originated",
+                "linphone",
+            )
+        origin_extension = body.get(
+            "origin_extension", OPTIONS["physical_telephone_extension"]
+        )
+        if (
+            not isinstance(origin_extension, str)
+            or origin_extension not in configured_extensions
+        ):
+            self.send_json(403, {"error": "originating SIP endpoint is not configured"})
+            return
+        initiation_type, destination = configured_extensions[origin_extension]
 
         job_id = allocate_job_id()
         attempt_id = uuid.uuid4().hex
         try:
             attempt, created = DELIVERY_JOURNAL.create(
-                job_id, attempt_id, origin_channel_id
+                job_id,
+                attempt_id,
+                origin_channel_id,
+                initiation_type=initiation_type,
+                destination=destination,
+                destination_extension=origin_extension,
             )
         except (OSError, RuntimeError, ValueError) as error:
             release_job_id(job_id)

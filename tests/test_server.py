@@ -291,6 +291,43 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         return server.DELIVERY_JOURNAL.get(job_id)
 
+    def create_dashboard_ready_delivery(
+        self,
+        job_id,
+        attempt_id,
+        *,
+        destination="physical_telephone",
+        destination_extension="8000",
+    ):
+        attempt, _ = server.DELIVERY_JOURNAL.create(
+            job_id,
+            attempt_id,
+            initiation_type="dashboard_originated",
+            destination=destination,
+            destination_extension=destination_extension,
+            request_id=attempt_id,
+        )
+        context = {
+            "transition_id": None,
+            "case_id": None,
+            "source_stage": None,
+            "action": "start",
+            "current_transition_id": None,
+            "current_stage": None,
+        }
+        server.DELIVERY_JOURNAL.prepare_audio(
+            job_id,
+            attempt_id,
+            context,
+            "opening_scene",
+            False,
+        )
+        server.DELIVERY_JOURNAL.begin_webhook_dispatch(job_id, attempt_id)
+        server.DELIVERY_JOURNAL.record_event(
+            job_id, attempt_id, None, "ready_webhook_accepted"
+        )
+        return server.DELIVERY_JOURNAL.get(job_id)
+
     def run_one_audio_job(
         self,
         audio_writer,
@@ -467,7 +504,11 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )[1].split("\n[", maxsplit=1)[0]
 
         self.assertIn(
-            "Dial(PJSIP/8000,60,U(mystery-callback-play^${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
+            "Dial(PJSIP/${MYSTERY_SAFE_DESTINATION},60,U(mystery-callback-play^${EXTEN}^${MYSTERY_ATTEMPT_ID}^${MYSTERY_TRANSITION_ID}))",
+            dialplan,
+        )
+        self.assertIn(
+            "Set(MYSTERY_DESTINATION_EXTENSION=${CUT(MYSTERY_DELIVERY_IDS,:,3)})",
             dialplan,
         )
         self.assertIn("Set(MYSTERY_JOB=${ARG1})", callback_play_section)
@@ -839,6 +880,84 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "origination_requested",
         )
 
+    def test_dashboard_delivery_claim_uses_its_own_authenticated_prerequisites(self):
+        attempt = self.create_dashboard_ready_delivery(
+            "123456789014", "d" * 32, destination="linphone",
+            destination_extension="8002",
+        )
+        payload = {
+            "job_id": attempt["job_id"],
+            "attempt_id": attempt["attempt_id"],
+            "transition_id": "",
+        }
+        with (
+            patch.dict(
+                server.OPTIONS,
+                {
+                    "dashboard_telephone_delivery_enabled": True,
+                    "physical_telephone_extension": "8000",
+                    "linphone_extension": "8002",
+                },
+            ),
+            patch.object(server.engine, "gameplay_delivery_is_current", return_value=True),
+            patch.object(server.threading, "Timer"),
+            patch.object(
+                server.time,
+                "time",
+                return_value=attempt["callback_expires_at"] - 1,
+            ),
+        ):
+            response = self.post(payload, self.token, "/delivery/claim")
+
+        self.assertEqual(response.status, 200)
+        claimed = server.DELIVERY_JOURNAL.get(attempt["job_id"])
+        self.assertEqual(claimed["status"], "origination_claimed")
+        self.assertEqual(claimed["destination"], "linphone")
+        self.assertIsNone(claimed["origin_channel_id"])
+
+    def test_dashboard_delivery_claim_rejects_disabled_or_unallowlisted_endpoints(self):
+        disabled = self.create_dashboard_ready_delivery(
+            "123456789015", "e" * 32
+        )
+        disabled_payload = {
+            "job_id": disabled["job_id"],
+            "attempt_id": disabled["attempt_id"],
+            "transition_id": "",
+        }
+        with patch.dict(
+            server.OPTIONS,
+            {
+                "dashboard_telephone_delivery_enabled": False,
+                "physical_telephone_extension": "8000",
+                "linphone_extension": "8002",
+            },
+        ):
+            response = self.post(disabled_payload, self.token, "/delivery/claim")
+        self.assertEqual(response.status, 403)
+
+        unallowlisted = self.create_dashboard_ready_delivery(
+            "123456789016",
+            "f" * 32,
+            destination_extension="9999",
+        )
+        unallowlisted_payload = {
+            "job_id": unallowlisted["job_id"],
+            "attempt_id": unallowlisted["attempt_id"],
+            "transition_id": "",
+        }
+        with patch.dict(
+            server.OPTIONS,
+            {
+                "dashboard_telephone_delivery_enabled": True,
+                "physical_telephone_extension": "8000",
+                "linphone_extension": "8002",
+            },
+        ):
+            response = self.post(
+                unallowlisted_payload, self.token, "/delivery/claim"
+            )
+        self.assertEqual(response.status, 409)
+
     def test_delivery_event_rejects_invalid_and_stale_identifiers(self):
         attempt = self.create_ready_delivery(
             "123456789012", "a" * 32, transition_id="b" * 32
@@ -993,6 +1112,74 @@ class MysteryPhoneServerTests(unittest.TestCase):
             },
         )
         self.assertFalse(failure_handoff.call_args.kwargs["callback_requested"])
+
+    def test_unregistered_and_unreachable_events_trigger_precise_failure_handoffs(self):
+        attempts = [
+            (
+                self.create_ready_delivery("123456789014", "c" * 32),
+                "unregistered",
+            ),
+            (
+                self.create_ready_delivery("123456789015", "d" * 32),
+                "unreachable",
+            ),
+        ]
+        with (
+            patch.dict(
+                server.OPTIONS,
+                {"owner_failure_notifications_enabled": True},
+            ),
+            patch.object(
+                server.engine,
+                "gameplay_delivery_is_current",
+                return_value=True,
+            ),
+            patch.object(server, "send_ready_webhook") as failure_handoff,
+            patch.object(server.threading, "Timer"),
+            patch.object(
+                server.time,
+                "time",
+                return_value=max(
+                    attempt["origin_hung_up_at"] for attempt, _ in attempts
+                )
+                + 5,
+            ),
+        ):
+            for attempt, event in attempts:
+                claim = {
+                    "job_id": attempt["job_id"],
+                    "attempt_id": attempt["attempt_id"],
+                    "transition_id": "",
+                }
+                self.assertEqual(
+                    self.post(claim, self.token, "/delivery/claim").status,
+                    200,
+                )
+                self.assertEqual(
+                    self.post(
+                        {**claim, "event": "origination_requested"},
+                        self.token,
+                        "/delivery/event",
+                    ).status,
+                    200,
+                )
+                self.assertEqual(
+                    self.post(
+                        {**claim, "event": event},
+                        self.token,
+                        "/delivery/event",
+                    ).status,
+                    200,
+                )
+
+        self.assertEqual(failure_handoff.call_count, 2)
+        self.assertEqual(
+            {
+                call.kwargs["operational_failure"]["failure_category"]
+                for call in failure_handoff.call_args_list
+            },
+            {"unregistered", "unreachable"},
+        )
 
     def test_superseded_gameplay_attempt_cannot_be_claimed_or_acknowledged(self):
         attempt = self.create_ready_delivery(

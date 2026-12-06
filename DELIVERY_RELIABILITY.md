@@ -2,6 +2,8 @@
 
 This document describes ordinary-game call delivery in add-on version `0.1.7`.
 It does not change or enable the separate Christmas calling workflow.
+Assignment 25B adds dashboard-originated destinations; for its current
+owner-only installation and acceptance instructions, use `INSTALLATION.md`.
 
 ## Root cause and physical handset limits
 
@@ -61,7 +63,7 @@ The supported lifecycle is:
 | `playback_started` | Asterisk began the prepared recording. |
 | `playback_completed` | Asterisk reported `PLAYBACKSTATUS=SUCCESS` for that recording. This is not evidence that a person listened or understood it. |
 | `playback_failed`, `playback_interrupted` | Asterisk reported failed playback, or the call ended after playback started but before successful completion. |
-| `busy`, `unanswered`, `unavailable`, `origination_failed` | Asterisk's dial result or callback path reported a busy endpoint, no answer, unreachable endpoint, or failed/stale origination. |
+| `busy`, `unanswered`, `unavailable`, `unregistered`, `unreachable`, `origination_failed` | Asterisk's dial result or callback path reported a busy endpoint, no answer, an unregistered endpoint, an unreachable endpoint, or failed/stale origination. |
 | `cancelled`, `expired`, `audio_preparation_failed` | The attempt was explicitly stopped, exceeded a bounded window, or could not produce valid audio. |
 
 Authenticated delivery claims, validation requests, and delivery-outcome
@@ -92,7 +94,8 @@ remains `Playback(/media/asterisk/mystery_phone/${EXTEN})`.
 
 The Home Assistant AMI `Originate` action first creates
 `Local/<job_id>@mystery-callback/n`. The `Local` channel executes the single
-ordinary callback route, which validates the attempt and calls `PJSIP/8000`.
+ordinary callback route, which validates the attempt and calls the allowlisted
+`PJSIP/${MYSTERY_SAFE_DESTINATION}` extension supplied in the delivery IDs.
 AMI's `Context`/`Exten`/`Priority` is its separate post-answer dialplan target;
 pointing it back to `mystery-callback` could enter the callback route again.
 It now targets `mystery-callback-post-answer`, which only keeps the Local leg
@@ -156,6 +159,53 @@ unverified; no live Home Assistant or Asterisk system was accessed.
 - The existing ready webhook uses a bounded HTTP retry for transport/response
   failures. A 2xx response only means Home Assistant accepted the webhook; it
   is not a delivery acknowledgement.
+
+## Assignment 25B dashboard-originated delivery
+
+The browser selects one of three explicit destinations: Home Assistant visual
+playback, Linphone, or the physical telephone. The visual player is served by
+the existing local authenticated ingress and uses the same prepared game
+engine; it does not depend on either SIP endpoint or the Linksys/PAP2. The
+incoming Home Assistant screen reserves a 90-second one-use visual claim;
+Answer claims it before starting/resuming the game, while Decline, cancel,
+expiry, and duplicate Answer are persisted and idempotent. Local browser
+ringtone generation is best-effort; visible controls remain usable if browser
+audio is blocked.
+
+Telephone choices create `dashboard_originated` attempts only through the
+authenticated same-origin dashboard API. They have no originating Asterisk
+channel and are not permitted to fabricate one. The server requires the
+dashboard-delivery option, a current pinned game transaction, destination
+identity and extension matching the configured allowlist, and the same
+expiring one-use origination claim. This path does not skip any prerequisite
+for `telephone_originated` or `linphone_originated`: those continue to require
+their correlated SIP origin channel, recorded disconnect, and handset safety
+delay. Scheduled-authorized delivery remains disabled.
+
+`physical_telephone_extension` defaults to `8000` for compatibility with the
+previous checked-in dialplan, but this is not proof of the owner's live PJSIP
+extension. `linphone_extension` is blank by default; the owner must select a
+distinct local extension after reviewing the actual Asterisk endpoint
+configuration. No Linphone identity, SIP secret, AMI credential, bearer token,
+or webhook ID is stored in browser code. Reachability is reported as unknown
+until an endpoint outcome is observed. Acknowledged webhook/Originate requests
+do not prove ringing; playback completion does not prove listening.
+
+The caller explicitly chooses the destination; busy, unanswered, declined,
+unreachable, origination failure, interrupted playback, expiry, and
+cancellation remain distinct. An uncertain attempt is not automatically
+repeated and failure never silently redirects to another endpoint. Paused
+transport changes keep the same adventure revision, transaction, puzzle,
+lives, and hints; prior transport authority is revoked before a new telephone
+claim. Failure leaves the shared game save recoverable, with diagnostics and
+explicit owner recovery controls.
+
+The local Windows preview uses dummy extension values and a controlled
+dispatcher. It cannot reach Asterisk and labels telephone statuses as
+simulated. No actual Home Assistant installation, SIP registration, live call,
+Android Companion App background behavior, or owner hardware handover is
+verified by this repository test path. See `INSTALLATION.md` for preflight and
+manual stages.
 
 ## Optional owner-facing failure handoff
 
