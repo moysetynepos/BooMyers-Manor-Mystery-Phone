@@ -9,14 +9,92 @@
   const dialogActions = document.getElementById("dialog-actions");
   const notification = document.getElementById("notification");
   const audio = document.getElementById("transmission-audio");
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICON_SHAPES = {
+    home: [["path", { d: "m3 10 9-7 9 7M5 9v11h14V9M9 20v-6h6v6" }]],
+    phone: [["path", { d: "M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z" }]],
+    phoneOff: [
+      ["path", { d: "M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z" }],
+      ["path", { d: "m3 3 18 18" }],
+    ],
+    library: [
+      ["path", { d: "M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5zM4 5.5v12M8 7h8M8 10h8M8 13h5" }],
+    ],
+    shuffle: [["path", { d: "m16 3 5 4-5 4M3 7h2.5a5 5 0 0 1 4 2l5 6a5 5 0 0 0 4 2H21M16 13l5 4-5 4M3 17h2.5a5 5 0 0 0 3-1" }]],
+    play: [["path", { d: "m8 5 11 7-11 7z" }]],
+    playCircle: [
+      ["circle", { cx: "12", cy: "12", r: "9" }],
+      ["path", { d: "m10 8 6 4-6 4z" }],
+    ],
+    pause: [
+      ["path", { d: "M8 5v14M16 5v14" }],
+    ],
+    gift: [
+      ["path", { d: "M20 12v9H4v-9M2 7h20v5H2zM12 7v14" }],
+      ["path", { d: "M12 7H8.5a2.5 2.5 0 1 1 2.5-2.5V7ZM12 7h3.5A2.5 2.5 0 1 0 13 4.5V7Z" }],
+    ],
+    archive: [
+      ["path", { d: "M3 4h18v5H3zM5 9v11h14V9M9 13h6M10 16h4" }],
+    ],
+    radio: [
+      ["rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }],
+      ["path", { d: "M7 9h6M7 12h6M7 15h.01" }],
+      ["circle", { cx: "17", cy: "12", r: "2" }],
+    ],
+    waveform: [["path", { d: "M3 12h2l2-6 4 12 3-9 2 6 2-3h3" }]],
+    package: [
+      ["path", { d: "m12 3 9 5-9 5-9-5zM3 8v9l9 5 9-5V8M12 13v9M7.5 5.5l9 5" }],
+    ],
+    settings: [
+      ["path", { d: "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" }],
+      ["path", { d: "m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7L6.3 16l1.4-1.1a8 8 0 0 1 0-1.8L6.3 12l1.4-2.4 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8H14l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a8 8 0 0 1-.1 1.9Z" }],
+    ],
+    microphone: [
+      ["rect", { x: "9", y: "2.5", width: "6", height: "12", rx: "3" }],
+      ["path", { d: "M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M8 22h8" }],
+    ],
+    headset: [["path", { d: "M3 13v-1a9 9 0 0 1 18 0v1M3 13v5h5v-6H5a2 2 0 0 0-2 1ZM21 13v5h-5v-6h3a2 2 0 0 1 2 1ZM16 20a4 4 0 0 1-4 2" }]],
+    music: [["path", { d: "M9 18V5l12-2v13M9 18a3 3 0 1 1-3-3c1.7 0 3 1.3 3 3ZM21 16a3 3 0 1 1-3-3c1.7 0 3 1.3 3 3ZM9 8l12-2" }]],
+    cloud: [["path", { d: "M7 18h10a4 4 0 0 0 .4-8A6 6 0 0 0 6 8.5 4.8 4.8 0 0 0 7 18Z" }]],
+    activity: [["path", { d: "M3 12h4l3-8 4 16 3-8h4" }]],
+    harddrive: [
+      ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }],
+      ["path", { d: "M3 14h18M7 17h.01M11 17h.01" }],
+    ],
+    database: [
+      ["ellipse", { cx: "12", cy: "5", rx: "8", ry: "3" }],
+      ["path", { d: "M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" }],
+      ["path", { d: "m16 18 2 2 4-4" }],
+    ],
+    bulb: [
+      ["path", { d: "M9 18h6M10 22h4M8.2 14.5A7 7 0 1 1 15.8 14.5c-.9.7-1.3 1.4-1.5 2.5h-4.6c-.2-1.1-.6-1.8-1.5-2.5Z" }],
+    ],
+    replay: [["path", { d: "M4 11a8 8 0 1 1 2.3 6M4 5v6h6" }]],
+    delete: [["path", { d: "M9 5H20v14H9l-6-7zM12 9l5 6M17 9l-5 6" }]],
+    keypad: [["rect", { x: "4", y: "2.5", width: "16", height: "19", rx: "2" }], ["path", { d: "M8 7h.01M12 7h.01M16 7h.01M8 11h.01M12 11h.01M16 11h.01M8 15h.01M12 15h.01M16 15h.01M9 19h6" }]],
+    info: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v5M12 8h.01" }]],
+    menu: [["path", { d: "M4 6h16M4 12h16M4 18h16" }]],
+    check: [["path", { d: "m5 12 4 4L19 6" }]],
+    warning: [["path", { d: "M10.3 4.3 2.5 18a2 2 0 0 0 1.7 3h15.6a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z" }], ["path", { d: "M12 9v4M12 17h.01" }]],
+    close: [["path", { d: "m6 6 12 12M18 6 6 18" }]],
+    caretDown: [["path", { d: "m6 9 6 6 6-6" }]],
+    chevronLeft: [["path", { d: "m15 18-6-6 6-6" }]],
+    chevronRight: [["path", { d: "m9 18 6-6-6-6" }]],
+    clock: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 7v5l3 2" }]],
+    sparkle: [["path", { d: "m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3ZM19 16l1 2.5 2.5 1-2.5 1L19 23l-1-2.5-2.5-1 2.5-1L19 16Z" }]],
+    heart: [["path", { d: "M20.8 8.8c0 5.2-8.8 11-8.8 11s-8.8-5.8-8.8-11A4.8 4.8 0 0 1 12 6.2a4.8 4.8 0 0 1 8.8 2.6Z" }]],
+    upload: [["path", { d: "M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4" }]],
+    download: [["path", { d: "M12 4v12m-5-5 5 5 5-5M4 16v4h16v-4" }]],
+    document: [["path", { d: "M6 3h8l4 4v14H6zM14 3v5h5M9 12h6M9 16h6" }]],
+  };
   const sections = [
-    ["dashboard", "Main Dashboard", "⌂"],
-    ["telephone", "The Telephone", "☎"],
-    ["library", "Adventure Library", "▤"],
-    ["sound-archive", "The Sound Archive", "♫"],
-    ["production", "The Production Office", "⌁"],
-    ["christmas", "Christmas Eve", "✦"],
-    ["control-room", "The Control Room", "⚙"],
+    ["dashboard", "Main Dashboard", "home"],
+    ["telephone", "The Telephone", "phone"],
+    ["library", "Adventure Library", "library"],
+    ["sound-archive", "The Sound Archive", "waveform"],
+    ["production", "The Production Office", "package"],
+    ["christmas", "Christmas Eve", "gift"],
+    ["control-room", "The Control Room", "settings"],
   ];
   const filters = {
     status: "unplayed",
@@ -45,6 +123,7 @@
   let randomCatalogRequestId = 0;
   let playbackMessage = "";
   let playbackErrorMessage = "";
+  let playbackSeeked = false;
 
   const node = (tag, className, text) => {
     const element = document.createElement(tag);
@@ -52,6 +131,29 @@
     if (text !== undefined) element.textContent = text;
     return element;
   };
+
+  function svgIcon(name, size = 24, className = "") {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ui-icon ${className}`.trim());
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    for (const [tag, attributes] of ICON_SHAPES[name] || []) {
+      const shape = document.createElementNS(SVG_NS, tag);
+      for (const [key, value] of Object.entries(attributes)) {
+        shape.setAttribute(key, value);
+      }
+      svg.append(shape);
+    }
+    return svg;
+  }
 
   function button(label, className, action, options = {}) {
     const element = node("button", `button ${className || ""}`.trim());
@@ -64,22 +166,79 @@
     return element;
   }
 
-  function iconText(icon, text) {
+  function iconText(iconName, text, size = 22) {
     const span = node("span");
-    const mark = node("span", "button-icon", icon);
-    mark.setAttribute("aria-hidden", "true");
-    span.append(mark, document.createTextNode(text));
+    span.append(svgIcon(iconName, size, "button-icon"), document.createTextNode(text));
     return span;
   }
 
-  function sectionHeading(icon, title, subtitle) {
+  function prependIcon(control, iconName, size = 22) {
+    control.prepend(svgIcon(iconName, size, "button-icon"));
+  }
+
+  function sectionHeading(iconName, title, subtitle) {
     const header = node("header", "page-title-card");
-    const mark = node("span", "page-title-icon", icon);
-    mark.setAttribute("aria-hidden", "true");
+    const mark = node("span", "page-title-icon");
+    mark.append(svgIcon(iconName, 34));
     const copy = node("div", "page-title-copy");
     copy.append(node("h1", "", title), node("p", "", subtitle));
     header.append(mark, copy);
     return header;
+  }
+
+  function tileIcon(iconName, className = "") {
+    const wrapper = node("span", `tile-icon-wrap ${className}`.trim());
+    wrapper.append(svgIcon(iconName, 34, "tile-icon"));
+    return wrapper;
+  }
+
+  function backLink(label, action) {
+    const link = node("button", "back-link");
+    link.type = "button";
+    link.append(svgIcon("chevronLeft", 18), document.createTextNode(label));
+    link.addEventListener("click", action);
+    return link;
+  }
+
+  function themeArtwork(theme) {
+    const artwork = node("span", "theme-art");
+    const fallback = () => {
+      artwork.classList.add("theme-art-fallback");
+      artwork.replaceChildren(svgIcon("library", 30));
+    };
+    if (theme.artwork_available && theme.artwork_url) {
+      const image = node("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.src = theme.artwork_url;
+      image.onerror = fallback;
+      artwork.append(image);
+    } else {
+      fallback();
+    }
+    return artwork;
+  }
+
+  function themeTile(theme, onOpen) {
+    const tile = button("", "theme-tile", onOpen);
+    const empty = theme.ready_count === 0;
+    if (empty) tile.classList.add("theme-empty");
+    tile.setAttribute(
+      "aria-label",
+      `${theme.name}, ${theme.ready_count} ready adventures, ${theme.unplayed_count} unplayed; browse theme`,
+    );
+    tile.append(
+      themeArtwork(theme),
+      node("span", "theme-name", theme.name),
+      node(
+        "span",
+        "theme-count",
+        empty
+          ? "NO ADVENTURES AVAILABLE"
+          : `${theme.ready_count} ready · ${theme.unplayed_count} unplayed`,
+      ),
+    );
+    return tile;
   }
 
   function card(title, body) {
@@ -132,13 +291,16 @@
     if (currentFailure && !["warning", "error"].includes(type)) return;
     window.clearTimeout(lastNotificationTimer);
     notification.className = `notification ${type}`;
-    notification.querySelector(".notification-icon").textContent = ({
-      success: "✓",
-      warning: "!",
-      error: "×",
-      processing: "◌",
-      info: "i",
-    })[type] || "i";
+    const notificationIcons = {
+      success: "check",
+      warning: "warning",
+      error: "close",
+      processing: "activity",
+      info: "info",
+    };
+    notification.querySelector(".notification-icon").replaceChildren(
+      svgIcon(notificationIcons[type] || "info", 20),
+    );
     notification.querySelector(".notification-text").textContent = message;
     notification.hidden = false;
     notification.querySelector(".notification-dismiss").onclick = () => {
@@ -161,8 +323,8 @@
     app.replaceChildren(section);
   }
 
-  function setDialog({ icon = "✦", title, content, actions = [], danger = false }) {
-    dialogIcon.textContent = icon;
+  function setDialog({ icon = "sparkle", title, content, actions = [], danger = false }) {
+    dialogIcon.replaceChildren(svgIcon(icon, 30));
     dialogTitle.textContent = title;
     dialogContent.replaceChildren();
     dialogActions.replaceChildren();
@@ -192,7 +354,7 @@
   });
 
   function confirmAction({
-    icon = "?", title, message, confirm = "Confirm",
+    icon = "info", title, message, confirm = "Confirm",
     destructive = false, onConfirm,
   }) {
     const copy = node("p", "body-copy", message);
@@ -236,7 +398,7 @@
     panel.textContent = message;
   }
 
-  function chooseOne(title, choices, selectedValue, onChoose, icon = "⌄") {
+  function chooseOne(title, choices, selectedValue, onChoose, icon = "caretDown") {
     const content = node("div");
     const list = node("div", "dialog-options");
     for (const choice of choices) {
@@ -253,7 +415,7 @@
       copy.append(node("span", "", choice.label));
       if (choice.meta) copy.append(node("span", "dialog-option-meta", choice.meta));
       option.append(copy);
-      if (choice.value === selectedValue) option.append(node("span", "", "✓"));
+      if (choice.value === selectedValue) option.append(svgIcon("check", 18));
       list.append(option);
     }
     content.append(list);
@@ -279,7 +441,7 @@
     control.setAttribute("aria-haspopup", "dialog");
     control.append(
       node("span", "filter-current", value || "Any"),
-      node("span", "filter-caret", "⌄"),
+      svgIcon("caretDown", 18, "filter-caret"),
     );
     wrapper.append(control);
     return wrapper;
@@ -293,6 +455,8 @@
     if (page !== "adventure") selectedAdventure = options.adventure || selectedAdventure;
     const hash = page === "adventure" && selectedAdventure
       ? `#adventure:${selectedAdventure.adventure_id}`
+      : page === "theme" && options.themeId
+        ? `#theme:${options.themeId}`
       : `#${page}`;
     if (window.location.hash !== hash) window.history.pushState({ page }, "", hash);
     render();
@@ -303,6 +467,9 @@
     if (value.startsWith("adventure:")) {
       return { page: "adventure", id: value.slice("adventure:".length) };
     }
+    if (value.startsWith("theme:")) {
+      return { page: "theme", id: value.slice("theme:".length) };
+    }
     return { page: sections.some(([id]) => id === value) || [
       "archives", "player", "keypad", "dial-keypad",
     ].includes(value) ? value : "dashboard" };
@@ -310,7 +477,7 @@
 
   function openNavigation() {
     const content = node("div", "dialog-options");
-    for (const [id, label, icon] of sections) {
+    for (const [id, label, iconName] of sections) {
       const option = button(
         "",
         "dialog-option",
@@ -320,12 +487,12 @@
         },
       );
       option.setAttribute("aria-current", String(currentPage === id));
-      option.append(node("span", "", `${icon}  ${label}`));
+      option.append(iconText(iconName, label, 22));
       if (currentPage === id) option.append(node("span", "", "Current"));
       content.append(option);
     }
     setDialog({
-      icon: "☷",
+      icon: "menu",
       title: "BooMyers Sections",
       content,
       actions: [
@@ -353,6 +520,7 @@
       currentAudioUrl = url;
       playbackMessage = "";
       playbackErrorMessage = "";
+      playbackSeeked = false;
       audio.src = url;
       audio.load();
     }
@@ -377,21 +545,31 @@
   }
 
   audio.addEventListener("play", () => {
-    playbackMessage = "Playing";
+    playbackMessage = "Starting playback";
     playbackErrorMessage = "";
     const status = document.getElementById("transmission-status");
-    if (status) status.textContent = "Playing";
+    if (status) status.textContent = playbackMessage;
     const control = document.getElementById("playback-toggle");
     if (control) {
-      control.textContent = "Ⅱ";
+      control.replaceChildren(svgIcon("pause", 30));
       control.setAttribute("aria-label", "Pause local recording");
     }
+  });
+  audio.addEventListener("playing", () => {
+    playbackMessage = "Playing";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
     recordPlaybackEvent("started");
+  });
+  audio.addEventListener("waiting", () => {
+    playbackMessage = "Buffering recording";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
   });
   audio.addEventListener("pause", () => {
     const control = document.getElementById("playback-toggle");
     if (control && !audio.ended) {
-      control.textContent = "▶";
+      control.replaceChildren(svgIcon("play", 30));
       control.setAttribute("aria-label", "Play local recording");
     }
     if (audio.dataset.interrupted === "true" && !audio.ended) {
@@ -408,21 +586,28 @@
     }
   });
   audio.addEventListener("ended", () => {
-    playbackMessage = "Recording complete";
+    playbackMessage = playbackSeeked
+      ? "Recording ended after seeking"
+      : "Recording complete";
     const status = document.getElementById("transmission-status");
-    if (status) status.textContent = "Recording complete";
+    if (status) status.textContent = playbackMessage;
     const control = document.getElementById("playback-toggle");
     if (control) {
-      control.textContent = "▶";
+      control.replaceChildren(svgIcon("play", 30));
       control.setAttribute("aria-label", "Play local recording");
     }
-    recordPlaybackEvent("completed");
+    recordPlaybackEvent(playbackSeeked ? "interrupted" : "completed");
   });
   audio.addEventListener("error", () => {
     playbackMessage = "Playback unavailable";
     playbackErrorMessage = "The local recording could not be played. Your adventure is safe; use Replay Scene or export a support report.";
     const status = document.getElementById("transmission-status");
     if (status) status.textContent = "Playback unavailable";
+    const control = document.getElementById("playback-toggle");
+    if (control) {
+      control.replaceChildren(svgIcon("play", 30));
+      control.setAttribute("aria-label", "Play local recording");
+    }
     const message = document.getElementById("playback-error");
     if (message) message.textContent = "The local recording could not be played. Your adventure is safe; use Replay Scene or export a support report.";
     recordPlaybackEvent("failed");
@@ -441,7 +626,11 @@
     const elapsed = document.getElementById("playback-elapsed");
     const total = document.getElementById("playback-total");
     if (!slider || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
-    slider.value = String(Math.round((audio.currentTime / audio.duration) * 1000));
+    const progress = Math.round((audio.currentTime / audio.duration) * 1000);
+    slider.value = String(progress);
+    slider.style.setProperty("--progress", `${(progress / 10).toFixed(1)}%`);
+    slider.disabled = false;
+    slider.closest(".playback-position").hidden = false;
     if (elapsed) elapsed.textContent = formatTime(audio.currentTime);
     if (total) total.textContent = formatTime(audio.duration);
   }
@@ -490,6 +679,7 @@
       telephone: renderTelephone,
       "dial-keypad": renderDirectDialKeypad,
       library: renderLibrary,
+      theme: () => renderTheme(page.id),
       "sound-archive": renderSoundArchive,
       production: renderProduction,
       christmas: renderChristmas,
@@ -503,8 +693,8 @@
 
   function renderDashboard() {
     const hero = node("header", "dashboard-hero");
-    const heroIcon = node("span", "hero-icon", "☎");
-    heroIcon.setAttribute("aria-hidden", "true");
+    const heroIcon = node("span", "hero-icon");
+    heroIcon.append(svgIcon("phone", 36));
     const heroCopy = node("div");
     heroCopy.append(
       node("h1", "", "BOOMYERS MANOR"),
@@ -521,21 +711,21 @@
         page: "library",
         title: "Adventure Library",
         subtitle: "Browse ready stories.",
-        icon: "▤",
+        icon: "library",
         status: `${state.library.unplayed} unplayed · ${state.library.ready} ready`,
       },
       {
         page: "telephone",
         title: "The Telephone",
         subtitle: "Continue your game.",
-        icon: "☎",
+        icon: "phone",
         status: active?.adventure_id ? `${active.title} · ${active.status}` : "No active adventure",
       },
       {
         page: "random",
         title: "Random Surprise",
         subtitle: "Choose an unplayed mystery.",
-        icon: "✦",
+        icon: "shuffle",
         status: state.library.unplayed ? `${state.library.unplayed} eligible` : "No eligible adventures",
         disabled: state.library.unplayed === 0,
       },
@@ -543,7 +733,7 @@
         page: "resume",
         title: "Resume Adventure",
         subtitle: active?.can_resume ? active.title : "Return to a paused game.",
-        icon: "▶",
+        icon: "playCircle",
         status: active?.can_resume ? "Paused and ready" : "No paused adventure",
         disabled: !active?.can_resume,
       },
@@ -551,14 +741,14 @@
         page: "christmas",
         title: "Christmas Eve",
         subtitle: "Protected event status.",
-        icon: "✧",
+        icon: "gift",
         status: "Not available for play",
       },
       {
         page: "archives",
         title: "The Archives",
         subtitle: "Sound archive and tools.",
-        icon: "▣",
+        icon: "archive",
         status: "Management",
       },
     ];
@@ -574,7 +764,7 @@
         }
       }, { disabled: tile.disabled });
       item.append(
-        node("span", "tile-icon", tile.icon),
+        tileIcon(tile.icon),
         node("span", "tile-title", tile.title),
         node("span", "tile-subtitle", tile.subtitle),
         node("span", "tile-status", tile.status),
@@ -601,7 +791,7 @@
 
   function renderLibrary() {
     const requestId = ++libraryRequestId;
-    app.replaceChildren(sectionHeading("▤", "Adventure Library", "Browse ready local adventures and choose a named story."));
+    app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."));
     const loading = node("section", "loading-card");
     loading.append(node("span", "loading-indicator"), node("p", "", "Loading the prepared library…"));
     app.append(loading);
@@ -616,7 +806,7 @@
         node("p", "", `${error.message} Adventure data was not changed.`),
         button("Retry", "button-secondary", () => renderLibrary()),
       );
-      app.replaceChildren(sectionHeading("▤", "Adventure Library", "Browse ready local adventures and choose a named story."), errorCard);
+      app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), errorCard);
     });
   }
 
@@ -651,20 +841,16 @@
     }
     fragment.append(segmented);
 
-    const themesSection = card("Browse by theme", null);
+    const themesSection = node("details", "surface-card theme-browse-panel");
+    themesSection.append(node("summary", "", `Browse all ${data.themes.length} active themes`));
+    themesSection.append(node(
+      "p",
+      "muted-copy",
+      "Browse the active theme collection. Empty themes stay visible and never start or generate an adventure.",
+    ));
     const themeGrid = node("div", "theme-grid");
     for (const theme of data.themes) {
-      const tile = button("", "theme-tile", () => {
-        filters.theme = filters.theme === theme.id ? "" : theme.id;
-        renderLibrary();
-      });
-      tile.setAttribute("aria-pressed", String(filters.theme === theme.id));
-      tile.append(
-        node("span", "theme-mark", "✧"),
-        node("span", "theme-name", theme.name),
-        node("span", "theme-count", `${theme.ready_count} ready · ${theme.unplayed_count} unplayed`),
-      );
-      themeGrid.append(tile);
+      themeGrid.append(themeTile(theme, () => goto("theme", { themeId: theme.id })));
     }
     themesSection.append(themeGrid);
     fragment.append(themesSection);
@@ -686,7 +872,7 @@
         }))],
         filters.theme,
         (value) => { filters.theme = value; renderLibrary(); },
-        "✧",
+        "library",
       ),
     ));
     filterGrid.append(themedSelector(
@@ -701,7 +887,7 @@
         }))],
         filters.difficulty,
         (value) => { filters.difficulty = value; renderLibrary(); },
-        "⚑",
+        "settings",
       ),
     ));
     filterGrid.append(themedSelector(
@@ -718,7 +904,7 @@
         ],
         filters.length,
         (value) => { filters.length = value; renderLibrary(); },
-        "◷",
+        "clock",
       ),
     ));
     const searchWrap = node("label", "title-search");
@@ -798,11 +984,81 @@
       }
       fragment.append(results);
     }
-    app.replaceChildren(sectionHeading("▤", "Adventure Library", "Browse ready local adventures and choose a named story."), fragment);
+    app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), fragment);
     if (searchFocus) {
       const restored = app.querySelector(".title-search input");
       restored?.focus();
       restored?.setSelectionRange(searchFocus.start, searchFocus.end);
+    }
+  }
+
+  async function renderTheme(themeId) {
+    const heading = sectionHeading(
+      "library",
+      "Adventure Library",
+      "Browse active themes and their published prepared adventures.",
+    );
+    const loading = node("section", "loading-card");
+    loading.append(
+      node("span", "loading-indicator"),
+      node("p", "", "Opening the selected theme…"),
+    );
+    app.replaceChildren(heading, loading);
+    try {
+      const query = new URLSearchParams({ status: "all", theme: themeId });
+      const data = await api(`api/boomyers/library?${query.toString()}`);
+      if (currentPage !== "theme" || window.location.hash !== `#theme:${themeId}`) return;
+      const theme = data.themes.find((item) => item.id === themeId);
+      if (!theme) throw new Error("This theme is not currently available.");
+      const content = node("section", "surface-card theme-detail");
+      content.append(
+        backLink("Back to Adventure Library", () => goto("library")),
+        themeArtwork(theme),
+        node("h2", "theme-detail-title", theme.name),
+        node(
+          "p",
+          "theme-detail-count",
+          `${theme.ready_count} ready · ${theme.unplayed_count} unplayed`,
+        ),
+      );
+      if (theme.ready_count === 0) {
+        const empty = node("section", "empty-state theme-empty-state");
+        empty.append(
+          node("h2", "", "NO ADVENTURES AVAILABLE"),
+          node(
+            "p",
+            "",
+            "This active theme has no published, locally ready adventures. Nothing will be generated or selected on your behalf.",
+          ),
+        );
+        const actions = node("div", "button-row");
+        actions.append(
+          button("Browse Another Theme", "button-secondary", () => goto("library")),
+          button("Import Prepared Adventures", "button-primary", () => goto("production")),
+        );
+        empty.append(actions);
+        content.append(empty);
+      } else {
+        content.append(node("h3", "section-heading", "Prepared adventures"));
+        const list = node("div", "adventure-list");
+        for (const adventure of data.adventures) {
+          list.append(adventureCard(adventure));
+        }
+        content.append(list);
+      }
+      app.replaceChildren(
+        sectionHeading("library", theme.name, "Prepared adventures in this active theme."),
+        content,
+      );
+    } catch (error) {
+      if (currentPage !== "theme") return;
+      const failed = node("section", "empty-state");
+      failed.append(
+        node("h2", "", "Theme information unavailable"),
+        node("p", "", `${error.message} No adventure was started or changed.`),
+        button("Back to Adventure Library", "button-primary", () => goto("library")),
+      );
+      app.replaceChildren(heading, failed);
     }
   }
 
@@ -812,7 +1068,8 @@
       goto("adventure", { adventure });
     });
     item.setAttribute("aria-label", `${adventure.title}, ${adventure.theme_name}, difficulty ${adventure.difficulty}, ${adventure.estimated_duration_minutes} minutes, ${adventure.played ? "played" : "unplayed"}`);
-    const cover = node("span", "cover-fallback", "✧");
+    const cover = node("span", "cover-fallback");
+    cover.append(svgIcon("library", 30));
     if (adventure.cover_available) {
       const image = node("img");
       image.alt = "";
@@ -828,12 +1085,14 @@
       node("p", "adventure-meta", `${adventure.estimated_duration_minutes} minutes · ${adventure.length_category.replace("_", " ")}`),
       node("p", `adventure-state ${adventure.played ? "" : "state-positive"}`, adventure.played ? "Played" : "Unplayed"),
     );
-    item.append(cover, copy, node("span", "adventure-arrow", "›"));
+    const arrow = node("span", "adventure-arrow");
+    arrow.append(svgIcon("chevronRight", 20));
+    item.append(cover, copy, arrow);
     return item;
   }
 
   async function renderAdventureDetail(adventureId) {
-    app.append(sectionHeading("▤", "Adventure Library", "A spoiler-free adventure card from the prepared library."));
+    app.append(sectionHeading("library", "Adventure Library", "A spoiler-free adventure card from the prepared library."));
     const loading = node("section", "loading-card");
     loading.append(node("span", "loading-indicator"), node("p", "", "Opening adventure details…"));
     app.append(loading);
@@ -849,29 +1108,24 @@
         node("p", "", `${error.message} Unpublished and protected adventures are not shown here.`),
         button("Back to Adventure Library", "button-secondary", () => goto("library")),
       );
-      app.replaceChildren(sectionHeading("▤", "Adventure Library", "A spoiler-free adventure card from the prepared library."), missing);
+      app.replaceChildren(sectionHeading("library", "Adventure Library", "A spoiler-free adventure card from the prepared library."), missing);
     }
   }
 
   function drawAdventureDetail(adventure) {
     const detail = node("section", "surface-card adventure-detail");
-    const back = node("a", "back-link", "‹  Back to Adventure Library");
-    back.href = "#library";
-    back.addEventListener("click", (event) => {
-      event.preventDefault();
-      goto("library");
-    });
+    const back = backLink("Back to Adventure Library", () => goto("library"));
     const cover = node("div", "adventure-cover");
     if (adventure.cover_available) {
       const image = node("img");
       image.alt = `Cover artwork for ${adventure.title}`;
       image.src = `api/boomyers/adventures/${encodeURIComponent(adventure.adventure_id)}/cover?revision=${adventure.revision}`;
       image.onerror = () => {
-        cover.replaceChildren(node("span", "", "✧"));
+        cover.replaceChildren(svgIcon("library", 38));
       };
       cover.append(image);
     } else {
-      cover.append(node("span", "", "✧"));
+      cover.append(svgIcon("library", 38));
     }
     const metadata = node("div", "detail-meta");
     metadata.append(
@@ -885,17 +1139,17 @@
       "button-primary button-wide",
       () => beginAdventure(adventure),
     );
-    playButton.prepend(node("span", "button-icon", "▶"));
-    const telephone = button(
-      "Ring the Physical Telephone",
-      "button-secondary button-wide",
-      () => explainTelephoneUnavailable(),
-    );
-    telephone.prepend(node("span", "button-icon", "☎"));
-    const availability = node(
-      "p",
-      "unavailable-explanation",
-      "Unavailable from this mobile browser: a validated physical call requires an originating Asterisk channel and correlation context.",
+    prependIcon(playButton, "play", 22);
+    const availability = node("section", "physical-availability");
+    const availabilityCopy = node("div", "physical-availability-copy");
+    availability.append(svgIcon("phoneOff", 22), availabilityCopy);
+    availabilityCopy.append(
+      node("strong", "", "Physical telephone delivery is not available from mobile yet."),
+      node(
+        "p",
+        "",
+        "The existing callback path requires a correlated Asterisk-originated call. No mobile call attempt was created.",
+      ),
     );
     const statusButton = button(
       adventure.played ? "Mark as Unplayed" : "Mark as Played",
@@ -912,25 +1166,15 @@
       node("div", "detail-actions"),
     );
     const actions = detail.querySelector(".detail-actions");
-    actions.append(playButton, telephone);
+    actions.append(playButton);
     detail.append(availability, node("hr"), statusButton);
-    app.replaceChildren(sectionHeading("▤", "Adventure Information", "Prepared, local and spoiler-free."), detail);
-  }
-
-  function explainTelephoneUnavailable() {
-    const content = node("p", "body-copy", "A browser session does not provide the originating Asterisk channel required by the existing delivery claim and callback safeguards. No call was placed. Continue on mobile or start a physical session from the configured telephone route.");
-    setDialog({
-      icon: "☎",
-      title: "Physical telephone unavailable",
-      content,
-      actions: [{ label: "Close", className: "button-primary", onClick: () => dialog.close() }],
-    });
+    app.replaceChildren(sectionHeading("library", "Adventure Information", "Prepared, local and spoiler-free."), detail);
   }
 
   function confirmPlayedOverride(adventure) {
     const willPlay = !adventure.played;
     confirmAction({
-      icon: "◷",
+      icon: "check",
       title: willPlay ? "Mark this adventure as played?" : "Mark this adventure as unplayed?",
       message: willPlay
         ? "This changes the library's played marker only. It does not change the prepared revision or gameplay history."
@@ -959,7 +1203,7 @@
   function beginAdventure(adventure, allowReplay = false) {
     if (adventure.played && !allowReplay) {
       confirmAction({
-        icon: "↻",
+        icon: "replay",
         title: "Replay this adventure?",
         message: "This adventure is already marked Played. A deliberate replay will keep its played status.",
         confirm: "Play Again",
@@ -980,7 +1224,7 @@
       const loading = node("div", "loading-card");
       loading.append(node("span", "loading-indicator"), node("p", "", "Checking eligible local adventures…"));
       setDialog({
-        icon: "✦",
+        icon: "shuffle",
         title: "Random Surprise",
         content: loading,
         actions: [{
@@ -1000,7 +1244,7 @@
         if (requestId !== randomCatalogRequestId || !dialog.open) return;
         const content = node("p", "body-copy", `${error.message} No adventure was started.`);
         setDialog({
-          icon: "!",
+          icon: "warning",
           title: "Eligible adventures unavailable",
           content,
           actions: [
@@ -1018,6 +1262,11 @@
     const content = node("div");
     content.append(
       node("p", "body-copy", "Choose any eligible theme and difficulty, or narrow the local unplayed selection. No provider or live generation is used."),
+      node(
+        "p",
+        "physical-availability compact",
+        "Physical telephone delivery from this mobile selection is not available in this build. No call will be started.",
+      ),
     );
     const themeChoices = (randomCatalog?.themes || []).filter((item) => item.unplayed_count > 0);
     const availableDifficulties = [...new Set(
@@ -1058,7 +1307,7 @@
       content.append(node("p", "empty-state", "No unplayed adventures are currently eligible. Import a ready package or change your filters in the Adventure Library."));
     }
     setDialog({
-      icon: "✦",
+      icon: "shuffle",
       title: "Random Surprise",
       content,
       actions: [
@@ -1081,6 +1330,8 @@
         },
       ],
     });
+    const playButton = document.getElementById("random-play-button");
+    if (playButton) prependIcon(playButton, "play", 20);
   }
 
   async function performAction(action, extra = {}, options = {}) {
@@ -1168,7 +1419,7 @@
     const existing = state?.active_adventure;
     if (existing) content.append(node("p", "eyebrow", `${existing.title} · ${existing.status}`));
     setDialog({
-      icon: "☎",
+      icon: "phone",
       title: "Another adventure is in progress",
       content,
       danger: false,
@@ -1204,7 +1455,7 @@
 
   function confirmEndAdventure(onConfirm) {
     confirmAction({
-      icon: "!",
+      icon: "phoneOff",
       title: "End this adventure?",
       message: "This deliberately abandons the current adventure and marks it Played. The action cannot be undone. Cancel is the safe choice.",
       confirm: "End Adventure",
@@ -1229,10 +1480,10 @@
         node("p", "", "Choose a ready prepared adventure from the library to begin."),
         button("Open Adventure Library", "button-primary", () => goto("library")),
       );
-      app.append(sectionHeading("☎", "The Telephone", "The dedicated mobile adventure player."), empty);
+      app.append(sectionHeading("phone", "The Telephone", "The dedicated mobile adventure player."), empty);
       return;
     }
-    app.append(sectionHeading("☎", "BooMyers Mystery Phone", "Local adventure player and transmission console."));
+    app.append(sectionHeading("phone", "BooMyers Mystery Phone", "Prepared adventure player."));
     const playerLocked = Boolean(
       adventure.pending_action || state.transport === "physical_in_flight",
     );
@@ -1247,29 +1498,37 @@
 
     const lives = node("section", "surface-card lives-panel");
     const hearts = node("span", "life-icons");
-    const max = Number.isInteger(adventure.maximum_lives) ? adventure.maximum_lives : 5;
-    const remaining = Number.isInteger(adventure.lives_left) ? adventure.lives_left : 0;
-    for (let index = 0; index < max; index += 1) {
-      const heart = node("span", index < remaining ? "" : "life-lost", index < remaining ? "♥" : "♡");
-      heart.setAttribute("aria-hidden", "true");
+    const remaining = Number.isInteger(adventure.lives_left)
+      ? Math.max(0, Math.min(5, adventure.lives_left))
+      : 0;
+    hearts.setAttribute("role", "img");
+    hearts.setAttribute("aria-label", `Lives: ${remaining} of 5`);
+    for (let index = 0; index < 5; index += 1) {
+      const heart = svgIcon("heart", 28, index < remaining ? "life-heart" : "life-heart life-lost");
       hearts.append(heart);
     }
-    lives.append(hearts, node("span", "life-count", `Lives: ${remaining} of ${max}`));
+    lives.append(hearts, node("span", "life-count", `LIVES: ${remaining} OF 5`));
     player.append(lives);
 
     const audioPanel = node("section", "surface-card audio-panel");
+    const transmissionHeading = node("h3", "transmission-heading");
+    transmissionHeading.append(svgIcon("radio", 20), document.createTextNode("Live Transmission"));
     const audioStatus = node("p", "transmission-status", playbackMessage || state.current_audio_status || "Recording ready");
     audioStatus.id = "transmission-status";
     const playButton = node("button", "playback-button");
     playButton.type = "button";
     playButton.id = "playback-toggle";
-    playButton.textContent = audio.paused ? "▶" : "Ⅱ";
+    playButton.append(svgIcon(audio.paused ? "play" : "pause", 30));
     playButton.setAttribute("aria-label", audio.paused ? "Play local recording" : "Pause local recording");
     playButton.disabled = playerLocked || (!state.current_audio_url && !currentAudioUrl);
     playButton.addEventListener("click", async () => {
       if (audio.paused) {
         try {
-          if (audio.ended) audio.currentTime = 0;
+          if (audio.ended) {
+            audio.currentTime = 0;
+            playbackSeeked = false;
+          }
+          if (audio.ended) playbackSeeked = false;
           await audio.play();
         } catch (error) {
           playbackErrorMessage =
@@ -1286,6 +1545,7 @@
       }
     });
     const position = node("div", "playback-position");
+    position.hidden = true;
     position.append(node("span", "", "0:00"));
     position.lastChild.id = "playback-elapsed";
     const slider = node("input");
@@ -1293,10 +1553,12 @@
     slider.min = "0";
     slider.max = "1000";
     slider.value = "0";
+    slider.disabled = true;
     slider.id = "playback-position";
     slider.setAttribute("aria-label", "Current recording position");
     slider.addEventListener("input", () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        playbackSeeked = true;
         audio.currentTime = (Number(slider.value) / 1000) * audio.duration;
       }
     });
@@ -1308,7 +1570,7 @@
     playbackError.textContent = playbackErrorMessage;
     playbackError.id = "playback-error";
     playbackError.setAttribute("role", "status");
-    audioPanel.append(audioStatus, playButton, position, playbackError);
+    audioPanel.append(transmissionHeading, audioStatus, playButton, position, playbackError);
     player.append(audioPanel);
 
     const answer = button(
@@ -1317,34 +1579,35 @@
       () => goto("keypad"),
       { disabled: adventure.status !== "active" || playerLocked },
     );
-    answer.prepend(node("span", "button-icon", "⌨"));
+    prependIcon(answer, "keypad", 22);
     answer.dataset.gameAction = "answer";
     player.append(answer);
 
     const actions = node("div", "game-action-grid");
-    const hint = button("Request Hint", "button-secondary", () => performAction("hint"), {
+    const hint = button("REQUEST HINT", "button-secondary", () => performAction("hint"), {
       disabled: adventure.status !== "active" || playerLocked,
     });
-    hint.prepend(node("span", "button-icon", "✧"));
+    prependIcon(hint, "bulb", 22);
     hint.dataset.gameAction = "hint";
-    const replay = button("Replay Scene", "button-secondary", () => performAction("replay"), {
+    const replay = button("REPLAY SCENE", "button-secondary", () => performAction("replay"), {
       disabled: adventure.status !== "active" || playerLocked,
     });
-    replay.prepend(node("span", "button-icon", "↻"));
+    prependIcon(replay, "replay", 22);
     replay.dataset.gameAction = "replay";
     const pauseResume = adventure.status === "paused"
       ? button("Resume Adventure", "button-positive", () => performAction("resume"), {
         disabled: playerLocked,
       })
-      : button("Pause Adventure", "button-secondary", () => performAction("pause"), {
+      : button("PAUSE ADVENTURE", "button-secondary", () => performAction("pause"), {
         disabled: adventure.status !== "active" || playerLocked,
       });
-    pauseResume.prepend(node("span", "button-icon", adventure.status === "paused" ? "▶" : "Ⅱ"));
+    if (adventure.status === "paused") pauseResume.textContent = "RESUME ADVENTURE";
+    prependIcon(pauseResume, adventure.status === "paused" ? "play" : "pause", 22);
     pauseResume.dataset.gameAction = adventure.status === "paused" ? "resume" : "pause";
-    const end = button("End Adventure", "button-danger", () => confirmEndAdventure(() => performAction("end", {}, { throwOnError: true })), {
+    const end = button("END ADVENTURE", "button-danger", () => confirmEndAdventure(() => performAction("end", {}, { throwOnError: true })), {
       disabled: !adventure.can_end || playerLocked,
     });
-    end.prepend(node("span", "button-icon", "×"));
+    prependIcon(end, "phoneOff", 22);
     end.dataset.gameAction = "end";
     actions.append(hint, replay, pauseResume, end);
     player.append(actions);
@@ -1356,6 +1619,8 @@
     }
     app.append(player);
     setAudioSource(state.current_audio_url);
+    updatePlaybackPosition();
+    window.requestAnimationFrame(updatePlaybackPosition);
   }
 
   function playerStatusLabel(status) {
@@ -1378,17 +1643,19 @@
         node("p", "", "Resume an active adventure before entering an answer."),
         button("Back to Adventure", "button-primary", () => goto("player")),
       );
-      app.append(sectionHeading("⌨", "Enter Answer", "Four digits are evaluated only after Submit."), info);
+      app.append(sectionHeading("keypad", "Enter Answer", "Four digits are evaluated only after Submit."), info);
       return;
     }
     const submissionLocked = Boolean(
       adventure.pending_action || state.transport === "physical_in_flight",
     );
-    app.append(sectionHeading("⌨", "Enter Answer", "Use the telephone-style keypad. Nothing is evaluated until you submit."));
+    app.append(sectionHeading("keypad", "Enter Answer", "Use the telephone-style keypad. Nothing is evaluated until you submit."));
     const panel = node("section", "surface-card keypad-shell");
     panel.append(node("p", "eyebrow", "Current adventure"));
     panel.append(node("p", "body-copy", adventure.title));
-    panel.append(button("‹  Back to Adventure", "button-quiet button-wide", () => goto("player")));
+    const back = button("Back to Adventure", "button-quiet button-wide", () => goto("player"));
+    prependIcon(back, "chevronLeft", 18);
+    panel.append(back);
     const display = node("div", `answer-display ${keypadDraft ? "" : "answer-placeholder"}`, keypadDraft || "----");
     display.setAttribute("aria-live", "polite");
     display.setAttribute("aria-label", keypadDraft ? `Entered digits ${keypadDraft}` : "No digits entered");
@@ -1416,6 +1683,8 @@
         renderAnswerKeypad();
       }, { disabled: keypadDraft.length === 0 }),
     );
+    prependIcon(edit.children[0], "delete", 20);
+    prependIcon(edit.children[1], "close", 20);
     panel.append(edit);
     const submit = button("Submit Answer", "button-primary keypad-submit", () => {
       if (!/^\d{4}$/.test(keypadDraft) || busy) return;
@@ -1423,6 +1692,7 @@
       performAction("answer", { answer: answerValue }).catch(() => {
         if (currentPage === "player") keypadDraft = answerValue;
       });
+      prependIcon(submit, "check", 20);
     }, { disabled: !/^\d{4}$/.test(keypadDraft) || busy || submissionLocked });
     submit.dataset.gameAction = "answer";
     panel.append(submit);
@@ -1495,7 +1765,7 @@
 
   function renderDirectDialKeypad() {
     app.replaceChildren(sectionHeading(
-      "☎",
+      "keypad",
       "Direct Dial Code",
       "Enter a safe local theme and difficulty code. No telephone call is placed.",
     ));
@@ -1518,10 +1788,10 @@
     }
 
     const panel = node("section", "surface-card telephone-keypad");
-    panel.append(
-      node("p", "eyebrow", "Local test keypad"),
-      button("‹  Back to Telephone", "button-quiet button-wide", () => goto("telephone")),
-    );
+    panel.append(node("p", "eyebrow", "Local test keypad"));
+    const back = button("Back to Telephone", "button-quiet button-wide", () => goto("telephone"));
+    prependIcon(back, "chevronLeft", 18);
+    panel.append(back);
     const display = node(
       "div",
       `answer-display telephone-code-display ${directDialDraft ? "" : "answer-placeholder"}`,
@@ -1567,6 +1837,8 @@
         renderDirectDialKeypad();
       }, { disabled: directDialDraft.length === 0 || directDialRecoveryRequired || busy }),
     );
+    prependIcon(edit.children[0], "delete", 20);
+    prependIcon(edit.children[1], "close", 20);
     panel.append(edit);
     panel.append(button(
       directDialRecoveryRequired ? "Retry Same Code" : "Dial Code Locally",
@@ -1577,6 +1849,7 @@
         disabled: !/^\d{4}$/.test(directDialDraft) || busy,
       },
     ));
+    prependIcon(document.getElementById("direct-dial-submit"), "phone", 20);
     panel.append(node(
       "p",
       "keypad-note",
@@ -1589,7 +1862,7 @@
 
   function renderTelephone() {
     app.replaceChildren();
-    app.append(sectionHeading("☎", "The Telephone", "Your saved mobile adventure and physical telephone availability."));
+    app.append(sectionHeading("phone", "The Telephone", "Your saved adventure and available transports."));
     const active = state.active_adventure;
     const hasAdventure = active && ["active", "paused", "completed", "failed", "abandoned"].includes(active.status);
     const panel = card(hasAdventure ? "Current adventure" : "Ready when you are", null);
@@ -1620,59 +1893,52 @@
     app.append(panel);
     const physical = card("Physical telephone", null);
     physical.append(
-      node("p", "body-copy", "Calling the physical telephone from this browser is unavailable. The existing authenticated, Asterisk-correlated telephone route remains unchanged."),
-      statusRow("Availability", "Not available from browser", "state-warning"),
-      node("p", "muted-copy", "No call or notification was placed from this page."),
+      node(
+        "p",
+        "body-copy",
+        "Mobile-initiated physical delivery is not implemented. The existing callback route starts from an Asterisk-originated call and uses its correlated channel.",
+      ),
+      statusRow("Mobile-initiated delivery", "Unavailable in this build", "state-warning"),
+      node("p", "muted-copy", "No call attempt or notification was created."),
     );
     app.append(physical);
   }
 
   function renderSoundArchive() {
-    app.append(sectionHeading("♫", "The Sound Archive", "Manage the existing local audio catalogue."));
-    const intro = card("Existing sound management", null);
-    intro.append(node("p", "body-copy", "The existing authenticated archive manages local recordings, audition previews, metadata, revisions and validated library bundles. Its available functions are preserved; this area does not start paid preparation."));
-    const open = node("a", "button button-primary button-wide", "Open Audio Management");
+    app.append(sectionHeading("waveform", "The Sound Archive", "Manage the existing local audio catalogue."));
+    const intro = card("Local audio management", null);
+    intro.append(node(
+      "p",
+      "body-copy",
+      "Browse, audition, organize and validate local recordings and library bundles. Adventure playback uses reviewed local audio and does not start paid preparation.",
+    ));
+    const open = node("a", "navigation-tile archive-management-tile");
     open.href = "sound-archive/";
-    open.append(node("span", "button-icon", "♫"));
+    open.append(
+      tileIcon("waveform"),
+      node("span", "tile-title", "OPEN AUDIO MANAGEMENT"),
+      node("span", "tile-subtitle", "Browse and validate local recordings."),
+    );
     intro.append(open);
     app.append(intro);
-    const categories = node("div", "archive-category-grid");
-    const rows = [
-      ["Character Voices", "Voice profiles and auditions are not implemented.", "Not implemented"],
-      ["The Operator", "A dedicated Operator collection is not implemented.", "Not implemented"],
-      ["Music Collection", "Category shortcuts are not implemented; use Audio Management.", "Not implemented"],
-      ["Sound Effects", "Category shortcuts are not implemented; use Audio Management.", "Not implemented"],
-      ["Atmospheres", "Category shortcuts are not implemented; use Audio Management.", "Not implemented"],
-      ["Audio Management", "Browse, audition and validate local recordings.", "Open Audio Management"],
-    ];
-    for (const [title, subtitle, status] of rows) {
-      const item = title === "Audio Management"
-        ? node("a", "navigation-tile")
-        : node("section", "navigation-tile tile-disabled");
-      if (title === "Audio Management") item.href = "sound-archive/";
-      item.append(
-        node("span", "tile-icon", title === "The Operator" ? "☎" : "♫"),
-        node("span", "tile-title", title),
-        node("span", "tile-subtitle", subtitle),
-        node("span", `tile-status ${title === "Audio Management" ? "state-positive" : "state-warning"}`, status),
-      );
-      categories.append(item);
-    }
-    app.append(categories);
-    app.append(node("p", "muted-copy", "Adventure-specific authored audio editing is deferred to Assignment 26."));
+    app.append(node(
+      "p",
+      "availability-note",
+      "Separate voice, music, effects and atmosphere collections are not available here. No audio production or regeneration was started.",
+    ));
   }
 
   function renderArchives() {
-    app.append(sectionHeading("▣", "The Archives", "Management tools, kept separate from everyday play."));
+    app.append(sectionHeading("archive", "The Archives", "Management tools, kept separate from everyday play."));
     const grid = node("div", "management-grid");
     const items = [
-      ["sound-archive", "The Sound Archive", "Browse local recordings.", "♫"],
-      ["production", "The Production Office", "Import prepared adventures and review reports.", "⌁"],
-      ["control-room", "The Control Room", "System status and support diagnostics.", "⚙"],
+      ["sound-archive", "The Sound Archive", "Browse local recordings.", "waveform"],
+      ["production", "The Production Office", "Import prepared adventures and review reports.", "package"],
+      ["control-room", "The Control Room", "System status and support diagnostics.", "settings"],
     ];
-    for (const [page, title, subtitle, icon] of items) {
+    for (const [page, title, subtitle, iconName] of items) {
       const tile = button("", "navigation-tile", () => goto(page));
-      tile.append(node("span", "tile-icon", icon), node("span", "tile-title", title), node("span", "tile-subtitle", subtitle));
+      tile.append(tileIcon(iconName), node("span", "tile-title", title), node("span", "tile-subtitle", subtitle));
       grid.append(tile);
     }
     app.append(grid);
@@ -1680,12 +1946,12 @@
 
   function renderProduction() {
     app.replaceChildren();
-    app.append(sectionHeading("⌁", "The Production Office", "Import complete, validated prepared adventures."));
+    app.append(sectionHeading("package", "The Production Office", "Import complete, validated prepared adventures."));
     const registry = card("Prepared library", null);
     registry.append(
       statusRow("Ready adventures", String(state.library.ready)),
       statusRow("Unplayed adventures", String(state.library.unplayed)),
-      statusRow("Import validation", "Assignment 24 package validator"),
+      statusRow("Import validation", "Package, publication and playback checks"),
       node("p", "muted-copy", "Ordinary valid packages publish automatically. Special-event packages remain unavailable and inactive."),
     );
     app.append(registry);
@@ -1695,7 +1961,7 @@
     const download = button("Download Deterministic Test Fixture", "button-secondary button-wide", () => {
       downloadFile("api/boomyers/fixture.zip", "BooMyers-Prepared-Test-Fixture.zip");
     });
-    download.prepend(node("span", "button-icon", "↓"));
+    prependIcon(download, "download", 20);
     const pickerLabel = node("label", "file-picker");
     pickerLabel.append(
       node("span", "", "Choose prepared adventure ZIP packages"),
@@ -1733,7 +1999,7 @@
       importSelectedPackages,
       { disabled: busy || selectedPackages.length === 0 },
     );
-    importButton.prepend(node("span", "button-icon", "⇧"));
+    prependIcon(importButton, "upload", 20);
     importCard.append(importButton);
     const results = node("div", "import-results");
     results.id = "import-results";
@@ -1742,7 +2008,7 @@
       const reportButton = button("Download Import Report", "button-secondary button-wide", () => {
         downloadFile("api/boomyers/import/report", "prepared-adventure-support-report.txt");
       });
-      reportButton.prepend(node("span", "button-icon", "↓"));
+      prependIcon(reportButton, "download", 20);
       importCard.append(reportButton);
     }
     app.append(importCard);
@@ -1836,7 +2102,7 @@
       content.append(outcome);
     }
     setDialog({
-      icon: summary.rejected || summary.incomplete ? "!" : "✓",
+      icon: summary.rejected || summary.incomplete ? "warning" : "check",
       title: "Prepared package import results",
       content,
       actions: [
@@ -1854,7 +2120,7 @@
   }
 
   function renderChristmas() {
-    app.append(sectionHeading("✦", "Christmas Eve", "Protected special-event area."));
+    app.append(sectionHeading("gift", "Christmas Eve", "Protected special-event area."));
     const readiness = card("Special-event readiness", null);
     readiness.append(
       node("span", "state-pill warning", "Not available for play"),
@@ -1868,7 +2134,7 @@
   }
 
   function renderControlRoom() {
-    app.append(sectionHeading("⚙", "The Control Room", "Operational status and owner-friendly diagnostics."));
+    app.append(sectionHeading("settings", "The Control Room", "Operational status and owner-friendly diagnostics."));
     const status = card("System status", null);
     status.append(
       statusRow("Application version", state.application_version || "Unavailable"),
@@ -1876,7 +2142,13 @@
       statusRow("Unplayed adventures", String(state.library.unplayed)),
       statusRow("Local gameplay", state.system_status || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
       statusRow("Local audio", state.local_playback || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
-      statusRow("Physical telephone from browser", "Unavailable — no originating Asterisk channel"),
+      statusRow(
+        "Mobile-initiated physical delivery",
+        state.physical_telephone?.available
+          ? "Available"
+          : "Unavailable in this build",
+        state.physical_telephone?.available ? "state-positive" : "state-warning",
+      ),
     );
     const active = state.active_adventure;
     if (active?.adventure_id) {
@@ -1891,38 +2163,19 @@
     }
     app.append(status);
 
-    const grid = node("div", "management-grid");
-    const categories = [
-      ["Telephone", state.physical_telephone?.reason || "Unavailable from this browser session.", "☎", true],
-      ["Preferences", "Not implemented in this assignment.", "⚙", false],
-      ["AI Services", "No provider is used during ordinary prepared play.", "✧", false],
-      ["Notifications", "Advanced settings are not implemented.", "♧", false],
-      ["Storage", "Capacity management is not implemented.", "▤", false],
-      ["Backup and Restore", "Backup controls are not implemented.", "⇅", false],
-      ["Diagnostics", "Export a spoiler-safe owner support report.", "⇩", true],
-      ["System Information", `BooMyers version ${state.application_version || "unavailable"}; hardware discovery is not implemented.`, "ⓘ", false],
-    ];
-    for (const [title, subtitle, icon, enabled] of categories) {
-      if (title === "Diagnostics") {
-        const diagnostics = button("", "navigation-tile", exportSupportReport);
-        diagnostics.append(node("span", "tile-icon", icon), node("span", "tile-title", title), node("span", "tile-subtitle", subtitle), node("span", "tile-status state-positive", "Available"));
-        grid.append(diagnostics);
-        continue;
-      }
-      const item = node("section", `navigation-tile ${enabled ? "" : "tile-disabled"}`);
-      item.append(
-        node("span", "tile-icon", icon),
-        node("span", "tile-title", title),
-        node("span", "tile-subtitle", subtitle),
-        node("span", `tile-status ${enabled ? "state-positive" : "state-warning"}`, enabled ? "Status only" : "Not implemented"),
-      );
-      grid.append(item);
-    }
-    app.append(grid);
-    const exportButton = button("EXPORT SUPPORT REPORT", "button-primary button-wide", exportSupportReport);
-    exportButton.prepend(node("span", "button-icon", "⇩"));
-    exportButton.style.marginTop = "14px";
-    app.append(exportButton);
+    const diagnostics = button("", "navigation-tile diagnostics-tile", exportSupportReport);
+    diagnostics.append(
+      tileIcon("activity"),
+      node("span", "tile-title", "DIAGNOSTICS"),
+      node("span", "tile-subtitle", "Export a spoiler-safe support report."),
+      node("span", "tile-status state-positive", "Available"),
+    );
+    app.append(diagnostics);
+    app.append(node(
+      "p",
+      "availability-note",
+      "Preferences, notification settings, storage management, backup and restore, and hardware discovery are not available in this interface.",
+    ));
   }
 
   async function exportSupportReport() {

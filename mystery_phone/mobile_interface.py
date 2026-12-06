@@ -105,12 +105,15 @@ class BooMyersApplication:
 
     def _themes(self, adventures):
         counts = {}
+        artwork = {}
         for adventure in adventures:
             entry = counts.setdefault(
                 adventure["theme_id"], {"ready": 0, "unplayed": 0}
             )
             entry["ready"] += 1
             entry["unplayed"] += not adventure["played"]
+            if adventure.get("cover_available") is True:
+                artwork.setdefault(adventure["theme_id"], adventure)
         themes = []
         for theme_id, profile in creative_resources.THEME_PROFILES.items():
             if (
@@ -119,8 +122,6 @@ class BooMyersApplication:
             ):
                 continue
             ready_count = counts.get(theme_id, {}).get("ready", 0)
-            if ready_count == 0:
-                continue
             dial_code = profile.get("dial_code")
             if not isinstance(dial_code, str) or not re.fullmatch(r"\d{2}", dial_code):
                 continue
@@ -129,7 +130,14 @@ class BooMyersApplication:
                 "name": profile["display_name"],
                 "ready_count": ready_count,
                 "unplayed_count": counts.get(theme_id, {}).get("unplayed", 0),
-                "artwork_available": False,
+                "artwork_available": theme_id in artwork,
+                "artwork_url": (
+                    "api/boomyers/adventures/"
+                    f"{artwork[theme_id]['adventure_id']}/cover"
+                    f"?revision={artwork[theme_id]['revision']}"
+                    if theme_id in artwork
+                    else None
+                ),
             })
         return sorted(themes, key=lambda theme: theme["name"].casefold())
 
@@ -399,9 +407,9 @@ class BooMyersApplication:
             "physical_telephone": {
                 "available": False,
                 "reason": (
-                    "Mobile browsing has no originating Asterisk channel. "
-                    "Physical delivery remains available only through the "
-                    "existing correlated telephone route."
+                    "Mobile-initiated physical delivery is not implemented. "
+                    "The existing callback route requires an Asterisk-originated "
+                    "call and its correlated channel."
                 ),
             },
             "active_adventure": None,
@@ -693,6 +701,12 @@ class BooMyersApplication:
                             "invalid_answer_format",
                             "Enter exactly four digits before submitting.",
                             next_action="Return to the keypad, keep any leading zeroes, and submit four digits.",
+                        )
+                    if answer in self.engine.RESERVED_CODES:
+                        raise MobileInterfaceError(
+                            "reserved_answer_code",
+                            "That keypad sequence is reserved for a telephone control and cannot be submitted as a puzzle answer.",
+                            next_action="Enter a different four-digit answer.",
                         )
                     if not active:
                         raise MobileInterfaceError(

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from mystery_phone import (
     audio_library,
     audio_management,
+    creative_resources,
     engine,
     prepared_adventures,
 )
@@ -212,17 +213,83 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertFalse(self.application.adventure(FIXTURE_ID)["played"])
 
-    def test_theme_navigation_contains_only_published_ready_adventure_themes(self):
-        catalog = self.application.catalog({"status": "all"})
+    def test_reserved_keypad_codes_cannot_dispatch_controls_and_wrong_answers_cost_a_life(self):
+        before = self.application.state()
+        started = self.application.act({
+            "action": "start",
+            "action_id": "6" * 32,
+            "state_version": before["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        saved = self.application.engine.load_state()
 
+        with self.assertRaises(MobileInterfaceError) as raised:
+            self.application.act({
+                "action": "answer",
+                "action_id": "7" * 32,
+                "state_version": started["state"]["state_version"],
+                "answer": "0000",
+            })
+        self.assertEqual(raised.exception.code, "reserved_answer_code")
+        self.assertEqual(self.application.engine.load_state(), saved)
+
+        wrong = self.application.act({
+            "action": "answer",
+            "action_id": "8" * 32,
+            "state_version": started["state"]["state_version"],
+            "answer": "1111",
+        })
+        self.assertEqual(wrong["state"]["active_adventure"]["status"], "active")
+        self.assertEqual(wrong["state"]["active_adventure"]["lives_left"], 4)
+        self.assertEqual(wrong["message"], "That answer was not accepted. 4 lives remain.")
+        self.assertEqual(self.provider_calls, [])
+
+    def test_theme_navigation_lists_all_active_themes_and_marks_empty_themes(self):
+        catalog = self.application.catalog({"status": "all"})
+        selectable = {
+            theme_id
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if profile.get("selectable") is True
+        }
+
+        themes_by_id = {theme["id"]: theme for theme in catalog["themes"]}
+        self.assertEqual(len(themes_by_id), 24)
+        self.assertEqual(set(themes_by_id), selectable)
         self.assertEqual(
-            [theme["id"] for theme in catalog["themes"]],
-            ["village_that_vanished"],
+            themes_by_id["village_that_vanished"]["ready_count"], 1
         )
-        self.assertEqual(catalog["themes"][0]["ready_count"], 1)
+        self.assertEqual(
+            themes_by_id["village_that_vanished"]["unplayed_count"], 1
+        )
+        empty_themes = [
+            theme for theme in catalog["themes"] if theme["ready_count"] == 0
+        ]
+        self.assertTrue(empty_themes)
+        self.assertTrue(all(theme["unplayed_count"] == 0 for theme in empty_themes))
         self.assertNotIn(
-            "christmas_ghost_story",
-            {theme["id"] for theme in catalog["themes"]},
+            "classic_pirates",
+            themes_by_id,
+        )
+        self.assertNotIn("inside_no_9", themes_by_id)
+        empty_catalog = self.application.catalog({
+            "status": "all",
+            "theme": empty_themes[0]["id"],
+        })
+        self.assertEqual(empty_catalog["adventures"], [])
+        self.assertEqual(empty_catalog["filters"]["theme"], empty_themes[0]["id"])
+
+    def test_mobile_state_reports_physical_origination_as_unimplemented(self):
+        state = self.application.state()
+
+        self.assertFalse(state["physical_telephone"]["available"])
+        self.assertIn(
+            "Mobile-initiated physical delivery is not implemented",
+            state["physical_telephone"]["reason"],
+        )
+        self.assertIn(
+            "correlated channel",
+            state["physical_telephone"]["reason"],
         )
 
     def test_safe_direct_dial_starts_pinned_fixture_once_without_provider_fallback(self):

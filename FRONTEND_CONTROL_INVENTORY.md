@@ -13,18 +13,31 @@ and rejection, report downloads, and responsive overflow checks. The preview
 simulates ingress paths; it is not the Home Assistant Supervisor, Android
 Companion App, or Windows owner installation.
 
-Automated evidence is `python -m unittest tests.test_mobile_interface -q` and
-`python mobile_interface_acceptance.py --results-root <temporary-folder>`.
-These cover authorization, same-origin action protection, local audio ranges,
-stale/duplicate actions, prepared gameplay, invalid-package preservation, and
-zero provider/external-HTTP calls. The existing Sound Archive preparation UI
-contains explicit paid or external-production actions; none was started during
-Assignment 25 verification.
+Assignment 25A additionally measured all ten primary views at each requested
+viewport: 320×740, 360×800, 390×844, 412×915, 768×1024, 1024×768,
+1440×900, and 844×390 landscape. No horizontal overflow, off-screen
+interactive controls, or unequal navigation/action/keypad grid rows were
+observed. The keypad remained three columns by four equal 62px rows at mobile
+widths; the player position control remained visible after leaving and
+returning to playback. Screenshots were inspected for wrapping and visual
+consistency.
+
+Automated evidence includes `python -m unittest discover -s tests -q`
+(562 tests, 3 skipped), `python -m unittest tests.test_mobile_interface -q`,
+`python prepared_adventure_acceptance.py`, and `python
+mobile_interface_acceptance.py`. The acceptance reports were saved under the
+established local `BooMyers-Test-Results` location. These cover authorization,
+same-origin action protection, local audio ranges, stale/duplicate actions,
+prepared gameplay, invalid-package preservation, and zero provider/external
+HTTP calls. The existing Sound Archive preparation UI contains explicit paid
+or external-production actions; none was started during Assignment 25A
+verification.
 
 The 18 required mobile screens and three desktop examples are available as
 PNGs, with state and viewport details, in
 [`docs/assignment25/visual-review/INDEX.md`](docs/assignment25/visual-review/INDEX.md)
-and the adjacent downloadable ZIP.
+and the adjacent downloadable ZIP. Assignment 25A adds 19 mobile and three
+desktop refinement captures in the `assignment25a/` subfolder.
 
 ## Shared shell and dashboard
 
@@ -33,8 +46,8 @@ and the adjacent downloadable ZIP.
 | BooMyers wordmark | Navigates to Main Dashboard; client view changes only. | Active engine state is loaded from the server and is not reset. | Browser navigation and dashboard render. |
 | Sections | Opens the custom BooMyers navigation dialog; selecting a destination closes it and navigates. | Close, Escape, and safe outside dismissal return to the prior page; current destination is identified. | Open/close and destination navigation exercised repeatedly; active game state remained intact. |
 | Main Dashboard — Adventure Library | Opens the prepared catalog. | Readiness status is displayed; loading/error states provide retry rather than false zero counts. | Browser navigation and library loading. |
-| Main Dashboard — The Telephone | Opens the mobile player/current adventure view. | No active game offers the library and local test keypad; an active/paused game opens the existing player and does not expose a competing test dial. Physical-call availability is not implied. | Browser navigation, test keypad and player state. |
-| Main Dashboard — Random Surprise | Opens a custom theme/difficulty sheet using eligible unplayed entries. | No matches disable Play on Mobile and explain how to change the selection; no generation fallback. | Custom sheet and selection opened; randomized local start exercised. |
+| Main Dashboard — The Telephone | Opens the mobile player/current adventure view. | No active game offers the library and local test keypad; an active/paused game opens the existing player and does not expose a competing test dial. Mobile-initiated physical delivery is explicitly unavailable. | Browser navigation, test keypad and player state. |
+| Main Dashboard — Random Surprise | Opens a custom theme/difficulty sheet using eligible unplayed entries. | No matches disable Play on Mobile and explain how to change the selection; mobile-initiated physical delivery is identified as unavailable; no generation fallback. | Custom sheet and selection opened; randomized local start exercised. |
 | Main Dashboard — Resume Adventure | Opens an existing safely paused game. | Disabled with “No resumable adventure” when no paused game exists. | Dashboard state and disabled state inspected. |
 | Main Dashboard — Christmas Eve | Opens protected readiness information. | Not-available/inactive status; no start, schedule, rehearsal, or delivery action. | Actual page and screenshot reviewed. |
 | Main Dashboard — The Archives | Opens management navigation to Sound Archive, Production Office, and Control Room. | These areas remain below everyday gameplay controls. | Navigation and destination clicks. |
@@ -46,22 +59,23 @@ and the adjacent downloadable ZIP.
 | Control | Action and processing | Success, failure, and disabled behavior | Verification evidence |
 | --- | --- | --- | --- |
 | Played status segmented control | Filters Unplayed, Played, or All; reloads the actual catalog. | Active option is announced with `aria-pressed`; errors show a retry page. | Unplayed filter and empty result state exercised. |
-| Theme tiles | Toggle a theme filter and update actual results/counts. | Selected tile is identified; empty results show Clear Filters and Import Adventures. | Theme selected and empty state screenshot reviewed. |
+| Browse all active themes | Opens a dedicated browse view from a collapsible two-column theme grid. | Lists all 24 canonical active themes, including empty themes with actual ready/unplayed counts and `NO ADVENTURES AVAILABLE`; does not generate or silently substitute an adventure. Theme browsing remains separate from the Theme filter. | Backend catalog checks every selectable registry entry and verifies empty-theme filtering; browser theme navigation and empty-state review. |
 | Theme, Difficulty, Length selectors | Open custom option dialogs; selection applies immediately. | No native `<select>` or Android choice dialog is used in the mobile library. | Theme/difficulty custom selector opened and selection exercised. |
 | Title search | Debounced server query; preserves focus/caret while results refresh. | Search is length-limited; request failure keeps the page and offers retry. | Filter/search flows and empty result reviewed. |
 | Clear Filters | Resets all additional filters and reloads the library. | Remains available in the empty-state card where filters caused no matches. | Empty-state action inspected. |
 | Adventure card | Opens spoiler-safe information for that adventure. | If detail fetch fails, explains unavailable content and offers Back to Adventure Library. | Card-to-detail navigation exercised. |
 | Back to Adventure Library | Returns to the catalog without modifying the current game. | Uses the same pinned revision and played status. | Detail navigation exercised. |
 | Play on Mobile | Starts the selected prepared revision through the shared engine. | Shows processing; duplicate submissions are blocked. Existing active sessions open a custom conflict choice; failure remains visible and the control recovers. | Start, stale-action, duplicate-action and provider-fence tests; browser player start. |
-| Ring the Physical Telephone | Opens an explanation of the required originating Asterisk context. | No browser call is attempted; existing correlated telephone route is unchanged. | Availability text and action path inspected; no call made. |
+| Physical telephone availability | Read-only status on the Adventure Information and Telephone pages. | No misleading Ring control is offered: mobile-originated physical delivery is not implemented. Existing physical-call-originated callback requirements are stated accurately; no browser action creates a call. | Production state/API reports unavailable; DeliveryJournal and claim guards require a correlated origin hangup plus the handset safety delay. No call made. |
 | Mark as Played / Unplayed | Opens a custom confirmation and updates only the played marker with an expected-status guard. | Active/paused adventures cannot be overridden; conflict is reported, not silently applied. | Compare-and-set and repeated-update behavior covered by focused automated tests. |
 
 ## Mobile player and keypad
 
 | Control | Action and processing | Success, failure, and disabled behavior | Verification evidence |
 | --- | --- | --- | --- |
-| Custom transmission play/pause | Uses the local HTML audio element; reports actual playback state and position. | Browser playback failure preserves the game and shows a persistent actionable message; play requires a user gesture. | A missing local audio token triggered the media error path; lives, status, revision, and state version were unchanged. Replay Scene restored a valid recording URL and ready state. |
-| Playback position | Seeks within the current recording only when duration is known. | Disabled before media metadata is available. | Player position and responsive layout inspected. |
+| Custom transmission play/pause | Uses the local HTML audio element; reports actual browser playback state and local recording position. | A custom brass receiver control reflects playing/paused/error state; browser playback failure preserves the game and shows an actionable message; play requires a user gesture. | Missing local audio token preserved lives, status, revision, and state version; Replay Scene restored a valid local recording. |
+| Playback position | Custom themed range seeks only within the current recording after duration is known. | Disabled before media metadata; seeking never advances game state and a recording ended after manual seeking is not reported as completed. | Local browser check covers range state and a seek-to-end attempt; engine lives, stage and revision remain unchanged. |
+| Lives display | Shows exactly five local SVG heart indicators and `LIVES: n OF 5`. | Remaining-life hearts are muted warm red; lost hearts are subdued outlines. No story progression is displayed. | Player rendered at full and reduced lives in fixture-backed browser evidence. |
 | ENTER ANSWER | Opens the dedicated three-column telephone keypad. | Disabled unless the game is active or while an action/transport is recovering. | Keypad navigation exercised. |
 | Request Hint / Replay Scene | Sends one identified local action through the engine. | Processing prevents repeats; backend failure preserves state and shows a persistent error. | Automated action tests and browser actions. |
 | Pause / Resume Adventure | Sends pause or resume action; only the relevant control label changes. | Disabled in invalid states; local audio is paused on pause. A physical delivery in flight blocks mobile resume. | Automated lifecycle and transport-conflict tests; the in-flight delivery simulation rejected resume without changing the pinned revision, stage, or lives. Browser pause/resume also passed. |
@@ -77,7 +91,7 @@ and the adjacent downloadable ZIP.
 
 | Control | Action and processing | Success, failure, and disabled behavior | Verification evidence |
 | --- | --- | --- | --- |
-| Deferred category tiles | Character Voices, The Operator, Music Collection, Sound Effects, and Atmospheres are static status cards. | Not styled or exposed as buttons; marked Not implemented. | DOM role/cursor checked; no action handlers are attached. |
+| Availability notice | Groups the unavailable voice/music/effects/atmosphere collections in one concise note. | No nonfunctional category controls or developer assignment labels are shown. | DOM check verifies the sole Audio Management navigation tile is actionable. |
 | Audio Management links | Open the existing authenticated local audio library. | Ingress-root CSS, JavaScript, and API routes are used; route failure is visible. | Nested-page asset path bug fixed; browser loaded the page and APIs with zero new console errors; HTTP regression test added. |
 | Recording search/list filters | Search, State, Theme, Category, and Character update the local list. Selectors open custom themed list dialogs; multi-selects require Apply Selection. | Empty results are explicit; request failures remain in the status area. Native selects are hidden, removed from tab order, and replaced by styled custom controls. | Theme and State dialogs were opened, selected, cancelled, and reopened; 17 custom triggers were present and zero native selects were visible. |
 | Recording list item | Opens local recording details and metadata. | Empty library shows “No recordings match these filters.” | Empty-state page inspected; no owner data was accessed. |
@@ -105,5 +119,5 @@ is not an uncaught JavaScript exception.
 | Import Prepared Adventures | Uploads up to eight ZIPs/64 MiB total; busy state prevents duplicates; each result is independent. | Actual imported/already-available/rejected/incomplete counts, validation, next action, and persistent warning/error are shown. Existing content is preserved on rejection. | Browser submitted one valid and one intentionally invalid package; result dialog and warning notification verified. |
 | Download Import Report | Downloads the server-created spoiler-safe report from result details or the Production Office. | Download failure is reported; successful downloads do not hide an unacknowledged package warning; retrying the download does not repeat the import. | Browser download completed from the import-result dialog and Production Office while the warning remained visible. |
 | Christmas Eve | Read-only readiness information. | No enabled start, schedule, rehearsal, or delivery action while unavailable. | Actual status and screenshot reviewed. |
-| Control Room status rows | Read-only actual registry/gameplay/audio/telephone status. | Missing values remain unavailable rather than showing fabricated readiness. Deferred tiles are static. | Actual page/screenshot reviewed; no deployment or telephone call. |
-| Export Support Report | Downloads a concise spoiler-safe owner report. | Failure remains visible; report excludes answers, hidden story, credentials, private profile data, and protected Christmas content. | Browser download completed and report content inspected. |
+| Control Room status rows | Read-only actual registry/gameplay/audio/telephone status. | Missing values remain unavailable rather than showing fabricated readiness; mobile physical origination is explicitly unavailable. | Actual page/screenshot reviewed; no deployment or telephone call. |
+| Diagnostics tile | Downloads a concise spoiler-safe owner report. | Failure remains visible; report excludes answers, hidden story, credentials, private profile data, and protected Christmas content. | Browser download completed and report content inspected. |

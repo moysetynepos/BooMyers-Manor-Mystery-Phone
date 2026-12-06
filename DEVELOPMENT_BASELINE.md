@@ -48,7 +48,7 @@ source branch:
 | Progress and delivery | Existing pending-transition recovery, persistence, Asterisk integration, DeliveryJournal, and telephone safeguards are reused. |
 | Mobile interface | Authenticated ingress application with responsive seven-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
 | Sound Archive | Assignment 25 links into the existing authenticated local audio library. Its existing preparation features remain distinct from ordinary gameplay and require their established explicit safeguards. |
-| Telephone from browser | Not available: a browser session has no originating Asterisk channel. The existing correlated physical telephone route remains unchanged. |
+| Mobile-initiated physical delivery | Not implemented. The current callback route is created by a physical Asterisk-originated call and requires its correlated channel, recorded hangup, handset safety delay, expiring delivery claim, and authenticated origination callback. A mobile-originated ring needs a separate safe initiation and transport-handoff path; do not fabricate an originating channel or present the mobile action as available. |
 | Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21) is retired from normal selection and Random Surprise, not reassigned. |
 | Rehearsal media | Deterministic generated WAV tones exercise technical paths only. They are not approved dialogue, acting, music, or production-quality audio. |
 | Verification | Offline Python and local fixture-backed browser checks do not prove Home Assistant Supervisor ingress or Android Companion App behavior. |
@@ -265,12 +265,20 @@ back navigation. Editing digits cannot consume a life before submission;
 returning from the keypad preserves the adventure. No stage number,
 completion percentage, puzzle count, remaining puzzles, remaining duration,
 or other ending-proximity indicator is shown. Library selection presents
-mobile play and physical-telephone availability separately. A browser cannot
-originate a correlated Asterisk call; the physical call action remains
-unavailable from mobile browsing. Do not put telephone API credentials in
-browser JavaScript. Do not assume Android autoplay, background playback, or
-native incoming-call behavior; deliberate user-gesture playback is acceptable.
-Both transports use the same engine and active-session transaction boundary.
+mobile play and physical-telephone availability separately. Mobile-initiated
+physical delivery is not implemented: the existing physical callback flow
+requires an Asterisk-originated channel and hangup event, then enforces the
+handset safety interval before its one-use delivery claim. Do not fabricate an
+originating channel or claim that this is only a local-preview restriction.
+The eventual mobile-ring requirement remains open and needs a distinct,
+authenticated, expiring server-to-Home-Assistant/Asterisk initiation path,
+durable cancellation/restart recovery, and safe handoff of the same pinned
+gameplay state. Do not begin that architectural change without the explicitly
+requested design/implementation authorization and owner installation
+preflight. Do not put telephone API credentials in browser JavaScript. Do not
+assume Android autoplay, background playback, or native incoming-call
+behavior; deliberate user-gesture playback is acceptable. Both transports use
+the same engine and active-session transaction boundary.
 
 The shared antique responsive shell includes Main Dashboard, The Telephone,
 Adventure Library, The Sound Archive, The Production Office, Christmas Eve,
@@ -314,6 +322,59 @@ does not implement the authored-script preparation pipeline. The Control Room
 reports actual available status and exports diagnostics; preferences,
 capacity-management, backup/restore, notifications configuration, and hardware
 discovery remain deferred.
+
+### Permanent frontend design requirements
+
+All future dashboard and player work must reuse the existing responsive shell
+and custom interaction components. Preserve the antique brass, dark walnut,
+aged ivory, muted green/oxblood palette, dark appearance, serif headings,
+seven-area navigation, existing artwork fallback, and accepted gameplay and
+keypad action order. Do not redesign the application or introduce external
+icon dependencies.
+
+- Use one coherent, locally bundled inline SVG icon family with consistent
+  strokes. Icons supplement text labels. Use 32–36px icons for dashboard tiles
+  and page headings, 28–32px for management navigation, 20–24px for ordinary
+  actions, and 16–18px for metadata.
+- Navigation tiles use a centred vertical icon/title/description/status
+  arrangement, a restrained illuminated circular icon background, near-black
+  to walnut surfaces, brass borders, 18px corners, and consistent 14–16px
+  padding and spacing. Standard mobile dashboard navigation remains exactly
+  two columns and three rows in the established order; equal-width columns
+  stretch each row to equal height. Text wraps naturally without truncating
+  titles, and unavailable features remain readable without looking actionable.
+- Management navigation tiles reuse the same centred icon, typography,
+  illumination, border, radii, and interaction states. Keep information rows,
+  recording lists, and technical tables left-aligned where readability benefits.
+- The player is an entertainment interface, not an administration console.
+  Show exactly five consistent SVG heart indicators and a readable lives
+  equivalent. Do not expose stage counters, overall completion, or ending
+  proximity. Use a dark walnut transmission panel, a clearly labelled local
+  recording status, an accessible custom brass play/pause button, and a
+  fully themed recording-position control. Seeking must not falsely acknowledge
+  completion or advance gameplay.
+- Keep the approved answer keypad and gameplay action arrangement. Use local
+  SVG icons, equal-size action buttons, generous touch targets, and visible
+  keyboard focus.
+- Ordinary application-owned confirmation, selection, and notification
+  interactions use BooMyers custom themed components. Never use JavaScript
+  `alert`, `confirm`, or `prompt`, unstyled native select menus, default grey
+  application dialogs, or generic Home Assistant more-info dialogs. Native
+  operating-system file pickers and genuine authentication/security prompts
+  are permitted.
+- Browse themes from the canonical selectable theme registry, not from the
+  currently populated adventure list. Show all 24 active ordinary themes,
+  including empty themes with actual ready/unplayed counts and an explicit
+  “NO ADVENTURES AVAILABLE” state. Use spoiler-safe local cover artwork where
+  available and a consistent local fallback otherwise. Keep theme browsing
+  distinct from filters, preserve a direct adventure-results view, and never
+  generate content or silently change themes for an empty selection. Classic
+  Pirates remains retired; the League of Gentlemen / Psychoville remains
+  approved; Inside No. 9 remains excluded.
+- Keep user-facing terminology concise and product-focused. Group unavailable
+  future functionality into a small accurate availability notice; omit
+  redundant nonfunctional controls and internal assignment/developer labels.
+  Never imply that a disabled or informational element performs an action.
 
 Christmas Eve remains unavailable and inactive. No new prepared-architecture
 special has been produced or validated. Do not show fictional readiness or

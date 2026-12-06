@@ -41,3 +41,46 @@ not evidence of Home Assistant Supervisor authentication, Android Companion
 App behavior, Windows owner acceptance, physical telephone delivery, or
 human listening quality. No live call, notification, provider request, audio
 preparation, or Christmas activation was performed.
+
+## Assignment 25A — visual refinement
+
+These are actual rendered captures from the fixture-backed local browser
+preview. The mobile captures use a 390 × 844 CSS-pixel viewport; desktop
+captures use 1440 × 900. Theme-browsing captures show the canonical 24-theme
+registry, including empty themes. The playing-state capture was taken during
+local synthetic audio playback.
+
+| File | Screen and state |
+| --- | --- |
+| [`01-main-dashboard-390x844.png`](assignment25a/01-main-dashboard-390x844.png) | Refined six-tile mobile dashboard |
+| [`02-main-dashboard-1440x900.png`](assignment25a/02-main-dashboard-1440x900.png) | Refined desktop dashboard |
+| [`03-the-archives-390x844.png`](assignment25a/03-the-archives-390x844.png) | Consistent three-area management navigation |
+| [`04-adventure-library-390x844.png`](assignment25a/04-adventure-library-390x844.png) | Adventure results kept directly accessible |
+| [`05-theme-browser-24-themes-390x844.png`](assignment25a/05-theme-browser-24-themes-390x844.png) | Full mobile theme browser, including empty themes |
+| [`06-theme-browser-24-themes-1440x900.png`](assignment25a/06-theme-browser-24-themes-1440x900.png) | Full desktop theme browser |
+| [`07-empty-theme-390x844.png`](assignment25a/07-empty-theme-390x844.png) | Empty theme, with no start or generation fallback |
+| [`08-ready-theme-390x844.png`](assignment25a/08-ready-theme-390x844.png) | Theme with its actual ready and unplayed counts |
+| [`09-adventure-information-390x844.png`](assignment25a/09-adventure-information-390x844.png) | Spoiler-safe details and accurate physical-delivery unavailability |
+| [`10-player-five-lives-390x844.png`](assignment25a/10-player-five-lives-390x844.png) | Player with all five SVG lives |
+| [`11-player-reduced-lives-390x844.png`](assignment25a/11-player-reduced-lives-390x844.png) | Player after a wrong answer |
+| [`12-player-during-playback-390x844.png`](assignment25a/12-player-during-playback-390x844.png) | Actual local synthetic playback, four lives, and themed position control |
+| [`13-player-1440x900.png`](assignment25a/13-player-1440x900.png) | Desktop player |
+| [`14-answer-keypad-390x844.png`](assignment25a/14-answer-keypad-390x844.png) | Telephone-style keypad and explicit submission |
+| [`15-end-adventure-confirmation-390x844.png`](assignment25a/15-end-adventure-confirmation-390x844.png) | Custom themed abandonment confirmation |
+| [`16-random-surprise-selection-390x844.png`](assignment25a/16-random-surprise-selection-390x844.png) | Prepared-only Random Surprise selection |
+| [`17-random-theme-selector-390x844.png`](assignment25a/17-random-theme-selector-390x844.png) | Custom Random Surprise theme menu |
+| [`18-sound-archive-390x844.png`](assignment25a/18-sound-archive-390x844.png) | Refined Sound Archive and concise availability notice |
+| [`19-production-office-390x844.png`](assignment25a/19-production-office-390x844.png) | Prepared package import and diagnostic report controls |
+| [`20-christmas-eve-390x844.png`](assignment25a/20-christmas-eve-390x844.png) | Protected, inactive Christmas Eve status |
+| [`21-control-room-390x844.png`](assignment25a/21-control-room-390x844.png) | Actual local status and diagnostics |
+| [`22-sections-menu-390x844.png`](assignment25a/22-sections-menu-390x844.png) | Custom themed seven-area navigation |
+
+Responsive interaction checks covered all ten primary views, theme navigation,
+the player, and the answer keypad at 320, 360, 390, 412, 768, 1024, and 1440
+CSS pixels, plus 844 × 390 landscape. The checks found no horizontal overflow,
+off-screen interactive controls, or unequal tile/action/keypad rows.
+
+These screenshots do not prove Android WebView or Home Assistant installation
+acceptance, Windows owner acceptance, physical telephone delivery, or human
+listening quality. No live calls, notifications, provider requests, owner
+installation changes, or Christmas activation were performed.

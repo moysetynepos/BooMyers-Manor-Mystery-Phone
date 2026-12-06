@@ -20,6 +20,8 @@ automation changes during development. Assignment 25's authenticated responsive
 interface uses the existing registry, pinned revisions, transactional engine,
 and ingress; do not introduce a second game engine, native Android application,
 or browser-visible service credentials.
+Reuse the permanent responsive frontend and interaction requirements in
+`DEVELOPMENT_BASELINE.md` for all dashboard and player changes.
 
 The current theme profile and historical dial assignments remain stable.
 Classic Pirates code 21 is retired from normal selection and Random Surprise
