@@ -36,11 +36,26 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
+      - name: Run provider-free Assignment 24 prepared-adventure acceptance
+        run: python prepared_adventure_acceptance.py
+
+      - name: Run provider-free Assignment 25 mobile acceptance
+        run: python mobile_interface_acceptance.py
+
       - name: Check Python compilation
         run: python -m compileall -q .
 
       - name: Check patch whitespace
-        run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+          else
+            base="${{ github.event.before }}"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base="$(git merge-base origin/main "${{ github.sha }}")"
+            fi
+            git diff --check "$base...${{ github.sha }}"
+          fi
 
   windows-procedural-audio:
     runs-on: windows-latest
@@ -66,11 +81,23 @@ jobs:
       - name: Run complete offline test suite on Windows
         run: python -m unittest discover -s tests -v
 
-      - name: Run provider-free prepared-adventure acceptance on Windows
-        run: python prepared_adventure_acceptance.py
+      - name: Run Assignment 24 acceptance launcher on Windows
+        shell: cmd
+        run: Run-Assignment24-PreparedAcceptance.bat < NUL
+
+      - name: Run Assignment 25 acceptance launcher on Windows
+        shell: cmd
+        run: Run-Assignment25-MobileAcceptance.bat < NUL
 
       - name: Check Python compilation on Windows
         run: python -m compileall -q .
 
       - name: Check patch whitespace on Windows
-        run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"
+        run: |
+          $base = "${{ github.event.pull_request.base.sha }}"
+          if (-not $base) { $base = "${{ github.event.before }}" }
+          if (-not $base -or $base -eq "0000000000000000000000000000000000000000") {
+            $base = git merge-base origin/main "${{ github.sha }}"
+          }
+          git diff --check "$base...${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

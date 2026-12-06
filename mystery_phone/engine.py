@@ -88,6 +88,7 @@ TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
 CHRISTMAS_STATUS_LOCK = threading.Lock()
 GAMEPLAY_STATE_LOCK = threading.RLock()
+MOBILE_ACTION_CONTEXT = threading.local()
 GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
@@ -4920,7 +4921,7 @@ def record_case_history(state, status, completed_at=None):
     answers = [s.get("answer") for s in case["stages"] if isinstance(s, dict)]
 
     antagonist = state.get("villain_name") or ""
-    terminal = status in ("success", "failure")
+    terminal = status in ("success", "failure", "abandoned")
     private_values = _private_profile_strings(load_private_profile())
 
     def redact_archive_text(value):
@@ -5047,7 +5048,7 @@ def save_state(state):
     )
     if (
         state.get("game_mode") == "prepared"
-        and outcome in {"success", "failure"}
+        and state.get("terminal_outcome") in {"success", "failure"}
     ):
         try:
             _prepared_store().mark_played(
@@ -5412,10 +5413,20 @@ def _apply_transition_updates(state, updates):
         "hint_index",
         "lives_left",
         "terminal_outcome",
+        "terminal_reason",
         "terminal_completed_at",
     }
     if not isinstance(updates, dict) or not set(updates).issubset(permitted):
         raise RuntimeError("Pending gameplay transition contains invalid updates.")
+    if "terminal_reason" in updates and (
+        not isinstance(updates["terminal_reason"], str)
+        or updates["terminal_reason"] not in {
+            "success",
+            "lives_exhausted",
+            "abandoned",
+        }
+    ):
+        raise RuntimeError("Pending gameplay transition has an invalid terminal reason.")
     state.update(updates)
 
 
@@ -5444,6 +5455,15 @@ def _validate_prepared_pending_transition(state, pending):
         or not isinstance(pending.get("action_code"), str)
         or not isinstance(pending.get("transition_id"), str)
         or not re.fullmatch(r"[0-9a-f]{32}", pending["transition_id"])
+        or (
+            pending.get("client_action_id") is not None
+            and (
+                not isinstance(pending.get("client_action_id"), str)
+                or not re.fullmatch(
+                    r"[0-9a-f]{32}", pending["client_action_id"]
+                )
+            )
+        )
         or pending.get("recording_file")
         != f"transition-{pending.get('transition_id')}.wav"
     ):
@@ -5473,6 +5493,7 @@ def _validate_prepared_pending_transition(state, pending):
             expected_updates = {
                 "active": False,
                 "terminal_outcome": "success",
+                "terminal_reason": "success",
             }
         else:
             expected_event = f"correct:{stage_number}"
@@ -5498,6 +5519,7 @@ def _validate_prepared_pending_transition(state, pending):
                 "lives_left": 0,
                 "active": False,
                 "terminal_outcome": "failure",
+                "terminal_reason": "lives_exhausted",
             }
         else:
             expected_event = f"wrong:{remaining - 1}"
@@ -5527,6 +5549,7 @@ def _validate_prepared_pending_transition(state, pending):
         expected_updates = {
             "active": False,
             "terminal_outcome": "failure",
+            "terminal_reason": "abandoned",
         }
     elif action == "directory":
         expected_event = "directory"
@@ -5537,6 +5560,8 @@ def _validate_prepared_pending_transition(state, pending):
             return False
         expected = dict(expected_updates)
         actual = dict(updates)
+        if "terminal_reason" not in actual:
+            expected.pop("terminal_reason", None)
         terminal_time = actual.get("terminal_completed_at")
         if "terminal_outcome" in expected:
             expected["terminal_completed_at"] = terminal_time
@@ -5795,6 +5820,29 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         "notification_job_id": pending.get("job_id"),
         "recovery_replay_count": 0,
     }
+    client_action_id = pending.get("client_action_id")
+    if isinstance(client_action_id, str) and re.fullmatch(
+        r"[0-9a-f]{32}", client_action_id
+    ):
+        committed["last_transition"]["client_action_id"] = client_action_id
+        receipts = committed.get("mobile_action_receipts")
+        if not isinstance(receipts, list):
+            receipts = []
+        receipts = [
+            item for item in receipts
+            if not (
+                isinstance(item, dict)
+                and item.get("action_id") == client_action_id
+            )
+        ]
+        receipts.append({
+            "action_id": client_action_id,
+            "transition_id": transition_id,
+            "recording_file": pending["recording_file"],
+            "action": action,
+            "completed_at": _utc_now(),
+        })
+        committed["mobile_action_receipts"] = receipts[-32:]
     pending_audio = pending.get("audio")
     if not isinstance(pending_audio, dict):
         pending_audio = {}
@@ -5990,6 +6038,11 @@ def _begin_gameplay_transition(
         "preparation_failures": 0,
         "job_id": _job_id_from_output(output_wav),
     }
+    mobile_action_id = getattr(MOBILE_ACTION_CONTEXT, "action_id", None)
+    if isinstance(mobile_action_id, str) and re.fullmatch(
+        r"[0-9a-f]{32}", mobile_action_id
+    ):
+        pending_state["pending_transition"]["client_action_id"] = mobile_action_id
     save_state(pending_state)
     LOGGER.info(
         "Gameplay transition pending transition_id=%s action=%s case_id=%s stage=%s",
@@ -9622,6 +9675,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 {
                     "active": False,
                     "terminal_outcome": "failure",
+                    "terminal_reason": "abandoned",
                     "terminal_completed_at": _utc_now(),
                 },
                 {
@@ -9983,16 +10037,84 @@ def _start_prepared_selection(selection, dial_code, output_wav):
     return True
 
 
+def _mobile_action_was_committed(state, action_id):
+    if not isinstance(state, dict) or not isinstance(action_id, str):
+        return False
+    pending = state.get("pending_transition")
+    if isinstance(pending, dict) and pending.get("client_action_id") == action_id:
+        return "pending"
+    receipts = state.get("mobile_action_receipts")
+    if isinstance(receipts, list) and any(
+        isinstance(item, dict) and item.get("action_id") == action_id
+        for item in receipts
+    ):
+        return "committed"
+    transition = state.get("last_transition")
+    if (
+        isinstance(transition, dict)
+        and transition.get("client_action_id") == action_id
+    ):
+        return "committed"
+    return False
+
+
+def handle_mobile_action(raw_code, action_id, *, output_wav=None):
+    """Run one browser action through the ordinary transactional dial engine."""
+    if not isinstance(action_id, str) or not re.fullmatch(
+        r"[0-9a-f]{32}", action_id
+    ):
+        raise ValueError("A valid mobile action identity is required.")
+    output_wav = output_wav or OUTPUT_WAV
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        committed = _mobile_action_was_committed(state, action_id)
+        if committed == "pending":
+            try:
+                _finish_pending_gameplay_transition(state, output_wav)
+            except (OSError, RuntimeError, ValueError) as error:
+                if isinstance(error, prepared_adventures.PreparedAdventureError):
+                    _write_prepared_failure_report(error, state)
+                return {"success": False, "duplicate": True}
+            return {"success": True, "duplicate": True}
+        if committed:
+            return {"success": True, "duplicate": True}
+        previous_action_id = getattr(
+            MOBILE_ACTION_CONTEXT, "action_id", None
+        )
+        MOBILE_ACTION_CONTEXT.action_id = action_id
+        try:
+            return {
+                "success": bool(handle_dial(raw_code, output_wav)),
+                "duplicate": False,
+            }
+        finally:
+            if previous_action_id is None:
+                try:
+                    del MOBILE_ACTION_CONTEXT.action_id
+                except AttributeError:
+                    pass
+            else:
+                MOBILE_ACTION_CONTEXT.action_id = previous_action_id
+
+
 def start_prepared_adventure(
     adventure_id,
     *,
     output_wav=None,
     allow_replay=False,
+    action_id=None,
 ):
     """Named-selection entry point for future authenticated clients."""
     output_wav = output_wav or OUTPUT_WAV
+    if action_id is not None and (
+        not isinstance(action_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
+    ):
+        raise ValueError("A valid mobile action identity is required.")
     with GAMEPLAY_STATE_LOCK:
         state = load_state()
+        if action_id is not None and _mobile_action_was_committed(state, action_id):
+            return True
         if isinstance(state, dict) and state.get("terminal_outcome") not in {
             "success", "failure"
         }:
@@ -10021,12 +10143,27 @@ def start_prepared_adventure(
                 actual="unavailable, played, or not found",
                 next_action="Choose an eligible adventure or explicitly request replay.",
             )
-        return _start_prepared_selection(
-            selection,
-            f"{creative_resources.THEME_PROFILES[selection['theme_id']]['dial_code']}0"
-            f"{selection['difficulty']}",
-            output_wav,
+        previous_action_id = getattr(
+            MOBILE_ACTION_CONTEXT, "action_id", None
         )
+        if action_id is not None:
+            MOBILE_ACTION_CONTEXT.action_id = action_id
+        try:
+            return _start_prepared_selection(
+                selection,
+                f"{creative_resources.THEME_PROFILES[selection['theme_id']]['dial_code']}0"
+                f"{selection['difficulty']}",
+                output_wav,
+            )
+        finally:
+            if action_id is not None:
+                if previous_action_id is None:
+                    try:
+                        del MOBILE_ACTION_CONTEXT.action_id
+                    except AttributeError:
+                        pass
+                else:
+                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
 def reconcile_prepared_played_history():
@@ -10337,6 +10474,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                     {
                         "active": False,
                         "terminal_outcome": "failure",
+                        "terminal_reason": "abandoned",
                         "terminal_completed_at": _utc_now(),
                     },
                     {"kind": "prepared", "event_id": f"give_up:{stage_number}"},
@@ -10424,6 +10562,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 updates = {
                     "active": False,
                     "terminal_outcome": "success",
+                    "terminal_reason": "success",
                     "terminal_completed_at": _utc_now(),
                 }
             else:
@@ -10454,6 +10593,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                     "lives_left": next_lives,
                     "active": False,
                     "terminal_outcome": "failure",
+                    "terminal_reason": "lives_exhausted",
                     "terminal_completed_at": _utc_now(),
                 }
             else:

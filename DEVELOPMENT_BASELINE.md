@@ -1,17 +1,18 @@
 # BooMyers Manor Mystery Phone — current architecture
 
-**Status:** Authoritative project specification, Assignment 24
-**Verified starting point:** `04725d55f35d0452f341794a516b9127d689a626`
-**Starting branch:** `main`; Assignment 23H / PR #44 was merged
-**Current implementation:** Assignment 24 code in this revision; not an owner installation
+**Status:** Authoritative project specification, Assignment 25
+**Verified Assignment 24 merge:** `3867b55956e531e6e125adbabb66039ca469991f` (PR #45)
+**Assignment 24 development commit:** `ab66810d60b1fb39e03d276b790569f669b0a56d`
+**Current implementation:** Assignment 25 source branch; not an owner installation
 **Last specification update:** 6 December 2026
 
 This document supersedes earlier requirements that ordinary gameplay generate
 stories, puzzles, or speech live. Historical experiment and production notes
 remain useful references, but they describe optional tooling or prior
 architectures, not the current gameplay contract. No private household data,
-credentials, answer keys, or Christmas story material belongs in repository
-documentation.
+credentials, production-adventure answer keys, or Christmas story material
+belongs in repository documentation. Synthetic fixture answers are isolated in
+the separate Assignment 25 fixture answer sheet.
 
 ## 1. Product direction
 
@@ -35,23 +36,36 @@ generation.
 
 ## 2. Verified baseline and implementation status
 
-The verified starting commit is the Assignment 23H merge listed above. The
-following distinctions apply to the Assignment 24 working branch:
+Assignment 25 starts from the integrated Assignment 24 merge shown above, not
+from its development commit. The following distinctions apply to the current
+source branch:
 
-| Area | Assignment 24 status |
+| Area | Current status |
 | --- | --- |
-| Prepared package | Version 1 manifest and source schemas; directory/ZIP reading; strict local validation; deterministic fixture. |
-| Import and registry | Staged, bounded, hash-checked import; immutable revisions; persistent registry; idempotent reimport, conflict rejection, publication, rollback, and reports. |
-| Ordinary play | `engine.handle_dial` selects and plays ready local packages; provider generation remains a separate disabled experimental route. |
-| Progress and delivery | Existing transactional engine, pending-transition recovery, serialized server work, Asterisk integration, and DeliveryJournal are reused. |
+| Prepared package | Version 1 manifest and source schemas; strict local validation; deterministic fixtures; immutable, pinned revisions. |
+| Import and registry | Staged, bounded, hash-checked import; idempotent reimport; conflict rejection; publication, rollback, readiness states, and reports. |
+| Ordinary play | Prepared-only playback through the existing transactional engine. Provider generation remains separate experimental/advance-production tooling and is never a gameplay fallback. |
+| Progress and delivery | Existing pending-transition recovery, persistence, Asterisk integration, DeliveryJournal, and telephone safeguards are reused. |
+| Mobile interface | Authenticated ingress application with responsive seven-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
+| Sound Archive | Assignment 25 links into the existing authenticated local audio library. Its existing preparation features remain distinct from ordinary gameplay and require their established explicit safeguards. |
+| Telephone from browser | Not available: a browser session has no originating Asterisk channel. The existing correlated physical telephone route remains unchanged. |
 | Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21) is retired from normal selection and Random Surprise, not reassigned. |
-| Rehearsal media | Deterministic generated WAV tones exercise the technical paths only. They are not approved dialogue, acting, music, or production-quality audio. |
-| User interfaces | No complete Android player, named library dashboard, or seven-area dashboard is implemented by Assignment 24. |
-| Deployment | No Home Assistant, Asterisk, PAP2, telephone, Android, Z: drive, or Jellyfin installation was changed or accepted by this repository work. |
+| Rehearsal media | Deterministic generated WAV tones exercise technical paths only. They are not approved dialogue, acting, music, or production-quality audio. |
+| Verification | Offline Python and local fixture-backed browser checks do not prove Home Assistant Supervisor ingress or Android Companion App behavior. |
+| Deployment and owner acceptance | No Home Assistant, Asterisk, PAP2, telephone, Android, Z: drive, or Jellyfin installation was changed or accepted by Assignment 25 repository work. |
 
-Passing tests establish software behavior under the stated fixtures. They do
-not establish creative excellence, human listening, actual Home Assistant
-installation compatibility, mobile playback, or physical telephone acceptance.
+The owner successfully ran `Run-Assignment24-PreparedAcceptance.bat` on
+6 December 2026. Two valid prepared adventures were imported and published;
+one deliberately invalid package was rejected without replacing valid
+content; success and failure endings, wrong answers and lives, hints, replay,
+recap, pause/resume, and Random Surprise passed; external provider requests
+were zero. This confirms Windows acceptance within Assignment 24's prepared
+gameplay scope only. It does not establish Assignment 25 installation,
+Home Assistant ingress, Android playback, or telephone-hardware acceptance.
+
+Passing repository tests establish behavior under their stated fixtures. They
+do not establish creative excellence, human listening, live ingress
+compatibility, Android playback, or physical telephone acceptance.
 
 ## 3. Assignment 24 implementation scope
 
@@ -236,25 +250,41 @@ reviewed, and integrated into a satisfying story. Technical validity is not
 creative approval. British Father Christmas remains appropriate for other
 stories; the separate Christmas special uses traditional American Santa Claus.
 
-### Assignment 25 — mobile player and device switching
+### Assignment 25 — mobile player and seven-area dashboard
 
-The dedicated Android adventure player will be accessed through Home Assistant
-and use authenticated ingress with locally delivered audio. The player
-provides local playback, remaining lives, Enter Answer, Request Hint, Replay
-Scene, Pause, Resume, and End Adventure with confirmation. It does not display
-stage number, completion percentage, puzzle count, remaining puzzles,
-remaining duration, or other ending-proximity indicators.
+The responsive BooMyers interface is served through the existing authenticated
+Home Assistant Supervisor ingress. The mobile browser client uses the
+prepared-adventure registry, selected pinned revisions, local audio delivery,
+and shared transactional engine; it does not introduce another gameplay
+engine. It provides named library selection, spoiler-safe details, Random
+Surprise, keypad answers, hints, replay, pause/resume, completion/abandonment,
+played status, prepared-package import, and owner-readable support reports.
 
 Enter Answer opens a telephone-style keypad with delete, clear, submit, and
 back navigation. Editing digits cannot consume a life before submission;
-returning from the keypad preserves the adventure. Direct keypad access remains
-available for dial-code testing. Library selection offers **Play on Mobile**
-and **Ring the Physical Telephone**. Do not put telephone API credentials in
+returning from the keypad preserves the adventure. No stage number,
+completion percentage, puzzle count, remaining puzzles, remaining duration,
+or other ending-proximity indicator is shown. Library selection presents
+mobile play and physical-telephone availability separately. A browser cannot
+originate a correlated Asterisk call; the physical call action remains
+unavailable from mobile browsing. Do not put telephone API credentials in
 browser JavaScript. Do not assume Android autoplay, background playback, or
 native incoming-call behavior; deliberate user-gesture playback is acceptable.
 Both transports use the same engine and active-session transaction boundary.
 
-### Future seven-area dashboard
+The shared antique responsive shell includes Main Dashboard, The Telephone,
+Adventure Library, The Sound Archive, The Production Office, Christmas Eve,
+and The Control Room. The Sound Archive reuses the existing authenticated
+audio-library frontend; the Production Office imports prepared packages; and
+the Control Room exports spoiler-safe diagnostics. Unimplemented management
+categories are presented as unavailable, not simulated as working.
+
+The local fixture-backed browser review is not an actual Home Assistant
+Supervisor ingress or Android Companion App acceptance. No owner installation
+was deployed or modified. Consult `INSTALLATION.md` for the provider-free
+Windows workflow and the exact boundary of local browser evidence.
+
+### Remaining dashboard and library requirements
 
 The future navigation areas are:
 
@@ -271,17 +301,24 @@ green/oxblood for meaningful states; vintage telephone-exchange and antique
 radio styling; serif headings where practical; rounded cards; large accessible
 controls; consistent navigation; and responsive mobile/desktop layouts.
 
-The Library will provide named launch, title search, theme/difficulty/length
-filters, played status, resume, replay, archive, and deletion. Played status is
-automatic with manual override. Future deletion protects shared assets, active
-revisions, and other adventures while retaining minimal history.
+The implemented Library provides named launch, title search,
+theme/difficulty/length filters, played status, and safe replay controls.
+Archive/deletion workflows remain deferred; future deletion must protect shared
+assets, active revisions, and other adventures while retaining minimal history.
 
-The Sound Archive will manage reusable music, effects, atmospheres, Operator
-recordings, and character audition profiles. Adventure-specific speech and
-mixes remain attached to their adventure. The Production Office will manage
-bulk import, preparation, validation, publication, and exception reports. The
-Control Room will manage telephone preferences, storage, backups, notifications,
-provider configuration, and support-report export.
+The existing Sound Archive supports local asset browsing, audition, metadata,
+revisions, and validated library bundles. Dedicated category shortcuts,
+character voice profiles, and adventure-specific authored mixes remain
+deferred. Assignment 25's Production Office imports prepared adventures; it
+does not implement the authored-script preparation pipeline. The Control Room
+reports actual available status and exports diagnostics; preferences,
+capacity-management, backup/restore, notifications configuration, and hardware
+discovery remain deferred.
+
+Christmas Eve remains unavailable and inactive. No new prepared-architecture
+special has been produced or validated. Do not show fictional readiness or
+enable start, schedule, rehearsal, or delivery controls. No Christmas story
+material is exposed by the mobile interface or its support reports.
 
 ### Assignment 26 — authored audio production
 
@@ -323,16 +360,18 @@ does not prepare the special or activate automation.
 | Phase | Approved scope |
 | --- | --- |
 | Assignment 24 | Package/registry foundation, prepared-only ordinary gameplay, provider isolation, diagnostics, fixture, and owner acceptance workflow. |
-| Assignment 25 | Authenticated Android player, named library launch, and safe mobile/telephone session switching. |
+| Assignment 25 | Authenticated responsive mobile player and seven-area dashboard foundation; owner Home Assistant and Android acceptance remain separate. |
 | Assignment 26 | Reviewed authored-script preparation and bounded audio production workflow. |
 | Later readiness | Proven end-to-end rehearsal, dedicated fail-closed Christmas state correction, independently reviewed special, then separately approved delivery readiness. |
-| Future enhancements | Full seven-area dashboards, 56–80 adventure catalogue, seasons, archive/deletion UX, ratings/feedback analysis, automated artwork, and additional production conveniences. |
+| Future enhancements | 56–80 adventure catalogue, seasons, archive/deletion UX, ratings/feedback analysis, automated artwork, and additional production conveniences. |
 
-Assignment 24 does not implement the complete Android player, full dashboards,
-full authored-script production, large-scale adventure production, seasons,
-advanced deletion/archive UI, ratings/feedback analysis, artwork generation,
+Assignment 25 does not implement a native Android application, authored-script
+production, large-scale adventure production, seasons, advanced
+deletion/archive UI, ratings/feedback analysis, artwork generation,
 autonomous paid replenishment, actual Christmas preparation, Christmas
-scheduling activation, or Home Assistant deployment.
+scheduling activation, or Home Assistant deployment. Do not claim Android,
+Supervisor-ingress, Windows, live-provider, or owner acceptance that has not
+actually been performed.
 
 ## 7. Owner installation preflight — read-only
 

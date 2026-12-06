@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.7"
+version: "0.1.8"
 slug: boomyers_mystery_phone
 description: Queued mystery game engine and audio return service for the BooMyers Manor telephone
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -8,8 +8,8 @@ arch:
   - aarch64
 ingress: true
 ingress_port: 8766
-panel_title: Audio Library
-panel_icon: mdi:music-box-multiple
+panel_title: BooMyers
+panel_icon: mdi:phone-classic
 panel_admin: true
 init: false
 startup: services

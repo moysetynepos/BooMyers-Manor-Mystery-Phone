@@ -2273,6 +2273,264 @@ class PreparedAdventureStore:
             "case": adventure["case"],
         }
 
+    def public_adventures(self):
+        """Return spoiler-safe metadata for ready, published ordinary adventures."""
+        registry = self._read_registry()
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+
+        result = []
+        for adventure_id, record in sorted(registry["adventures"].items()):
+            if (
+                not isinstance(record, dict)
+                or record.get("event_kind") != "ordinary"
+                or record.get("enabled") is not True
+            ):
+                continue
+            profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
+            revision = record.get("active_revision")
+            revision_info = (
+                record.get("revisions", {}).get(str(revision))
+                if type(revision) is int
+                else None
+            )
+            if (
+                not isinstance(profile, dict)
+                or profile.get("selectable") is not True
+                or not isinstance(revision_info, dict)
+                or revision_info.get("validation_status") != "ready"
+                or revision_info.get("publication_status") != "published"
+                or revision_info.get("enabled") is not True
+            ):
+                continue
+            _, _, adventure = self._read_installed_adventure(
+                adventure_id, revision, revision_info
+            )
+            metadata = adventure.get("metadata")
+            if (
+                not isinstance(metadata, dict)
+                or adventure.get("event_kind") != "ordinary"
+                or metadata.get("title") != record.get("title")
+                or metadata.get("description") != record.get("description")
+                or metadata.get("theme_id") != record.get("theme_id")
+                or metadata.get("difficulty") != record.get("difficulty")
+                or adventure.get("revision") != revision
+            ):
+                raise PreparedAdventureError(
+                    "published_metadata_mismatch",
+                    "The published adventure metadata does not match its registry identity.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="revision_integrity",
+                    retry_possible=False,
+                    next_action="Preserve the revision and registry; restore a matching validated package from backup.",
+                )
+            result.append({
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "title": metadata["title"],
+                "description": metadata["description"],
+                "theme_id": metadata["theme_id"],
+                "theme_name": profile["display_name"],
+                "difficulty": metadata["difficulty"],
+                "length_category": metadata["length_category"],
+                "estimated_duration_minutes": metadata[
+                    "estimated_duration_minutes"
+                ],
+                "played": bool(record.get("played_at")),
+                "cover_available": isinstance(adventure.get("cover_art"), str),
+            })
+        return result
+
+    def public_adventure(self, adventure_id, revision=None, *, allow_pinned=False):
+        """Read one published ordinary adventure without returning its case content."""
+        if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
+            return None
+        registry = self._read_registry()
+        record = registry["adventures"].get(adventure_id)
+        if (
+            not isinstance(record, dict)
+            or record.get("event_kind") != "ordinary"
+            or (
+                record.get("enabled") is not True
+                and not (allow_pinned is True and revision is not None)
+            )
+        ):
+            return None
+        if revision is None:
+            revision = record.get("active_revision")
+        if type(revision) is not int or revision < 1:
+            return None
+        revision_info = record.get("revisions", {}).get(str(revision))
+        if (
+            not isinstance(revision_info, dict)
+            or revision_info.get("validation_status") != "ready"
+            or revision_info.get("publication_status") != "published"
+        ):
+            return None
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
+        if not isinstance(profile, dict) or (
+            profile.get("selectable") is not True
+            and not (allow_pinned is True and revision is not None)
+        ):
+            return None
+        _, _, adventure = self._read_installed_adventure(
+            adventure_id, revision, revision_info
+        )
+        metadata = adventure.get("metadata")
+        if (
+            not isinstance(metadata, dict)
+            or adventure.get("event_kind") != "ordinary"
+            or adventure.get("adventure_id") != adventure_id
+            or adventure.get("revision") != revision
+            or metadata.get("title") != record.get("title")
+            or metadata.get("description") != record.get("description")
+            or metadata.get("theme_id") != record.get("theme_id")
+            or metadata.get("difficulty") != record.get("difficulty")
+        ):
+            raise PreparedAdventureError(
+                "published_metadata_mismatch",
+                "The published adventure metadata does not match its registry identity.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="revision_integrity",
+                retry_possible=False,
+                next_action="Preserve the revision and registry; restore a matching validated package from backup.",
+            )
+        return {
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "title": metadata["title"],
+            "description": metadata["description"],
+            "theme_id": metadata["theme_id"],
+            "theme_name": profile["display_name"],
+            "difficulty": metadata["difficulty"],
+            "length_category": metadata["length_category"],
+            "estimated_duration_minutes": metadata[
+                "estimated_duration_minutes"
+            ],
+            "played": bool(record.get("played_at")),
+            "cover_available": isinstance(adventure.get("cover_art"), str),
+        }
+
+    def read_public_cover(self, adventure_id, revision=None):
+        """Read only validated artwork belonging to a published ordinary revision."""
+        if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
+            return None
+        registry = self._read_registry()
+        record = registry["adventures"].get(adventure_id)
+        if (
+            not isinstance(record, dict)
+            or record.get("event_kind") != "ordinary"
+            or record.get("enabled") is not True
+        ):
+            return None
+        revision = record.get("active_revision") if revision is None else revision
+        revision_info = (
+            record.get("revisions", {}).get(str(revision))
+            if type(revision) is int
+            else None
+        )
+        if (
+            not isinstance(revision_info, dict)
+            or revision_info.get("validation_status") != "ready"
+            or revision_info.get("publication_status") != "published"
+        ):
+            return None
+        revision_root, manifest, adventure = self._read_installed_adventure(
+            adventure_id, revision, revision_info
+        )
+        name = _safe_package_path(adventure.get("cover_art"))
+        if not name or not name.startswith("artwork/"):
+            return None
+        digest = manifest.get("files", {}).get(name)
+        try:
+            path = revision_root.joinpath(*PurePosixPath(name).parts)
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(revision_root.resolve(strict=True))
+            content = resolved.read_bytes()
+        except (OSError, ValueError):
+            return None
+        if (
+            len(content) > MAX_COVER_BYTES
+            or not isinstance(digest, str)
+            or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), digest)
+        ):
+            return None
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            content_type = "image/png"
+        elif content.startswith(b"\xff\xd8\xff"):
+            content_type = "image/jpeg"
+        elif len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            content_type = "image/webp"
+        else:
+            return None
+        return content, content_type
+
+    def set_played_status(
+        self, adventure_id, played, *, expected_played=None
+    ):
+        """Set the ordinary adventure's visible played marker without altering revision history."""
+        if type(played) is not bool:
+            raise ValueError("Played status must be true or false.")
+        if expected_played is not None and type(expected_played) is not bool:
+            raise ValueError("Expected played status must be true or false.")
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            if (
+                not isinstance(record, dict)
+                or record.get("event_kind") != "ordinary"
+                or record.get("enabled") is not True
+            ):
+                raise PreparedAdventureError(
+                    "adventure_not_eligible",
+                    "Played status can only be changed for a published ordinary adventure.",
+                    adventure_id=adventure_id,
+                    stage="played_history",
+                    next_action="Choose a ready ordinary adventure from the library.",
+                )
+            actual_played = record.get("played_at") is not None
+            if expected_played is not None and actual_played is not expected_played:
+                if actual_played is played:
+                    return {
+                        "adventure_id": adventure_id,
+                        "played": actual_played,
+                        "status": "unchanged",
+                    }
+                raise PreparedAdventureError(
+                    "stale_played_status",
+                    "Played status changed before this update was applied.",
+                    field="played",
+                    expected=expected_played,
+                    actual=actual_played,
+                    next_action="Refresh the adventure and confirm the current played status before changing it again.",
+                    adventure_id=adventure_id,
+                    stage="played_history",
+                )
+            if actual_played is played:
+                return {
+                    "adventure_id": adventure_id,
+                    "played": actual_played,
+                    "status": "unchanged",
+                }
+            if played:
+                record["played_at"] = record.get("played_at") or _now_utc()
+            else:
+                record["played_at"] = None
+            self._write_registry(registry)
+        return {
+            "adventure_id": adventure_id,
+            "played": played,
+            "status": "updated",
+        }
+
     def mark_played(self, adventure_id, revision):
         with self._locked():
             registry = self._read_registry()
@@ -2430,6 +2688,11 @@ def _report_field(value):
         return match.group(0) if match else "case.stages"
     if value.startswith("case.narrative_scenes"):
         return "case.narrative_scenes"
+    playback_event = re.fullmatch(
+        r"playback_events\.([a-z0-9][a-z0-9:_-]{0,95})", value
+    )
+    if playback_event:
+        return f"playback_events.{playback_event.group(1)}"
     if value.startswith("playback_events"):
         return "playback_events"
     if value.startswith("manifest.json.files"):
@@ -2439,6 +2702,20 @@ def _report_field(value):
     if len(value) <= 80 and re.fullmatch(r"[A-Za-z0-9_.-]+", value):
         return value
     return "not identified"
+
+
+def _report_value(value):
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, int):
+        return str(value)
+    if not isinstance(value, str):
+        return "not included"
+    if len(value) > 120 or re.search(r"(?<!\d)\d{4}(?!\d)", value):
+        return "not included"
+    if not re.fullmatch(r"[A-Za-z0-9 _.,:;()/_-]{1,120}", value):
+        return "not included"
+    return value
 
 
 def _report_file(value):
@@ -2477,8 +2754,8 @@ def support_report(results, destination, *, operation="package import"):
                 f"  Stage: {failure.get('stage', 'validation')}",
                 f"  Field/event: {_report_field(failure.get('field'))}",
                 f"  File: {_report_file(failure.get('affected_file'))}",
-                f"  Expected: {failure.get('expected') or 'valid package content'}",
-                f"  Actual: {failure.get('actual') or 'rejected'}",
+                f"  Expected: {_report_value(failure.get('expected'))}",
+                f"  Actual: {_report_value(failure.get('actual'))}",
             ])
         lines.append(
             f"  Retry possible: {'yes' if result.get('retry_possible') else 'no'}"

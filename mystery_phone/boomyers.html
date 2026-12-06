@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#100E0C">
+  <title>BooMyers Manor Mystery Phone</title>
+  <link rel="stylesheet" href="boomyers.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="application-navigation">
+      <a class="brand-mark" href="#dashboard" aria-label="BooMyers main dashboard">
+        <span class="brand-icon" aria-hidden="true">☎</span>
+        <span class="brand-wordmark">BOOMYERS</span>
+      </a>
+      <button id="open-navigation" class="button button-secondary nav-trigger" type="button" aria-haspopup="dialog">
+        <span aria-hidden="true">☷</span>
+        <span>Sections</span>
+      </button>
+    </header>
+    <main id="app" class="page-content" tabindex="-1">
+      <section class="loading-card" aria-live="polite">
+        <span class="loading-indicator" aria-hidden="true"></span>
+        <p>Opening the manor exchange…</p>
+      </section>
+    </main>
+    <aside id="notification" class="notification" role="status" aria-live="polite" hidden>
+      <span class="notification-icon" aria-hidden="true"></span>
+      <p class="notification-text"></p>
+      <button class="icon-button notification-dismiss" type="button" aria-label="Dismiss message">×</button>
+    </aside>
+    <dialog id="application-dialog" class="application-dialog" aria-labelledby="dialog-title">
+      <form method="dialog" class="dialog-frame">
+        <span id="dialog-icon" class="dialog-icon" aria-hidden="true">✦</span>
+        <h2 id="dialog-title" class="dialog-title"></h2>
+        <div id="dialog-content" class="dialog-content"></div>
+        <div id="dialog-actions" class="dialog-actions"></div>
+      </form>
+    </dialog>
+    <audio id="transmission-audio" preload="none"></audio>
+  </div>
+  <script src="boomyers.js" defer></script>
+</body>
+</html>

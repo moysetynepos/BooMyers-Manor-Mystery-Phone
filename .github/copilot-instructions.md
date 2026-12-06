@@ -16,13 +16,19 @@ import; pin active games to their selected revision; keep special events
 inactive unless a separately approved readiness phase explicitly activates
 them. Preserve existing Asterisk/DeliveryJournal safeguards and do not make
 live calls, paid requests, Home Assistant changes, deployments, or Christmas
-automation changes during development.
+automation changes during development. Assignment 25's authenticated responsive
+interface uses the existing registry, pinned revisions, transactional engine,
+and ingress; do not introduce a second game engine, native Android application,
+or browser-visible service credentials.
 
 The current theme profile and historical dial assignments remain stable.
 Classic Pirates code 21 is retired from normal selection and Random Surprise
-and must not be reassigned. Avoid adding the deferred Android player, complete
-dashboards, authored-script production workflow, large adventure library, or
-Christmas content to Assignment 24.
+and must not be reassigned. Assignment 25 implements the mobile web player and
+seven-area dashboard foundation, but not owner deployment or Android
+acceptance. Keep Assignment 26's authored-script audio pipeline, large
+adventure library, advanced archive/deletion workflows, and Christmas story
+content deferred. Do not make paid provider requests or live calls, alter the
+owner's Home Assistant installation, or activate Christmas schedules.
 
 These standards apply to every change in this repository:
 

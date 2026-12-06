@@ -10,14 +10,19 @@ let lastJobStateSignature = "";
 let collections = [];
 let currentSpeechPlan = null;
 
+function ingressUrl(path) {
+  return new URL(path, new URL("../", window.location.href)).toString();
+}
+
 function showStatus(message, isError = false) {
   const element = byId("status");
   element.textContent = message;
-  element.style.color = isError ? "var(--error-color, #b3261e)" : "";
+  element.classList.toggle("archive-status-error", isError);
+  element.setAttribute("role", isError ? "alert" : "status");
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(path, {
+  const response = await fetch(ingressUrl(path), {
     cache: "no-store",
     credentials: "same-origin",
     ...options,
@@ -45,6 +50,242 @@ function fillOptions(select, items, includeShared = false) {
   for (const item of items) {
     select.add(new Option(item.name, item.id));
   }
+  refreshCustomSelect(select);
+}
+
+const archiveDialog = byId("archive-dialog");
+
+function refreshCustomSelect(select) {
+  if (!select || !select._archiveControl) return;
+  const control = select._archiveControl;
+  const selected = Array.from(select.selectedOptions, (option) => option.textContent);
+  control.textContent = select.multiple
+    ? selected.length
+      ? `${selected.length} selected: ${selected.join(", ")}`
+      : "None selected"
+    : selected[0] || "Choose";
+  control.setAttribute("aria-label", `${select._archiveLabel}: ${control.textContent}`);
+}
+
+function setCustomSelectValue(select, values) {
+  const selected = new Set(values);
+  for (const option of select.options) {
+    option.selected = selected.has(option.value);
+  }
+  refreshCustomSelect(select);
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function formatAudioTime(seconds) {
+  if (!Number.isFinite(seconds)) return "0:00";
+  return `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
+}
+
+function installCustomAudioPlayer(audio, label) {
+  const controls = document.createElement("div");
+  controls.className = "archive-audio-controls";
+  const play = document.createElement("button");
+  play.type = "button";
+  play.className = "button button-secondary archive-audio-play";
+  play.textContent = "▶  Play";
+  play.setAttribute("aria-label", `Play ${label}`);
+  const progress = document.createElement("input");
+  progress.type = "range";
+  progress.min = "0";
+  progress.max = "1000";
+  progress.value = "0";
+  progress.disabled = true;
+  progress.setAttribute("aria-label", `${label} playback position`);
+  const time = document.createElement("span");
+  time.className = "archive-audio-time";
+  time.textContent = "0:00 / 0:00";
+  controls.append(play, progress, time);
+  audio.classList.add("archive-audio-element");
+  audio.insertAdjacentElement("afterend", controls);
+
+  play.addEventListener("click", async () => {
+    try {
+      if (audio.paused) await audio.play();
+      else audio.pause();
+    } catch (error) {
+      showStatus(`${label} could not be played: ${error.message}`, true);
+    }
+  });
+  progress.addEventListener("input", () => {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = (Number(progress.value) / 1000) * audio.duration;
+    }
+  });
+  const update = () => {
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const elapsed = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    progress.disabled = duration <= 0;
+    progress.value = duration > 0 ? String(Math.round((elapsed / duration) * 1000)) : "0";
+    time.textContent = `${formatAudioTime(elapsed)} / ${formatAudioTime(duration)}`;
+    const playing = !audio.paused && !audio.ended;
+    play.textContent = playing ? "Ⅱ  Pause" : "▶  Play";
+    play.setAttribute("aria-label", `${playing ? "Pause" : "Play"} ${label}`);
+  };
+  for (const event of ["play", "pause", "ended", "timeupdate", "loadedmetadata", "durationchange", "error"]) {
+    audio.addEventListener(event, update);
+  }
+}
+
+function openCustomSelect(select) {
+  const values = new Set(
+    Array.from(select.selectedOptions, (option) => option.value),
+  );
+  const options = document.createElement("div");
+  options.className = "dialog-options archive-select-options";
+  options.setAttribute("role", "listbox");
+  options.setAttribute("aria-label", select._archiveLabel);
+  options.setAttribute("aria-multiselectable", String(select.multiple));
+  const selectable = [];
+  for (const item of select.options) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "dialog-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(values.has(item.value)));
+    option.textContent = item.textContent;
+    option.addEventListener("click", () => {
+      if (select.multiple) {
+        if (values.has(item.value)) values.delete(item.value);
+        else values.add(item.value);
+        option.setAttribute("aria-selected", String(values.has(item.value)));
+        option.classList.toggle("is-selected", values.has(item.value));
+      } else {
+        setCustomSelectValue(select, [item.value]);
+        archiveDialog.close();
+      }
+    });
+    if (values.has(item.value)) option.classList.add("is-selected");
+    options.append(option);
+    selectable.push(option);
+  }
+  byId("archive-dialog-icon").textContent = select.multiple ? "☷" : "⌄";
+  byId("archive-dialog-title").textContent = select._archiveLabel;
+  byId("archive-dialog-content").replaceChildren(options);
+  const actions = byId("archive-dialog-actions");
+  actions.replaceChildren();
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "button button-quiet";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => archiveDialog.close());
+  actions.append(cancel);
+  if (select.multiple) {
+    const apply = document.createElement("button");
+    apply.type = "button";
+    apply.className = "button button-primary";
+    apply.textContent = "Apply Selection";
+    apply.addEventListener("click", () => {
+      setCustomSelectValue(select, [...values]);
+      archiveDialog.close();
+    });
+    actions.append(apply);
+  }
+  archiveDialog.showModal();
+  selectable[0]?.focus();
+}
+
+function installCustomSelectors(root = document) {
+  for (const select of root.querySelectorAll("select")) {
+    if (select._archiveControl) continue;
+    const label = select.closest("label");
+    const labelText = label?.firstChild?.textContent?.trim() || "Choose an option";
+    select._archiveLabel = labelText;
+    select.classList.add("archive-native-select");
+    select.tabIndex = -1;
+    select.setAttribute("aria-hidden", "true");
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = "button button-secondary archive-select-trigger";
+    control.setAttribute("aria-haspopup", "dialog");
+    control.addEventListener("click", () => openCustomSelect(select));
+    select.insertAdjacentElement("afterend", control);
+    select._archiveControl = control;
+    refreshCustomSelect(select);
+  }
+}
+
+archiveDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  archiveDialog.close();
+});
+archiveDialog.addEventListener("click", (event) => {
+  if (event.target === archiveDialog) archiveDialog.close();
+});
+
+byId("archive-open-navigation").addEventListener("click", () => {
+  const content = document.createElement("div");
+  content.className = "dialog-options";
+  for (const [page, label, icon] of [
+    ["dashboard", "Main Dashboard", "⌂"],
+    ["library", "Adventure Library", "▤"],
+    ["telephone", "The Telephone", "☎"],
+    ["sound-archive", "The Sound Archive", "♫"],
+    ["production", "The Production Office", "⌁"],
+    ["christmas", "Christmas Eve", "✦"],
+    ["control-room", "The Control Room", "⚙"],
+  ]) {
+    const link = document.createElement("a");
+    link.className = "dialog-option";
+    link.href = `../#${page}`;
+    link.textContent = `${icon}  ${label}`;
+    link.setAttribute("aria-current", String(page === "sound-archive"));
+    link.addEventListener("click", () => archiveDialog.close());
+    content.append(link);
+  }
+  byId("archive-dialog-icon").textContent = "☷";
+  byId("archive-dialog-title").textContent = "BooMyers Sections";
+  byId("archive-dialog-content").replaceChildren(content);
+  byId("archive-dialog-actions").replaceChildren();
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "button button-quiet";
+  close.textContent = "Close";
+  close.addEventListener("click", () => archiveDialog.close());
+  byId("archive-dialog-actions").append(close);
+  archiveDialog.showModal();
+  content.querySelector("a")?.focus();
+});
+
+function confirmArchiveAction({ title, message, confirm = "Confirm", danger = false, onConfirm }) {
+  byId("archive-dialog-icon").textContent = danger ? "!" : "?";
+  byId("archive-dialog-title").textContent = title;
+  const copy = document.createElement("p");
+  copy.className = "body-copy";
+  copy.textContent = message;
+  byId("archive-dialog-content").replaceChildren(copy);
+  const actions = byId("archive-dialog-actions");
+  actions.replaceChildren();
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "button button-quiet";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => archiveDialog.close());
+  const accept = document.createElement("button");
+  accept.type = "button";
+  accept.className = `button ${danger ? "button-danger" : "button-primary"}`;
+  accept.textContent = confirm;
+  accept.addEventListener("click", async () => {
+    accept.disabled = true;
+    try {
+      await onConfirm();
+      archiveDialog.close();
+    } catch (error) {
+      accept.disabled = false;
+      const notice = document.createElement("p");
+      notice.className = "dialog-error";
+      notice.setAttribute("role", "alert");
+      notice.textContent = error.message;
+      byId("archive-dialog-content").append(notice);
+    }
+  });
+  actions.append(cancel, accept);
+  archiveDialog.showModal();
+  cancel.focus();
 }
 
 function selectedValues(select) {
@@ -126,6 +367,7 @@ function fillSelectValues(select, values) {
   for (const option of select.options) {
     option.selected = selected.has(option.value);
   }
+  refreshCustomSelect(select);
 }
 
 function setFormValue(form, name, value) {
@@ -186,8 +428,10 @@ function populateMetadata(asset) {
   appendTechnical(byId("technical"), asset.technical_metadata || {});
   appendProvenance(byId("provenance"), asset);
   const prefix = `api/assets/${encodeURIComponent(asset.id)}`;
-  byId("original-preview").src = `${prefix}/master?revision=${asset.revision}`;
-  byId("telephone-preview").src = `${prefix}/telephone?revision=${asset.revision}`;
+  byId("original-preview").src = ingressUrl(`${prefix}/master?revision=${asset.revision}`);
+  byId("telephone-preview").src = ingressUrl(`${prefix}/telephone?revision=${asset.revision}`);
+  byId("original-preview").load();
+  byId("telephone-preview").load();
 }
 
 async function openAsset(assetId) {
@@ -322,6 +566,8 @@ byId("upload-form").addEventListener("submit", async (event) => {
   try {
     const asset = await request("api/assets", { method: "POST", body: data });
     form.reset();
+    refreshCustomSelect(byId("new-themes"));
+    refreshCustomSelect(byId("new-characters"));
     await refreshAssets();
     await openAsset(asset.id);
     showStatus(`Uploaded and validated ${asset.display_name}.`);
@@ -356,20 +602,24 @@ byId("replace-button").addEventListener("click", async () => {
 });
 
 byId("disable-button").addEventListener("click", async () => {
-  if (!selectedAssetId || !window.confirm("Disable this recording without deleting it?")) return;
-  try {
-    const asset = await request(`api/assets/${encodeURIComponent(selectedAssetId)}/disable`, {
-      method: "POST",
-      headers: {
-        "If-Match": `"${byId("metadata-form").dataset.metadataRevision}"`,
-      },
-    });
-    populateMetadata(asset);
-    await refreshAssets();
-    showStatus("Recording disabled. Its files and history were retained.");
-  } catch (error) {
-    showStatus(error.message, true);
-  }
+  if (!selectedAssetId) return;
+  const assetId = selectedAssetId;
+  const metadataRevision = byId("metadata-form").dataset.metadataRevision;
+  confirmArchiveAction({
+    title: "Disable this recording?",
+    message: "The recording becomes unavailable for new playback, but its files, revisions, and history are preserved.",
+    confirm: "Disable Recording",
+    danger: true,
+    onConfirm: async () => {
+      const asset = await request(`api/assets/${encodeURIComponent(assetId)}/disable`, {
+        method: "POST",
+        headers: { "If-Match": `"${metadataRevision}"` },
+      });
+      populateMetadata(asset);
+      await refreshAssets();
+      showStatus("Recording disabled. Its files and history were retained.");
+    },
+  });
 });
 
 function renderCollectionPlan(plan) {
@@ -695,35 +945,38 @@ byId("audio-bundle-import-button").addEventListener("click", async () => {
   const input = byId("audio-bundle-input");
   const file = input.files?.[0];
   if (!file) return;
-  if (!window.confirm(
-    "Import and validate this BooMyers audio-library ZIP? Existing destination assets will not be replaced and review states will not be changed.",
-  )) {
-    return;
-  }
   const button = byId("audio-bundle-import-button");
-  button.disabled = true;
-  showStatus(
-    `Uploading ${file.size} bytes. Keep this panel open while the bundle is validated and imported.`,
-  );
-  try {
-    const result = await request("api/library/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/zip" },
-      body: file,
-    });
-    await Promise.all([refreshAssets(), refreshCollectionPlan()]);
-    input.value = "";
-    showStatus(
-      `${result.imported_asset_count} new assets imported; ` +
-      `${result.already_present_asset_count} already present; ` +
-      `${result.imported_revision_count} recording revisions added. ` +
-      "Review and eligibility states were preserved; no recordings were approved or replaced.",
-    );
-  } catch (error) {
-    showStatus(error.message, true);
-  } finally {
-    button.disabled = !input.files?.length;
-  }
+  confirmArchiveAction({
+    title: "Import audio-library bundle?",
+    message: "The validated bundle will be checked locally. Existing destination assets will not be replaced and review states will not be changed.",
+    confirm: "Validate and Import",
+    onConfirm: async () => {
+      button.disabled = true;
+      showStatus(
+        `Uploading ${file.size} bytes. Keep this panel open while the bundle is validated and imported.`,
+      );
+      try {
+        const result = await request("api/library/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/zip" },
+          body: file,
+        });
+        await Promise.all([refreshAssets(), refreshCollectionPlan()]);
+        input.value = "";
+        showStatus(
+          `${result.imported_asset_count} new assets imported; ` +
+          `${result.already_present_asset_count} already present; ` +
+          `${result.imported_revision_count} recording revisions added. ` +
+          "Review and eligibility states were preserved; no recordings were approved or replaced.",
+        );
+      } catch (error) {
+        showStatus(error.message, true);
+        throw error;
+      } finally {
+        button.disabled = !input.files?.length;
+      }
+    },
+  });
 });
 
 byId("collection-select").addEventListener("change", refreshCollectionPlan);
@@ -853,6 +1106,7 @@ async function start() {
     for (const category of options.categories || []) {
       byId("category-filter").add(new Option(category, category));
     }
+    refreshCustomSelect(byId("category-filter"));
     const themeFilter = byId("theme-filter");
     themeFilter.options[0].value = "";
     const characterFilter = byId("character-filter");
@@ -875,4 +1129,7 @@ async function start() {
   }
 }
 
+installCustomSelectors();
+installCustomAudioPlayer(byId("original-preview"), "the original recording");
+installCustomAudioPlayer(byId("telephone-preview"), "the telephone-quality recording");
 start();

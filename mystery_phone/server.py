@@ -258,6 +258,7 @@ def start_audio_services():
             engine,
             OPTIONS,
             max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
+            delivery_journal=DELIVERY_JOURNAL,
         )
     except OSError as error:
         AUDIO_MANAGEMENT_SERVER = None
