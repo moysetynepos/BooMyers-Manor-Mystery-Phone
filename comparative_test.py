@@ -3399,6 +3399,301 @@ def _saved_audio_report(audio_directory, scene, pipeline, manifest):
     }
 
 
+def remix_saved_scene_offline(
+    *,
+    run_directory,
+    pipeline,
+    scene_id,
+    attempt_id,
+    results_root,
+):
+    """Create a new local mix from saved telephone speech without provider calls."""
+    run_directory = Path(run_directory).expanduser().resolve()
+    results_root = Path(results_root).expanduser().resolve()
+    try:
+        run_directory.relative_to(results_root)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected comparison is outside the configured results folder."
+        ) from None
+
+    manifest = _read_json(run_directory / "run-manifest.json")
+    if (
+        not isinstance(pipeline, str)
+        or not re.fullmatch(r"[a-z0-9_-]{1,48}", pipeline)
+        or pipeline not in manifest.get("pipelines", [])
+    ):
+        raise ComparativeTestError(
+            "The selected pipeline is not part of this comparison."
+        )
+    match = re.fullmatch(r"stage-(\d{2})", scene_id)
+    if match is None:
+        raise ComparativeTestError(
+            "Offline remixing is available only for saved investigation stages."
+        )
+    stage_index = int(match.group(1)) - 1
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    try:
+        pipeline_directory.resolve().relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected pipeline artifacts are outside this comparison."
+        ) from None
+    state, _runtime_directory = _load_state_for_pipeline(pipeline_directory)
+    stages = state.get("case", {}).get("stages", [])
+    if not isinstance(stages, list) or not 0 <= stage_index < len(stages):
+        raise ComparativeTestError(
+            "The selected saved stage is unavailable; its source data was preserved."
+        )
+
+    audio_directory = (
+        pipeline_directory / "AUDIO" / scene_id / attempt_id
+    ).resolve()
+    try:
+        audio_directory.relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected saved audio is outside this comparison."
+        ) from None
+    speech_path = audio_directory / "telephone-speech-only.wav"
+    if not speech_path.is_file():
+        raise ComparativeTestError(
+            "The saved telephone speech-only WAV is unavailable. No speech was "
+            "regenerated and no source recording was changed."
+        )
+    try:
+        speech_path.resolve(strict=True).relative_to(run_directory)
+    except (OSError, ValueError):
+        raise ComparativeTestError(
+            "The saved speech WAV is outside this comparison or unavailable."
+        ) from None
+    try:
+        with wave.open(str(speech_path), "rb") as wav_file:
+            if (
+                wav_file.getnchannels() != 1
+                or wav_file.getsampwidth() != 2
+                or wav_file.getframerate() != audio_mixer.SAMPLE_RATE
+                or wav_file.getnframes() <= 0
+                or wav_file.getnframes()
+                > audio_mixer.SAMPLE_RATE * audio_mixer.MAX_MIX_DURATION_SECONDS
+            ):
+                raise ComparativeTestError(
+                    "The saved speech WAV is not valid, bounded mono 8 kHz, "
+                    "16-bit audio."
+                )
+    except (OSError, EOFError, wave.Error) as error:
+        raise ComparativeTestError(
+            "The saved speech WAV could not be read; it was preserved."
+        ) from error
+
+    library_root = _resolve_frozen_audio_library(
+        run_directory, results_root, manifest
+    )
+    catalogue_path = library_root / "catalog.v1.json"
+    catalogue_sha256 = hashlib.sha256(catalogue_path.read_bytes()).hexdigest()
+    expected_catalogue_sha256 = manifest.get("audio_catalogue_sha256")
+    if (
+        not isinstance(expected_catalogue_sha256, str)
+        or catalogue_sha256 != expected_catalogue_sha256
+    ):
+        raise ComparativeTestError(
+            "The saved audio catalogue does not match the comparison's frozen "
+            "catalogue fingerprint. Preserve the source and restore the original "
+            "comparison snapshot before remixing."
+        )
+
+    library = audio_library.AudioLibrary(library_root, seed=False)
+    stage = stages[stage_index]
+    with (
+        patch.object(engine, "AUDIO_LIBRARY", library),
+        patch.object(engine, "AUDIO_PRODUCTION_ENABLED", True),
+    ):
+        cues = engine._snapshot_stage_audio_cues(
+            state, stage, stage_index, "offline-remix"
+        )
+
+    settings = {
+        "music_enabled": True,
+        "ambience_enabled": True,
+        "sound_effects_enabled": True,
+        "speech_only": False,
+        "overall_background_gain_db": 0.0,
+    }
+    source_bytes = speech_path.read_bytes()
+    diagnostics = {}
+    mixed_bytes = audio_mixer.mix_telephone_wav(
+        source_bytes,
+        cues,
+        library,
+        settings=settings,
+        diagnostics=diagnostics,
+    )
+    journal_path = audio_directory / "tts-request-journal.json"
+    previous_requests_known = journal_path.is_file()
+    previous_journal = (
+        _read_json(journal_path) if previous_requests_known else {}
+    )
+    previous_attempts = previous_journal.get("attempts", [])
+    if not isinstance(previous_attempts, list):
+        raise ComparativeTestError(
+            "The saved TTS request journal is malformed; preserve the audio "
+            "attempt and review its billing history before continuing."
+        )
+    confirmed_previous_requests = sum(
+        isinstance(attempt, dict)
+        and attempt.get("status") in {"succeeded", "failed"}
+        for attempt in previous_attempts
+    )
+    uncertain_previous_submissions = sum(
+        isinstance(attempt, dict)
+        and attempt.get("status") == "in_progress"
+        for attempt in previous_attempts
+    )
+    uncertain_previous_requests = sum(
+        isinstance(attempt, dict)
+        and (
+            attempt.get("status") == "in_progress"
+            or attempt.get("billing_status") == "uncertain_until_response"
+        )
+        for attempt in previous_attempts
+    )
+    saved_audio_report_path = audio_directory / "audio-report.json"
+    saved_audio_report = {}
+    saved_audio_report_status = "not_saved"
+    if saved_audio_report_path.is_file():
+        try:
+            saved_audio_report = _read_json(saved_audio_report_path)
+            saved_audio_report_status = "available"
+        except ComparativeTestError:
+            saved_audio_report_status = "unreadable; estimate unavailable"
+    prior_estimate = saved_audio_report.get("partial_cost_estimate_usd")
+    if (
+        isinstance(prior_estimate, bool)
+        or not isinstance(prior_estimate, (int, float))
+        or prior_estimate < 0
+    ):
+        prior_estimate = None
+    remix_root = audio_directory / "OFFLINE-REMIX"
+    remix_root.mkdir(parents=True, exist_ok=True)
+    try:
+        remix_root.resolve().relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The offline remix output folder is outside this comparison."
+        ) from None
+    remix_directory = remix_root / (
+        time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    remix_directory.mkdir()
+    output_path = remix_directory / "telephone-remixed-local.wav"
+    temporary_path = output_path.with_name(output_path.name + ".tmp")
+    report_path = remix_directory / "offline-remix-report.json"
+    report_text_path = remix_directory / "offline-remix-report.txt"
+    try:
+        temporary_path.write_bytes(mixed_bytes)
+        os.replace(temporary_path, output_path)
+        with wave.open(str(output_path), "rb") as wav_file:
+            duration_seconds = round(
+                wav_file.getnframes() / wav_file.getframerate(), 3
+            )
+        report = {
+            "operation_status": "completed",
+            "asset_status": "remixed_locally",
+            "operation": "offline_saved_speech_remix",
+            "run_id": manifest.get("run_id"),
+            "pipeline": pipeline,
+            "scene_id": scene_id,
+            "attempt_id": attempt_id,
+            "provider_requests": 0,
+            "previous_submitted_tts_requests": (
+                confirmed_previous_requests if previous_requests_known else None
+            ),
+            "previous_journaled_tts_attempts": (
+                len(previous_attempts) if previous_requests_known else None
+            ),
+            "previous_submission_uncertain_attempts": (
+                uncertain_previous_submissions
+                if previous_requests_known
+                else None
+            ),
+            "previous_billing_uncertain_requests": (
+                uncertain_previous_requests if previous_requests_known else None
+            ),
+            "previous_known_list_price_estimate_usd": (
+                prior_estimate
+            ),
+            "previous_audio_report_status": saved_audio_report_status,
+            "previous_billing_certainty": (
+                "uncertain"
+                if uncertain_previous_requests
+                else "provider responses recorded; provider invoice not verified"
+                if previous_requests_known
+                else "unknown; no request journal was saved"
+            ),
+            "speech_regenerated": False,
+            "source_path": str(speech_path),
+            "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "source_preserved": True,
+            "audio_catalogue_sha256": catalogue_sha256,
+            "selected_cues": [
+                {
+                    "asset_id": cue.get("asset_id"),
+                    "revision": cue.get("revision"),
+                    "category": cue.get("category"),
+                    "placement": cue.get("placement"),
+                }
+                for cue in cues
+            ],
+            "mix_diagnostics": diagnostics,
+            "output_path": str(output_path),
+            "output_sha256": hashlib.sha256(mixed_bytes).hexdigest(),
+            "duration_seconds": duration_seconds,
+            "next_action": (
+                "Listen to the local derivative. The original speech-only WAV "
+                "and saved audio attempts remain unchanged."
+            ),
+            "report_path": str(report_text_path),
+        }
+        report_text_path.write_text(
+            "\n".join((
+                "BooMyers offline audio remix report",
+                "Operation status: completed",
+                "Asset status: remixed locally",
+                f"Run: {manifest.get('run_id', 'unknown')}",
+                f"Pipeline: {pipeline}",
+                f"Stage: {scene_id}",
+                f"Provider requests: 0",
+                "Prior submitted TTS requests: "
+                f"{report['previous_submitted_tts_requests']}",
+                "Prior journaled TTS attempts: "
+                f"{report['previous_journaled_tts_attempts']}",
+                "Prior submission-uncertain attempts: "
+                f"{report['previous_submission_uncertain_attempts']}",
+                "Prior billing-uncertain requests: "
+                f"{report['previous_billing_uncertain_requests']}",
+                "Prior known list-price estimate (not an invoice): "
+                f"{report['previous_known_list_price_estimate_usd']}",
+                f"Prior billing certainty: {report['previous_billing_certainty']}",
+                "Prior audio report: "
+                f"{report['previous_audio_report_status']}",
+                "Speech regenerated: no",
+                f"Source preserved: {speech_path}",
+                f"Local derivative: {output_path}",
+                f"Duration: {duration_seconds} seconds",
+                f"Next action: {report['next_action']}",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        _write_json(report_path, report)
+        return report
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
 def synthesize_representative_scene(
     *,
     run_directory,
@@ -4220,6 +4515,85 @@ def _choose_comparison_directory(results_root, prompt):
             "The selected comparison folder has no valid run manifest."
         )
     return directory
+
+
+def _offline_remix_saved_audio_action(results_root):
+    run_directory = _choose_comparison_directory(
+        results_root,
+        "Select a comparison containing saved speech-only audio:",
+    )
+    if run_directory is None:
+        return {
+            "status": "cancelled",
+            "message": "No comparison was selected.",
+        }
+    manifest = _read_json(run_directory / "run-manifest.json")
+    pipelines = [
+        pipeline
+        for pipeline in manifest.get("pipelines", [])
+        if (
+            run_directory / "pipelines" / pipeline / "report.json"
+        ).is_file()
+    ]
+    if not pipelines:
+        raise ComparativeTestError(
+            "No saved pipeline artifacts are available for offline remixing."
+        )
+    pipeline = pipelines[_choose("Select the saved pipeline:", pipelines)]
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    state, _runtime_directory = _load_state_for_pipeline(pipeline_directory)
+    scenes = representative_scene_candidates(state.get("case", {}))
+    audio_root = pipeline_directory / "AUDIO"
+    available_scenes = [
+        scene for scene in scenes
+        if scene["scene_id"].startswith("stage-")
+        and any(
+            path.is_dir()
+            and (path / "telephone-speech-only.wav").is_file()
+            for path in (audio_root / scene["scene_id"]).glob("*")
+        )
+    ]
+    if not available_scenes:
+        raise ComparativeTestError(
+            "No saved investigation-stage speech-only WAVs were found. "
+            "No TTS request was made."
+        )
+    scene = available_scenes[_choose(
+        "Select the saved investigation stage to remix locally:",
+        [
+            f"{item['scene_id']} — {', '.join(item['speakers']) or 'saved dialogue'}"
+            for item in available_scenes
+        ],
+    )]
+    attempt_directories = sorted(
+        (
+            path for path in (audio_root / scene["scene_id"]).glob("*")
+            if path.is_dir() and (path / "telephone-speech-only.wav").is_file()
+        ),
+        key=lambda path: path.name,
+    )
+    attempt_directory = attempt_directories[_choose(
+        "Select the saved speech attempt; its source will remain unchanged:",
+        [path.name for path in attempt_directories],
+    )]
+    report = remix_saved_scene_offline(
+        run_directory=run_directory,
+        pipeline=pipeline,
+        scene_id=scene["scene_id"],
+        attempt_id=attempt_directory.name,
+        results_root=results_root,
+    )
+    print("Offline remix completed; no provider request was made.")
+    print(f"Saved speech preserved: {report['source_path']}")
+    print(f"Local remix: {report['output_path']}")
+    print(f"Readable report: {report['report_path']}")
+    return {
+        "status": report["operation_status"],
+        "asset_status": report["asset_status"],
+        "actual_provider_requests": report["provider_requests"],
+        "result_location": report["output_path"],
+        "report_path": report["report_path"],
+    }
 
 
 def _resume_text_comparison(results_root):
@@ -5492,6 +5866,7 @@ def main(argv=None):
         "Import a validated audio bundle into isolated test storage",
         "Open the results folder",
         "Assess and continue an incomplete modular adventure",
+        "Remix saved Stage audio offline without regenerating speech",
         "Exit",
     )
     operation = "Starting diagnostic"
@@ -5603,6 +5978,10 @@ def main(argv=None):
             }
         elif action == 12:
             operation_result = _continue_modular_comparison_action(
+                results_root
+            )
+        elif action == 13:
+            operation_result = _offline_remix_saved_audio_action(
                 results_root
             )
         else:

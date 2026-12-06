@@ -2633,6 +2633,107 @@ class ComparativeTestTests(unittest.TestCase):
                 (run_directory / "AUDIO-COMPARISON-REPORT.md").is_file()
             )
 
+    def test_saved_scene_speech_remixes_offline_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            run_directory = results_root / "comparisons" / "saved-audio"
+            pipeline_directory = run_directory / "pipelines" / "production"
+            audio_directory = (
+                pipeline_directory / "AUDIO" / "stage-02" / "attempt-01"
+            )
+            audio_directory.mkdir(parents=True)
+            library_root = (
+                results_root / "resources" / "audio-libraries" / "default"
+            )
+            library = audio_library.AudioLibrary(
+                library_root, seed=False, low_space_min_bytes=0
+            )
+            catalogue_hash = comparative_test.hashlib.sha256(
+                (library_root / "catalog.v1.json").read_bytes()
+            ).hexdigest()
+            run_directory.joinpath("run-manifest.json").write_text(
+                json.dumps({
+                    "run_id": "saved-audio",
+                    "pipelines": ["production"],
+                    "audio_library_relative_path": (
+                        "resources/audio-libraries/default"
+                    ),
+                    "audio_catalogue_sha256": catalogue_hash,
+                }),
+                encoding="utf-8",
+            )
+            pipeline_directory.joinpath("report.json").write_text(
+                json.dumps({"status": "failed"}),
+                encoding="utf-8",
+            )
+            runtime = pipeline_directory / ".runtime"
+            runtime.mkdir()
+            runtime.joinpath("case_state.json").write_text(
+                json.dumps({
+                    "theme_code": "11",
+                    "case_id": "saved-case",
+                    "case": {
+                        "creative_selection": {"theme_id": "save_santa"},
+                        "stages": [
+                            {"dialogue_turns": []},
+                            {"dialogue_turns": [
+                                {"speaker": "Detective", "text": "Saved speech."}
+                            ]},
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            source_audio = _wav_bytes(seconds=0.25, sample_rate=8000)
+            speech_path = audio_directory / "telephone-speech-only.wav"
+            speech_path.write_bytes(source_audio)
+
+            with (
+                patch.object(
+                    comparative_test.engine,
+                    "_snapshot_stage_audio_cues",
+                    return_value=[],
+                ),
+                patch.object(
+                    comparative_test.engine,
+                    "api_post",
+                    side_effect=AssertionError("A provider request is forbidden."),
+                ) as api_post,
+                patch.object(
+                    comparative_test,
+                    "_choose_comparison_directory",
+                    return_value=run_directory,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_choose",
+                    side_effect=[0, 0, 0],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = comparative_test._offline_remix_saved_audio_action(
+                    results_root
+                )
+
+            api_post.assert_not_called()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["actual_provider_requests"], 0)
+            self.assertEqual(speech_path.read_bytes(), source_audio)
+            self.assertTrue(Path(result["result_location"]).is_file())
+            self.assertTrue(Path(result["report_path"]).is_file())
+            saved_report = json.loads(
+                Path(result["report_path"])
+                .with_suffix(".json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_report["provider_requests"], 0)
+            self.assertFalse(saved_report["speech_regenerated"])
+            self.assertTrue(saved_report["source_preserved"])
+            self.assertEqual(
+                saved_report["source_sha256"],
+                comparative_test.hashlib.sha256(source_audio).hexdigest(),
+            )
+
     def test_windows_launcher_checks_supported_python_without_installing_packages(self):
         launcher = (
             Path(__file__).resolve().parents[1]

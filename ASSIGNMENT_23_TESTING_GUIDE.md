@@ -87,6 +87,15 @@ request with uncertain billing is not automatically repeated. If offline
 validation finds the adventure already complete, no continuation request is
 needed. Use the same local private profile if the original run used one.
 
+To remix accepted stage speech without generating it again, choose **Remix
+saved Stage audio offline without regenerating speech**, then select the saved
+comparison, pipeline, stage, and speech attempt from the numbered lists. The
+operation requires the saved `telephone-speech-only.wav` and the matching
+frozen audio catalogue. It makes zero provider requests, preserves the source
+recording, and writes a separate `OFFLINE-REMIX` WAV with a readable report.
+If either saved input is missing or its catalogue fingerprint does not match,
+the operation stops without changing the existing files.
+
 ## Offline recovery checks
 
 The focused automated regression checks do not make paid provider requests:
