@@ -120,6 +120,515 @@ def _isolated_library(results_root, library_id="default"):
 
 
 class ComparativeTestTests(unittest.TestCase):
+    def test_previous_usage_summary_separates_known_and_unknown_requests(self):
+        budget_state = {
+            "attempts": [
+                {
+                    "response": {
+                        "usageMetadata": {
+                            "promptTokenCount": 100,
+                            "candidatesTokenCount": 40,
+                            "thoughtsTokenCount": 10,
+                        }
+                    }
+                },
+                {"status": "failed"},
+            ]
+        }
+        with patch.object(
+            comparative_test.production_live_test,
+            "_token_cost_estimate",
+            return_value=0.00025,
+        ) as estimate:
+            summary = comparative_test._previous_usage_summary(
+                budget_state, 2
+            )
+
+        estimate.assert_called_once_with({
+            "prompt": 100,
+            "candidate": 40,
+            "thoughts": 10,
+        })
+        self.assertEqual(summary["previous_usage_status"], "partial")
+        self.assertEqual(
+            summary["previous_usage_requests_with_token_metadata"], 1
+        )
+        self.assertEqual(
+            summary["previous_usage_requests_without_token_metadata"], 1
+        )
+        self.assertEqual(
+            summary["previous_known_usage_estimated_text_cost_usd"], 0.00025
+        )
+
+    def test_previous_usage_summary_rejects_mismatched_request_history(self):
+        summary = comparative_test._previous_usage_summary(
+            {"attempts": [{"status": "response_received"}]}, 2
+        )
+
+        self.assertEqual(summary["previous_usage_status"], "unverifiable")
+        self.assertEqual(
+            summary["previous_usage_requests_without_token_metadata"], 2
+        )
+        self.assertIsNone(
+            summary["previous_known_usage_estimated_text_cost_usd"]
+        )
+
+    def test_continuation_stops_when_request_history_count_is_inconsistent(self):
+        manifest = {
+            "run_id": "mismatched-budget-history",
+            "pipelines": ["modular_experimental"],
+            "maximum_authorized_text_requests": 5,
+            "offline_assessments": {},
+            "continuation_attempts": [],
+        }
+        budget_state = {
+            "pipeline": "modular",
+            "maximum_authorized_requests": 5,
+            "submitted_request_count": 2,
+            "attempts": [{"status": "response_received"}],
+            "approved_context": {"theme_code": "11"},
+            "accepted_checkpoints": {
+                "accepted_stages": {"story_architect": {"status": "accepted"}}
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            run_directory = Path(temporary_directory) / "comparison"
+            pipeline_directory = (
+                run_directory / "pipelines" / "modular_experimental"
+            )
+            pipeline_directory.mkdir(parents=True)
+            comparative_test._write_json(
+                pipeline_directory / "report.json",
+                {"generation_path": "modular_experimental"},
+            )
+            with (
+                patch.object(
+                    comparative_test,
+                    "resume_saved_comparison",
+                    return_value=(
+                        {"modular_experimental": {"status": "failed"}},
+                        manifest,
+                    ),
+                ),
+                patch.object(
+                    comparative_test,
+                    "_read_generation_budget_state",
+                    return_value=budget_state,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_resolve_frozen_audio_library",
+                    return_value=Path(temporary_directory) / "frozen-audio",
+                ),
+                patch.object(
+                    comparative_test.audio_library,
+                    "AudioLibrary",
+                    return_value=object(),
+                ),
+                patch.object(
+                    comparative_test.production_live_test,
+                    "run_confirmed_live_test",
+                ) as assess_checkpoints,
+            ):
+                assessment, _reports, _manifest = (
+                    comparative_test.assess_saved_modular_continuation(
+                        run_directory
+                    )
+                )
+
+        assess_checkpoints.assert_not_called()
+        self.assertEqual(
+            assessment["provider_requests_previously_submitted"], 2
+        )
+        self.assertEqual(assessment["additional_requests_permitted"], 0)
+        self.assertFalse(assessment["continuation_available"])
+        self.assertIn(
+            "does not match the cumulative request count",
+            assessment["recommended_next_action"],
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 paths require Windows.")
+    def test_frozen_catalogue_resolves_real_windows_short_path_alias(self):
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = (
+                Path(temporary_directory)
+                / "Owner Workspace"
+                / "Desktop BooMyers-Test-Results"
+            )
+            run_directory = results_root / "comparisons" / "legacy run"
+            snapshot = (
+                run_directory
+                / "resources"
+                / "audio catalogue snapshot"
+            )
+            snapshot.mkdir(parents=True)
+            (snapshot / "catalog.v1.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            buffer = ctypes.create_unicode_buffer(32768)
+            get_short_path = ctypes.windll.kernel32.GetShortPathNameW
+            get_short_path.argtypes = (
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+            )
+            get_short_path.restype = ctypes.c_uint
+            length = get_short_path(
+                str(snapshot), buffer, len(buffer)
+            )
+            if not length or length >= len(buffer):
+                self.skipTest("Windows did not provide an 8.3 path alias.")
+            short_path = Path(buffer.value)
+            if os.path.normcase(str(short_path)) == os.path.normcase(
+                str(snapshot)
+            ):
+                self.skipTest("8.3 name generation is disabled on this volume.")
+            self.assertTrue(os.path.samefile(short_path, snapshot))
+
+            resolved = comparative_test._resolve_frozen_audio_library(
+                run_directory,
+                results_root,
+                {"audio_library_relative_path": str(short_path)},
+            )
+
+        self.assertEqual(resolved, snapshot.resolve())
+
+    def test_frozen_catalogue_resolves_relocated_windows_manifest_path(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "Desktop BooMyers-Test-Results"
+            run_directory = results_root / "comparisons" / "legacy-a23-run"
+            snapshot = run_directory / "resources" / "audio-library"
+            snapshot.mkdir(parents=True)
+            (snapshot / "catalog.v1.json").write_text("{}", encoding="utf-8")
+            old_absolute_path = (
+                "C:\\Users\\Owner\\Desktop\\BooMyers-Test-Results\\"
+                "comparisons\\legacy-a23-run\\resources\\audio-library"
+            )
+
+            resolved = comparative_test._resolve_frozen_audio_library(
+                run_directory,
+                results_root,
+                {"audio_library_relative_path": old_absolute_path},
+            )
+
+        self.assertEqual(resolved, snapshot.resolve())
+
+    def test_legacy_revision_manifest_is_not_mistaken_for_frozen_audio(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            run_directory = results_root / "comparisons" / "legacy-run"
+            run_directory.mkdir(parents=True)
+            (run_directory / "audio-catalogue-revisions.json").write_text(
+                "{}", encoding="utf-8"
+            )
+
+            with self.assertRaisesRegex(
+                comparative_test.ComparativeTestError,
+                "Revision metadata is not a restorable audio snapshot",
+            ):
+                comparative_test._resolve_frozen_audio_library(
+                    run_directory, results_root, {}
+                )
+
+    def test_audio_journal_saves_do_not_count_as_provider_attempts(self):
+        usage = {
+            "promptTokensDetails": [
+                {"modality": "TEXT", "tokenCount": 20}
+            ],
+            "candidatesTokensDetails": [
+                {"modality": "AUDIO", "tokenCount": 30}
+            ],
+        }
+        provider_attempts = [
+            {
+                "request_number": number,
+                "model": engine.TTS_PRIMARY_MODEL,
+                "status": "succeeded",
+                "usage": usage,
+            }
+            for number in (1, 2)
+        ]
+        journal = {
+            "schema_version": 1,
+            "maximum_authorized_requests": 5,
+            "attempts": provider_attempts,
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "tts-request-journal.json"
+            for _ in range(5):
+                comparative_test._record_audio_attempt(path, journal)
+            saved_journal = comparative_test._read_json(path)
+            with patch.object(
+                comparative_test, "_pricing_is_current", return_value=True
+            ):
+                cost = comparative_test._audio_usage_cost(saved_journal)
+
+        self.assertEqual(len(provider_attempts), 2)
+        self.assertEqual(len(saved_journal["attempts"]), 2)
+        self.assertEqual(cost["priced_attempts"], 2)
+        self.assertEqual(cost["unpriced_attempts"], 0)
+
+    def test_completed_offline_assessment_reports_incomplete_adventure(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            report_path = comparative_test._write_diagnostic_report(
+                Path(temporary_directory),
+                "Resume comparison offline",
+                "completed",
+                result={
+                    "adventure_status": "failed",
+                    "pipeline_results": {"modular_experimental": "failed"},
+                    "offline_assessments": {
+                        "modular_experimental": {
+                            "offline_assessment_status": "failed",
+                            "processing_stage": "modular_radio_drama_writer",
+                            "saved_responses_reused": 4,
+                            "provider_requests_previously_submitted": 5,
+                            "billing_uncertain_previous_requests": 1,
+                        }
+                    },
+                },
+            )
+            report = report_path.read_text(encoding="utf-8")
+
+        self.assertIn("Adventure Status: failed", report)
+        self.assertIn("modular_experimental: failed", report)
+        self.assertIn("The offline assessment completed, but the adventure is failed.", report)
+        self.assertNotIn("No recovery action is currently required.", report)
+
+    def test_modular_assessment_uses_latest_continuation_budget_without_provider_requests(self):
+        run_id = "offline-checkpoint-assessment"
+        checkpoint = {
+            "accepted_stages": {
+                "story_architect": {"validated": True},
+                "puzzle_designer": {"validated": True},
+            },
+            "last_validated_stage": "puzzle_designer",
+            "remaining_mandatory_stages": [
+                "modular_radio_drama_writer",
+                "independent_puzzle_review",
+                "story_editor_review",
+            ],
+        }
+        budget_state = {
+            "pipeline": "modular",
+            "maximum_authorized_requests": 5,
+            "submitted_request_count": 1,
+            "attempts": [{
+                "status": "failed",
+                "billing_status_uncertain": True,
+            }],
+            "approved_context": {"theme_code": "11"},
+            "accepted_checkpoints": checkpoint,
+        }
+        continuation_budget_state = copy.deepcopy(budget_state)
+        continuation_budget_state["submitted_request_count"] = 2
+        continuation_budget_state["attempts"].append({
+            "status": "succeeded",
+            "billing_status_uncertain": False,
+        })
+        manifest = {
+            "run_id": run_id,
+            "pipelines": ["modular_experimental"],
+            "maximum_authorized_text_requests": 5,
+            "request_policy": "strict",
+            "resolved_theme_code": "11",
+            "difficulty": 1,
+            "creative_selection": {},
+            "continuation_attempts": [],
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            run_directory = Path(temporary_directory) / "comparison"
+            pipeline_directory = (
+                run_directory / "pipelines" / "modular_experimental"
+            )
+            runtime = pipeline_directory / ".runtime"
+            recovery = runtime / "generation-recovery"
+            recovery.mkdir(parents=True)
+            comparative_test._write_json(
+                run_directory / "run-manifest.json", manifest
+            )
+            original_reference = "generation-recovery/" + "a" * 32 + ".json"
+            comparative_test._write_json(
+                recovery / ("a" * 32 + ".json"), budget_state
+            )
+            comparative_test._write_json(
+                pipeline_directory / "report.json",
+                {
+                    "generation_recovery_archive_reference": original_reference,
+                },
+            )
+            continuation_directory = (
+                pipeline_directory / "CONTINUATIONS" / "prior-attempt"
+            )
+            continuation_recovery = (
+                continuation_directory
+                / ".runtime"
+                / "generation-recovery"
+            )
+            continuation_recovery.mkdir(parents=True)
+            comparative_test._write_json(
+                continuation_recovery / ("c" * 32 + ".json"),
+                continuation_budget_state,
+            )
+            manifest["continuation_attempts"].append({
+                "attempt_id": "prior-attempt",
+                "pipeline": "modular_experimental",
+                "status": "in_progress",
+                "artifact_directory": (
+                    "pipelines/modular_experimental/CONTINUATIONS/"
+                    "prior-attempt"
+                ),
+                "prior_cumulative_provider_requests": 1,
+                "approved_additional_requests": 2,
+                "cumulative_provider_requests": 1,
+            })
+            comparative_test._write_json(
+                run_directory / "run-manifest.json", manifest
+            )
+
+            def checkpoint_assessment(api_key, **options):
+                self.assertEqual(api_key, "")
+                self.assertEqual(options["confirmation"], "ASSESS")
+                self.assertEqual(options["approved_additional_requests"], 0)
+                self.assertEqual(
+                    options["continuation_budget_state"]["submitted_request_count"],
+                    2,
+                )
+                attempt_directory = Path(options["artifact_directory"])
+                assessment_runtime = (
+                    attempt_directory
+                    / ".runtime"
+                    / "generation-recovery"
+                )
+                assessment_runtime.mkdir(parents=True)
+                assessment_reference = (
+                    "generation-recovery/" + "b" * 32 + ".json"
+                )
+                assessed_budget = copy.deepcopy(continuation_budget_state)
+                assessed_budget["checkpoint_assessment_marker"] = (
+                    "revalidated_offline"
+                )
+                comparative_test._write_json(
+                    assessment_runtime / ("b" * 32 + ".json"),
+                    assessed_budget,
+                )
+                report = {
+                    "status": "assessed",
+                    "operation_status": "completed",
+                    "adventure_status": "incomplete",
+                    "checkpoint_assessment_status": "valid_prefix",
+                    "processing_stage": "modular_radio_drama_writer",
+                    "actual_request_count": 0,
+                    "last_validated_stage": "puzzle_designer",
+                    "remaining_mandatory_stages": (
+                        checkpoint["remaining_mandatory_stages"]
+                    ),
+                    "generation_recovery_archive_reference": (
+                        assessment_reference
+                    ),
+                    "next_action": "Review the remaining authorized budget.",
+                }
+                report_path = attempt_directory / "report.json"
+                comparative_test._write_json(report_path, report)
+                return report, report_path
+
+            with (
+                patch.object(
+                    comparative_test,
+                    "resume_saved_comparison",
+                    return_value=(
+                        {
+                            "modular_experimental": {
+                                "status": "failed",
+                            }
+                        },
+                        manifest,
+                    ),
+                ),
+                patch.object(
+                    comparative_test,
+                    "_resolve_frozen_audio_library",
+                    return_value=Path(temporary_directory) / "frozen-audio",
+                ),
+                patch.object(
+                    comparative_test.audio_library,
+                    "AudioLibrary",
+                    return_value=object(),
+                ),
+                patch.object(
+                    comparative_test,
+                    "creative_context_from_selection",
+                    return_value=None,
+                ),
+                patch.object(
+                    comparative_test.production_live_test,
+                    "run_confirmed_live_test",
+                    side_effect=checkpoint_assessment,
+                ) as assess_checkpoints,
+            ):
+                assessment, _reports, _manifest = (
+                    comparative_test.assess_saved_modular_continuation(
+                        run_directory
+                    )
+                )
+
+        assess_checkpoints.assert_called_once()
+        self.assertEqual(assessment["offline_provider_requests"], 0)
+        self.assertEqual(assessment["checkpoint_assessment_status"], "valid_prefix")
+        self.assertEqual(
+            assessment["checkpoint_assessment_processing_stage"],
+            "modular_radio_drama_writer",
+        )
+        self.assertEqual(
+            assessment["provider_requests_previously_submitted"], 2
+        )
+        self.assertEqual(
+            assessment["billing_uncertain_previous_requests"], 1
+        )
+        self.assertEqual(assessment["additional_requests_permitted"], 3)
+        self.assertEqual(
+            assessment["minimum_requests_for_remaining_mandatory_stages"], 3
+        )
+        self.assertTrue(assessment["continuation_available"])
+        self.assertEqual(assessment["adventure_status"], "incomplete")
+        self.assertEqual(
+            assessment["checkpoint_source"], "interrupted_continuation"
+        )
+
+    def test_paid_continuation_requires_distinct_confirmation_before_provider_work(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            run_directory = Path(temporary_directory)
+            comparative_test._write_json(
+                run_directory / "run-manifest.json",
+                {
+                    "run_id": "a23-test-continuation",
+                    "pipelines": ["modular_experimental"],
+                },
+            )
+            assessment = {
+                "run_id": "a23-test-continuation",
+                "pipeline": "modular_experimental",
+                "offline_provider_requests": 0,
+            }
+            with patch.object(
+                comparative_test.production_live_test,
+                "run_confirmed_live_test",
+            ) as provider_run:
+                with self.assertRaises(PermissionError):
+                    comparative_test.continue_saved_modular_comparison(
+                        run_directory,
+                        assessment,
+                        api_key="offline-test-key",
+                        approved_additional_requests=1,
+                        confirmation="RUN",
+                    )
+
+        provider_run.assert_not_called()
+
     def test_preparation_report_names_successes_and_technical_failure_reasons(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             report_path = comparative_test._write_diagnostic_report(
@@ -1653,11 +2162,22 @@ class ComparativeTestTests(unittest.TestCase):
                 interrupted_directory / "request-journal.json",
                 {"attempts": [{"request_number": 1, "status": "succeeded"}]},
             )
+            previous_report = {
+                "status": "failed",
+                "processing_stage": "modular_radio_drama_writer",
+                "validation_failures": [],
+                "error_category": "saved_failure",
+            }
+            comparative_test._write_json(
+                interrupted_directory / "report.json", previous_report
+            )
             replay_report = {
                 "status": "failed",
                 "actual_request_count": 1,
                 "maximum_request_count": 2,
                 "generation_duration_seconds": 0,
+                "reused_saved_response_count": 1,
+                "processing_stage": "modular_radio_drama_writer",
                 "estimated_text_cost_usd": None,
                 "puzzle_review_passed": False,
                 "validation_failures": [],
@@ -1682,6 +2202,22 @@ class ComparativeTestTests(unittest.TestCase):
                 ][0]["text"],
                 saved_response,
             )
+            self.assertNotEqual(
+                replay_options["artifact_directory"], interrupted_directory
+            )
+            self.assertEqual(
+                comparative_test._read_json(
+                    interrupted_directory / "report.json"
+                ),
+                previous_report,
+            )
+            self.assertEqual(
+                resumed_manifest["offline_assessments"][
+                    interrupted_pipeline
+                ]["saved_responses_reused"],
+                1,
+            )
+            self.assertEqual(resumed_manifest["adventure_status"], "failed")
             self.assertEqual(
                 resumed_manifest["status"], "resumed_offline_no_paid_requests"
             )
@@ -2095,6 +2631,107 @@ class ComparativeTestTests(unittest.TestCase):
             self.assertEqual(report["actual_tts_request_count"], 0)
             self.assertTrue(
                 (run_directory / "AUDIO-COMPARISON-REPORT.md").is_file()
+            )
+
+    def test_saved_scene_speech_remixes_offline_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            results_root = Path(temporary_directory) / "results"
+            run_directory = results_root / "comparisons" / "saved-audio"
+            pipeline_directory = run_directory / "pipelines" / "production"
+            audio_directory = (
+                pipeline_directory / "AUDIO" / "stage-02" / "attempt-01"
+            )
+            audio_directory.mkdir(parents=True)
+            library_root = (
+                results_root / "resources" / "audio-libraries" / "default"
+            )
+            library = audio_library.AudioLibrary(
+                library_root, seed=False, low_space_min_bytes=0
+            )
+            catalogue_hash = comparative_test.hashlib.sha256(
+                (library_root / "catalog.v1.json").read_bytes()
+            ).hexdigest()
+            run_directory.joinpath("run-manifest.json").write_text(
+                json.dumps({
+                    "run_id": "saved-audio",
+                    "pipelines": ["production"],
+                    "audio_library_relative_path": (
+                        "resources/audio-libraries/default"
+                    ),
+                    "audio_catalogue_sha256": catalogue_hash,
+                }),
+                encoding="utf-8",
+            )
+            pipeline_directory.joinpath("report.json").write_text(
+                json.dumps({"status": "failed"}),
+                encoding="utf-8",
+            )
+            runtime = pipeline_directory / ".runtime"
+            runtime.mkdir()
+            runtime.joinpath("case_state.json").write_text(
+                json.dumps({
+                    "theme_code": "11",
+                    "case_id": "saved-case",
+                    "case": {
+                        "creative_selection": {"theme_id": "save_santa"},
+                        "stages": [
+                            {"dialogue_turns": []},
+                            {"dialogue_turns": [
+                                {"speaker": "Detective", "text": "Saved speech."}
+                            ]},
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            source_audio = _wav_bytes(seconds=0.25, sample_rate=8000)
+            speech_path = audio_directory / "telephone-speech-only.wav"
+            speech_path.write_bytes(source_audio)
+
+            with (
+                patch.object(
+                    comparative_test.engine,
+                    "_snapshot_stage_audio_cues",
+                    return_value=[],
+                ),
+                patch.object(
+                    comparative_test.engine,
+                    "api_post",
+                    side_effect=AssertionError("A provider request is forbidden."),
+                ) as api_post,
+                patch.object(
+                    comparative_test,
+                    "_choose_comparison_directory",
+                    return_value=run_directory,
+                ),
+                patch.object(
+                    comparative_test,
+                    "_choose",
+                    side_effect=[0, 0, 0],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = comparative_test._offline_remix_saved_audio_action(
+                    results_root
+                )
+
+            api_post.assert_not_called()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["actual_provider_requests"], 0)
+            self.assertEqual(speech_path.read_bytes(), source_audio)
+            self.assertTrue(Path(result["result_location"]).is_file())
+            self.assertTrue(Path(result["report_path"]).is_file())
+            saved_report = json.loads(
+                Path(result["report_path"])
+                .with_suffix(".json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved_report["provider_requests"], 0)
+            self.assertFalse(saved_report["speech_regenerated"])
+            self.assertTrue(saved_report["source_preserved"])
+            self.assertEqual(
+                saved_report["source_sha256"],
+                comparative_test.hashlib.sha256(source_audio).hexdigest(),
             )
 
     def test_windows_launcher_checks_supported_python_without_installing_packages(self):

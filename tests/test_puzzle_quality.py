@@ -218,6 +218,18 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
         self.assertFalse(puzzle_quality.answer_sequence_in_text(
             "The witness gave 4, then 8; the second report mentions 3 and 1.", "4831"
         ))
+        self.assertTrue(puzzle_quality.answer_sequence_in_text(
+            "Enter four, then eight, then three, then one.", "4831"
+        ))
+        self.assertTrue(puzzle_quality.answer_sequence_in_hints(
+            [
+                "The first answer digit is four.",
+                "The second answer digit is eight.",
+                "The third answer digit is three.",
+                "The fourth answer digit is one.",
+            ],
+            "4831",
+        ))
 
     def test_production_hints_reject_current_answer_but_allow_prior_stage_code(self):
         fixture = next(
@@ -235,6 +247,24 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
             check_variety=False,
         )
 
+        self.assertIn("stage_hint_answer_revealed", diagnostics)
+
+        digits = [
+            puzzle_quality._DIGIT_WORDS[int(digit)]
+            for digit in answer
+        ]
+        stage["hints"] = [
+            f"The first answer digit is {digits[0]}; "
+            f"the second answer digit is {digits[1]}.",
+            f"The third answer digit is {digits[2]}.",
+            f"The fourth answer digit is {digits[3]}.",
+        ]
+        diagnostics = puzzle_quality.deterministic_quality_diagnostics(
+            {"stages": [stage]},
+            difficulty=fixture["difficulty"],
+            reserved_codes=engine.RESERVED_CODES,
+            check_variety=False,
+        )
         self.assertIn("stage_hint_answer_revealed", diagnostics)
 
         earlier_answer = next(

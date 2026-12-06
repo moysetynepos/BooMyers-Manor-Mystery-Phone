@@ -1,3 +1,5 @@
+import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -30,7 +32,24 @@ class AddonStartupTests(unittest.TestCase):
             service_run.read_text(encoding="utf-8"),
             "#!/usr/bin/with-contenv bashio\nexec python3 /app/server.py\n",
         )
-        self.assertTrue(service_run.stat().st_mode & 0o111)
+        if os.name == "nt":
+            tracked_entry = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "--stage",
+                    "--",
+                    service_run.relative_to(ROOT).as_posix(),
+                ],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.split(maxsplit=1)
+            self.assertTrue(tracked_entry, "The service run script is not tracked.")
+            self.assertEqual(tracked_entry[0], "100755")
+        else:
+            self.assertTrue(service_run.stat().st_mode & 0o111)
 
 
 if __name__ == "__main__":

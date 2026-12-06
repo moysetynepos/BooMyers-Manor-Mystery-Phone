@@ -238,6 +238,13 @@ def _write_diagnostic_report(
             "id",
             "job_id",
             "result_location",
+            "adventure_status",
+            "saved_response_reuse_count",
+            "processing_stage",
+            "billing_certainty",
+            "actual_provider_requests",
+            "provider_requests_previously_submitted",
+            "billing_uncertain_previous_requests",
             "actual_attempted_paid_requests",
             "approved_paid_music_requests",
             "actual_attempted_requests",
@@ -253,6 +260,36 @@ def _write_diagnostic_report(
                     f"{field.replace('_', ' ').title()}: "
                     f"{_safe_diagnostic_text(result[field])}"
                 )
+        pipeline_results = result.get("pipeline_results")
+        if isinstance(pipeline_results, dict):
+            lines.append("Pipeline outcomes:")
+            for pipeline, pipeline_status in pipeline_results.items():
+                lines.append(
+                    f"  {_safe_diagnostic_text(pipeline)}: "
+                    f"{_safe_diagnostic_text(pipeline_status)}"
+                )
+        assessments = result.get("offline_assessments")
+        if isinstance(assessments, dict):
+            for pipeline, assessment in assessments.items():
+                if not isinstance(assessment, dict):
+                    continue
+                lines.append(
+                    f"Offline assessment for {_safe_diagnostic_text(pipeline)}:"
+                )
+                for field in (
+                    "offline_assessment_status",
+                    "processing_stage",
+                    "saved_responses_available",
+                    "saved_responses_reused",
+                    "provider_requests_previously_submitted",
+                    "billing_uncertain_previous_requests",
+                    "assessment_artifact_directory",
+                ):
+                    if field in assessment:
+                        lines.append(
+                            f"  {field.replace('_', ' ').title()}: "
+                            f"{_safe_diagnostic_text(assessment[field])}"
+                        )
         message = result.get("message")
         if message:
             lines.append(f"Details: {_safe_diagnostic_text(message)}")
@@ -340,7 +377,19 @@ def _write_diagnostic_report(
                 lines.append(
                     f"  {key.replace('_', ' ')}: {_safe_diagnostic_text(value)}"
                 )
-    if status in {"failed", "completed_with_errors", "uncertain"}:
+    if (
+        isinstance(result, dict)
+        and result.get("adventure_status") in {"incomplete", "failed"}
+    ):
+        next_action = (
+            "The offline assessment completed, but the adventure is "
+            f"{result['adventure_status']}. No provider requests were made. "
+            "Review the pipeline outcome, saved-response reuse count, processing "
+            "stage, and assessment artifact above. Keep the original run intact; "
+            "do not authorize a new paid request until its remaining work and "
+            "existing request ceiling have been reviewed."
+        )
+    elif status in {"failed", "completed_with_errors", "uncertain"}:
         next_action = (
             "Review the failed stage and saved job details. Resume or recover the "
             "existing item where available; authorize a new paid request only when "
@@ -945,9 +994,25 @@ def export_android_review_packages(run_directory, private_profile=None):
     for label in sorted(labels):
         pipeline = labels[label]
         pipeline_directory = run_directory / "pipelines" / pipeline
-        state_path = pipeline_directory / ".runtime" / "case_state.json"
+        artifact_directory = pipeline_directory
+        assessment_reference = (
+            manifest.get("offline_assessments", {})
+            .get(pipeline, {})
+            .get("assessment_artifact_directory")
+        )
+        if isinstance(assessment_reference, str):
+            candidate = (
+                run_directory.parent.parent / assessment_reference
+            ).resolve()
+            try:
+                candidate.relative_to(run_directory.parent.parent.resolve())
+            except ValueError:
+                candidate = pipeline_directory
+            if candidate.is_dir():
+                artifact_directory = candidate
+        state_path = artifact_directory / ".runtime" / "case_state.json"
         if not state_path.is_file():
-            state_path = pipeline_directory / ".replay-runtime" / "case_state.json"
+            state_path = artifact_directory / ".replay-runtime" / "case_state.json"
         if not state_path.is_file():
             continue
         state = _read_json(state_path)
@@ -967,14 +1032,22 @@ def export_android_review_packages(run_directory, private_profile=None):
         editorial = _redact_private_profile_values(
             build_editorial_export(
                 case,
-                _read_json(pipeline_directory / "report.json"),
+                _read_json(artifact_directory / "report.json"),
                 manifest.get("creative_selection", {}),
                 profile=private_profile,
             ),
             private_profile,
         )
-        solution_path = pipeline_directory / "SPOILERS" / "SPOILERS-answers-and-proofs.json"
-        hints_path = pipeline_directory / "SPOILERS" / "HINTS-OPEN-AFTER-FIRST-SOLVE.json"
+        solution_path = (
+            artifact_directory
+            / "SPOILERS"
+            / "SPOILERS-answers-and-proofs.json"
+        )
+        hints_path = (
+            artifact_directory
+            / "SPOILERS"
+            / "HINTS-OPEN-AFTER-FIRST-SOLVE.json"
+        )
         if not solution_path.is_file() or not hints_path.is_file():
             continue
         case_directory = package_root / label.replace(" ", "-")
@@ -1861,9 +1934,73 @@ def _saved_responses_for_replay(pipeline_directory, journal):
     return responses
 
 
+def _resolve_frozen_audio_library(run_directory, results_root, manifest):
+    configured_path = manifest.get("audio_library_relative_path")
+    if not isinstance(configured_path, str) or not configured_path.strip():
+        if (run_directory / "audio-catalogue-revisions.json").is_file():
+            raise ComparativeTestError(
+                "This legacy comparison records catalogue revisions but has no "
+                "frozen audio-library location. Revision metadata is not a "
+                "restorable audio snapshot, so saved responses cannot be "
+                "revalidated safely. Preserve the comparison and restore its "
+                "original frozen audio library if available."
+            )
+        raise ComparativeTestError(
+            "The frozen audio catalogue location is missing; no provider request "
+            "was made."
+        )
+
+    raw_path = configured_path.strip()
+    normalized_path = raw_path.replace("\\", "/")
+    relative_path = Path(normalized_path)
+    candidates = []
+    if relative_path.is_absolute():
+        candidates.append(relative_path)
+    else:
+        candidates.extend((
+            results_root / relative_path,
+            run_directory / relative_path,
+        ))
+
+    components = [part for part in re.split(r"[\\/]+", raw_path) if part]
+    for index, component in enumerate(components):
+        if component.casefold() == run_directory.name.casefold():
+            suffix = components[index + 1:]
+            if suffix:
+                candidates.append(run_directory.joinpath(*suffix))
+            break
+
+    resolved_results_root = results_root.resolve()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(resolved_results_root)
+        except (OSError, ValueError):
+            continue
+        if (resolved / "catalog.v1.json").is_file():
+            return resolved
+
+    if (run_directory / "audio-catalogue-revisions.json").is_file():
+        reason = (
+            "The saved archive has catalogue revision metadata, but no complete "
+            "frozen catalogue with catalog.v1.json and its local assets was found."
+        )
+    else:
+        reason = (
+            "The configured frozen catalogue could not be resolved inside the "
+            "current results folder. A relocated absolute path is usable only "
+            "when the matching snapshot still exists within this comparison."
+        )
+    raise ComparativeTestError(
+        f"{reason} No saved response was revalidated and no provider request "
+        "was made. Restore the original comparison folder and its "
+        "resources/audio-library snapshot, then retry."
+    )
+
+
 def resume_saved_comparison(run_directory, private_profile=None):
     """Revalidate received model responses offline; never retry a paid request."""
-    run_directory = Path(run_directory)
+    run_directory = Path(run_directory).expanduser().resolve()
     manifest_path = run_directory / "run-manifest.json"
     manifest = _read_json(manifest_path)
     context = creative_context_from_selection(manifest.get("creative_selection"))
@@ -1893,22 +2030,9 @@ def resume_saved_comparison(run_directory, private_profile=None):
             "no provider request was made."
         )
     results_root = run_directory.parent.parent.resolve()
-    audio_library_relative_path = manifest.get("audio_library_relative_path")
-    if not isinstance(audio_library_relative_path, str) or not audio_library_relative_path:
-        raise ComparativeTestError(
-            "The frozen audio catalogue location is missing; no provider request was made."
-        )
-    audio_root = (results_root / audio_library_relative_path).resolve()
-    try:
-        audio_root.relative_to(results_root)
-    except ValueError as error:
-        raise ComparativeTestError(
-            "The frozen audio catalogue location is invalid; no provider request was made."
-        ) from error
-    if not (audio_root / "catalog.v1.json").is_file():
-        raise ComparativeTestError(
-            "The frozen audio catalogue is unavailable; no provider request was made."
-        )
+    audio_root = _resolve_frozen_audio_library(
+        run_directory, results_root, manifest
+    )
     library = audio_library.AudioLibrary(audio_root, seed=False)
     catalogue = _asset_catalogue_revision(library)
     if (
@@ -1922,23 +2046,91 @@ def resume_saved_comparison(run_directory, private_profile=None):
             "catalogue before resuming."
         )
     reports = {}
+    assessment_records = {}
     for pipeline in manifest.get("execution_order", []):
         pipeline_directory = run_directory / "pipelines" / pipeline
         report_path = pipeline_directory / "report.json"
-        if report_path.exists():
-            reports[pipeline] = _read_json(report_path)
-            continue
+        previous_report = (
+            _read_json(report_path) if report_path.is_file() else None
+        )
         journal_path = pipeline_directory / "request-journal.json"
         if not journal_path.exists():
-            manifest["pipeline_results"][pipeline] = "not_started_no_retry"
+            previous_status = (
+                previous_report.get("status")
+                if isinstance(previous_report, dict)
+                else manifest.get("pipeline_results", {}).get(
+                    pipeline, "not_started_no_retry"
+                )
+            )
+            reports[pipeline] = previous_report or {
+                "status": previous_status,
+                "error_category": "no_saved_request_journal",
+                "reused_saved_response_count": 0,
+            }
+            manifest.setdefault("pipeline_results", {})[pipeline] = previous_status
+            assessment_records[pipeline] = {
+                "previous_report_status": previous_status,
+                "saved_responses_available": 0,
+                "offline_assessment_status": "not_revalidated_no_request_journal",
+                "provider_requests_previously_submitted": 0,
+                "billing_uncertain_previous_requests": 0,
+            }
             continue
         journal = _read_json(journal_path)
         responses = _saved_responses_for_replay(pipeline_directory, journal)
-        if not responses:
-            manifest["pipeline_results"][pipeline] = (
-                "uncertain_no_saved_response_reused"
+        attempts = journal.get("attempts", []) if isinstance(journal, dict) else []
+        if not isinstance(attempts, list):
+            attempts = []
+        previous_request_count = sum(
+            1 for attempt in attempts if isinstance(attempt, dict)
+        )
+        uncertain_request_count = sum(
+            1 for attempt in attempts
+            if isinstance(attempt, dict)
+            and (
+                attempt.get("billing_status") in {
+                    "uncertain",
+                    "uncertain_until_response",
+                    "unknown",
+                }
+                or attempt.get("status") == "in_progress"
             )
+        )
+        if not responses:
+            prior_status = (
+                previous_report.get("status")
+                if isinstance(previous_report, dict)
+                else manifest.get("pipeline_results", {}).get(
+                    pipeline, "incomplete"
+                )
+            )
+            reports[pipeline] = previous_report or {
+                "status": prior_status,
+                "error_category": "saved_responses_unavailable",
+                "processing_stage": (
+                    attempts[-1].get("purpose")
+                    if attempts and isinstance(attempts[-1], dict)
+                    else "unknown"
+                ),
+                "reused_saved_response_count": 0,
+            }
+            manifest.setdefault("pipeline_results", {})[pipeline] = prior_status
+            assessment_records[pipeline] = {
+                "previous_report_status": prior_status,
+                "saved_responses_available": 0,
+                "offline_assessment_status": "saved_responses_unavailable_no_retry",
+                "provider_requests_previously_submitted": previous_request_count,
+                "billing_uncertain_previous_requests": uncertain_request_count,
+                "processing_stage": reports[pipeline].get(
+                    "processing_stage", "not recorded"
+                ),
+            }
             continue
+        assessment_directory = pipeline_directory.with_name(
+            f"{pipeline_directory.name}-offline-assessment-"
+            f"{time.strftime('%Y%m%d-%H%M%S', time.localtime())}-"
+            f"{uuid.uuid4().hex[:8]}"
+        )
         report, _ = production_live_test.run_confirmed_live_test(
             "",
             confirmation="RUN",
@@ -1948,24 +2140,74 @@ def resume_saved_comparison(run_directory, private_profile=None):
             creative_context=context,
             private_profile=private_profile,
             audio_library=library,
-            artifact_directory=pipeline_directory,
+            artifact_directory=assessment_directory,
             saved_responses=responses,
         )
+        report["offline_assessment"] = True
+        report["original_report_preserved"] = previous_report is not None
+        report["assessment_artifact_directory"] = os.path.relpath(
+            assessment_directory, results_root
+        ).replace(os.sep, "/")
         reports[pipeline] = report
-        manifest["pipeline_results"][pipeline] = report["status"]
-        if report["status"] == "passed":
+        manifest.setdefault("pipeline_results", {})[pipeline] = report["status"]
+        assessment_records[pipeline] = {
+            "previous_report_status": (
+                previous_report.get("status")
+                if isinstance(previous_report, dict)
+                else None
+            ),
+            "saved_responses_available": len(responses),
+            "saved_responses_reused": report.get(
+                "reused_saved_response_count", 0
+            ),
+            "offline_assessment_status": report.get("status"),
+            "provider_requests_previously_submitted": previous_request_count,
+            "billing_uncertain_previous_requests": uncertain_request_count,
+            "processing_stage": report.get("processing_stage"),
+            "validation_failures": report.get("validation_failures", []),
+            "assessment_artifact_directory": report[
+                "assessment_artifact_directory"
+            ],
+        }
+        if (
+            report["status"] == "passed"
+            and not (
+                isinstance(previous_report, dict)
+                and previous_report.get("status") == "passed"
+            )
+        ):
             label = next(
                 key for key, value in manifest["blind_labels"].items()
                 if value == pipeline
             )
             export_pipeline_artifacts(
-                pipeline_directory,
+                assessment_directory,
                 report,
                 manifest["creative_selection"],
                 label,
                 private_profile=private_profile,
             )
+    pipeline_statuses = [
+        manifest.get("pipeline_results", {}).get(pipeline)
+        for pipeline in manifest.get("execution_order", [])
+    ]
+    manifest["adventure_status"] = (
+        "ready"
+        if pipeline_statuses and all(status == "passed" for status in pipeline_statuses)
+        else "failed"
+        if pipeline_statuses and all(
+            status in {"failed", "cancelled"}
+            for status in pipeline_statuses
+        )
+        else "incomplete"
+    )
+    manifest["offline_assessments"] = assessment_records
     manifest["status"] = "resumed_offline_no_paid_requests"
+    response_reuse_count = sum(
+        assessment.get("saved_responses_reused", 0)
+        for assessment in assessment_records.values()
+        if isinstance(assessment.get("saved_responses_reused", 0), int)
+    )
     _write_json(manifest_path, manifest)
     _write_json(
         run_directory / "OWNER-COMPARISON-REPORT.json",
@@ -1974,11 +2216,847 @@ def resume_saved_comparison(run_directory, private_profile=None):
             "pipeline_metrics": {
                 pipeline: report for pipeline, report in reports.items()
             },
-            "resumption": "Saved responses revalidated offline; no API requests made.",
+            "adventure_status": manifest["adventure_status"],
+            "pipeline_results": manifest.get("pipeline_results", {}),
+            "offline_assessments": assessment_records,
+            "saved_response_reuse_count": response_reuse_count,
+            "resumption": (
+                "Offline assessment completed; no API requests were made. "
+                f"Saved responses reused: {response_reuse_count}."
+            ),
         },
     )
     export_android_review_packages(run_directory, private_profile)
     return reports, manifest
+
+
+def _read_generation_budget_state(
+    run_directory, pipeline, report, *, runtime_directory=None
+):
+    reference = report.get("generation_recovery_archive_reference")
+    if not isinstance(reference, str):
+        reference = next(
+            (
+                error.get("report_reference")
+                for error in reversed(report.get("errors", []))
+                if isinstance(error, dict)
+                and isinstance(error.get("report_reference"), str)
+            ),
+            None,
+        )
+    if not isinstance(reference, str):
+        raise ComparativeTestError(
+            "The failed modular run has no saved generation-budget archive. "
+            "Its request history and accepted checkpoints cannot be verified; "
+            "preserve the run and do not continue it."
+        )
+    normalized_reference = reference.replace("\\", "/")
+    if re.fullmatch(
+        r"generation-recovery/[a-f0-9]{32}\.json",
+        normalized_reference,
+    ) is None:
+        raise ComparativeTestError(
+            "The saved generation-budget reference is invalid; continuation "
+            "was stopped without a provider request."
+        )
+    runtime_directory = Path(
+        runtime_directory
+        if runtime_directory is not None
+        else Path(run_directory) / "pipelines" / pipeline / ".runtime"
+    ).resolve()
+    budget_path = runtime_directory.joinpath(
+        *normalized_reference.split("/")
+    )
+    try:
+        budget_path.resolve().relative_to(runtime_directory)
+    except ValueError as error:
+        raise ComparativeTestError(
+            "The generation-budget archive is outside the saved run."
+        ) from error
+    if not budget_path.is_file():
+        raise ComparativeTestError(
+            "The generation-budget archive is missing. Existing responses and "
+            "the request ceiling are preserved, but safe continuation cannot "
+            "be established."
+        )
+    return _read_json(budget_path)
+
+
+def _resolve_run_artifact(run_directory, reference):
+    if not isinstance(reference, str) or not reference.strip():
+        raise ComparativeTestError(
+            "The checkpoint assessment report reference is missing."
+        )
+    normalized_reference = reference.replace("\\", "/")
+    if normalized_reference.startswith("/") or re.match(
+        r"^[a-zA-Z]:", normalized_reference
+    ):
+        raise ComparativeTestError(
+            "The checkpoint assessment report reference is invalid."
+        )
+    run_directory = Path(run_directory).resolve()
+    artifact_path = run_directory.joinpath(
+        *normalized_reference.split("/")
+    )
+    try:
+        artifact_path.resolve().relative_to(run_directory)
+    except ValueError as error:
+        raise ComparativeTestError(
+            "The checkpoint assessment report is outside the saved run."
+        ) from error
+    return artifact_path
+
+
+def _previous_usage_summary(budget_state, submitted_request_count):
+    attempts = budget_state.get("attempts")
+    if (
+        not isinstance(attempts, list)
+        or type(submitted_request_count) is not int
+        or submitted_request_count < 0
+        or len(attempts) != submitted_request_count
+        or not all(isinstance(attempt, dict) for attempt in attempts)
+    ):
+        return {
+            "previous_usage_status": "unverifiable",
+            "previous_usage_requests_with_token_metadata": 0,
+            "previous_usage_requests_without_token_metadata": (
+                max(0, submitted_request_count)
+                if type(submitted_request_count) is int
+                else None
+            ),
+            "previous_known_usage_estimated_text_cost_usd": None,
+        }
+
+    token_usage = {"prompt": 0, "candidate": 0, "thoughts": 0}
+    complete_usage_count = 0
+    for attempt in attempts:
+        response = attempt.get("response")
+        usage = (
+            response.get("usageMetadata")
+            if isinstance(response, dict)
+            else None
+        )
+        values = {
+            name: usage.get(response_field)
+            for name, response_field in production_live_test.TOKEN_FIELDS.items()
+            if name in token_usage
+        } if isinstance(usage, dict) else {}
+        if len(values) != len(token_usage) or any(
+            type(value) is not int or value < 0
+            for value in values.values()
+        ):
+            continue
+        complete_usage_count += 1
+        for name, value in values.items():
+            token_usage[name] += value
+
+    unknown_usage_count = submitted_request_count - complete_usage_count
+    estimate = (
+        production_live_test._token_cost_estimate(token_usage)
+        if complete_usage_count or submitted_request_count == 0
+        else None
+    )
+    return {
+        "previous_usage_status": (
+            "complete"
+            if unknown_usage_count == 0
+            else "partial"
+            if complete_usage_count
+            else "unknown"
+        ),
+        "previous_usage_requests_with_token_metadata": complete_usage_count,
+        "previous_usage_requests_without_token_metadata": unknown_usage_count,
+        "previous_known_usage_estimated_text_cost_usd": estimate,
+    }
+
+
+def assess_saved_modular_continuation(run_directory, private_profile=None):
+    """Revalidate saved responses offline and report safe checkpoint options."""
+    run_directory = Path(run_directory).expanduser().resolve()
+    reports, manifest = resume_saved_comparison(
+        run_directory, private_profile
+    )
+    pipeline = "modular_experimental"
+    if pipeline not in manifest.get("pipelines", []):
+        raise ComparativeTestError(
+            "This comparison did not include the modular pipeline."
+        )
+    offline_report = reports.get(pipeline, {})
+    summary = {
+        "run_id": manifest.get("run_id"),
+        "pipeline": pipeline,
+        "offline_assessment_status": offline_report.get(
+            "status", "not_assessed"
+        ),
+        "offline_provider_requests": 0,
+        "continuation_available": False,
+        "provider_requests_previously_submitted": None,
+        "billing_uncertain_previous_requests": None,
+        "previous_usage_status": "unverifiable",
+        "previous_usage_requests_with_token_metadata": 0,
+        "previous_usage_requests_without_token_metadata": None,
+        "previous_known_usage_estimated_text_cost_usd": None,
+        "maximum_authorized_requests": manifest.get(
+            "maximum_authorized_text_requests"
+        ),
+        "additional_requests_permitted": 0,
+        "minimum_requests_for_remaining_mandatory_stages": None,
+        "last_validated_stage": None,
+        "remaining_mandatory_stages": [],
+        "adventure_status": manifest.get("adventure_status", "unknown"),
+        "checkpoint_assessment_status": "not_started",
+        "checkpoint_assessment_report": None,
+        "checkpoint_assessment_processing_stage": None,
+        "checkpoint_source": None,
+        "checkpoint_source_report": None,
+        "checkpoint_source_artifact_directory": None,
+        "recommended_next_action": (
+            "Review the offline assessment; no provider request was made."
+        ),
+    }
+    offline_history = manifest.get("offline_assessments", {})
+    if isinstance(offline_history, dict):
+        offline_history = offline_history.get(pipeline, {})
+        if isinstance(offline_history, dict):
+            previous_count = offline_history.get(
+                "provider_requests_previously_submitted"
+            )
+            uncertain_count = offline_history.get(
+                "billing_uncertain_previous_requests"
+            )
+            if type(previous_count) is int and previous_count >= 0:
+                summary["provider_requests_previously_submitted"] = (
+                    previous_count
+                )
+                summary["previous_usage_requests_without_token_metadata"] = (
+                    previous_count
+                )
+            if type(uncertain_count) is int and uncertain_count >= 0:
+                summary["billing_uncertain_previous_requests"] = (
+                    uncertain_count
+                )
+    if offline_report.get("status") == "passed":
+        summary.update({
+            "continuation_available": False,
+            "recommended_next_action": (
+                "The saved responses passed offline validation. Review the "
+                "prepared artifacts; no new generation request is required."
+            ),
+        })
+        return summary, reports, manifest
+
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    continuation_attempts = manifest.get("continuation_attempts", [])
+    if not isinstance(continuation_attempts, list):
+        summary["recommended_next_action"] = (
+            "The saved continuation history is malformed. Preserve the run and "
+            "restore its operation history before considering any new request."
+        )
+        return summary, reports, manifest
+    source_runtime_directory = None
+    source_report_path = pipeline_directory / "report.json"
+    latest_attempt = None
+    if continuation_attempts:
+        latest_attempt = continuation_attempts[-1]
+        if (
+            not isinstance(latest_attempt, dict)
+            or latest_attempt.get("pipeline") != pipeline
+            or not isinstance(latest_attempt.get("artifact_directory"), str)
+        ):
+            summary["recommended_next_action"] = (
+                "The latest continuation attempt cannot be identified safely. "
+                "Preserve all attempts; do not fall back to an older request "
+                "budget."
+            )
+            return summary, reports, manifest
+        try:
+            latest_directory = _resolve_run_artifact(
+                run_directory, latest_attempt["artifact_directory"]
+            )
+        except ComparativeTestError as error:
+            summary["recommended_next_action"] = (
+                f"{error} Preserve the run; do not fall back to an older "
+                "request budget."
+            )
+            return summary, reports, manifest
+        source_report_path = latest_directory / "report.json"
+        source_runtime_directory = latest_directory / ".runtime"
+        if source_report_path.is_file():
+            summary["checkpoint_source"] = "latest_continuation"
+        elif latest_attempt.get("status") in {"in_progress", "interrupted"}:
+            recovery_directory = (
+                source_runtime_directory / "generation-recovery"
+            )
+            archives = (
+                sorted(recovery_directory.glob("*.json"))
+                if recovery_directory.is_dir()
+                else []
+            )
+            if len(archives) != 1:
+                summary["checkpoint_source"] = "interrupted_continuation"
+                summary["recommended_next_action"] = (
+                    "The latest continuation was interrupted before a unique "
+                    "request-budget archive could be verified. Preserve all "
+                    "artifacts, check provider usage for the authorized attempt, "
+                    "and do not fall back to an older budget or repeat a request."
+                )
+                return summary, reports, manifest
+            source_report = {
+                "status": "in_progress",
+                "generation_path": pipeline,
+                "generation_recovery_archive_reference": (
+                    "generation-recovery/" + archives[0].name
+                ),
+            }
+            summary["checkpoint_source"] = "interrupted_continuation"
+        else:
+            summary["recommended_next_action"] = (
+                "The latest continuation report is missing. Earlier responses "
+                "and request counts are preserved; do not fall back to the "
+                "original run or repeat any request."
+            )
+            return summary, reports, manifest
+    else:
+        summary["checkpoint_source"] = "original_run"
+    if latest_attempt is None and not source_report_path.is_file():
+        summary["recommended_next_action"] = (
+            "The saved modular report is missing. Preserve this run and restore "
+            "its report before considering continuation."
+        )
+        return summary, reports, manifest
+    try:
+        if latest_attempt is None or source_report_path.is_file():
+            source_report = _read_json(source_report_path)
+        budget_state = _read_generation_budget_state(
+            run_directory,
+            pipeline,
+            source_report,
+            runtime_directory=source_runtime_directory,
+        )
+    except (ComparativeTestError, OSError, json.JSONDecodeError) as error:
+        summary["recommended_next_action"] = (
+            "The latest saved request budget or report could not be verified: "
+            f"{error} Preserve the original and continuation artifacts; do not "
+            "fall back to an older budget or repeat a request."
+        )
+        return summary, reports, manifest
+    if source_report_path.is_file():
+        summary["checkpoint_source_report"] = os.path.relpath(
+            source_report_path, run_directory
+        ).replace(os.sep, "/")
+    if source_runtime_directory is not None:
+        summary["checkpoint_source_artifact_directory"] = os.path.relpath(
+            source_runtime_directory.parent, run_directory
+        ).replace(os.sep, "/")
+    latest_is_interrupted = (
+        latest_attempt is not None
+        and latest_attempt.get("status") in {"in_progress", "interrupted"}
+    )
+    latest_prior_count = (
+        latest_attempt.get("prior_cumulative_provider_requests")
+        if latest_attempt is not None
+        else None
+    )
+    approved_limit = (
+        latest_attempt.get("approved_additional_requests")
+        if latest_attempt is not None
+        else None
+    )
+    saved_request_count = budget_state.get("submitted_request_count")
+    latest_attempt_inconsistent = (
+        source_report.get("generation_path") != pipeline
+        or (
+            latest_is_interrupted
+            and (
+                type(latest_prior_count) is not int
+                or type(approved_limit) is not int
+                or type(saved_request_count) is not int
+                or saved_request_count < latest_prior_count
+                or saved_request_count > latest_prior_count + approved_limit
+            )
+        )
+        or (
+            latest_attempt is not None
+            and not latest_is_interrupted
+            and (
+                source_report.get("cumulative_provider_requests")
+                != saved_request_count
+                or latest_attempt.get("cumulative_provider_requests")
+                != saved_request_count
+                or latest_attempt.get("status") != source_report.get("status")
+            )
+        )
+    )
+    if latest_attempt_inconsistent:
+        summary["recommended_next_action"] = (
+            "The latest continuation report and cumulative request archive do "
+            "not agree. Preserve the run and do not continue from an older "
+            "budget."
+        )
+        return summary, reports, manifest
+    checkpoint = budget_state.get("accepted_checkpoints")
+    accepted_stages = (
+        checkpoint.get("accepted_stages")
+        if isinstance(checkpoint, dict)
+        else None
+    )
+    if (
+        budget_state.get("pipeline") != "modular"
+        or budget_state.get("maximum_authorized_requests")
+        != summary["maximum_authorized_requests"]
+        or not isinstance(budget_state.get("approved_context"), dict)
+        or not isinstance(accepted_stages, dict)
+        or not accepted_stages
+    ):
+        summary["recommended_next_action"] = (
+            "No compatible accepted checkpoint and cumulative request budget "
+            "were found. Preserve this legacy run; continuation is unavailable."
+        )
+        return summary, reports, manifest
+    attempts = budget_state.get("attempts", [])
+    if not isinstance(attempts, list):
+        raise ComparativeTestError(
+            "The saved provider request history is malformed; continuation "
+            "was stopped."
+        )
+    uncertain_count = sum(
+        1
+        for attempt in attempts
+        if isinstance(attempt, dict)
+        and (
+            attempt.get("billing_status_uncertain") is True
+            or attempt.get("status") == "in_progress"
+            or attempt.get("billing_status") in {
+                "uncertain",
+                "uncertain_until_response",
+                "unknown",
+            }
+        )
+    )
+    prior_count = budget_state.get("submitted_request_count")
+    ceiling = summary["maximum_authorized_requests"]
+    if (
+        type(prior_count) is not int
+        or type(ceiling) is not int
+        or prior_count < 0
+        or prior_count > ceiling
+    ):
+        raise ComparativeTestError(
+            "The saved cumulative request count is invalid; continuation was "
+            "stopped."
+        )
+    summary["provider_requests_previously_submitted"] = prior_count
+    summary["billing_uncertain_previous_requests"] = uncertain_count
+    usage_summary = _previous_usage_summary(budget_state, prior_count)
+    summary.update(usage_summary)
+    if len(attempts) != prior_count or not all(
+        isinstance(attempt, dict) for attempt in attempts
+    ):
+        summary["recommended_next_action"] = (
+            "The saved provider request history does not match the cumulative "
+            "request count. Preserve the run and check provider usage; no "
+            "additional request authority is available until the history can "
+            "be verified."
+        )
+        return summary, reports, manifest
+    remaining = checkpoint.get("remaining_mandatory_stages", [])
+    if not isinstance(remaining, list) or not all(
+        isinstance(stage, str) for stage in remaining
+    ):
+        raise ComparativeTestError(
+            "The saved stage checkpoint is malformed; continuation was stopped."
+        )
+    assessment_root = (
+        run_directory
+        / "pipelines"
+        / pipeline
+        / "CONTINUATION-ASSESSMENTS"
+    )
+    assessment_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(assessment_root, 0o700)
+    attempt_id = (
+        f"{time.strftime('%Y%m%d-%H%M%S', time.localtime())}-"
+        f"{uuid.uuid4().hex[:8]}"
+    )
+    assessment_directory = assessment_root / attempt_id
+    assessment_directory.mkdir(mode=0o700, exist_ok=False)
+    if os.name == "posix":
+        os.chmod(assessment_directory, 0o700)
+    checkpoint_report, checkpoint_report_path = (
+        production_live_test.run_confirmed_live_test(
+            "",
+            confirmation="ASSESS",
+            generation_path=pipeline,
+            request_policy=manifest.get("request_policy", "strict"),
+            theme_code=manifest.get("resolved_theme_code"),
+            difficulty=manifest.get("difficulty"),
+            creative_context=creative_context_from_selection(
+                manifest.get("creative_selection")
+            ),
+            private_profile=private_profile,
+            audio_library=audio_library.AudioLibrary(
+                _resolve_frozen_audio_library(
+                    run_directory,
+                    run_directory.parent.parent,
+                    manifest,
+                ),
+                seed=False,
+            ),
+            artifact_directory=assessment_directory,
+            continuation_budget_state=budget_state,
+            approved_additional_requests=0,
+        )
+    )
+    checkpoint_report_reference = os.path.relpath(
+        checkpoint_report_path, run_directory
+    ).replace(os.sep, "/")
+    summary["checkpoint_assessment_report"] = checkpoint_report_reference
+    summary["checkpoint_assessment_status"] = checkpoint_report.get(
+        "checkpoint_assessment_status", "failed"
+    )
+    summary["checkpoint_assessment_processing_stage"] = (
+        checkpoint_report.get("processing_stage")
+    )
+    summary["checkpoint_assessment_next_action"] = checkpoint_report.get(
+        "next_action"
+    )
+    summary["adventure_status"] = checkpoint_report.get(
+        "adventure_status", "failed"
+    )
+    if checkpoint_report.get("checkpoint_assessment_status") == "complete":
+        summary.update({
+            "last_validated_stage": checkpoint_report.get(
+                "last_validated_stage"
+            ),
+            "remaining_mandatory_stages": [],
+            "provider_requests_previously_submitted": prior_count,
+            "billing_uncertain_previous_requests": uncertain_count,
+            "additional_requests_permitted": ceiling - prior_count,
+            "recommended_next_action": (
+                "All checkpointed stages passed offline revalidation. Review "
+                "the assessment artifacts; no new provider request is needed."
+            ),
+        })
+        return summary, reports, manifest
+
+    if checkpoint_report.get("checkpoint_assessment_status") != "valid_prefix":
+        summary.update({
+            "provider_requests_previously_submitted": prior_count,
+            "billing_uncertain_previous_requests": uncertain_count,
+            "additional_requests_permitted": ceiling - prior_count,
+            "recommended_next_action": (
+                checkpoint_report.get("next_action")
+                or "Offline checkpoint assessment failed. Preserve the original "
+                "responses and review the checkpoint assessment report; no "
+                "provider request was made."
+            ),
+        })
+        return summary, reports, manifest
+
+    validated_budget_state = _read_generation_budget_state(
+        run_directory,
+        pipeline,
+        checkpoint_report,
+        runtime_directory=assessment_directory / ".runtime",
+    )
+    validated_checkpoint = validated_budget_state.get("accepted_checkpoints")
+    if not isinstance(validated_checkpoint, dict):
+        summary["recommended_next_action"] = (
+            "The offline checkpoint assessment did not preserve a compatible "
+            "checkpoint archive. Preserve the run and do not continue."
+        )
+        return summary, reports, manifest
+    validated_remaining = validated_checkpoint.get(
+        "remaining_mandatory_stages"
+    )
+    validated_prior_count = validated_budget_state.get(
+        "submitted_request_count"
+    )
+    if (
+        not isinstance(validated_remaining, list)
+        or not all(isinstance(stage, str) for stage in validated_remaining)
+        or type(validated_prior_count) is not int
+        or validated_prior_count != prior_count
+    ):
+        summary["recommended_next_action"] = (
+            "The offline checkpoint assessment produced inconsistent stage or "
+            "request accounting. Preserve the run and do not continue."
+        )
+        return summary, reports, manifest
+    remaining_budget = max(0, ceiling - validated_prior_count)
+    minimum_requests = len(validated_remaining)
+    continuation_available = bool(
+        validated_remaining
+        and minimum_requests <= remaining_budget
+    )
+    summary.update({
+        "continuation_available": continuation_available,
+        "provider_requests_previously_submitted": validated_prior_count,
+        "billing_uncertain_previous_requests": uncertain_count,
+        "additional_requests_permitted": remaining_budget,
+        "minimum_requests_for_remaining_mandatory_stages": minimum_requests,
+        "last_validated_stage": validated_checkpoint.get(
+            "last_validated_stage"
+        ),
+        "remaining_mandatory_stages": list(validated_remaining),
+        "recommended_next_action": (
+            "The saved checkpoint was revalidated offline. Review the "
+            "cumulative request count, billing-uncertain requests, and "
+            "remaining ceiling. A separate explicit CONTINUE authorization is "
+            "required before any new provider request."
+            if continuation_available
+            else "The existing request ceiling cannot cover the remaining "
+            "mandatory stages. Preserve the checkpoint; no provider request "
+            "was made and the ceiling was not increased."
+        ),
+    })
+    return summary, reports, manifest
+
+
+def continue_saved_modular_comparison(
+    run_directory,
+    assessment,
+    *,
+    api_key,
+    approved_additional_requests,
+    confirmation,
+    private_profile=None,
+):
+    """Continue from accepted checkpoints after a separate bounded approval."""
+    run_directory = Path(run_directory).expanduser().resolve()
+    manifest_path = run_directory / "run-manifest.json"
+    manifest = _read_json(manifest_path)
+    pipeline = "modular_experimental"
+    if (
+        not isinstance(assessment, dict)
+        or assessment.get("run_id") != manifest.get("run_id")
+        or assessment.get("pipeline") != pipeline
+        or assessment.get("offline_provider_requests") != 0
+    ):
+        raise ComparativeTestError(
+            "A matching offline assessment is required before continuation."
+        )
+    if confirmation != "CONTINUE":
+        raise PermissionError(
+            "Separate CONTINUE authorization is required."
+        )
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ComparativeTestError(
+            "The local Gemini credential is unavailable; no provider request "
+            "was made."
+        )
+    if (
+        assessment.get("offline_assessment_status") == "passed"
+        or assessment.get("checkpoint_assessment_status") == "complete"
+    ):
+        return {
+            "status": "already_validated_offline",
+            "provider_requests_made": 0,
+            "recommended_next_action": (
+                "No continuation request is necessary; use the validated "
+                "offline assessment artifacts."
+            ),
+        }
+
+    if assessment.get("checkpoint_assessment_status") != "valid_prefix":
+        raise ComparativeTestError(
+            "The offline checkpoint assessment did not confirm a reusable "
+            "valid prefix. No provider request was made."
+        )
+    checkpoint_report_path = _resolve_run_artifact(
+        run_directory,
+        assessment.get("checkpoint_assessment_report"),
+    )
+    if not checkpoint_report_path.is_file():
+        raise ComparativeTestError(
+            "The offline checkpoint assessment report is missing. No provider "
+            "request was made."
+        )
+    checkpoint_report = _read_json(checkpoint_report_path)
+    if (
+        checkpoint_report.get("checkpoint_assessment_status") != "valid_prefix"
+        or checkpoint_report.get("actual_request_count") != 0
+        or checkpoint_report.get("operation_status") != "completed"
+    ):
+        raise ComparativeTestError(
+            "The saved checkpoint assessment is incomplete or inconsistent. "
+            "No provider request was made."
+        )
+    budget_state = _read_generation_budget_state(
+        run_directory,
+        pipeline,
+        checkpoint_report,
+        runtime_directory=checkpoint_report_path.parent / ".runtime",
+    )
+    current_remaining = (
+        budget_state.get("maximum_authorized_requests", 0)
+        - budget_state.get("submitted_request_count", 0)
+    )
+    if (
+        type(approved_additional_requests) is not int
+        or approved_additional_requests < 1
+        or approved_additional_requests
+        < assessment.get(
+            "minimum_requests_for_remaining_mandatory_stages", 1
+        )
+        or approved_additional_requests > current_remaining
+        or approved_additional_requests
+        > assessment.get("additional_requests_permitted", 0)
+    ):
+        raise ComparativeTestError(
+            "The separately approved request count exceeds the existing "
+            "per-adventure ceiling. No request was made."
+        )
+    if not assessment.get("continuation_available"):
+        raise ComparativeTestError(
+            "The offline assessment found no compatible checkpoint or remaining "
+            "request authority. No provider request was made."
+        )
+    continuation_attempts = manifest.setdefault(
+        "continuation_attempts", []
+    )
+    if not isinstance(continuation_attempts, list):
+        raise ComparativeTestError(
+            "The saved continuation history is malformed. No provider request "
+            "was made."
+        )
+
+    continuation_root = pipeline_directory / "CONTINUATIONS"
+    continuation_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(continuation_root, 0o700)
+    attempt_id = (
+        f"{time.strftime('%Y%m%d-%H%M%S', time.localtime())}-"
+        f"{uuid.uuid4().hex[:8]}"
+    )
+    continuation_directory = continuation_root / attempt_id
+    continuation_directory.mkdir(mode=0o700, exist_ok=False)
+    if os.name == "posix":
+        os.chmod(continuation_directory, 0o700)
+    authorization = {
+        "run_id": manifest["run_id"],
+        "pipeline": pipeline,
+        "confirmation": "CONTINUE",
+        "approved_additional_requests": approved_additional_requests,
+        "prior_cumulative_provider_requests": budget_state[
+            "submitted_request_count"
+        ],
+        "existing_maximum_authorized_requests": budget_state[
+            "maximum_authorized_requests"
+        ],
+        "billing_uncertain_previous_requests": assessment.get(
+            "billing_uncertain_previous_requests"
+        ),
+        "authorized_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _write_json(
+        continuation_directory / "continuation-authorization.json",
+        authorization,
+    )
+    attempt_record = {
+        "attempt_id": attempt_id,
+        "pipeline": pipeline,
+        "status": "in_progress",
+        "artifact_directory": os.path.relpath(
+            continuation_directory, run_directory
+        ).replace(os.sep, "/"),
+        "prior_cumulative_provider_requests": budget_state[
+            "submitted_request_count"
+        ],
+        "cumulative_provider_requests": budget_state[
+            "submitted_request_count"
+        ],
+        "remaining_request_budget": current_remaining,
+        "approved_additional_requests": approved_additional_requests,
+    }
+    continuation_attempts.append(attempt_record)
+    manifest["status"] = "continuation_in_progress"
+    _write_json(manifest_path, manifest)
+
+    report, report_path = production_live_test.run_confirmed_live_test(
+        api_key,
+        confirmation="CONTINUE",
+        generation_path=pipeline,
+        request_policy=manifest["request_policy"],
+        theme_code=manifest["resolved_theme_code"],
+        difficulty=manifest["difficulty"],
+        creative_context=creative_context_from_selection(
+            manifest.get("creative_selection")
+        ),
+        private_profile=private_profile,
+        audio_library=audio_library.AudioLibrary(
+            _resolve_frozen_audio_library(
+                run_directory,
+                run_directory.parent.parent,
+                manifest,
+            ),
+            seed=False,
+        ),
+        artifact_directory=continuation_directory,
+        continuation_budget_state=budget_state,
+        approved_additional_requests=approved_additional_requests,
+    )
+    report["previous_pipeline_report_preserved"] = True
+    report["previous_pipeline_report"] = os.path.relpath(
+        pipeline_directory / "report.json", run_directory
+    ).replace(os.sep, "/")
+    _write_json(report_path, report)
+    if report.get("status") == "passed":
+        label = next(
+            key for key, value in manifest.get("blind_labels", {}).items()
+            if value == pipeline
+        )
+        export_pipeline_artifacts(
+            continuation_directory,
+            report,
+            manifest["creative_selection"],
+            label,
+            private_profile=private_profile,
+        )
+    pipeline_results = manifest.setdefault("pipeline_results", {})
+    pipeline_results[pipeline] = report.get("status", "failed")
+    statuses = [
+        pipeline_results.get(name)
+        for name in manifest.get("execution_order", [])
+    ]
+    manifest["adventure_status"] = (
+        "ready"
+        if statuses and all(status == "passed" for status in statuses)
+        else "failed"
+        if statuses and all(status in {"failed", "cancelled"} for status in statuses)
+        else "incomplete"
+    )
+    attempt_record.update({
+        "status": report.get("status"),
+        "cumulative_provider_requests": report[
+            "cumulative_provider_requests"
+        ],
+        "remaining_request_budget": report["remaining_request_budget"],
+        "approved_additional_requests": approved_additional_requests,
+    })
+    manifest["status"] = (
+        "completed"
+        if manifest["adventure_status"] == "ready"
+        else "continued_with_failures"
+        if report.get("status") != "passed"
+        else "continued_incomplete"
+    )
+    _write_json(manifest_path, manifest)
+    _write_json(
+        run_directory / "OWNER-COMPARISON-REPORT.json",
+        {
+            "run_id": manifest["run_id"],
+            "adventure_status": manifest["adventure_status"],
+            "pipeline_results": pipeline_results,
+            "continuation_report": report,
+            "continuation_assessment": assessment,
+            "continuation_attempts": continuation_attempts,
+            "recommended_next_action": report.get("next_action"),
+        },
+    )
+    export_android_review_packages(run_directory, private_profile)
+    return report, manifest
 
 
 def representative_scene_candidates(case):
@@ -2159,13 +3237,7 @@ def _write_audio_comparison_report(run_directory):
 
 
 def _record_audio_attempt(path, attempt):
-    attempts = attempt.setdefault("attempts", [])
-    attempts.append({
-        key: copy.deepcopy(value)
-        for key, value in attempt.items()
-        if key != "attempts"
-    })
-    _write_json(path, attempt)
+    _write_json(path, copy.deepcopy(attempt))
 
 
 def _audio_usage_cost(journal):
@@ -2325,6 +3397,301 @@ def _saved_audio_report(audio_directory, scene, pipeline, manifest):
             "audio_catalogue_sha256"
         ),
     }
+
+
+def remix_saved_scene_offline(
+    *,
+    run_directory,
+    pipeline,
+    scene_id,
+    attempt_id,
+    results_root,
+):
+    """Create a new local mix from saved telephone speech without provider calls."""
+    run_directory = Path(run_directory).expanduser().resolve()
+    results_root = Path(results_root).expanduser().resolve()
+    try:
+        run_directory.relative_to(results_root)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected comparison is outside the configured results folder."
+        ) from None
+
+    manifest = _read_json(run_directory / "run-manifest.json")
+    if (
+        not isinstance(pipeline, str)
+        or not re.fullmatch(r"[a-z0-9_-]{1,48}", pipeline)
+        or pipeline not in manifest.get("pipelines", [])
+    ):
+        raise ComparativeTestError(
+            "The selected pipeline is not part of this comparison."
+        )
+    match = re.fullmatch(r"stage-(\d{2})", scene_id)
+    if match is None:
+        raise ComparativeTestError(
+            "Offline remixing is available only for saved investigation stages."
+        )
+    stage_index = int(match.group(1)) - 1
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    try:
+        pipeline_directory.resolve().relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected pipeline artifacts are outside this comparison."
+        ) from None
+    state, _runtime_directory = _load_state_for_pipeline(pipeline_directory)
+    stages = state.get("case", {}).get("stages", [])
+    if not isinstance(stages, list) or not 0 <= stage_index < len(stages):
+        raise ComparativeTestError(
+            "The selected saved stage is unavailable; its source data was preserved."
+        )
+
+    audio_directory = (
+        pipeline_directory / "AUDIO" / scene_id / attempt_id
+    ).resolve()
+    try:
+        audio_directory.relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The selected saved audio is outside this comparison."
+        ) from None
+    speech_path = audio_directory / "telephone-speech-only.wav"
+    if not speech_path.is_file():
+        raise ComparativeTestError(
+            "The saved telephone speech-only WAV is unavailable. No speech was "
+            "regenerated and no source recording was changed."
+        )
+    try:
+        speech_path.resolve(strict=True).relative_to(run_directory)
+    except (OSError, ValueError):
+        raise ComparativeTestError(
+            "The saved speech WAV is outside this comparison or unavailable."
+        ) from None
+    try:
+        with wave.open(str(speech_path), "rb") as wav_file:
+            if (
+                wav_file.getnchannels() != 1
+                or wav_file.getsampwidth() != 2
+                or wav_file.getframerate() != audio_mixer.SAMPLE_RATE
+                or wav_file.getnframes() <= 0
+                or wav_file.getnframes()
+                > audio_mixer.SAMPLE_RATE * audio_mixer.MAX_MIX_DURATION_SECONDS
+            ):
+                raise ComparativeTestError(
+                    "The saved speech WAV is not valid, bounded mono 8 kHz, "
+                    "16-bit audio."
+                )
+    except (OSError, EOFError, wave.Error) as error:
+        raise ComparativeTestError(
+            "The saved speech WAV could not be read; it was preserved."
+        ) from error
+
+    library_root = _resolve_frozen_audio_library(
+        run_directory, results_root, manifest
+    )
+    catalogue_path = library_root / "catalog.v1.json"
+    catalogue_sha256 = hashlib.sha256(catalogue_path.read_bytes()).hexdigest()
+    expected_catalogue_sha256 = manifest.get("audio_catalogue_sha256")
+    if (
+        not isinstance(expected_catalogue_sha256, str)
+        or catalogue_sha256 != expected_catalogue_sha256
+    ):
+        raise ComparativeTestError(
+            "The saved audio catalogue does not match the comparison's frozen "
+            "catalogue fingerprint. Preserve the source and restore the original "
+            "comparison snapshot before remixing."
+        )
+
+    library = audio_library.AudioLibrary(library_root, seed=False)
+    stage = stages[stage_index]
+    with (
+        patch.object(engine, "AUDIO_LIBRARY", library),
+        patch.object(engine, "AUDIO_PRODUCTION_ENABLED", True),
+    ):
+        cues = engine._snapshot_stage_audio_cues(
+            state, stage, stage_index, "offline-remix"
+        )
+
+    settings = {
+        "music_enabled": True,
+        "ambience_enabled": True,
+        "sound_effects_enabled": True,
+        "speech_only": False,
+        "overall_background_gain_db": 0.0,
+    }
+    source_bytes = speech_path.read_bytes()
+    diagnostics = {}
+    mixed_bytes = audio_mixer.mix_telephone_wav(
+        source_bytes,
+        cues,
+        library,
+        settings=settings,
+        diagnostics=diagnostics,
+    )
+    journal_path = audio_directory / "tts-request-journal.json"
+    previous_requests_known = journal_path.is_file()
+    previous_journal = (
+        _read_json(journal_path) if previous_requests_known else {}
+    )
+    previous_attempts = previous_journal.get("attempts", [])
+    if not isinstance(previous_attempts, list):
+        raise ComparativeTestError(
+            "The saved TTS request journal is malformed; preserve the audio "
+            "attempt and review its billing history before continuing."
+        )
+    confirmed_previous_requests = sum(
+        isinstance(attempt, dict)
+        and attempt.get("status") in {"succeeded", "failed"}
+        for attempt in previous_attempts
+    )
+    uncertain_previous_submissions = sum(
+        isinstance(attempt, dict)
+        and attempt.get("status") == "in_progress"
+        for attempt in previous_attempts
+    )
+    uncertain_previous_requests = sum(
+        isinstance(attempt, dict)
+        and (
+            attempt.get("status") == "in_progress"
+            or attempt.get("billing_status") == "uncertain_until_response"
+        )
+        for attempt in previous_attempts
+    )
+    saved_audio_report_path = audio_directory / "audio-report.json"
+    saved_audio_report = {}
+    saved_audio_report_status = "not_saved"
+    if saved_audio_report_path.is_file():
+        try:
+            saved_audio_report = _read_json(saved_audio_report_path)
+            saved_audio_report_status = "available"
+        except ComparativeTestError:
+            saved_audio_report_status = "unreadable; estimate unavailable"
+    prior_estimate = saved_audio_report.get("partial_cost_estimate_usd")
+    if (
+        isinstance(prior_estimate, bool)
+        or not isinstance(prior_estimate, (int, float))
+        or prior_estimate < 0
+    ):
+        prior_estimate = None
+    remix_root = audio_directory / "OFFLINE-REMIX"
+    remix_root.mkdir(parents=True, exist_ok=True)
+    try:
+        remix_root.resolve().relative_to(run_directory)
+    except ValueError:
+        raise ComparativeTestError(
+            "The offline remix output folder is outside this comparison."
+        ) from None
+    remix_directory = remix_root / (
+        time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    remix_directory.mkdir()
+    output_path = remix_directory / "telephone-remixed-local.wav"
+    temporary_path = output_path.with_name(output_path.name + ".tmp")
+    report_path = remix_directory / "offline-remix-report.json"
+    report_text_path = remix_directory / "offline-remix-report.txt"
+    try:
+        temporary_path.write_bytes(mixed_bytes)
+        os.replace(temporary_path, output_path)
+        with wave.open(str(output_path), "rb") as wav_file:
+            duration_seconds = round(
+                wav_file.getnframes() / wav_file.getframerate(), 3
+            )
+        report = {
+            "operation_status": "completed",
+            "asset_status": "remixed_locally",
+            "operation": "offline_saved_speech_remix",
+            "run_id": manifest.get("run_id"),
+            "pipeline": pipeline,
+            "scene_id": scene_id,
+            "attempt_id": attempt_id,
+            "provider_requests": 0,
+            "previous_submitted_tts_requests": (
+                confirmed_previous_requests if previous_requests_known else None
+            ),
+            "previous_journaled_tts_attempts": (
+                len(previous_attempts) if previous_requests_known else None
+            ),
+            "previous_submission_uncertain_attempts": (
+                uncertain_previous_submissions
+                if previous_requests_known
+                else None
+            ),
+            "previous_billing_uncertain_requests": (
+                uncertain_previous_requests if previous_requests_known else None
+            ),
+            "previous_known_list_price_estimate_usd": (
+                prior_estimate
+            ),
+            "previous_audio_report_status": saved_audio_report_status,
+            "previous_billing_certainty": (
+                "uncertain"
+                if uncertain_previous_requests
+                else "provider responses recorded; provider invoice not verified"
+                if previous_requests_known
+                else "unknown; no request journal was saved"
+            ),
+            "speech_regenerated": False,
+            "source_path": str(speech_path),
+            "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "source_preserved": True,
+            "audio_catalogue_sha256": catalogue_sha256,
+            "selected_cues": [
+                {
+                    "asset_id": cue.get("asset_id"),
+                    "revision": cue.get("revision"),
+                    "category": cue.get("category"),
+                    "placement": cue.get("placement"),
+                }
+                for cue in cues
+            ],
+            "mix_diagnostics": diagnostics,
+            "output_path": str(output_path),
+            "output_sha256": hashlib.sha256(mixed_bytes).hexdigest(),
+            "duration_seconds": duration_seconds,
+            "next_action": (
+                "Listen to the local derivative. The original speech-only WAV "
+                "and saved audio attempts remain unchanged."
+            ),
+            "report_path": str(report_text_path),
+        }
+        report_text_path.write_text(
+            "\n".join((
+                "BooMyers offline audio remix report",
+                "Operation status: completed",
+                "Asset status: remixed locally",
+                f"Run: {manifest.get('run_id', 'unknown')}",
+                f"Pipeline: {pipeline}",
+                f"Stage: {scene_id}",
+                f"Provider requests: 0",
+                "Prior submitted TTS requests: "
+                f"{report['previous_submitted_tts_requests']}",
+                "Prior journaled TTS attempts: "
+                f"{report['previous_journaled_tts_attempts']}",
+                "Prior submission-uncertain attempts: "
+                f"{report['previous_submission_uncertain_attempts']}",
+                "Prior billing-uncertain requests: "
+                f"{report['previous_billing_uncertain_requests']}",
+                "Prior known list-price estimate (not an invoice): "
+                f"{report['previous_known_list_price_estimate_usd']}",
+                f"Prior billing certainty: {report['previous_billing_certainty']}",
+                "Prior audio report: "
+                f"{report['previous_audio_report_status']}",
+                "Speech regenerated: no",
+                f"Source preserved: {speech_path}",
+                f"Local derivative: {output_path}",
+                f"Duration: {duration_seconds} seconds",
+                f"Next action: {report['next_action']}",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        _write_json(report_path, report)
+        return report
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def synthesize_representative_scene(
@@ -2521,6 +3888,9 @@ def synthesize_representative_scene(
 
     speech_only_mix_durations = []
     local_mix_durations = []
+    speech_only_mix_diagnostics = []
+    local_mix_diagnostics = []
+    mix_diagnostics = {}
     captured_segments = []
     output_speech = audio_directory / "telephone-speech-only.wav"
     output_mixed = audio_directory / "telephone-mixed.wav"
@@ -2542,12 +3912,19 @@ def synthesize_representative_scene(
         essential_sequence_pcm=None,
         segment_boundaries=(),
         segment_gaps=(),
+        diagnostics=None,
     ):
         speech_wav = Path(output_wav).read_bytes()
         speech_started = time.monotonic()
         if essential_sequence_pcm is None and not audio_cues:
             speech_only_wav = speech_wav
+            speech_only_diagnostic = {
+                "status": "reused_speech_without_local_remix",
+                "reason": "No cues or required sound sequence were supplied.",
+                "cues": [],
+            }
         else:
+            speech_only_diagnostic = {}
             speech_only_wav = audio_mixer.mix_telephone_wav(
                 speech_wav,
                 [],
@@ -2556,7 +3933,9 @@ def synthesize_representative_scene(
                 segment_boundaries=segment_boundaries,
                 segment_gaps=segment_gaps,
                 essential_sequence_pcm=essential_sequence_pcm,
+                diagnostics=speech_only_diagnostic,
             )
+        speech_only_mix_diagnostics.append(speech_only_diagnostic)
         output_speech.write_bytes(speech_only_wav)
         speech_only_mix_durations.append(
             round(time.monotonic() - speech_started, 3)
@@ -2570,7 +3949,9 @@ def synthesize_representative_scene(
             essential_sequence_pcm=essential_sequence_pcm,
             segment_boundaries=segment_boundaries,
             segment_gaps=segment_gaps,
+            diagnostics=diagnostics,
         )
+        local_mix_diagnostics.append(copy.deepcopy(diagnostics or {}))
         local_mix_durations.append(round(time.monotonic() - mix_started, 3))
         return result
 
@@ -2620,6 +4001,7 @@ def synthesize_representative_scene(
                 update_latest=False,
                 write_fallback=False,
                 mix_settings=mix_settings,
+                mix_diagnostics=mix_diagnostics,
             )
             return
 
@@ -2654,6 +4036,7 @@ def synthesize_representative_scene(
                 "success_ending_production_directions", []
             ),
             mix_settings=mix_settings,
+            mix_diagnostics=mix_diagnostics,
             **dialogue_options,
         )
 
@@ -2737,6 +4120,14 @@ def synthesize_representative_scene(
         ),
         "speech_only_local_mix_duration_seconds": speech_only_mix_durations,
         "local_mix_duration_seconds": local_mix_durations,
+        "speech_only_mix_diagnostics": speech_only_mix_diagnostics,
+        "local_mix_diagnostics": local_mix_diagnostics,
+        "mix_diagnostics": mix_diagnostics,
+        "mix_contribution_note": (
+            "Measured cue contributions are isolated post-headroom sample levels; "
+            "they do not establish perceptual audibility. Owner listening remains "
+            "required."
+        ),
         "actual_audio_durations_seconds": {},
         "output_files": {},
         "audio_cue_count": scene.get("audio_cue_count", 0),
@@ -3077,8 +4468,144 @@ def _run_text_comparison(results_root):
     }
 
 
-def _resume_text_comparison():
-    directory = Path(input("Comparison folder to resume: ").strip()).expanduser()
+def _existing_comparison_directories(results_root):
+    comparison_root = Path(results_root) / "comparisons"
+    if not comparison_root.is_dir():
+        return []
+    return sorted(
+        (
+            path for path in comparison_root.iterdir()
+            if path.is_dir() and (path / "run-manifest.json").is_file()
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def _choose_comparison_directory(results_root, prompt):
+    directories = _existing_comparison_directories(results_root)
+    if not directories:
+        raise ComparativeTestError(
+            "No saved comparison runs were found in the selected results folder."
+        )
+    labels = []
+    for path in directories:
+        try:
+            manifest = _read_json(path / "run-manifest.json")
+            labels.append(
+                f"{path.name} — {manifest.get('theme_name', 'unknown theme')}, "
+                f"difficulty {manifest.get('difficulty', '?')}, "
+                f"{manifest.get('status', 'unknown status')}"
+            )
+        except (OSError, ValueError):
+            labels.append(f"{path.name} — manifest needs review")
+    labels.append("Enter a different comparison folder")
+    selected = _choose(prompt, labels)
+    if selected == len(directories):
+        explicit = input(
+            "Comparison folder to open (Enter to cancel): "
+        ).strip()
+        if not explicit:
+            return None
+        directory = Path(explicit).expanduser().resolve()
+    else:
+        directory = directories[selected].resolve()
+    if not (directory / "run-manifest.json").is_file():
+        raise ComparativeTestError(
+            "The selected comparison folder has no valid run manifest."
+        )
+    return directory
+
+
+def _offline_remix_saved_audio_action(results_root):
+    run_directory = _choose_comparison_directory(
+        results_root,
+        "Select a comparison containing saved speech-only audio:",
+    )
+    if run_directory is None:
+        return {
+            "status": "cancelled",
+            "message": "No comparison was selected.",
+        }
+    manifest = _read_json(run_directory / "run-manifest.json")
+    pipelines = [
+        pipeline
+        for pipeline in manifest.get("pipelines", [])
+        if (
+            run_directory / "pipelines" / pipeline / "report.json"
+        ).is_file()
+    ]
+    if not pipelines:
+        raise ComparativeTestError(
+            "No saved pipeline artifacts are available for offline remixing."
+        )
+    pipeline = pipelines[_choose("Select the saved pipeline:", pipelines)]
+    pipeline_directory = run_directory / "pipelines" / pipeline
+    state, _runtime_directory = _load_state_for_pipeline(pipeline_directory)
+    scenes = representative_scene_candidates(state.get("case", {}))
+    audio_root = pipeline_directory / "AUDIO"
+    available_scenes = [
+        scene for scene in scenes
+        if scene["scene_id"].startswith("stage-")
+        and any(
+            path.is_dir()
+            and (path / "telephone-speech-only.wav").is_file()
+            for path in (audio_root / scene["scene_id"]).glob("*")
+        )
+    ]
+    if not available_scenes:
+        raise ComparativeTestError(
+            "No saved investigation-stage speech-only WAVs were found. "
+            "No TTS request was made."
+        )
+    scene = available_scenes[_choose(
+        "Select the saved investigation stage to remix locally:",
+        [
+            f"{item['scene_id']} — {', '.join(item['speakers']) or 'saved dialogue'}"
+            for item in available_scenes
+        ],
+    )]
+    attempt_directories = sorted(
+        (
+            path for path in (audio_root / scene["scene_id"]).glob("*")
+            if path.is_dir() and (path / "telephone-speech-only.wav").is_file()
+        ),
+        key=lambda path: path.name,
+    )
+    attempt_directory = attempt_directories[_choose(
+        "Select the saved speech attempt; its source will remain unchanged:",
+        [path.name for path in attempt_directories],
+    )]
+    report = remix_saved_scene_offline(
+        run_directory=run_directory,
+        pipeline=pipeline,
+        scene_id=scene["scene_id"],
+        attempt_id=attempt_directory.name,
+        results_root=results_root,
+    )
+    print("Offline remix completed; no provider request was made.")
+    print(f"Saved speech preserved: {report['source_path']}")
+    print(f"Local remix: {report['output_path']}")
+    print(f"Readable report: {report['report_path']}")
+    return {
+        "status": report["operation_status"],
+        "asset_status": report["asset_status"],
+        "actual_provider_requests": report["provider_requests"],
+        "result_location": report["output_path"],
+        "report_path": report["report_path"],
+    }
+
+
+def _resume_text_comparison(results_root):
+    directory = _choose_comparison_directory(
+        results_root,
+        "Select a saved comparison for offline response validation:",
+    )
+    if directory is None:
+        return {
+            "status": "cancelled",
+            "message": "No comparison was selected.",
+        }
     manifest = _read_json(directory / "run-manifest.json")
     private_profile = None
     if manifest.get("personalisation_selected"):
@@ -3088,11 +4615,72 @@ def _resume_text_comparison():
                 "Select the same local private profile before resuming this run."
             )
     reports, manifest = resume_saved_comparison(directory, private_profile)
-    print("Saved responses were revalidated offline; no API request was made.")
-    print(f"Comparison status: {manifest.get('status')}")
-    for pipeline, report in reports.items():
-        print(f"  {pipeline}: {report.get('status')}")
-    return {"status": manifest.get("status", "completed"), "items": []}
+    saved_response_reuse_count = sum(
+        item.get("saved_responses_reused", 0)
+        for item in manifest.get("offline_assessments", {}).values()
+        if isinstance(item, dict)
+        and isinstance(item.get("saved_responses_reused", 0), int)
+    )
+    provider_requests_previously_submitted = sum(
+        item.get("provider_requests_previously_submitted", 0)
+        for item in manifest.get("offline_assessments", {}).values()
+        if isinstance(item, dict)
+        and isinstance(
+            item.get("provider_requests_previously_submitted", 0), int
+        )
+    )
+    billing_uncertain_previous_requests = sum(
+        item.get("billing_uncertain_previous_requests", 0)
+        for item in manifest.get("offline_assessments", {}).values()
+        if isinstance(item, dict)
+        and isinstance(
+            item.get("billing_uncertain_previous_requests", 0), int
+        )
+    )
+    print("Offline assessment completed; no provider request was made.")
+    print(f"Saved responses reused offline: {saved_response_reuse_count}")
+    print(f"Operation status: {manifest.get('status')}")
+    print(f"Adventure status: {manifest.get('adventure_status', 'unknown')}")
+    for pipeline in manifest.get("execution_order", []):
+        report = reports.get(pipeline, {})
+        assessment = manifest.get("offline_assessments", {}).get(pipeline, {})
+        status = manifest.get("pipeline_results", {}).get(
+            pipeline, report.get("status", "not recorded")
+        )
+        print(f"  {pipeline}: {status}")
+        if assessment.get("processing_stage"):
+            print(f"    Processing stage: {assessment['processing_stage']}")
+        if "saved_responses_reused" in assessment:
+            print(
+                "    Saved responses reused offline: "
+                f"{assessment['saved_responses_reused']}"
+            )
+        if assessment.get("assessment_artifact_directory"):
+            print(
+                "    Assessment artifacts: "
+                f"{assessment['assessment_artifact_directory']}"
+            )
+    return {
+        "status": manifest.get("status", "completed"),
+        "adventure_status": manifest.get("adventure_status", "unknown"),
+        "result_location": str(directory.resolve()),
+        "saved_response_reuse_count": saved_response_reuse_count,
+        "actual_provider_requests": 0,
+        "provider_requests_previously_submitted": (
+            provider_requests_previously_submitted
+        ),
+        "billing_uncertain_previous_requests": (
+            billing_uncertain_previous_requests
+        ),
+        "billing_certainty": (
+            "uncertain"
+            if billing_uncertain_previous_requests
+            else "prior requests journaled; provider invoice not verified"
+        ),
+        "pipeline_results": manifest.get("pipeline_results", {}),
+        "offline_assessments": manifest.get("offline_assessments", {}),
+        "items": [],
+    }
 
 
 def _export_android_review_action():
@@ -3222,6 +4810,8 @@ def _run_audio_scene(results_root):
             "status": "completed",
             "result_location": str(selected_attempt),
         }
+
+
     turns = []
     state, _runtime = _load_state_for_pipeline(
         run_directory / "pipelines" / pipeline
@@ -3336,6 +4926,182 @@ def _run_audio_scene(results_root):
     return {
         "status": report.get("status", "completed"),
         "result_location": str(report.get("attempt_directory", scene_directory)),
+    }
+
+
+def _continue_modular_comparison_action(results_root):
+    directory = _choose_comparison_directory(
+        results_root,
+        "Select an existing comparison for offline checkpoint assessment:",
+    )
+    if directory is None:
+        return {
+            "status": "cancelled",
+            "message": "No comparison was selected.",
+        }
+    manifest = _read_json(directory / "run-manifest.json")
+    if manifest.get("personalisation_selected"):
+        private_profile = _choose_private_profile()
+        if private_profile is None:
+            raise ComparativeTestError(
+                "Select the same local private profile before assessing this run."
+            )
+    else:
+        private_profile = None
+
+    assessment, reports, manifest = assess_saved_modular_continuation(
+        directory, private_profile
+    )
+    print("Offline assessment completed; no provider request was made.")
+    print(
+        "Saved-response offline validation: "
+        f"{assessment['offline_assessment_status']}."
+    )
+    print(
+        "Checkpoint assessment: "
+        f"{assessment['checkpoint_assessment_status']}; adventure status: "
+        f"{assessment['adventure_status']}."
+    )
+    if assessment.get("checkpoint_assessment_processing_stage"):
+        print(
+            "Checkpoint assessment stopped at: "
+            f"{assessment['checkpoint_assessment_processing_stage']}."
+        )
+    if assessment.get("last_validated_stage"):
+        print(
+            "Last accepted checkpoint: "
+            f"{assessment['last_validated_stage']}."
+        )
+    if assessment.get("remaining_mandatory_stages"):
+        print(
+            "Mandatory stages remaining: "
+            + ", ".join(assessment["remaining_mandatory_stages"])
+            + "."
+        )
+    if assessment.get("provider_requests_previously_submitted") is not None:
+        authorized_limit = assessment["maximum_authorized_requests"]
+        authorized_display = (
+            str(authorized_limit)
+            if type(authorized_limit) is int
+            else "unknown ceiling"
+        )
+        uncertain_count = assessment["billing_uncertain_previous_requests"]
+        uncertain_display = (
+            str(uncertain_count)
+            if type(uncertain_count) is int
+            else "unknown count"
+        )
+        print(
+            "Provider requests: "
+            f"{assessment['provider_requests_previously_submitted']} submitted "
+            f"of {authorized_display} authorized; "
+            f"{uncertain_display} billing-uncertain; "
+            f"{assessment['additional_requests_permitted']} remain available."
+        )
+        known_usage = assessment[
+            "previous_usage_requests_with_token_metadata"
+        ]
+        unknown_usage = assessment[
+            "previous_usage_requests_without_token_metadata"
+        ]
+        estimated_cost = assessment[
+            "previous_known_usage_estimated_text_cost_usd"
+        ]
+        if estimated_cost is None:
+            cost_detail = "no current list-price estimate is available"
+        else:
+            cost_detail = (
+                f"known list-price usage estimate is "
+                f"US${estimated_cost:.6f}"
+            )
+        unknown_usage_detail = (
+            f"token usage is unavailable for {unknown_usage} request(s)"
+            if type(unknown_usage) is int
+            else "the number of requests with unavailable token usage is unknown"
+        )
+        print(
+            "Previous provider usage: complete token metadata for "
+            f"{known_usage} request(s); {cost_detail}; {unknown_usage_detail}. "
+            "The estimate is not a provider invoice."
+        )
+        minimum_requests = assessment.get(
+            "minimum_requests_for_remaining_mandatory_stages"
+        )
+        if minimum_requests is not None:
+            print(
+                "Minimum requests for the remaining mandatory stages: "
+                f"{minimum_requests}."
+            )
+    print(assessment["recommended_next_action"])
+
+    result = {
+        "status": "offline_assessment_completed",
+        "adventure_status": assessment.get(
+            "adventure_status", manifest.get("adventure_status", "unknown")
+        ),
+        "result_location": str(directory),
+        "continuation_assessment": assessment,
+        "provider_requests_made": 0,
+        "recommended_next_action": assessment.get(
+            "recommended_next_action"
+        ),
+    }
+    if not assessment.get("continuation_available"):
+        return result
+    choice = _choose(
+        "Paid continuation is optional and requires separate approval:",
+        [
+            "Stop after offline assessment",
+            "Authorize bounded continuation",
+        ],
+    )
+    if choice == 0:
+        return result
+    if assessment["billing_uncertain_previous_requests"]:
+        print(
+            "At least one previous request may already have been billed. "
+            "This continuation will not repeat it, but new authorized requests "
+            "may incur additional cost."
+        )
+    api_key = _owner_api_key()
+    maximum_additional = assessment["additional_requests_permitted"]
+    try:
+        approved_additional = int(input(
+            "Number of additional requests to authorize "
+            f"({assessment['minimum_requests_for_remaining_mandatory_stages']}"
+            f"-{maximum_additional}): "
+        ).strip())
+    except ValueError as error:
+        raise ComparativeTestError(
+            "Enter a whole-number request authorization."
+        ) from error
+    if input(
+        "Confirm the cumulative budget above and type CONTINUE: "
+    ).strip() != "CONTINUE":
+        print("Continuation was not authorized; no provider request was made.")
+        return result
+    report, continued_manifest = continue_saved_modular_comparison(
+        directory,
+        assessment,
+        api_key=api_key,
+        approved_additional_requests=approved_additional,
+        confirmation="CONTINUE",
+        private_profile=private_profile,
+    )
+    print(
+        f"Continuation status: {report['status']}; cumulative provider requests: "
+        f"{report['cumulative_provider_requests']}/"
+        f"{report['maximum_request_count']}; "
+        f"{report['remaining_request_budget']} remain."
+    )
+    return {
+        "status": "continuation_completed",
+        "adventure_status": continued_manifest.get(
+            "adventure_status", "unknown"
+        ),
+        "result_location": str(directory),
+        "continuation_report": report,
+        "provider_requests_made": report["actual_request_count"],
     }
 
 
@@ -4099,6 +5865,8 @@ def main(argv=None):
         "Export validated diagnostic audio assets for later transfer",
         "Import a validated audio bundle into isolated test storage",
         "Open the results folder",
+        "Assess and continue an incomplete modular adventure",
+        "Remix saved Stage audio offline without regenerating speech",
         "Exit",
     )
     operation = "Starting diagnostic"
@@ -4141,7 +5909,7 @@ def main(argv=None):
         if action == 0:
             operation_result = _run_text_comparison(results_root)
         elif action == 1:
-            operation_result = _resume_text_comparison()
+            operation_result = _resume_text_comparison(results_root)
         elif action == 2:
             operation_result = _run_audio_scene(results_root)
         elif action == 3:
@@ -4208,6 +5976,14 @@ def main(argv=None):
                 "status": "completed",
                 "result_location": str(results_root),
             }
+        elif action == 12:
+            operation_result = _continue_modular_comparison_action(
+                results_root
+            )
+        elif action == 13:
+            operation_result = _offline_remix_saved_audio_action(
+                results_root
+            )
         else:
             status = "completed"
             write_report = False

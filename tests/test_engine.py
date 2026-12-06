@@ -722,6 +722,15 @@ class MysteryEngineTests(unittest.TestCase):
         self.assertIn("previously_available_clues", review_prompt)
         self.assertIn("traditional dial-letter mapping", review_prompt)
         self.assertIn("answer-blind workflow by instruction and ordering", review_prompt)
+        normalized_review_prompt = " ".join(review_prompt.split())
+        self.assertIn(
+            "already presented in the answer order",
+            normalized_review_prompt,
+        )
+        self.assertIn(
+            "across multiple hints or clauses",
+            normalized_review_prompt,
+        )
         self.assertLess(
             review_prompt.index("Independent-solving input"),
             review_prompt.index("Post-solve audit"),
@@ -778,6 +787,32 @@ class MysteryEngineTests(unittest.TestCase):
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 engine.GeminiTextConfig(*values)
+
+    def test_gemini_text_request_honours_a_bounded_stage_timeout(self):
+        response = {
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{"text": '{"ok": true}'}]},
+            }]
+        }
+        with patch.object(engine, "api_post", return_value=response) as post:
+            self.assertEqual(
+                engine.gemini_text_json(
+                    "safe prompt",
+                    "test-key",
+                    request_purpose="story_generation",
+                    request_timeout_seconds=45,
+                ),
+                {"ok": True},
+            )
+        self.assertEqual(post.call_args.kwargs["timeout"], 45)
+        with self.assertRaises(ValueError):
+            engine.gemini_text_json(
+                "safe prompt",
+                "test-key",
+                request_purpose="story_generation",
+                request_timeout_seconds=301,
+            )
 
     def test_api_post_uses_key_header_and_classifies_timeouts_without_url_secrets(self):
         class FakeResponse:
@@ -1763,6 +1798,89 @@ class MysteryEngineTests(unittest.TestCase):
                     billing_uncertain,
                 )
 
+    def test_continuation_budget_carries_prior_requests_and_requires_new_limit(self):
+        checkpoint = {
+            "schema_version": 1,
+            "binding_sha256": "a" * 64,
+            "last_validated_stage": "modular_radio_drama_writer",
+            "remaining_mandatory_stages": ["modular_puzzle_review"],
+            "accepted_stages": {
+                "modular_story_architect": {"status": "accepted", "output": {}},
+            },
+        }
+        with tempfile.TemporaryDirectory() as original_directory:
+            with (
+                patch.object(engine, "BASE_DIR", original_directory),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    side_effect=[{"accepted": index} for index in range(3)],
+                ),
+            ):
+                original = engine.GenerationRequestBudget(
+                    "modular", maximum_requests=5
+                )
+                original.record_context({"theme_code": "11"})
+                original.record_checkpoint(checkpoint)
+                for index in range(3):
+                    original.request(
+                        f"stage {index}",
+                        "offline-test-key",
+                        f"stage_{index}",
+                    )
+                original.finish("failed", {"category": "interrupted"})
+                prior_state = json.loads(
+                    Path(
+                        original_directory, original.report_reference
+                    ).read_text(encoding="utf-8")
+                )
+
+        with tempfile.TemporaryDirectory() as continuation_directory:
+            with (
+                patch.object(engine, "BASE_DIR", continuation_directory),
+                patch.object(
+                    engine,
+                    "gemini_text_json",
+                    return_value={"accepted": "continuation"},
+                ) as generator,
+            ):
+                continued = engine.GenerationRequestBudget(
+                    "modular",
+                    maximum_requests=5,
+                    resume_state=prior_state,
+                    additional_request_limit=1,
+                )
+                self.assertEqual(continued.request_count, 3)
+                self.assertTrue(continued.can_request())
+                self.assertFalse(continued.can_request(reserve_after=1))
+                continued.request(
+                    "remaining review",
+                    "offline-test-key",
+                    "modular_puzzle_review",
+                )
+                self.assertEqual(continued.request_count, 4)
+                self.assertFalse(continued.can_request())
+                with self.assertRaises(engine.GeminiGenerationError):
+                    continued.request(
+                        "extra request",
+                        "offline-test-key",
+                        "modular_story_editor",
+                    )
+                continued.finish("failed", {"category": "authorized_limit_reached"})
+                continued_report = json.loads(
+                    Path(
+                        continuation_directory,
+                        continued.report_reference,
+                    ).read_text(encoding="utf-8")
+                )
+
+        self.assertEqual(generator.call_count, 1)
+        self.assertEqual(continued_report["starting_request_count"], 3)
+        self.assertEqual(continued_report["submitted_request_count"], 4)
+        self.assertEqual(continued_report["additional_request_limit"], 1)
+        self.assertEqual(continued_report["accepted_checkpoints"], checkpoint)
+        self.assertEqual(len(continued_report["continuation_history"]), 1)
+
     def test_preparation_deadline_exhaustion_is_reported_at_the_current_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             progress = []
@@ -2075,10 +2193,100 @@ class MysteryEngineTests(unittest.TestCase):
         ]
         self.assertEqual(len(retry_parts), 2)
         self.assertEqual(retry_parts[0]["speechMetadata"]["style"], direction)
-        self.assertNotIn("speechMetadata", retry_parts[1])
+        self.assertEqual(retry_parts[1]["speechMetadata"]["style"], direction)
+        self.assertEqual(
+            [call.args[0] for call in retry_post.call_args_list],
+            [engine.TTS_PRIMARY_MODEL, engine.TTS_FALLBACK_MODEL],
+        )
         self.assertTrue(all(
             part["text"] == "The evidence is clear." for part in retry_parts
         ))
+
+    def test_stage_performance_directions_are_applied_only_to_their_speaker_and_scene(self):
+        profiles = {
+            "Mara Vale": {"voice": "Aoede", "style": "Measured British delivery."},
+            "Elias Fen": {"voice": "Charon", "style": "Plain American delivery."},
+        }
+        turns = [
+            {"speaker": "Mara Vale", "text": "The water is rising."},
+            {"speaker": "Elias Fen", "text": "We should leave."},
+        ]
+        directions = [
+            {
+                "scene": "investigation",
+                "speaker": "Mara Vale",
+                "direction": "Lower your voice on the final phrase.",
+            },
+            {
+                "scene": "success_transition",
+                "speaker": "Elias Fen",
+                "direction": "Let the relief emerge gradually.",
+            },
+        ]
+
+        updated = engine._apply_performance_directions(
+            profiles, turns, directions, "investigation"
+        )
+
+        self.assertIn(
+            "Lower your voice on the final phrase.",
+            updated["Mara Vale"]["style"],
+        )
+        self.assertEqual(
+            updated["Elias Fen"]["style"], "Plain American delivery."
+        )
+        self.assertEqual(
+            profiles["Mara Vale"]["style"], "Measured British delivery."
+        )
+
+    def test_combined_speech_fallback_retains_each_character_performance_direction(self):
+        turns = [
+            {"speaker": "Mara Vale", "text": "The river is rising."},
+            {"speaker": "Elias Fen", "text": "Then we must act."},
+        ]
+        profiles = {
+            "Mara Vale": {
+                "voice": "Aoede",
+                "style": "Distinct British phrasing and restrained concern.",
+            },
+            "Elias Fen": {
+                "voice": "Charon",
+                "style": "Measured American cadence and dry humour.",
+            },
+        }
+        pcm = b"\x01\x00" * 24
+        calls = []
+
+        def fail_two_character_calls(text, voice, style, api_key, **kwargs):
+            calls.append((text, voice, style, api_key, kwargs))
+            if len(calls) < 2:
+                raise RuntimeError("Synthetic voice path unavailable.")
+            return pcm
+
+        with (
+            patch.object(
+                engine, "gemini_tts_multi_pcm24k",
+                side_effect=RuntimeError("Synthetic multi-speaker failure."),
+            ),
+            patch.object(
+                engine, "gemini_tts_pcm24k",
+                side_effect=fail_two_character_calls,
+            ),
+        ):
+            result = engine.synthesize_dialogue_pcm24k(
+                turns, profiles, "Gacrux", "Narrative style.", "test-key"
+            )
+
+        self.assertEqual(result, pcm)
+        combined_text, _voice, combined_style, _key, options = calls[-1]
+        self.assertEqual(
+            combined_text, "The river is rising. Then we must act."
+        )
+        self.assertEqual(options["max_attempts"], 2)
+        self.assertIn("Mara Vale:", combined_style)
+        self.assertIn("Distinct British phrasing", combined_style)
+        self.assertIn("Elias Fen:", combined_style)
+        self.assertIn("Measured American cadence", combined_style)
 
     def test_tts_quota_and_timeout_stop_without_model_fallback(self):
         failures = (
@@ -2139,6 +2347,32 @@ class MysteryEngineTests(unittest.TestCase):
         fallback_path = Path(engine.FALLBACK_TXT)
         self.assertEqual(fallback_path.parent, Path(self.temporary_directory.name))
         self.assertEqual(fallback_path.read_text(encoding="utf-8"), "A test message.")
+
+    def test_render_call_removes_temporary_latest_audio_after_mix_failure(self):
+        pcm_frames = engine.synth_tone_pcm24k(440, 0.1)
+        original_recording = Path(engine.OUTPUT_WAV).read_bytes()
+        with (
+            patch.object(engine, "gemini_tts_pcm24k", return_value=pcm_frames),
+            patch.object(engine.shutil, "which", return_value=None),
+            patch.object(
+                engine,
+                "_apply_local_audio_mix",
+                side_effect=RuntimeError("required mix failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "required mix failed"):
+                engine.render_call(
+                    "test-key",
+                    caller_text="A test message.",
+                    output_wav=engine.OUTPUT_WAV,
+                    essential_sequence_pcm=b"\x01\x00",
+                )
+
+        self.assertEqual(Path(engine.OUTPUT_WAV).read_bytes(), original_recording)
+        self.assertEqual(
+            list(Path(self.temporary_directory.name).glob("last_call.wav.*.tmp")),
+            [],
+        )
 
     def test_two_speaker_gemini_audio_uses_supported_schema_and_telephone_wav(self):
         turns = valid_case()["stages"][0]["dialogue_turns"]

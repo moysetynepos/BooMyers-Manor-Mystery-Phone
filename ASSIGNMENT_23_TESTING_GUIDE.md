@@ -69,6 +69,33 @@ Reports include only safe error categories, exception types, HTTP status codes
 and a recommended next action; raw exception text is omitted. A returned error
 status does not establish whether the provider billed the request.
 
+For an incomplete modular adventure, choose **Assess and continue an incomplete
+modular adventure**. The first step revalidates the saved responses and
+dependency-aware stage checkpoints offline, with zero provider requests. It
+reports the last valid stage, outstanding mandatory stages and reviews,
+cumulative submitted request count, existing ceiling, requests still
+authorized, billing-uncertain requests, and any known token-usage estimate
+separately from usage that is not recorded. A list-price estimate is not a
+provider invoice. If the checkpoint or cumulative request history cannot be
+verified, the tool stops without falling back to an older budget.
+
+Only after reviewing that assessment can you separately authorize
+continuation. Enter `CONTINUE` and a request count that covers the remaining
+mandatory stages without exceeding the original per-adventure ceiling. The
+ceiling is cumulative across attempts; it is never reset or increased. A
+request with uncertain billing is not automatically repeated. If offline
+validation finds the adventure already complete, no continuation request is
+needed. Use the same local private profile if the original run used one.
+
+To remix accepted stage speech without generating it again, choose **Remix
+saved Stage audio offline without regenerating speech**, then select the saved
+comparison, pipeline, stage, and speech attempt from the numbered lists. The
+operation requires the saved `telephone-speech-only.wav` and the matching
+frozen audio catalogue. It makes zero provider requests, preserves the source
+recording, and writes a separate `OFFLINE-REMIX` WAV with a readable report.
+If either saved input is missing or its catalogue fingerprint does not match,
+the operation stops without changing the existing files.
+
 ## Offline recovery checks
 
 The focused automated regression checks do not make paid provider requests:

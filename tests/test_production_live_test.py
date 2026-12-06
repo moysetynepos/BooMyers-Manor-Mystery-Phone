@@ -400,6 +400,85 @@ class ProductionLiveTestControls(unittest.TestCase):
             self.assertNotIn("private-test-key", json.dumps(saved_progress))
             self.assertTrue(progress_events)
 
+    def test_checkpoint_assessment_is_completed_offline_but_reports_incomplete_case(self):
+        checkpoint = {
+            "accepted_stages": {
+                "story_architect": {"validated": True},
+                "puzzle_designer": {"validated": True},
+            },
+            "last_validated_stage": "puzzle_designer",
+            "remaining_mandatory_stages": [
+                "modular_radio_drama_writer",
+                "independent_puzzle_review",
+                "story_editor_review",
+            ],
+        }
+        budget_state = {
+            "pipeline": "modular",
+            "maximum_authorized_requests": 5,
+            "submitted_request_count": 3,
+            "attempts": [{
+                "status": "failed",
+                "billing_status_uncertain": True,
+            }],
+            "approved_context": {"theme_code": "11"},
+            "accepted_checkpoints": checkpoint,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(
+                    production_live_test,
+                    "_create_artifact_directory",
+                    return_value=Path(directory),
+                ),
+                patch.object(
+                    production_live_test.engine,
+                    "generate_full_case",
+                    side_effect=production_live_test.engine.GeminiGenerationError(
+                        "request_budget_exhausted",
+                        processing_stage="modular_radio_drama_writer",
+                        request_count=3,
+                        request_ceiling=5,
+                        report_reference="generation-recovery/" + "a" * 32 + ".json",
+                    ),
+                ) as generate_case,
+                patch.object(production_live_test.engine, "api_post") as post,
+            ):
+                report, report_path = (
+                    production_live_test.run_confirmed_live_test(
+                        "",
+                        confirmation="ASSESS",
+                        generation_path="modular_experimental",
+                        continuation_budget_state=budget_state,
+                        approved_additional_requests=0,
+                    )
+                )
+                saved_report_status = json.loads(
+                    report_path.read_text(encoding="utf-8")
+                )["status"]
+
+        self.assertEqual(report["operation_status"], "completed")
+        self.assertEqual(report["status"], "assessed")
+        self.assertEqual(report["adventure_status"], "incomplete")
+        self.assertEqual(
+            report["checkpoint_assessment_status"], "valid_prefix"
+        )
+        self.assertEqual(report["processing_stage"], "modular_radio_drama_writer")
+        self.assertEqual(report["actual_request_count"], 0)
+        self.assertEqual(report["cumulative_provider_requests"], 3)
+        self.assertEqual(report["prior_billing_uncertain_request_count"], 1)
+        self.assertEqual(report["last_validated_stage"], "puzzle_designer")
+        self.assertEqual(
+            report["remaining_mandatory_stages"],
+            checkpoint["remaining_mandatory_stages"],
+        )
+        self.assertIn("adventure remains incomplete", report["next_action"])
+        self.assertEqual(
+            generate_case.call_args.kwargs["additional_request_limit"], 0
+        )
+        post.assert_not_called()
+        self.assertEqual(saved_report_status, "assessed")
+
     def test_modular_comparison_harness_runs_five_mocked_requests(self):
         foundation = valid_foundation(
             theme=production_live_test.engine.THEMES["11"]["name"]

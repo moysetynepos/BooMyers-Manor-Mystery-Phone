@@ -490,7 +490,11 @@ class AudioPreparationTests(unittest.TestCase):
             source=FakeOpener([]),
             request_interval=0,
         )
-        plan = manager.collection_plan("christmas_essentials")
+        with patch(
+            "mystery_phone.audio_preparation.time.strftime",
+            return_value="2026-12-05",
+        ):
+            plan = manager.collection_plan("christmas_essentials")
         self.assertGreater(plan["counts"]["procedural_ready"], 0)
         self.assertGreater(plan["counts"]["awaiting_source_verification"], 0)
         self.assertGreater(plan["counts"]["rights_review_required"], 0)
@@ -541,7 +545,11 @@ class AudioPreparationTests(unittest.TestCase):
         manager = AudioPreparationManager(
             self.library, self.engine, source=FakeOpener([]), request_interval=0
         )
-        plan = manager.collection_plan("christmas_essentials")
+        with patch(
+            "mystery_phone.audio_preparation.time.strftime",
+            return_value="2026-12-05",
+        ):
+            plan = manager.collection_plan("christmas_essentials")
         self.assertEqual(
             plan["counts"]["optional_paid_music_by_model"],
             {LYRIA_3_CLIP_MODEL: 7, LYRIA_3_PRO_MODEL: 1},
@@ -550,6 +558,19 @@ class AudioPreparationTests(unittest.TestCase):
             plan["counts"]["estimated_optional_music_cost_by_model_usd"],
             {LYRIA_3_CLIP_MODEL: 0.28, LYRIA_3_PRO_MODEL: 0.08},
         )
+
+    def test_expired_lyria_price_is_not_presented_as_a_current_estimate(self):
+        manager = AudioPreparationManager(
+            self.library, self.engine, source=FakeOpener([]), request_interval=0
+        )
+        with patch(
+            "mystery_phone.audio_preparation.time.strftime",
+            return_value="2026-12-06",
+        ):
+            plan = manager.collection_plan("christmas_essentials")
+        self.assertIsNone(plan["counts"]["estimated_optional_music_cost_usd"])
+        self.assertIsNone(plan["music_price_per_clip_usd"])
+        self.assertIn("expired", plan["music_cost_note"].lower())
 
     def test_lyria_pro_request_uses_selected_model_and_interaction_audio_response(self):
         response_audio = b"synthetic Pro audio"

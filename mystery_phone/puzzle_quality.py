@@ -125,7 +125,20 @@ _DIGIT_WORDS = (
     "eight",
     "nine",
 )
-_SEPARATOR = r"(?:\s*(?:[,;:/\-–—.]\s*(?:and\s*)?|\band\b\s*|\s+))"
+_SEPARATOR = (
+    r"(?:\s*(?:[,;:/\-–—.]\s*(?:(?:and|then|next|followed\s+by)\s*)?"
+    r"|\band\b\s*|"
+    r"\bthen\b\s*|\bnext\b\s*|\bfollowed\s+by\b\s*|\s+))"
+)
+_DIGIT_TOKEN_PATTERN = (
+    r"(?:[0-9]|" + "|".join(re.escape(word) for word in _DIGIT_WORDS) + r")"
+)
+_ORDINAL_WORDS = (
+    ("first", "1st"),
+    ("second", "2nd"),
+    ("third", "3rd"),
+    ("fourth", "4th"),
+)
 _VISUAL_ONLY_PATTERNS = (
     r"\b(?:look at|see|view) (?:the )?(?:picture|image|diagram|screen|map|chart)\b",
     r"\b(?:in|on) the (?:picture|image|diagram|screen|map|chart)\b",
@@ -170,7 +183,7 @@ def answer_sequence_in_text(text, answer):
     )
     direct_context = re.compile(
         r"\b(?:answer|solution|code|dial|enter|key in|correct number|"
-        r"four digits|digits are|number is|press)\b",
+        r"four digits|digits?|number is|press|write|record|sequence)\b",
         flags=re.IGNORECASE,
     )
     for pattern in patterns:
@@ -180,7 +193,59 @@ def answer_sequence_in_text(text, answer):
                 match.start() == 0 and match.end() == len(text.strip())
             ):
                 return True
-    return False
+    return _answer_digits_disclosed_by_position(text, answer, direct_context)
+
+
+def _digit_value(token):
+    normalized = token.casefold()
+    if normalized.isdigit():
+        return int(normalized) if len(normalized) == 1 else None
+    try:
+        return _DIGIT_WORDS.index(normalized)
+    except ValueError:
+        return None
+
+
+def _answer_digits_disclosed_by_position(text, answer, direct_context):
+    if not direct_context.search(text):
+        return False
+    disclosed = {}
+    for index, ordinal_names in enumerate(_ORDINAL_WORDS):
+        ordinal = "|".join(re.escape(value) for value in ordinal_names)
+        patterns = (
+            re.compile(
+                rf"\b(?:the\s+)?(?:{ordinal})\s+"
+                rf"(?:(?:answer|code)\s+)?digit\s*"
+                rf"(?:(?:is|was|equals|equal\s+to)\s*|[:=]\s*)?"
+                rf"({_DIGIT_TOKEN_PATTERN})\b",
+                flags=re.IGNORECASE,
+            ),
+            re.compile(
+                rf"\b(?:digit|number)\s+(?:{ordinal})\s*"
+                rf"(?:(?:is|was|equals|equal\s+to)\s*|[:=]\s*)?"
+                rf"({_DIGIT_TOKEN_PATTERN})\b",
+                flags=re.IGNORECASE,
+            ),
+        )
+        for pattern in patterns:
+            match = pattern.search(text)
+            if match:
+                disclosed[index] = _digit_value(match.group(1))
+                break
+    return (
+        len(disclosed) == 4
+        and all(disclosed[index] == int(digit) for index, digit in enumerate(answer))
+    )
+
+
+def answer_sequence_in_hints(hints, answer):
+    """Check individual and cumulative hints without rejecting isolated evidence."""
+    if not isinstance(hints, list) or not all(
+        isinstance(hint, str) for hint in hints
+    ):
+        return False
+    combined = "\n".join(hints)
+    return answer_sequence_in_text(combined, answer)
 
 
 def _spoken_text(stage):
@@ -282,8 +347,10 @@ def deterministic_quality_diagnostics(
             normalized_hints = [" ".join(hint.casefold().split()) for hint in hints]
             if len(set(normalized_hints)) != len(normalized_hints):
                 diagnostics.append("stage_hints_not_progressive")
-            if isinstance(answer, str) and re.fullmatch(r"\d{4}", answer) and any(
-                answer_sequence_in_text(hint, answer) for hint in hints
+            if (
+                isinstance(answer, str)
+                and re.fullmatch(r"\d{4}", answer)
+                and answer_sequence_in_hints(hints, answer)
             ):
                 diagnostics.append("stage_hint_answer_revealed")
 
