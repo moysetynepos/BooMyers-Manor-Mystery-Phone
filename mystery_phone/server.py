@@ -75,6 +75,9 @@ def load_options(options_path=OPTIONS_PATH):
         raise RuntimeError(
             "Generation pipeline must be 'production' or 'modular_experimental'."
         )
+    options.setdefault("experimental_generation_enabled", False)
+    if type(options["experimental_generation_enabled"]) is not bool:
+        raise RuntimeError("Experimental generation must be enabled or disabled.")
     options.setdefault("preparation_deadline_seconds", 1800)
     preparation_deadline = options["preparation_deadline_seconds"]
     if (
@@ -158,6 +161,9 @@ def load_options(options_path=OPTIONS_PATH):
         raise RuntimeError("Audio background gain must be from -24 to 6 dB.")
     os.environ["GEMINI_API_KEY"] = str(options.get("gemini_api_key", "")).strip()
     os.environ["MYSTERY_GENERATION_PIPELINE"] = generation_pipeline
+    os.environ["MYSTERY_EXPERIMENTAL_GENERATION_ENABLED"] = (
+        "true" if options["experimental_generation_enabled"] else "false"
+    )
     os.environ["MYSTERY_BASE_DIR"] = "/data"
     os.environ["MYSTERY_ASTERISK_MEDIA_DIR"] = "/media/asterisk"
     return options, token
@@ -209,9 +215,10 @@ def configure(options_path=OPTIONS_PATH):
         on_eligible=dispatch_ready_webhook,
         is_current=engine.gameplay_delivery_is_current,
     )
+    engine.reconcile_prepared_played_history()
     LOG.info(
-        "Story Gemini configuration model=%s thinking_level=%s "
-        "request_timeout_seconds=%s",
+        "Experimental story-generation configuration model=%s thinking_level=%s "
+        "request_timeout_seconds=%s; normal gameplay uses prepared local adventures.",
         engine.GEMINI_TEXT_CONFIG.model,
         engine.GEMINI_TEXT_CONFIG.thinking_level,
         engine.GEMINI_TEXT_CONFIG.request_timeout_seconds,

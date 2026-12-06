@@ -1,0 +1,710 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+import warnings
+import wave
+import zipfile
+from unittest.mock import patch
+
+from mystery_phone import engine, prepared_adventures
+from mystery_phone import server
+from mystery_phone.prepared_fixture import (
+    FIXTURE_ID,
+    build_fixture_package,
+)
+
+
+def _read_package_files(path):
+    with zipfile.ZipFile(path, "r") as archive:
+        return {
+            entry.filename: archive.read(entry)
+            for entry in archive.infolist()
+            if not entry.is_dir()
+        }
+
+
+def _write_package(path, files, extra_entries=()):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, content in sorted(files.items()):
+            info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_STORED
+            info.external_attr = 0o100600 << 16
+            archive.writestr(info, content)
+        for name, content in extra_entries:
+            archive.writestr(name, content)
+    return Path(path)
+
+
+def _rewrite_adventure(source, destination, change):
+    files = _read_package_files(source)
+    adventure = json.loads(files["adventure.json"])
+    change(adventure)
+    files["adventure.json"] = json.dumps(
+        adventure, ensure_ascii=False, sort_keys=True, indent=2
+    ).encode("utf-8")
+    manifest = json.loads(files["manifest.json"])
+    manifest["files"] = {
+        name: hashlib.sha256(content).hexdigest()
+        for name, content in sorted(files.items())
+        if name != "manifest.json"
+    }
+    files["manifest.json"] = json.dumps(
+        manifest, sort_keys=True, indent=2
+    ).encode("utf-8")
+    return _write_package(destination, files)
+
+
+class PreparedAdventurePackageTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.root = Path(self.temporary_directory.name)
+        self.store = prepared_adventures.PreparedAdventureStore(
+            self.root / "store"
+        )
+
+    def package(self, name="fixture.zip", **options):
+        return build_fixture_package(self.root / name, **options)
+
+    @staticmethod
+    def failure_code(result):
+        condition = result.get("failed_condition")
+        return condition.get("code") if isinstance(condition, dict) else None
+
+    def test_import_batch_isolates_valid_and_invalid_packages(self):
+        valid = self.package("valid.zip")
+        invalid = self.package("invalid.zip", missing_event="stage:2")
+
+        valid_result, invalid_result = self.store.import_packages(
+            [valid, invalid]
+        )
+
+        self.assertEqual(valid_result["import_operation_status"], "imported")
+        self.assertEqual(valid_result["playback_readiness"], "ready")
+        self.assertEqual(invalid_result["import_operation_status"], "failed")
+        self.assertEqual(
+            self.failure_code(invalid_result), "playback_event_missing"
+        )
+        self.assertIsNotNone(self.store.select(adventure_id=FIXTURE_ID))
+
+    def test_incomplete_written_only_source_is_unavailable(self):
+        package = self.package("written-only.zip", written_only=True)
+
+        result = self.store.import_packages([package])[0]
+
+        self.assertEqual(result["import_operation_status"], "incomplete")
+        self.assertEqual(result["validation_status"], "incomplete")
+        self.assertEqual(result["publication_status"], "not_published")
+        self.assertEqual(result["playback_readiness"], "not_ready")
+        self.assertIsNone(self.store.select(adventure_id=FIXTURE_ID))
+
+    def test_invalid_audio_puzzle_review_and_reserved_answer_are_rejected(self):
+        variants = (
+            ("missing-event.zip", {"missing_event": "stage:2"},
+             "playback_event_missing"),
+            ("corrupt-audio.zip", {"corrupt_event": "opening"},
+             "playback_audio_format_invalid"),
+            ("wrong-format.zip", {"wrong_format_event": "opening"},
+             "playback_audio_format_invalid"),
+            ("reserved-answer.zip", {"reserved_answer": True},
+             "reserved_answer_collision"),
+            ("missing-review.zip", {"missing_review": True},
+             "review_requirement_missing"),
+        )
+        for name, options, expected in variants:
+            with self.subTest(package=name):
+                result = self.store.import_packages(
+                    [self.package(name, **options)]
+                )[0]
+                self.assertEqual(self.failure_code(result), expected)
+                self.assertEqual(result["publication_status"], "not_published")
+
+        malformed = self.package("malformed-case-source.zip")
+        malformed = _rewrite_adventure(
+            malformed,
+            self.root / "malformed-case.zip",
+            lambda adventure: adventure["case"]["stages"][0].update(
+                answer="not-four-digits"
+            ),
+        )
+        result = self.store.import_packages([malformed])[0]
+        self.assertEqual(
+            self.failure_code(result), "invalid_puzzle_structure"
+        )
+
+    def test_archive_path_duplicate_hash_and_schema_versions_fail_closed(self):
+        valid = self.package()
+        files = _read_package_files(valid)
+        unsafe = _write_package(
+            self.root / "unsafe.zip",
+            files,
+            extra_entries=(("../outside.txt", b"no"),),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            duplicate = _write_package(
+                self.root / "duplicate.zip",
+                files,
+                extra_entries=(("audio/opening.wav", b"duplicate"),),
+            )
+        hash_files = dict(files)
+        audio_name = next(name for name in hash_files if name.startswith("audio/"))
+        hash_files[audio_name] = b"changed without updating its hash"
+        bad_hash = _write_package(self.root / "bad-hash.zip", hash_files)
+        unsupported_files = dict(files)
+        manifest = json.loads(unsupported_files["manifest.json"])
+        manifest["package_schema_version"] = 99
+        unsupported_files["manifest.json"] = json.dumps(
+            manifest, sort_keys=True
+        ).encode("utf-8")
+        unsupported = _write_package(
+            self.root / "unsupported.zip", unsupported_files
+        )
+
+        results = self.store.import_packages(
+            [unsafe, duplicate, bad_hash, unsupported]
+        )
+
+        self.assertEqual(self.failure_code(results[0]), "unsafe_archive_path")
+        self.assertEqual(
+            self.failure_code(results[1]), "duplicate_archive_entry"
+        )
+        self.assertEqual(self.failure_code(results[2]), "hash_mismatch")
+        self.assertEqual(
+            self.failure_code(results[3]), "unsupported_package_version"
+        )
+
+    def test_windows_unsafe_paths_and_case_collisions_are_rejected(self):
+        files = _read_package_files(self.package())
+        variants = (
+            ("parent-path.zip", "../outside.wav"),
+            ("nested-parent-path.zip", "audio/../outside.wav"),
+            ("drive-path.zip", "C:/outside.wav"),
+            ("windows-device-path.zip", "audio/CON.wav"),
+            ("trailing-dot-path.zip", "audio/folder./outside.wav"),
+            ("case-collision.zip", "AUDIO/OPENING.WAV"),
+        )
+        for name, entry in variants:
+            with self.subTest(entry=entry):
+                archive = _write_package(
+                    self.root / name,
+                    files,
+                    extra_entries=((entry, b"unsafe"),),
+                )
+                result = self.store.import_packages([archive])[0]
+                self.assertIn(
+                    self.failure_code(result),
+                    {"unsafe_archive_path", "duplicate_archive_entry"},
+                )
+
+    def test_directory_packages_and_linked_roots(self):
+        package = self.package()
+        directory = self.root / "folder-package"
+        directory.mkdir()
+        with zipfile.ZipFile(package) as archive:
+            archive.extractall(directory)
+        imported = self.store.import_packages([directory])[0]
+        self.assertEqual(imported["import_operation_status"], "imported")
+
+        linked_root = self.root / "linked-package"
+        try:
+            linked_root.symlink_to(directory, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("The current user cannot create a directory symlink.")
+        rejected = self.store.import_packages([linked_root])[0]
+        self.assertEqual(self.failure_code(rejected), "unsafe_package_root")
+
+    def test_archive_size_and_entry_limits_are_reported(self):
+        package = self.package()
+        with patch.object(prepared_adventures, "MAX_ARCHIVE_BYTES", 1):
+            archive_result = self.store.import_packages([package])[0]
+        self.assertEqual(self.failure_code(archive_result), "archive_size_limit")
+
+        with patch.object(prepared_adventures, "MAX_UNCOMPRESSED_BYTES", 1):
+            extraction_result = self.store.import_packages([package])[0]
+        self.assertEqual(
+            self.failure_code(extraction_result), "package_size_limit"
+        )
+
+        with patch.object(prepared_adventures, "MAX_MEMBERS", 1):
+            entry_result = self.store.import_packages([package])[0]
+        self.assertEqual(self.failure_code(entry_result), "archive_entry_limit")
+
+        with patch.object(prepared_adventures, "MAX_MEMBER_BYTES", 10):
+            member_result = self.store.import_packages([package])[0]
+        self.assertEqual(self.failure_code(member_result), "package_size_limit")
+
+        with patch.object(prepared_adventures, "MAX_COMPRESSION_RATIO", 0):
+            ratio_result = self.store.import_packages([package])[0]
+        self.assertEqual(self.failure_code(ratio_result), "compression_ratio_limit")
+
+    def test_corrupt_registry_fails_closed_without_creating_a_fresh_one(self):
+        package = self.package()
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        corrupt_contents = b"not-json"
+        self.store.registry_path.write_bytes(corrupt_contents)
+
+        result = self.store.import_packages([package])[0]
+
+        self.assertEqual(self.failure_code(result), "registry_corrupt")
+        self.assertEqual(self.store.registry_path.read_bytes(), corrupt_contents)
+        with self.assertRaises(
+            prepared_adventures.PreparedAdventureError
+        ) as raised:
+            self.store.select(adventure_id=FIXTURE_ID)
+        self.assertEqual(raised.exception.code, "registry_corrupt")
+
+    def test_reimport_conflict_revision_rollback_and_restart_persistence(self):
+        first = self.package("revision-1.zip", adventure_id="revision-test")
+        first_result = self.store.import_packages([first])[0]
+        self.assertEqual(first_result["import_operation_status"], "imported")
+        self.assertEqual(
+            self.store.import_packages([first])[0]["import_operation_status"],
+            "already_available",
+        )
+
+        conflict = _rewrite_adventure(
+            first,
+            self.root / "same-revision-conflict.zip",
+            lambda adventure: adventure["metadata"].update(
+                description="Changed content with the same revision."
+            ),
+        )
+        conflict_result = self.store.import_packages([conflict])[0]
+        self.assertEqual(self.failure_code(conflict_result), "revision_conflict")
+        self.assertEqual(
+            self.store.select(adventure_id="revision-test")["revision"], 1
+        )
+
+        second = self.package(
+            "revision-2.zip", adventure_id="revision-test", revision=2
+        )
+        second_result = self.store.import_packages([second])[0]
+        self.assertEqual(second_result["publication_status"], "published")
+        self.assertEqual(
+            self.store.select(adventure_id="revision-test")["revision"], 2
+        )
+        rollback = self.store.rollback("revision-test", 1)
+        self.assertEqual(rollback["active_revision"], 1)
+
+        restarted_store = prepared_adventures.PreparedAdventureStore(
+            self.root / "store"
+        )
+        selected = restarted_store.select(adventure_id="revision-test")
+        self.assertEqual(selected["revision"], 1)
+
+    def test_failed_new_revision_preserves_previous_valid_revision(self):
+        first = self.package("safe-v1.zip", adventure_id="safe-revision")
+        self.store.import_packages([first])
+        invalid_second = self.package(
+            "invalid-v2.zip",
+            adventure_id="safe-revision",
+            revision=2,
+            missing_event="stage:2",
+        )
+
+        result = self.store.import_packages([invalid_second])[0]
+
+        self.assertEqual(self.failure_code(result), "playback_event_missing")
+        selected = self.store.select(adventure_id="safe-revision")
+        self.assertEqual(selected["revision"], 1)
+
+    def test_played_status_survives_revision_import_and_excludes_random(self):
+        first = self.package("played-v1.zip", adventure_id="played-ep")
+        self.store.import_packages([first])
+        self.store.mark_played("played-ep", 1)
+        second = self.package(
+            "played-v2.zip", adventure_id="played-ep", revision=2
+        )
+
+        self.store.import_packages([second])
+
+        self.assertIsNone(self.store.select(adventure_id="played-ep"))
+        replay = self.store.select(
+            adventure_id="played-ep", allow_played=True
+        )
+        self.assertEqual(replay["revision"], 2)
+
+    def test_special_events_and_retired_themes_are_not_automatically_playable(self):
+        special = self.package(
+            "special.zip",
+            adventure_id="special-test",
+            event_kind="special",
+        )
+        result = self.store.import_packages([special])[0]
+        self.assertEqual(
+            result["publication_status"], "awaiting_explicit_publication"
+        )
+        self.assertIsNone(
+            self.store.select(adventure_id="special-test", allow_special=True)
+        )
+        with self.assertRaises(prepared_adventures.PreparedAdventureError):
+            self.store.publish_special("special-test", 1)
+
+        retired = self.package("retired.zip", adventure_id="retired-test")
+        retired = _rewrite_adventure(
+            retired,
+            self.root / "retired-theme.zip",
+            lambda adventure: adventure["metadata"].update(
+                theme_id="classic_pirates"
+            ),
+        )
+        retired_result = self.store.import_packages([retired])[0]
+        self.assertEqual(self.failure_code(retired_result), "theme_not_selectable")
+
+    def test_random_surprise_excludes_disabled_special_and_played_entries(self):
+        ordinary = self.package("ordinary.zip", adventure_id="ordinary-ready")
+        special = self.package(
+            "special-random.zip",
+            adventure_id="special-random",
+            event_kind="special",
+        )
+        self.store.import_packages([ordinary, special])
+
+        selection = self.store.select(random_surprise=True)
+
+        self.assertEqual(selection["adventure_id"], "ordinary-ready")
+        self.store.mark_played("ordinary-ready", 1)
+        self.assertIsNone(self.store.select(random_surprise=True))
+
+    def test_atomic_replace_closes_handles_and_cleans_temporary_files(self):
+        destination = self.root / "atomic.json"
+        destination.write_bytes(b"old")
+        replacement_error = None
+        with destination.open("rb") as held_open:
+            try:
+                prepared_adventures._write_atomic(destination, b"new")
+            except OSError as error:
+                replacement_error = error
+                self.assertEqual(held_open.read(), b"old")
+        if replacement_error is None:
+            self.assertEqual(destination.read_bytes(), b"new")
+        else:
+            self.assertEqual(destination.read_bytes(), b"old")
+        self.assertEqual(list(self.root.glob(".atomic.json.*.tmp")), [])
+
+    def test_local_service_options_do_not_require_a_gemini_key(self):
+        options_path = self.root / "options.json"
+        options_path.write_text(
+            json.dumps({
+                "request_token": "a" * 32,
+                "webhook_id": "b" * 32,
+            }),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            options, _ = server.load_options(options_path)
+            self.assertEqual(options["generation_pipeline"], "production")
+            self.assertFalse(options["experimental_generation_enabled"])
+            self.assertEqual(os.environ["GEMINI_API_KEY"], "")
+            self.assertEqual(
+                os.environ["MYSTERY_EXPERIMENTAL_GENERATION_ENABLED"], "false"
+            )
+
+
+class PreparedGameplayIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.root = Path(self.temporary_directory.name)
+        self.media = self.root / "media"
+        self.output = self.media / "last_call.wav"
+        self.provider_calls = 0
+        for name, value in {
+            "BASE_DIR": str(self.root),
+            "STATE_FILE": str(self.root / "case_state.json"),
+            "HISTORY_FILE": str(self.root / "case_history.json"),
+            "MEDIA_DIR": str(self.media),
+            "OUTPUT_WAV": str(self.output),
+            "FALLBACK_TXT": str(self.root / "fallback.txt"),
+            "DEMO_AUDIO": str(
+                Path(__file__).resolve().parents[1]
+                / "mystery_phone" / "assets" / "demo_message.wav"
+            ),
+            "UNAVAILABLE_AUDIO": str(
+                Path(__file__).resolve().parents[1]
+                / "mystery_phone" / "assets" / "unavailable_message.wav"
+            ),
+        }.items():
+            patcher = patch.object(engine, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.store = prepared_adventures.PreparedAdventureStore(
+            self.root / "prepared_adventures"
+        )
+
+    def _provider_failure(self, *args, **kwargs):
+        self.provider_calls += 1
+        self.fail("Normal prepared gameplay called an external provider.")
+
+    def _provider_boundaries(self):
+        return [
+            patch.object(engine, name, side_effect=self._provider_failure)
+            for name in (
+                "get_api_key", "gemini_text_json", "gemini_text_plain",
+                "gemini_tts_pcm24k", "gemini_tts_multi_pcm24k", "render_call",
+                "generate_full_case", "_generate_modular_case_state",
+                "synthesize_dialogue_pcm24k",
+            )
+        ] + [
+            patch.object(
+                engine.urllib.request,
+                "urlopen",
+                side_effect=self._provider_failure,
+            )
+        ]
+
+    def test_full_gameplay_is_local_and_pins_revision_through_rollback_and_restart(self):
+        first = build_fixture_package(
+            self.root / "game-v1.zip", adventure_id=FIXTURE_ID
+        )
+        second = build_fixture_package(
+            self.root / "game-v2.zip", adventure_id=FIXTURE_ID, revision=2
+        )
+        other = build_fixture_package(
+            self.root / "other.zip", adventure_id="a24-second-test"
+        )
+        self.assertEqual(
+            [result["import_operation_status"] for result in
+             self.store.import_packages([first, second, other])],
+            ["imported", "imported", "imported"],
+        )
+        provider_patches = self._provider_boundaries()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            for provider_patch in provider_patches:
+                provider_patch.start()
+                self.addCleanup(provider_patch.stop)
+
+            self.assertTrue(engine.handle_dial("2701", str(self.output)))
+            initial = engine.load_state()
+            pinned_id = initial["prepared_adventure_id"]
+            pinned_revision = initial["prepared_revision"]
+            self.assertIn(pinned_id, {FIXTURE_ID, "a24-second-test"})
+            self.assertEqual(pinned_revision, 2 if pinned_id == FIXTURE_ID else 1)
+            remaining_id = (
+                "a24-second-test" if pinned_id == FIXTURE_ID else FIXTURE_ID
+            )
+
+            self.assertFalse(
+                engine.start_prepared_adventure(
+                    remaining_id, output_wav=str(self.output)
+                )
+            )
+            self.assertEqual(
+                engine.load_state()["prepared_adventure_id"], pinned_id
+            )
+            before_conflict = dict(initial)
+            self.assertFalse(engine.handle_dial("2701", str(self.output)))
+            after_conflict = engine.load_state()
+            self.assertEqual(after_conflict["prepared_adventure_id"], pinned_id)
+            self.assertEqual(after_conflict["prepared_revision"], pinned_revision)
+            self.assertEqual(after_conflict["lives_left"], before_conflict["lives_left"])
+
+            duplicate_job_audio = self.media / "123456789012.wav"
+            self.assertTrue(
+                engine.handle_dial("5555", str(duplicate_job_audio))
+            )
+            self.assertEqual(engine.load_state()["lives_left"], 4)
+            self.assertTrue(
+                engine.handle_dial("5555", str(duplicate_job_audio))
+            )
+            self.assertEqual(engine.load_state()["lives_left"], 4)
+            for expected_hint in (1, 2, 2):
+                self.assertTrue(engine.handle_dial("0101", str(self.output)))
+                self.assertEqual(engine.load_state()["hint_index"], expected_hint)
+            self.assertTrue(engine.handle_dial("0202", str(self.output)))
+            self.assertTrue(engine.handle_dial("0303", str(self.output)))
+            self.assertTrue(engine.handle_dial("0404", str(self.output)))
+            self.assertFalse(engine.load_state()["active"])
+            self.assertTrue(engine.handle_dial("0505", str(self.output)))
+            self.assertTrue(engine.handle_dial("2846", str(self.output)))
+            state = engine.load_state()
+            self.assertEqual(state["prepared_revision"], pinned_revision)
+            self.assertEqual(state["current_stage"], 1)
+            self.assertEqual(state["lives_left"], 5)
+            self.assertTrue(engine.handle_dial("7319", str(self.output)))
+            self.assertEqual(engine.load_state()["terminal_outcome"], "success")
+
+            second_selection = engine.select_prepared_adventure(
+                random_surprise=True
+            )
+            self.assertEqual(second_selection["adventure_id"], remaining_id)
+            self.assertTrue(engine.handle_dial("5001", str(self.output)))
+            self.assertEqual(
+                engine.load_state()["prepared_adventure_id"], remaining_id
+            )
+            self.assertTrue(engine.handle_dial("9999", str(self.output)))
+            self.assertEqual(engine.load_state()["terminal_outcome"], "failure")
+
+            replay = engine.start_prepared_adventure(
+                FIXTURE_ID, output_wav=str(self.output), allow_replay=True
+            )
+            self.assertTrue(replay)
+            self.assertEqual(
+                engine.load_state()["prepared_adventure_id"], FIXTURE_ID
+            )
+            self.assertEqual(
+                engine.load_state()["prepared_revision"],
+                self.store.select(
+                    adventure_id=FIXTURE_ID, allow_played=True
+                )["revision"],
+            )
+            self.assertTrue(engine.handle_dial("9999", str(self.output)))
+            self.assertEqual(engine.load_state()["terminal_outcome"], "failure")
+
+        self.assertEqual(engine.load_state()["max_lives"], 5)
+        self.assertIsNone(engine.select_prepared_adventure(random_surprise=True))
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_saved_prepared_transition_recovers_locally_after_restart(self):
+        package = build_fixture_package(self.root / "restart.zip")
+        self.store.import_packages([package])
+        providers = self._provider_boundaries()
+        for provider in providers:
+            provider.start()
+            self.addCleanup(provider.stop)
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        state = engine.load_state()
+        transition_id = "a" * 32
+        pending = dict(state)
+        pending["pending_transition"] = {
+            "transition_id": transition_id,
+            "action": "correct_answer",
+            "action_code": "2846",
+            "case_id": state["case_id"],
+            "source_stage": 0,
+            "updates": {
+                "current_stage": 1,
+                "lives_left": 5,
+                "hint_index": 0,
+            },
+            "audio": {"kind": "prepared", "event_id": "correct:1"},
+            "recording_file": f"transition-{transition_id}.wav",
+            "phase": "audio_prepared",
+            "preparation_failures": 0,
+        }
+        source = self.store.resolve_event(FIXTURE_ID, 1, "correct:1")
+        target = self.media / pending["pending_transition"]["recording_file"]
+        shutil.copyfile(source, target)
+        engine.save_state(pending)
+
+        self.assertTrue(engine.handle_dial("7319", str(self.output)))
+        recovered = engine.load_state()
+        self.assertNotIn("pending_transition", recovered)
+        self.assertEqual(recovered["current_stage"], 1)
+        self.assertEqual(recovered["lives_left"], 5)
+        self.assertEqual(
+            recovered["last_transition"]["action"], "correct_answer"
+        )
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_active_session_stays_pinned_when_a_new_revision_is_published(self):
+        first = build_fixture_package(
+            self.root / "pinned-v1.zip", adventure_id=FIXTURE_ID
+        )
+        second = build_fixture_package(
+            self.root / "pinned-v2.zip", adventure_id=FIXTURE_ID, revision=2
+        )
+        self.store.import_packages([first])
+        self.assertTrue(
+            engine.start_prepared_adventure(
+                FIXTURE_ID, output_wav=str(self.output)
+            )
+        )
+        self.assertEqual(self.store.import_packages([second])[0][
+            "publication_status"
+        ], "published")
+
+        self.assertEqual(engine.load_state()["prepared_revision"], 1)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            providers = self._provider_boundaries()
+            for provider in providers:
+                provider.start()
+                self.addCleanup(provider.stop)
+            self.assertTrue(engine.handle_dial("2846", str(self.output)))
+        self.assertEqual(engine.load_state()["prepared_revision"], 1)
+        self.assertEqual(engine.load_state()["current_stage"], 1)
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_missing_content_special_event_and_retired_theme_fail_locally(self):
+        package = build_fixture_package(self.root / "one.zip")
+        self.store.import_packages([package])
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            for provider_patch in self._provider_boundaries():
+                provider_patch.start()
+                self.addCleanup(provider_patch.stop)
+            self.assertFalse(engine.handle_dial("4705", str(self.output)))
+            report = (
+                self.root / "prepared-adventure-support-report.txt"
+            ).read_text(encoding="utf-8")
+            self.assertIn("no_eligible_adventure", report)
+            self.assertTrue(engine.handle_dial("0001", str(self.output)))
+            self.assertFalse(
+                engine.handle_dial("SURPRISE_CHRISTMAS", str(self.output))
+            )
+            self.assertFalse(engine.handle_dial("2101", str(self.output)))
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_missing_or_corrupt_active_recording_preserves_game_state_and_lives(self):
+        package = build_fixture_package(self.root / "one.zip")
+        self.store.import_packages([package])
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            providers = self._provider_boundaries()
+            for provider in providers:
+                provider.start()
+                self.addCleanup(provider.stop)
+            self.assertTrue(engine.handle_dial("2701", str(self.output)))
+            state_before = engine.load_state()
+            pinned_audio = (
+                self.root / "prepared_adventures" / FIXTURE_ID / "revisions"
+                / str(state_before["prepared_revision"]) / "audio" / "wrong-4.wav"
+            )
+            pinned_audio.write_bytes(b"corrupt")
+
+            self.assertFalse(engine.handle_dial("5555", str(self.output)))
+
+        state_after = engine.load_state()
+        self.assertEqual(state_after["current_stage"], state_before["current_stage"])
+        self.assertEqual(state_after["lives_left"], state_before["lives_left"])
+        report = (self.root / "prepared-adventure-support-report.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("playback_hash_mismatch", report)
+        self.assertIn("Gameplay state: active", report)
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_pending_transition_tampering_cannot_route_to_live_audio(self):
+        package = build_fixture_package(self.root / "one.zip")
+        self.store.import_packages([package])
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        state = engine.load_state()
+        state["pending_transition"] = {
+            "audio": {"kind": "call", "event_id": "opening"},
+            "updates": {"active": False},
+            "recording_file": "transition-" + "0" * 32 + ".wav",
+            "transition_id": "0" * 32,
+            "action": "pause",
+            "action_code": "0404",
+            "case_id": state["case_id"],
+            "source_stage": state["current_stage"],
+        }
+        engine.save_state(state)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            providers = self._provider_boundaries()
+            for provider in providers:
+                provider.start()
+                self.addCleanup(provider.stop)
+            self.assertFalse(engine.handle_dial("0404", str(self.output)))
+        final_state = engine.load_state()
+        self.assertTrue(final_state["active"])
+        self.assertEqual(final_state["current_stage"], 0)
+        self.assertEqual(final_state["lives_left"], 5)
+        self.assertEqual(self.provider_calls, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

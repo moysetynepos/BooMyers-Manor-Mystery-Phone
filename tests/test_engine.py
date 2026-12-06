@@ -158,6 +158,17 @@ def active_state(case, theme_code="11", difficulty=1):
 
 class MysteryEngineTests(unittest.TestCase):
     def setUp(self):
+        experimental_patcher = patch.dict(
+            "os.environ",
+            {"MYSTERY_EXPERIMENTAL_GENERATION_ENABLED": "true"},
+        )
+        experimental_patcher.start()
+        self.addCleanup(experimental_patcher.stop)
+        route_patcher = patch.object(
+            engine, "handle_dial", engine.handle_dial_experimental
+        )
+        route_patcher.start()
+        self.addCleanup(route_patcher.stop)
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary_directory.cleanup)
         self.base_patcher = patch.object(engine, "BASE_DIR", self.temporary_directory.name)

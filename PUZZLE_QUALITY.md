@@ -1,9 +1,15 @@
 # Adult puzzle quality and validation
 
+> **Current use:** These standards inform advance authorship, independent
+> review, and technical validation of prepared adventures. Historical
+> generation experiments in this document are not ordinary gameplay and do
+> not authorize live puzzle generation. See
+> [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
+
 This document records the Assignment 19 implementation against the agreed
 requirements in [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md). It covers
-ordinary generated cases and preparation-time validation; it does not authorize
-live generation, Christmas content creation, deployment, or telephone testing.
+adult puzzle design and validation; it does not authorize live generation,
+Christmas content creation, deployment, or telephone testing.
 
 ## Difficulty standards
 

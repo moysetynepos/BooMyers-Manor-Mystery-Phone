@@ -1,0 +1,2510 @@
+"""Versioned, provider-independent prepared-adventure packages and registry."""
+
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import logging
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import unicodedata
+import wave
+import zipfile
+
+
+PACKAGE_SCHEMA_VERSION = 1
+REGISTRY_VERSION = 1
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+MAX_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_MEMBERS = 256
+MAX_COMPRESSION_RATIO = 100
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_COVER_BYTES = 10 * 1024 * 1024
+ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+EVENT_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9:_-]{0,95}\Z")
+LOGGER = logging.getLogger(__name__)
+
+_REQUIRED_TOP_LEVEL = {
+    "adventure_id",
+    "revision",
+    "event_kind",
+    "metadata",
+    "characters",
+    "case",
+    "playback_events",
+    "reviews",
+}
+_OPTIONAL_TOP_LEVEL = {
+    "written_only",
+    "shared_assets",
+    "cover_art",
+    "original_masters",
+    "season",
+    "episode",
+    "collection",
+}
+_ALLOWED_ROOT_FILES = {"manifest.json", "adventure.json"}
+_ALLOWED_DIRECTORIES = {"audio", "artwork", "sources", "masters"}
+_ALLOWED_SOURCE_SUFFIXES = {".csv", ".json", ".md", ".txt"}
+_ALLOWED_MASTER_SUFFIXES = {
+    ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".webm"
+}
+_LOCK_TIMEOUT_SECONDS = 30
+
+
+class PreparedAdventureError(ValueError):
+    """A safe, actionable package, registry, or playback failure."""
+
+    def __init__(
+        self,
+        code,
+        message,
+        *,
+        field=None,
+        expected=None,
+        actual=None,
+        next_action="Correct the package and retry the import.",
+        package_id=None,
+        adventure_id=None,
+        revision=None,
+        affected_file=None,
+        stage="validation",
+        retry_possible=True,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.field = field
+        self.expected = expected
+        self.actual = actual
+        self.next_action = next_action
+        self.package_id = package_id
+        self.adventure_id = adventure_id
+        self.revision = revision
+        self.affected_file = affected_file
+        self.stage = stage
+        self.retry_possible = retry_possible
+
+    def as_result(self, package_index):
+        return {
+            "package_index": package_index,
+            "package_id": self.package_id or "unknown",
+            "adventure_id": self.adventure_id,
+            "revision": self.revision,
+            "import_operation_status": (
+                "conflicting" if self.code in {
+                    "revision_conflict",
+                    "identity_conflict",
+                } else "failed"
+            ),
+            "validation_status": "failed",
+            "publication_status": "not_published",
+            "playback_readiness": "not_ready",
+            "failed_condition": {
+                "code": self.code,
+                "stage": self.stage,
+                "field": self.field,
+                "affected_file": self.affected_file,
+                "expected": self.expected,
+                "actual": self.actual,
+            },
+            "existing_content_preserved": True,
+            "retry_possible": self.retry_possible,
+            "next_action": self.next_action,
+        }
+
+
+def _strict_json(data, *, field, maximum=MAX_JSON_BYTES):
+    if not isinstance(data, bytes) or len(data) > maximum:
+        raise PreparedAdventureError(
+            "json_size_limit",
+            "A package JSON document exceeds its size limit.",
+            field=field,
+            expected=f"at most {maximum} bytes",
+            actual="over limit",
+            affected_file=field,
+            stage="package_read",
+        )
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise PreparedAdventureError(
+            "invalid_utf8",
+            "A package JSON document is not valid UTF-8.",
+            field=field,
+            expected="UTF-8",
+            actual="invalid byte sequence",
+            affected_file=field,
+            stage="package_read",
+        ) from error
+
+    def reject_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON object key")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(text, object_pairs_hook=reject_duplicate_keys)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise PreparedAdventureError(
+            "invalid_json",
+            "A package JSON document is invalid or contains duplicate keys.",
+            field=field,
+            expected="one valid UTF-8 JSON object",
+            actual="invalid JSON",
+            affected_file=field,
+            stage="package_read",
+        ) from error
+
+
+def _safe_package_path(value, *, directory=False):
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\x00" in value
+        or "\\" in value
+        or value.startswith("/")
+        or (directory and value.endswith("//"))
+    ):
+        return None
+    normalized = unicodedata.normalize("NFC", value)
+    candidate = normalized.rstrip("/") if directory else normalized
+    raw_parts = candidate.split("/")
+    if any(part in {"", ".", ".."} for part in raw_parts):
+        return None
+    posix = PurePosixPath(candidate)
+    windows = PureWindowsPath(candidate)
+    if (
+        not candidate
+        or len(candidate) > 240
+        or posix.is_absolute()
+        or windows.is_absolute()
+        or windows.drive
+        or any(part in {"", ".", ".."} for part in posix.parts)
+        or any(not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", part) for part in posix.parts)
+        or any(part.endswith((".", " ")) for part in posix.parts)
+        or any(
+            part.split(".", 1)[0].upper() in {
+                "CON", "PRN", "AUX", "NUL",
+                *(f"COM{index}" for index in range(1, 10)),
+                *(f"LPT{index}" for index in range(1, 10)),
+            }
+            for part in posix.parts
+        )
+    ):
+        return None
+    if directory and candidate in _ALLOWED_DIRECTORIES:
+        return candidate
+    if directory:
+        parts = posix.parts
+        return candidate if parts and parts[0] in _ALLOWED_DIRECTORIES else None
+    if candidate not in _ALLOWED_ROOT_FILES:
+        parts = posix.parts
+        if (
+            len(parts) < 2
+            or parts[0] not in _ALLOWED_DIRECTORIES
+            or (parts[0] == "audio" and Path(parts[-1]).suffix.lower() != ".wav")
+            or (
+                parts[0] == "artwork"
+                and Path(parts[-1]).suffix.lower()
+                not in {".jpg", ".jpeg", ".png", ".webp"}
+            )
+            or (
+                parts[0] == "sources"
+                and Path(parts[-1]).suffix.lower() not in _ALLOWED_SOURCE_SUFFIXES
+            )
+            or (
+                parts[0] == "masters"
+                and Path(parts[-1]).suffix.lower() not in _ALLOWED_MASTER_SUFFIXES
+            )
+        ):
+            return None
+    return candidate
+
+
+def _is_link_or_reparse_point(path):
+    try:
+        if path.is_symlink():
+            return True
+        attributes = getattr(
+            path.stat(follow_symlinks=False), "st_file_attributes", 0
+        )
+        return bool(attributes & 0x400)
+    except OSError:
+        return True
+
+
+def _package_files_from_directory(source):
+    source_path = Path(source)
+    try:
+        source_path.lstat()
+    except FileNotFoundError as error:
+        raise PreparedAdventureError(
+            "package_source_missing",
+            "The selected package folder does not exist.",
+            expected="an existing package folder",
+            actual="not found",
+            stage="package_read",
+            next_action="Choose an existing package folder and retry the import.",
+        ) from error
+    except OSError as error:
+        raise PreparedAdventureError(
+            "package_source_unreadable",
+            "The selected package folder could not be inspected.",
+            expected="an accessible package folder",
+            actual=type(error).__name__,
+            stage="package_read",
+            next_action="Check folder permissions and close applications holding the folder.",
+        ) from error
+    if _is_link_or_reparse_point(source_path):
+        raise PreparedAdventureError(
+            "unsafe_package_root",
+            "A package folder cannot be a symbolic link or reparse point.",
+            expected="a direct package folder",
+            actual="linked or redirected package root",
+            stage="package_read",
+            retry_possible=False,
+            next_action="Copy the package to a normal folder and retry the import.",
+        )
+    try:
+        root = source_path.resolve(strict=True)
+    except OSError as error:
+        raise PreparedAdventureError(
+            "package_source_unreadable",
+            "The selected package folder could not be resolved.",
+            expected="an accessible package folder",
+            actual=type(error).__name__,
+            stage="package_read",
+            next_action="Check folder permissions and retry from a local folder.",
+        ) from error
+    if not root.is_dir():
+        raise PreparedAdventureError(
+            "package_source_invalid",
+            "The package folder is not a directory.",
+            expected="a package directory",
+            actual="not a directory",
+            stage="package_read",
+        )
+    files = {}
+    normalized_names = set()
+    total = 0
+    member_count = 0
+    for path in root.rglob("*"):
+        member_count += 1
+        if member_count > MAX_MEMBERS:
+            raise PreparedAdventureError(
+                "package_entry_limit",
+                "The package directory contains too many files or folders.",
+                expected=f"at most {MAX_MEMBERS} entries",
+                actual="over limit",
+                stage="package_read",
+            )
+        if _is_link_or_reparse_point(path):
+            raise PreparedAdventureError(
+                "unsafe_package_path",
+                "The package contains a symbolic link.",
+                affected_file=path.name,
+                expected="regular package files only",
+                actual="symbolic link",
+                stage="package_read",
+            )
+        resolved = path.resolve(strict=True)
+        try:
+            relative = resolved.relative_to(root).as_posix()
+        except ValueError as error:
+            raise PreparedAdventureError(
+                "unsafe_package_path",
+                "The package contains a path outside its root.",
+                expected="package-root containment",
+                actual="path escape",
+                stage="package_read",
+            ) from error
+        if path.is_dir():
+            continue
+        name = _safe_package_path(relative)
+        if name is None or name.casefold() in normalized_names:
+            raise PreparedAdventureError(
+                "unsafe_package_path",
+                "The package contains an unsafe or duplicate file path.",
+                affected_file=relative[:160],
+                expected="a unique package-relative path",
+                actual="unsafe or duplicate path",
+                stage="package_read",
+            )
+        size = path.stat().st_size
+        normalized_names.add(name.casefold())
+        total += size
+        if size > MAX_MEMBER_BYTES or total > MAX_UNCOMPRESSED_BYTES:
+            raise PreparedAdventureError(
+                "package_size_limit",
+                "The package exceeds its uncompressed size limit.",
+                affected_file=name,
+                expected=f"at most {MAX_MEMBER_BYTES} bytes per file and "
+                f"{MAX_UNCOMPRESSED_BYTES} bytes total",
+                actual="over limit",
+                stage="package_read",
+            )
+        files[name] = path.read_bytes()
+    return files
+
+
+def _package_files_from_zip(source):
+    source_path = Path(source)
+    if source_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise PreparedAdventureError(
+            "archive_size_limit",
+            "The package archive exceeds its compressed size limit.",
+            expected=f"at most {MAX_ARCHIVE_BYTES} bytes",
+            actual="over limit",
+            stage="package_read",
+        )
+    files = {}
+    normalized_names = set()
+    total = 0
+    try:
+        with zipfile.ZipFile(source_path, "r") as archive:
+            entries = archive.infolist()
+            if len(entries) > MAX_MEMBERS:
+                raise PreparedAdventureError(
+                    "archive_entry_limit",
+                    "The package contains too many archive entries.",
+                    expected=f"at most {MAX_MEMBERS} entries",
+                    actual=f"{len(entries)} entries",
+                    stage="package_read",
+                )
+            for entry in entries:
+                name = _safe_package_path(entry.filename, directory=entry.is_dir())
+                if name is None:
+                    raise PreparedAdventureError(
+                        "unsafe_archive_path",
+                        "The archive contains an unsafe path.",
+                        affected_file=entry.filename[:160],
+                        expected="a contained package-relative path",
+                        actual="unsafe path",
+                        stage="package_read",
+                    )
+                folded = name.casefold()
+                if folded in normalized_names:
+                    raise PreparedAdventureError(
+                        "duplicate_archive_entry",
+                        "The archive contains duplicate paths.",
+                        affected_file=name,
+                        expected="unique paths, including Windows case variants",
+                        actual="duplicate entry",
+                        stage="package_read",
+                    )
+                normalized_names.add(folded)
+                mode = (entry.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise PreparedAdventureError(
+                        "unsafe_archive_entry",
+                        "The archive contains a symbolic link.",
+                        affected_file=name,
+                        expected="regular files and directories only",
+                        actual="symbolic link",
+                        stage="package_read",
+                    )
+                if entry.flag_bits & 0x1:
+                    raise PreparedAdventureError(
+                        "encrypted_archive_entry",
+                        "Encrypted package entries are not supported.",
+                        affected_file=name,
+                        expected="unencrypted package files",
+                        actual="encrypted entry",
+                        stage="package_read",
+                    )
+                if entry.is_dir():
+                    continue
+                if entry.compress_type not in {
+                    zipfile.ZIP_STORED,
+                    zipfile.ZIP_DEFLATED,
+                }:
+                    raise PreparedAdventureError(
+                        "unsupported_compression",
+                        "The archive uses an unsupported compression method.",
+                        affected_file=name,
+                        expected="stored or deflated entries",
+                        actual="unsupported compression",
+                        stage="package_read",
+                    )
+                if entry.file_size > MAX_MEMBER_BYTES:
+                    raise PreparedAdventureError(
+                        "package_size_limit",
+                        "A package file exceeds its size limit.",
+                        affected_file=name,
+                        expected=f"at most {MAX_MEMBER_BYTES} bytes",
+                        actual="over limit",
+                        stage="package_read",
+                    )
+                if entry.file_size and (
+                    not entry.compress_size
+                    or entry.file_size / entry.compress_size > MAX_COMPRESSION_RATIO
+                ):
+                    raise PreparedAdventureError(
+                        "compression_ratio_limit",
+                        "An archive entry has a suspicious compression ratio.",
+                        affected_file=name,
+                        expected=f"at most {MAX_COMPRESSION_RATIO}:1",
+                        actual="over limit",
+                        stage="package_read",
+                    )
+                total += entry.file_size
+                if total > MAX_UNCOMPRESSED_BYTES:
+                    raise PreparedAdventureError(
+                        "package_size_limit",
+                        "The package exceeds its uncompressed size limit.",
+                        expected=f"at most {MAX_UNCOMPRESSED_BYTES} bytes total",
+                        actual="over limit",
+                        stage="package_read",
+                    )
+                try:
+                    content = archive.read(entry)
+                except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+                    raise PreparedAdventureError(
+                        "archive_entry_corrupt",
+                        "An archive entry failed integrity checking.",
+                        affected_file=name,
+                        expected="valid archive data and CRC",
+                        actual="corrupt entry",
+                        stage="package_read",
+                    ) from error
+                if len(content) != entry.file_size:
+                    raise PreparedAdventureError(
+                        "archive_entry_size_mismatch",
+                        "An archive entry has an unexpected extracted size.",
+                        affected_file=name,
+                        expected=str(entry.file_size),
+                        actual=str(len(content)),
+                        stage="package_read",
+                    )
+                files[name] = content
+    except zipfile.BadZipFile as error:
+        raise PreparedAdventureError(
+            "invalid_archive",
+            "The package is not a readable ZIP archive.",
+            expected="a valid ZIP package",
+            actual="invalid archive",
+            stage="package_read",
+        ) from error
+    return files
+
+
+def _validate_wav_bytes(content):
+    try:
+        with wave.open(__import__("io").BytesIO(content), "rb") as audio_file:
+            actual = {
+                "channels": audio_file.getnchannels(),
+                "sample_width_bytes": audio_file.getsampwidth(),
+                "sample_rate_hz": audio_file.getframerate(),
+                "frames": audio_file.getnframes(),
+                "compression": audio_file.getcomptype(),
+            }
+    except (OSError, wave.Error, EOFError):
+        return None
+    if (
+        actual["channels"] != 1
+        or actual["sample_width_bytes"] != 2
+        or actual["sample_rate_hz"] != 8000
+        or actual["frames"] <= 0
+        or actual["compression"] != "NONE"
+    ):
+        return actual
+    return actual
+
+
+def _read_package(source):
+    source_path = Path(source)
+    try:
+        files = (
+            _package_files_from_directory(source_path)
+            if source_path.is_dir()
+            else _package_files_from_zip(source_path)
+        )
+    except FileNotFoundError as error:
+        raise PreparedAdventureError(
+            "package_not_found",
+            "The prepared-adventure package could not be found.",
+            expected="an existing package file or directory",
+            actual="not found",
+            stage="package_read",
+        ) from error
+    if "manifest.json" not in files:
+        raise PreparedAdventureError(
+            "manifest_missing",
+            "The package manifest is missing.",
+            field="manifest.json",
+            expected="manifest.json",
+            actual="missing",
+            affected_file="manifest.json",
+            stage="package_read",
+        )
+    if "adventure.json" not in files:
+        raise PreparedAdventureError(
+            "adventure_source_missing",
+            "The authored adventure source is missing.",
+            field="adventure.json",
+            expected="adventure.json",
+            actual="missing",
+            affected_file="adventure.json",
+            stage="package_read",
+        )
+    manifest = _strict_json(files["manifest.json"], field="manifest.json")
+    if not isinstance(manifest, dict) or set(manifest) != {
+        "package_schema_version", "files"
+    }:
+        raise PreparedAdventureError(
+            "invalid_manifest",
+            "The package manifest has an unsupported structure.",
+            field="manifest.json",
+            expected="package_schema_version and files",
+            actual="invalid manifest",
+            affected_file="manifest.json",
+            stage="package_read",
+        )
+    if manifest.get("package_schema_version") != PACKAGE_SCHEMA_VERSION:
+        raise PreparedAdventureError(
+            "unsupported_package_version",
+            "The prepared-adventure package version is not supported.",
+            field="package_schema_version",
+            expected=str(PACKAGE_SCHEMA_VERSION),
+            actual="unsupported package schema version",
+            affected_file="manifest.json",
+            stage="package_read",
+            retry_possible=False,
+            next_action="Export the adventure using package schema version 1.",
+        )
+    declared_files = manifest.get("files")
+    actual_files = set(files) - {"manifest.json"}
+    if (
+        not isinstance(declared_files, dict)
+        or set(declared_files) != actual_files
+        or any(
+            _safe_package_path(name) != name
+            or not isinstance(digest, str)
+            or not SHA256_PATTERN.fullmatch(digest)
+            for name, digest in declared_files.items()
+        )
+    ):
+        raise PreparedAdventureError(
+            "manifest_file_set_mismatch",
+            "The manifest file list does not exactly match the package contents.",
+            field="manifest.json.files",
+            expected="one hash for every package file except manifest.json",
+            actual="missing, unexpected, or invalid file entry",
+            affected_file="manifest.json",
+            stage="integrity",
+        )
+    for name, expected_hash in declared_files.items():
+        actual_hash = hashlib.sha256(files[name]).hexdigest()
+        if not hmac.compare_digest(expected_hash, actual_hash):
+            raise PreparedAdventureError(
+                "hash_mismatch",
+                "A package file does not match its declared SHA-256 hash.",
+                field=f"manifest.json.files.{name}",
+                expected=expected_hash,
+                actual=actual_hash,
+                affected_file=name,
+                stage="integrity",
+            )
+    adventure = _strict_json(files["adventure.json"], field="adventure.json")
+    if not isinstance(adventure, dict):
+        raise PreparedAdventureError(
+            "invalid_adventure_source",
+            "The adventure source must be a JSON object.",
+            field="adventure.json",
+            expected="JSON object",
+            actual="other JSON value",
+            affected_file="adventure.json",
+            stage="package_read",
+        )
+    fingerprint = hashlib.sha256()
+    for name in sorted(actual_files):
+        content = files[name]
+        fingerprint.update(name.encode("ascii"))
+        fingerprint.update(b"\0")
+        fingerprint.update(len(content).to_bytes(8, "big"))
+        fingerprint.update(hashlib.sha256(content).digest())
+    return files, manifest, adventure, fingerprint.hexdigest()
+
+
+def _validate_case(adventure, adventure_id, revision):
+    case = adventure.get("case")
+    if not isinstance(case, dict):
+        raise PreparedAdventureError(
+            "case_missing",
+            "The package does not contain a canonical gameplay case.",
+            field="case",
+            expected="engine-compatible case object",
+            actual="missing or invalid",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    metadata = adventure.get("metadata")
+    try:
+        from . import engine
+    except ImportError:
+        import engine
+
+    try:
+        engine.validate_case_data(
+            case,
+            max_lives=5,
+            difficulty=metadata["difficulty"],
+            prepared=True,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        message = str(error)
+        code = "invalid_puzzle_structure"
+        field = "case"
+        match = re.match(r"stage (\d+)", message)
+        if match:
+            field = f"case.stages.{match.group(1)}"
+        if "reserved telephone code" in message:
+            code = "reserved_answer_collision"
+            field += ".answer"
+        elif "repeats an earlier answer" in message:
+            code = "duplicate_answer"
+            field += ".answer"
+        elif "proof" in message:
+            code = "invalid_puzzle_proof"
+            field += ".solvability_proof"
+        raise PreparedAdventureError(
+            code,
+            "The canonical gameplay case failed local structural validation.",
+            field=field,
+            expected="a valid four-digit puzzle and engine-compatible case",
+            actual="rejected by local case validation",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+            stage="case_validation",
+            next_action="Correct the identified case field and export a new package revision.",
+        ) from error
+    scenes = case.get("narrative_scenes", [])
+    if not isinstance(scenes, list) or len(scenes) > 32:
+        raise PreparedAdventureError(
+            "narrative_scenes_invalid",
+            "Narrative-only scene material exceeds its structural limits.",
+            field="case.narrative_scenes",
+            expected="at most 32 narrative-only scenes",
+            actual="invalid scene list",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    scene_ids = set()
+    total_scene_text = 0
+    for index, scene in enumerate(scenes, start=1):
+        if (
+            not isinstance(scene, dict)
+            or set(scene) != {"id", "position", "dialogue_turns"}
+            or not isinstance(scene.get("id"), str)
+            or not ID_PATTERN.fullmatch(scene["id"])
+            or scene["id"] in scene_ids
+            or not isinstance(scene.get("position"), str)
+            or not scene["position"].strip()
+            or len(scene["position"]) > 120
+            or not isinstance(scene.get("dialogue_turns"), list)
+            or not 1 <= len(scene["dialogue_turns"]) <= 12
+        ):
+            raise PreparedAdventureError(
+                "narrative_scene_invalid",
+                "A narrative-only scene is structurally invalid.",
+                field=f"case.narrative_scenes.{index}",
+                expected="unique ID, placement, and bounded speaker-tagged dialogue",
+                actual="invalid narrative-only scene",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        scene_ids.add(scene["id"])
+        for turn in scene["dialogue_turns"]:
+            if (
+                not isinstance(turn, dict)
+                or set(turn) != {"speaker", "text"}
+                or not isinstance(turn.get("speaker"), str)
+                or not turn["speaker"].strip()
+                or len(turn["speaker"]) > 120
+                or not isinstance(turn.get("text"), str)
+                or not turn["text"].strip()
+                or len(turn["text"]) > 800
+            ):
+                raise PreparedAdventureError(
+                    "narrative_scene_dialogue_invalid",
+                    "Narrative-only dialogue is invalid or too large.",
+                    field=f"case.narrative_scenes.{scene['id']}.dialogue_turns",
+                    expected="speaker and non-empty text up to 800 characters",
+                    actual="invalid dialogue turn",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
+            total_scene_text += len(turn["text"])
+            if total_scene_text > 64000:
+                raise PreparedAdventureError(
+                    "narrative_scene_size_limit",
+                    "Narrative-only material exceeds the total text limit.",
+                    field="case.narrative_scenes",
+                    expected="at most 64000 characters total",
+                    actual="over limit",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
+    return case
+
+
+def required_playback_events(case):
+    """Derive mandatory recording events from the engine's case/action model."""
+    stages = case.get("stages")
+    if not isinstance(stages, list) or not stages:
+        return []
+    events = {"opening", "directory", "pause", "ending:success"}
+    lives = 5
+    try:
+        from . import engine
+        lives = engine.DIFFICULTY_PROFILES[1]["lives"]
+    except (ImportError, KeyError):
+        pass
+    for index, stage in enumerate(stages, start=1):
+        hints = stage.get("hints", []) if isinstance(stage, dict) else []
+        events.update({
+            f"stage:{index}",
+            f"recap:{index}",
+            f"replay:{index}",
+            f"resume:{index}",
+            f"ending:failure:{index}",
+            f"give_up:{index}",
+        })
+        if index < len(stages):
+            events.add(f"correct:{index}")
+        for hint_index in range(1, len(hints) + 1):
+            events.add(f"hint:{index}:{hint_index}")
+    events.update(f"wrong:{remaining}" for remaining in range(1, lives))
+    return sorted(events)
+
+
+def _validate_metadata(adventure):
+    unknown = set(adventure) - _REQUIRED_TOP_LEVEL - _OPTIONAL_TOP_LEVEL
+    missing = _REQUIRED_TOP_LEVEL - set(adventure)
+    if missing or unknown:
+        raise PreparedAdventureError(
+            "adventure_fields_invalid",
+            "The adventure source is missing required fields or has unknown top-level fields.",
+            field="adventure.json",
+            expected=", ".join(sorted(_REQUIRED_TOP_LEVEL)),
+            actual="missing or unexpected fields",
+            affected_file="adventure.json",
+        )
+    adventure_id = adventure.get("adventure_id")
+    revision = adventure.get("revision")
+    if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
+        raise PreparedAdventureError(
+            "invalid_adventure_id",
+            "The permanent adventure ID is invalid.",
+            field="adventure_id",
+            expected="lowercase ID using letters, digits, underscore, or hyphen",
+            actual="invalid ID",
+            adventure_id=None,
+            affected_file="adventure.json",
+        )
+    if type(revision) is not int or not 1 <= revision <= 999999:
+        raise PreparedAdventureError(
+            "invalid_revision",
+            "The immutable adventure revision is invalid.",
+            field="revision",
+            expected="integer from 1 to 999999",
+            actual="invalid revision",
+            adventure_id=adventure_id,
+            affected_file="adventure.json",
+        )
+    if not isinstance(adventure.get("event_kind"), str) or adventure.get(
+        "event_kind"
+    ) not in {"ordinary", "special"}:
+        raise PreparedAdventureError(
+            "invalid_event_kind",
+            "The event kind must be ordinary or special.",
+            field="event_kind",
+            expected="ordinary or special",
+            actual="invalid event kind",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    metadata = adventure.get("metadata")
+    required_metadata = {
+        "title", "description", "theme_id", "difficulty", "length_category",
+        "estimated_duration_minutes",
+    }
+    if not isinstance(metadata, dict) or not required_metadata.issubset(metadata):
+        raise PreparedAdventureError(
+            "required_metadata_missing",
+            "Required adventure metadata is missing.",
+            field="metadata",
+            expected=", ".join(sorted(required_metadata)),
+            actual="missing or invalid metadata",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    if (
+        not isinstance(metadata["title"], str)
+        or not metadata["title"].strip()
+        or len(metadata["title"]) > 120
+        or not isinstance(metadata["description"], str)
+        or not metadata["description"].strip()
+        or len(metadata["description"]) > 500
+    ):
+        raise PreparedAdventureError(
+            "invalid_title_or_description",
+            "The title or spoiler-free description is invalid.",
+            field="metadata.title",
+            expected="title up to 120 and description up to 500 characters",
+            actual="empty or over limit",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    if (
+        not isinstance(metadata["theme_id"], str)
+        or type(metadata["difficulty"]) is not int
+        or not 1 <= metadata["difficulty"] <= 5
+    ):
+        raise PreparedAdventureError(
+            "invalid_theme_or_difficulty",
+            "The canonical theme or fixed difficulty is invalid.",
+            field="metadata",
+            expected="canonical theme ID and difficulty 1 through 5",
+            actual="invalid theme or difficulty",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    if not isinstance(metadata["length_category"], str) or metadata[
+        "length_category"
+    ] not in {
+        "short", "standard", "extended", "feature_special"
+    }:
+        raise PreparedAdventureError(
+            "invalid_length_category",
+            "The adventure length category is invalid.",
+            field="metadata.length_category",
+            expected="short, standard, extended, or feature_special",
+            actual="invalid category",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    duration = metadata["estimated_duration_minutes"]
+    if type(duration) is not int or not 1 <= duration <= 180:
+        raise PreparedAdventureError(
+            "invalid_duration",
+            "The estimated adventure duration is invalid.",
+            field="metadata.estimated_duration_minutes",
+            expected="integer from 1 to 180 minutes",
+            actual="invalid duration",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    try:
+        from . import creative_resources
+    except ImportError:
+        import creative_resources
+    profile = creative_resources.THEME_PROFILES.get(metadata["theme_id"])
+    if not isinstance(profile, dict) or not profile.get("selectable"):
+        raise PreparedAdventureError(
+            "theme_not_selectable",
+            "The package references an unknown or retired canonical theme.",
+            field="metadata.theme_id",
+            expected="active canonical theme ID",
+            actual="unknown or retired theme",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    if adventure.get("written_only", False) is not True and adventure.get(
+        "written_only", False
+    ) is not False:
+        raise PreparedAdventureError(
+            "invalid_written_only_flag",
+            "The written_only flag must be a boolean.",
+            field="written_only",
+            expected="boolean",
+            actual="invalid value",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    for field, maximum in (("season", 80), ("collection", 120)):
+        if field in adventure and (
+            not isinstance(adventure[field], str)
+            or not adventure[field].strip()
+            or len(adventure[field]) > maximum
+        ):
+            raise PreparedAdventureError(
+                "optional_metadata_invalid",
+                "Optional collection metadata is invalid.",
+                field=field,
+                expected=f"non-empty text up to {maximum} characters",
+                actual="invalid optional metadata",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+    if "episode" in adventure and (
+        type(adventure["episode"]) is not int or adventure["episode"] < 1
+    ):
+        raise PreparedAdventureError(
+            "optional_metadata_invalid",
+            "Optional episode metadata is invalid.",
+            field="episode",
+            expected="positive integer",
+            actual="invalid optional metadata",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    return adventure_id, revision, metadata
+
+
+def _validate_characters(adventure, adventure_id, revision):
+    characters = adventure.get("characters")
+    if not isinstance(characters, list) or not 1 <= len(characters) <= 16:
+        raise PreparedAdventureError(
+            "invalid_character_list",
+            "The character list is missing or outside its technical limits.",
+            field="characters",
+            expected="1 to 16 character records",
+            actual="invalid list",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    ids = set()
+    operator_count = 0
+    for index, character in enumerate(characters):
+        if (
+            not isinstance(character, dict)
+            or set(character) - {
+                "id", "name", "role", "performance_direction", "voice_id"
+            }
+            or not {"id", "name", "role", "performance_direction"}.issubset(character)
+            or not isinstance(character.get("id"), str)
+            or not ID_PATTERN.fullmatch(character["id"])
+            or character["id"] in ids
+            or not isinstance(character.get("name"), str)
+            or not character["name"].strip()
+            or len(character["name"]) > 120
+            or not isinstance(character.get("role"), str)
+            or character["role"] not in {"operator", "narrator", "character"}
+            or not isinstance(character.get("performance_direction"), str)
+            or len(character["performance_direction"]) > 500
+        ):
+            raise PreparedAdventureError(
+                "invalid_character_record",
+                "A character identity or performance direction is invalid.",
+                field=f"characters.{index + 1}",
+                expected="unique identity, role, name, and bounded direction",
+                actual="invalid character record",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        ids.add(character["id"])
+        if character["role"] == "operator":
+            operator_count += 1
+            if character.get("voice_id") != "Kore":
+                raise PreparedAdventureError(
+                    "operator_voice_invalid",
+                    "The Operator must retain the exclusive Kore voice identity.",
+                    field=f"characters.{index + 1}.voice_id",
+                    expected="Kore",
+                    actual="different or missing voice",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
+        elif character.get("voice_id") == "Kore":
+            raise PreparedAdventureError(
+                "operator_voice_collision",
+                "Kore is reserved exclusively for The Operator.",
+                field=f"characters.{index + 1}.voice_id",
+                expected="a non-Kore character voice",
+                actual="Kore",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+    if operator_count != 1:
+        raise PreparedAdventureError(
+            "operator_identity_missing",
+            "A prepared adventure must identify exactly one Operator.",
+            field="characters",
+            expected="exactly one operator record",
+            actual=f"{operator_count} operator records",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+
+
+def _validate_reviews(adventure, adventure_id, revision):
+    reviews = adventure.get("reviews")
+    if not isinstance(reviews, dict) or set(reviews) != {"editorial", "puzzle"}:
+        raise PreparedAdventureError(
+            "review_requirement_missing",
+            "Independent editorial and puzzle-review records are required.",
+            field="reviews",
+            expected="editorial and puzzle records",
+            actual="missing or invalid review records",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    reviewer_ids = []
+    for review_kind in ("editorial", "puzzle"):
+        review = reviews.get(review_kind)
+        if (
+            not isinstance(review, dict)
+            or not {"status", "reviewer_id", "reviewed_at", "scope"}.issubset(review)
+            or review.get("status") != "approved"
+            or not isinstance(review.get("reviewer_id"), str)
+            or not review["reviewer_id"].strip()
+            or len(review["reviewer_id"]) > 120
+            or not isinstance(review.get("reviewed_at"), str)
+            or not isinstance(review.get("scope"), str)
+            or not review["scope"].strip()
+            or len(review["scope"]) > 300
+        ):
+            raise PreparedAdventureError(
+                "review_not_approved",
+                "A required independent review record is missing or not approved.",
+                field=f"reviews.{review_kind}.status",
+                expected="approved with reviewer, time, and scope",
+                actual="missing, invalid, or not approved",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        try:
+            from datetime import datetime
+
+            reviewed_at = datetime.fromisoformat(
+                review["reviewed_at"].replace("Z", "+00:00")
+            )
+            if reviewed_at.tzinfo is None or reviewed_at.utcoffset() is None:
+                raise ValueError("review timestamp must include a timezone")
+        except ValueError as error:
+            raise PreparedAdventureError(
+                "review_timestamp_invalid",
+                "A review timestamp is not valid ISO 8601.",
+                field=f"reviews.{review_kind}.reviewed_at",
+                expected="ISO 8601 timestamp",
+                actual="invalid timestamp",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            ) from error
+        reviewer_ids.append(review["reviewer_id"].casefold())
+    if reviewer_ids[0] == reviewer_ids[1]:
+        raise PreparedAdventureError(
+            "reviews_not_independent",
+            "Editorial and puzzle review records must identify different reviewers.",
+            field="reviews",
+            expected="two distinct reviewer IDs",
+            actual="same reviewer ID",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+
+
+def _resolve_content_reference(case, reference):
+    if not isinstance(reference, str) or len(reference) > 200:
+        return False
+    parts = reference.split(".")
+    if len(parts) < 2 or parts[0] != "case":
+        return False
+    current = case
+    for part in parts[1:]:
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+            continue
+        if part.isdigit() and isinstance(current, list):
+            index = int(part) - 1
+            if 0 <= index < len(current):
+                current = current[index]
+                continue
+        if isinstance(current, list):
+            matches = [
+                item for item in current
+                if isinstance(item, dict) and item.get("id") == part
+            ]
+            if len(matches) == 1:
+                current = matches[0]
+                continue
+        return False
+    return current is not None
+
+
+def _validate_playback_events(adventure, files, adventure_id, revision):
+    events = adventure.get("playback_events")
+    if not isinstance(events, dict):
+        raise PreparedAdventureError(
+            "playback_events_missing",
+            "A playable package must map all required playback events.",
+            field="playback_events",
+            expected="event ID to local audio mapping",
+            actual="missing or invalid event map",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    case = adventure["case"]
+    required = required_playback_events(case)
+    missing = sorted(set(required) - set(events))
+    if missing:
+        raise PreparedAdventureError(
+            "playback_event_missing",
+            "A required gameplay branch has no local recording.",
+            field=f"playback_events.{missing[0]}",
+            expected="a complete local playback event",
+            actual="missing event",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+            next_action="Add the named event recording and export a new revision.",
+        )
+    invalid_events = sorted(set(events) - set(required))
+    if invalid_events:
+        raise PreparedAdventureError(
+            "unexpected_playback_event",
+            "The package maps an event that is not reachable in this case structure.",
+            field="playback_events",
+            expected="events derived from the canonical case",
+            actual="unreachable event mapping",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    referenced_scenes = set()
+    for event_id, event in events.items():
+        if not EVENT_ID_PATTERN.fullmatch(event_id):
+            raise PreparedAdventureError(
+                "invalid_playback_event_id",
+                "A playback event ID is invalid.",
+                field="playback_events",
+                expected="bounded lowercase event ID",
+                actual="invalid ID",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        if (
+            not isinstance(event, dict)
+            or set(event) - {"file", "content_refs"}
+            or not isinstance(event.get("file"), str)
+        ):
+            raise PreparedAdventureError(
+                "invalid_playback_event",
+                "A playback event does not contain a valid local file reference.",
+                field=f"playback_events.{event_id}",
+                expected="file path and optional content_refs",
+                actual="invalid event mapping",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        name = _safe_package_path(event["file"])
+        if (
+            name is None
+            or not name.startswith("audio/")
+            or name not in files
+        ):
+            raise PreparedAdventureError(
+                "playback_audio_missing",
+                "A required local recording is missing or unsafe.",
+                field=f"playback_events.{event_id}.file",
+                expected="an existing audio/*.wav file",
+                actual="missing or unsafe file",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=name or "invalid package path",
+            )
+        actual_format = _validate_wav_bytes(files[name])
+        if actual_format is None or (
+            actual_format["channels"] != 1
+            or actual_format["sample_width_bytes"] != 2
+            or actual_format["sample_rate_hz"] != 8000
+            or actual_format["frames"] <= 0
+            or actual_format["compression"] != "NONE"
+        ):
+            raise PreparedAdventureError(
+                "playback_audio_format_invalid",
+                "A required recording is corrupt or not telephone-compatible PCM WAV.",
+                field=f"playback_events.{event_id}.file",
+                expected="mono, 16-bit PCM, 8000 Hz, non-empty WAV",
+                actual="corrupt WAV" if actual_format is None else str({
+                    key: actual_format[key]
+                    for key in ("channels", "sample_width_bytes", "sample_rate_hz", "frames")
+                }),
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=name,
+                next_action="Replace the recording with validated local telephone audio and export a new revision.",
+            )
+        content_refs = event.get("content_refs", [])
+        if (
+            not isinstance(content_refs, list)
+            or len(content_refs) > 32
+            or not all(_resolve_content_reference(case, ref) for ref in content_refs)
+        ):
+            raise PreparedAdventureError(
+                "invalid_content_reference",
+                "A playback event references content absent from the canonical case.",
+                field=f"playback_events.{event_id}.content_refs",
+                expected="existing canonical case fields",
+                actual="invalid content reference",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        referenced_scenes.update(
+            ref for ref in content_refs
+            if ref.startswith("case.narrative_scenes.")
+        )
+    for scene in case.get("narrative_scenes", []):
+        if isinstance(scene, dict) and isinstance(scene.get("id"), str):
+            expected_ref = f"case.narrative_scenes.{scene['id']}"
+            if expected_ref not in referenced_scenes:
+                raise PreparedAdventureError(
+                    "narrative_scene_unmapped",
+                    "Narrative-only material is not connected to a playback event.",
+                    field=f"case.narrative_scenes.{scene['id']}",
+                    expected="a reference from at least one playback event",
+                    actual="unmapped narrative scene",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
+
+
+def _validate_cover(adventure, files, adventure_id, revision):
+    cover = adventure.get("cover_art")
+    if cover is None:
+        return
+    name = _safe_package_path(cover)
+    if (
+        name is None
+        or not name.startswith("artwork/")
+        or name not in files
+        or len(files[name]) > MAX_COVER_BYTES
+    ):
+        raise PreparedAdventureError(
+            "cover_art_invalid",
+            "Optional cover artwork is missing, unsafe, or too large.",
+            field="cover_art",
+            expected=f"an artwork image up to {MAX_COVER_BYTES} bytes",
+            actual="invalid or missing artwork",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file=name or "invalid package path",
+        )
+    content = files[name]
+    valid_image = (
+        content.startswith(b"\x89PNG\r\n\x1a\n")
+        or content.startswith(b"\xff\xd8\xff")
+        or (
+            len(content) >= 12
+            and content[:4] == b"RIFF"
+            and content[8:12] == b"WEBP"
+        )
+    )
+    if not valid_image:
+        raise PreparedAdventureError(
+            "cover_art_invalid",
+            "Optional cover artwork is not a recognized image.",
+            field="cover_art",
+            expected="PNG, JPEG, or WebP image",
+            actual="invalid image data",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file=name,
+        )
+
+
+def _validate_original_masters(adventure, files, adventure_id, revision):
+    masters = adventure.get("original_masters", [])
+    if not isinstance(masters, list) or len(masters) > 64:
+        raise PreparedAdventureError(
+            "original_masters_invalid",
+            "The original-master reference list is invalid or too large.",
+            field="original_masters",
+            expected="at most 64 package-relative master paths",
+            actual="invalid reference list",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    seen = set()
+    for index, value in enumerate(masters):
+        name = _safe_package_path(value)
+        if (
+            name is None
+            or not name.startswith("masters/")
+            or name not in files
+            or name in seen
+        ):
+            raise PreparedAdventureError(
+                "original_master_unavailable",
+                "An original-master reference is missing, duplicated, or unsafe.",
+                field=f"original_masters.{index + 1}",
+                expected="existing unique masters/* file",
+                actual="invalid reference",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        seen.add(name)
+
+
+def _validate_shared_assets(adventure, resolver, adventure_id, revision):
+    references = adventure.get("shared_assets", [])
+    if not isinstance(references, list) or len(references) > 64:
+        raise PreparedAdventureError(
+            "shared_asset_reference_invalid",
+            "Shared audio references are invalid or exceed the limit.",
+            field="shared_assets",
+            expected="at most 64 pinned references",
+            actual="invalid reference list",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+        )
+    seen = set()
+    for index, reference in enumerate(references):
+        if (
+            not isinstance(reference, dict)
+            or set(reference) != {"asset_id", "revision", "purpose"}
+            or not isinstance(reference["asset_id"], str)
+            or not isinstance(reference["purpose"], str)
+            or not reference["purpose"].strip()
+            or type(reference["revision"]) is not int
+            or reference["revision"] < 1
+            or (reference["asset_id"], reference["revision"]) in seen
+        ):
+            raise PreparedAdventureError(
+                "shared_asset_reference_invalid",
+                "A shared asset reference is invalid or duplicated.",
+                field=f"shared_assets.{index + 1}",
+                expected="asset ID, positive pinned revision, and purpose",
+                actual="invalid reference",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        seen.add((reference["asset_id"], reference["revision"]))
+        if resolver is None or not resolver(reference["asset_id"], reference["revision"]):
+            raise PreparedAdventureError(
+                "shared_asset_unavailable",
+                "A pinned shared audio asset revision is unavailable.",
+                field=f"shared_assets.{index + 1}",
+                expected=str(reference["revision"]),
+                actual="missing or different revision",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+                next_action="Restore the pinned shared audio revision or correct the package reference.",
+            )
+
+
+def _write_atomic(path, content):
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "wb",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(content)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, destination)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class PreparedAdventureStore:
+    """Protected immutable revisions with an atomically replaced registry."""
+
+    def __init__(self, root, shared_asset_resolver=None):
+        self.root = Path(root)
+        self.registry_path = self.root / "registry.json"
+        self.lock_path = self.root / ".registry.lock"
+        self.shared_asset_resolver = shared_asset_resolver
+        self._thread_lock = threading.RLock()
+
+    @contextmanager
+    def _locked(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._thread_lock:
+            descriptor = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if os.fstat(descriptor).st_size == 0:
+                    os.write(descriptor, b"0")
+                deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+                acquired = False
+                if os.name == "nt":
+                    import msvcrt
+
+                    while time.monotonic() < deadline:
+                        try:
+                            os.lseek(descriptor, 0, os.SEEK_SET)
+                            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                            acquired = True
+                            break
+                        except OSError:
+                            time.sleep(0.05)
+                    unlock = lambda: (
+                        os.lseek(descriptor, 0, os.SEEK_SET),
+                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1),
+                    )
+                else:
+                    import fcntl
+
+                    while time.monotonic() < deadline:
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            acquired = True
+                            break
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                    unlock = lambda: fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if not acquired:
+                    raise PreparedAdventureError(
+                        "registry_busy",
+                        "Another package operation still holds the registry lock.",
+                        expected=f"lock available within {_LOCK_TIMEOUT_SECONDS} seconds",
+                        actual="registry remained busy",
+                        stage="registry",
+                        next_action="Wait for the other import to finish; do not delete registry files.",
+                    )
+                try:
+                    yield
+                finally:
+                    unlock()
+            finally:
+                os.close(descriptor)
+
+    def _read_registry(self):
+        try:
+            data = self.registry_path.read_bytes()
+        except FileNotFoundError:
+            return {"version": REGISTRY_VERSION, "adventures": {}}
+        except OSError as error:
+            raise PreparedAdventureError(
+                "registry_unreadable",
+                "The prepared-adventure registry could not be read.",
+                affected_file="registry.json",
+                expected="readable protected registry",
+                actual=type(error).__name__,
+                stage="registry",
+                retry_possible=False,
+                next_action="Preserve the registry file and support report; restore it from a known-good backup.",
+            ) from error
+        try:
+            registry = _strict_json(data, field="registry.json")
+        except PreparedAdventureError as error:
+            raise PreparedAdventureError(
+                "registry_corrupt",
+                "The prepared-adventure registry is corrupt; no fresh registry was created.",
+                affected_file="registry.json",
+                expected=f"valid registry version {REGISTRY_VERSION}",
+                actual="invalid JSON",
+                stage="registry",
+                retry_possible=False,
+                next_action="Preserve existing adventure revisions and restore the registry from backup.",
+            ) from error
+        if (
+            not isinstance(registry, dict)
+            or registry.get("version") != REGISTRY_VERSION
+            or not isinstance(registry.get("adventures"), dict)
+        ):
+            raise PreparedAdventureError(
+                "registry_unsupported",
+                "The prepared-adventure registry format is unsupported.",
+                affected_file="registry.json",
+                expected=f"registry version {REGISTRY_VERSION}",
+                actual="invalid or unsupported format",
+                stage="registry",
+                retry_possible=False,
+                next_action="Do not reset the registry; preserve revisions and restore a compatible registry backup.",
+            )
+        for adventure_id, record in registry["adventures"].items():
+            if (
+                not isinstance(adventure_id, str)
+                or not ID_PATTERN.fullmatch(adventure_id)
+                or not isinstance(record, dict)
+                or set(record) != {
+                    "event_kind", "theme_id", "difficulty", "title",
+                    "description", "enabled", "active_revision", "played_at",
+                    "played_revisions", "revisions",
+                }
+                or not isinstance(record.get("event_kind"), str)
+                or record["event_kind"] not in {"ordinary", "special"}
+                or not isinstance(record.get("theme_id"), str)
+                or type(record.get("difficulty")) is not int
+                or not 1 <= record["difficulty"] <= 5
+                or not isinstance(record.get("title"), str)
+                or not isinstance(record.get("description"), str)
+                or type(record.get("enabled")) is not bool
+                or (
+                    record.get("active_revision") is not None
+                    and (
+                        type(record["active_revision"]) is not int
+                        or record["active_revision"] < 1
+                    )
+                )
+                or (
+                    record.get("played_at") is not None
+                    and not isinstance(record["played_at"], str)
+                )
+                or not isinstance(record.get("played_revisions"), list)
+                or not isinstance(record.get("revisions"), dict)
+                or not record["revisions"]
+            ):
+                raise PreparedAdventureError(
+                    "registry_corrupt",
+                    "The prepared-adventure registry contains an invalid adventure record.",
+                    affected_file="registry.json",
+                    expected="complete, typed adventure records",
+                    actual="invalid record",
+                    stage="registry",
+                    retry_possible=False,
+                    next_action="Preserve the registry and revisions; restore a known-good registry backup.",
+                )
+            revision_keys = set(record["revisions"])
+            if (
+                any(
+                    not isinstance(key, str)
+                    or not key.isdecimal()
+                    or len(key) > 6
+                    or str(int(key)) != key
+                    or int(key) < 1
+                    or not isinstance(info, dict)
+                    or set(info) != {
+                        "content_sha256", "file_hashes", "validation_status",
+                        "publication_status", "imported_at",
+                        "required_event_count", "enabled",
+                    }
+                    or not isinstance(info.get("content_sha256"), str)
+                    or not SHA256_PATTERN.fullmatch(info["content_sha256"])
+                    or not isinstance(info.get("file_hashes"), dict)
+                    or not info["file_hashes"]
+                    or info.get("validation_status") != "ready"
+                    or not isinstance(info.get("publication_status"), str)
+                    or info["publication_status"] not in {
+                        "published", "awaiting_explicit_publication",
+                    }
+                    or type(info.get("required_event_count")) is not int
+                    or info["required_event_count"] < 1
+                    or type(info.get("enabled")) is not bool
+                    for key, info in record["revisions"].items()
+                )
+                or any(
+                    not isinstance(name, str)
+                    or _safe_package_path(name) != name
+                    or not isinstance(digest, str)
+                    or not SHA256_PATTERN.fullmatch(digest)
+                    for info in record["revisions"].values()
+                    for name, digest in info["file_hashes"].items()
+                )
+                or any(
+                    type(revision) is not int
+                    or str(revision) not in revision_keys
+                    for revision in record["played_revisions"]
+                )
+                or len(record["played_revisions"])
+                != len(set(record["played_revisions"]))
+                or (
+                    record["active_revision"] is not None
+                    and str(record["active_revision"]) not in revision_keys
+                )
+            ):
+                raise PreparedAdventureError(
+                    "registry_corrupt",
+                    "The prepared-adventure registry contains an invalid revision record.",
+                    affected_file="registry.json",
+                    expected="immutable revisions with valid hashes and publication state",
+                    actual="invalid revision metadata",
+                    stage="registry",
+                    retry_possible=False,
+                    next_action="Preserve existing adventure revisions and restore the registry from backup.",
+                )
+        return registry
+
+    def _write_registry(self, registry):
+        serialized = json.dumps(
+            registry, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        _write_atomic(self.registry_path, serialized)
+
+    def _verify_installed_files(
+        self, revision_root, file_hashes, adventure_id, revision
+    ):
+        actual_files = {}
+        try:
+            for path in revision_root.rglob("*"):
+                if path.is_symlink():
+                    raise ValueError("symbolic link in installed revision")
+                if path.is_dir():
+                    continue
+                relative = path.relative_to(revision_root).as_posix()
+                if _safe_package_path(relative) != relative:
+                    raise ValueError("unsafe path in installed revision")
+                actual_files[relative] = path.read_bytes()
+        except (OSError, ValueError) as error:
+            raise PreparedAdventureError(
+                "published_revision_corrupt",
+                "An installed adventure revision could not be safely verified.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="the complete immutable package file set",
+                actual=type(error).__name__,
+                stage="revision_integrity",
+                retry_possible=False,
+                next_action="Preserve the revision and restore its exact files from backup.",
+            ) from error
+        if set(actual_files) != set(file_hashes):
+            raise PreparedAdventureError(
+                "published_revision_file_set_mismatch",
+                "An installed adventure revision has missing or unexpected files.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="the registered immutable file set",
+                actual="missing or unexpected file",
+                stage="revision_integrity",
+                retry_possible=False,
+                next_action="Preserve the revision and restore its exact files from backup.",
+            )
+        for name, content in actual_files.items():
+            actual_hash = hashlib.sha256(content).hexdigest()
+            if not hmac.compare_digest(file_hashes[name], actual_hash):
+                raise PreparedAdventureError(
+                    "published_revision_hash_mismatch",
+                    "An installed adventure file no longer matches its registry hash.",
+                    field=name,
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    expected=file_hashes[name],
+                    actual=actual_hash,
+                    affected_file=name,
+                    stage="revision_integrity",
+                    retry_possible=False,
+                    next_action="Restore the exact immutable revision from backup.",
+                )
+
+    def _validate(self, files, adventure, adventure_id, revision):
+        _, _, metadata = _validate_metadata(adventure)
+        _validate_characters(adventure, adventure_id, revision)
+        _validate_case(adventure, adventure_id, revision)
+        _validate_original_masters(
+            adventure, files, adventure_id, revision
+        )
+        if adventure.get("written_only") is True:
+            return "incomplete", [
+                {
+                    "code": "written_only_not_playable",
+                    "field": "written_only",
+                    "expected": "complete local playback events",
+                    "actual": "authored source only",
+                }
+            ]
+        _validate_reviews(adventure, adventure_id, revision)
+        _validate_playback_events(adventure, files, adventure_id, revision)
+        _validate_cover(adventure, files, adventure_id, revision)
+        _validate_shared_assets(
+            adventure,
+            self.shared_asset_resolver,
+            adventure_id,
+            revision,
+        )
+        return "ready", []
+
+    def import_packages(self, sources):
+        results = []
+        for index, source in enumerate(sources, start=1):
+            try:
+                result = self._import_one(source, index)
+            except PreparedAdventureError as error:
+                result = error.as_result(index)
+            except Exception as error:
+                LOGGER.exception(
+                    "Prepared adventure import failed package_index=%s error_type=%s",
+                    index,
+                    type(error).__name__,
+                )
+                result = PreparedAdventureError(
+                    "unexpected_import_failure",
+                    "The package import failed unexpectedly; other batch items were still processed.",
+                    expected="package import completes or returns a specific validation outcome",
+                    actual=type(error).__name__,
+                    stage="import",
+                    retry_possible=False,
+                    next_action="Preserve the package and report; inspect the protected diagnostic before retrying.",
+                ).as_result(index)
+            results.append(result)
+        return results
+
+    def _import_one(self, source, package_index):
+        files, manifest, adventure, fingerprint = _read_package(source)
+        adventure_id, revision, metadata = _validate_metadata(adventure)
+        package_id = f"{adventure_id}@{revision}"
+        try:
+            validation_status, validation_issues = self._validate(
+                files, adventure, adventure_id, revision
+            )
+        except PreparedAdventureError as error:
+            error.package_id = package_id
+            error.adventure_id = adventure_id
+            error.revision = revision
+            raise
+
+        if validation_status == "incomplete":
+            return {
+                "package_index": package_index,
+                "package_id": package_id,
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "import_operation_status": "incomplete",
+                "validation_status": "incomplete",
+                "publication_status": "not_published",
+                "playback_readiness": "not_ready",
+                "failed_condition": validation_issues[0],
+                "existing_content_preserved": True,
+                "retry_possible": True,
+                "next_action": "Complete the authored-script preparation pipeline and export a new package.",
+            }
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._locked():
+            registry = self._read_registry()
+            existing = registry["adventures"].get(adventure_id)
+            if existing is not None:
+                if (
+                    existing.get("event_kind") != adventure["event_kind"]
+                    or existing.get("theme_id") != metadata["theme_id"]
+                    or existing.get("difficulty") != metadata["difficulty"]
+                ):
+                    raise PreparedAdventureError(
+                        "identity_conflict",
+                        "A permanent adventure identity cannot change its event kind, canonical theme, or fixed difficulty.",
+                        field="metadata",
+                        expected="unchanged identity metadata across revisions",
+                        actual="identity metadata differs",
+                        package_id=package_id,
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        affected_file="adventure.json",
+                        stage="revision_check",
+                        next_action="Keep the permanent identity metadata unchanged or assign a new adventure ID.",
+                    )
+                old_revision = existing.get("revisions", {}).get(str(revision))
+                if old_revision is not None:
+                    if hmac.compare_digest(
+                        old_revision.get("content_sha256", ""), fingerprint
+                    ):
+                        revision_root = (
+                            self.root / adventure_id / "revisions" / str(revision)
+                        )
+                        self._verify_installed_files(
+                            revision_root,
+                            old_revision.get("file_hashes", {}),
+                            adventure_id,
+                            revision,
+                        )
+                        return {
+                            "package_index": package_index,
+                            "package_id": package_id,
+                            "adventure_id": adventure_id,
+                            "revision": revision,
+                            "import_operation_status": "already_available",
+                            "validation_status": "ready",
+                            "publication_status": old_revision.get(
+                                "publication_status", "not_published"
+                            ),
+                            "playback_readiness": "ready",
+                            "failed_condition": None,
+                            "existing_content_preserved": True,
+                            "retry_possible": False,
+                            "next_action": "No action is required.",
+                        }
+                    raise PreparedAdventureError(
+                        "revision_conflict",
+                        "This adventure ID and revision already contain different content.",
+                        field="revision",
+                        expected=old_revision.get("content_sha256"),
+                        actual=fingerprint,
+                        package_id=package_id,
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        stage="revision_check",
+                        next_action="Export the changed adventure as a new immutable revision.",
+                    )
+            revision_root = (
+                self.root / adventure_id / "revisions" / str(revision)
+            )
+            file_hashes = {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in sorted(files.items())
+            }
+            orphan_revision = revision_root.exists()
+            if orphan_revision:
+                try:
+                    self._verify_installed_files(
+                        revision_root, file_hashes, adventure_id, revision
+                    )
+                except PreparedAdventureError as error:
+                    raise PreparedAdventureError(
+                        "orphan_revision_conflict",
+                        "An unregistered revision directory contains different or incomplete content.",
+                        field="revision",
+                        expected="the exact validated package bytes",
+                        actual="unregistered revision differs from this package",
+                        package_id=package_id,
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        stage="publication_recovery",
+                        retry_possible=False,
+                        next_action="Preserve the directory and registry; recover it only from a matching verified package.",
+                    ) from error
+            stage_root = self.root / ".staging" / f"{adventure_id}-{revision}-{os.urandom(8).hex()}"
+            try:
+                if not orphan_revision:
+                    for name, content in files.items():
+                        destination = stage_root.joinpath(*PurePosixPath(name).parts)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        with destination.open("xb") as output_file:
+                            output_file.write(content)
+                            output_file.flush()
+                            os.fsync(output_file.fileno())
+                    revision_root.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(stage_root, revision_root)
+                publication_status = (
+                    "published"
+                    if adventure["event_kind"] == "ordinary"
+                    else "awaiting_explicit_publication"
+                )
+                revisions = (
+                    existing["revisions"] if isinstance(existing, dict) else {}
+                )
+                highest_existing_revision = max(
+                    (int(value) for value in existing["revisions"]),
+                    default=0,
+                ) if existing else 0
+                revisions[str(revision)] = {
+                    "content_sha256": fingerprint,
+                    "file_hashes": file_hashes,
+                    "validation_status": "ready",
+                    "publication_status": publication_status,
+                    "imported_at": _now_utc(),
+                    "required_event_count": len(
+                        required_playback_events(adventure["case"])
+                    ),
+                    "enabled": adventure["event_kind"] == "ordinary",
+                }
+                active_revision = (
+                    existing.get("active_revision") if existing else None
+                )
+                if adventure["event_kind"] == "ordinary" and (
+                    active_revision is None
+                    or revision > highest_existing_revision
+                ):
+                    active_revision = revision
+                registry["adventures"][adventure_id] = {
+                    "event_kind": adventure["event_kind"],
+                    "theme_id": metadata["theme_id"],
+                    "difficulty": metadata["difficulty"],
+                    "title": metadata["title"],
+                    "description": metadata["description"],
+                    "enabled": adventure["event_kind"] == "ordinary",
+                    "active_revision": active_revision,
+                    "played_at": existing.get("played_at") if existing else None,
+                    "played_revisions": (
+                        existing.get("played_revisions", []) if existing else []
+                    ),
+                    "revisions": revisions,
+                }
+                self._write_registry(registry)
+            except Exception:
+                if stage_root.exists():
+                    shutil.rmtree(stage_root, ignore_errors=True)
+                raise
+        return {
+            "package_index": package_index,
+            "package_id": package_id,
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "import_operation_status": "imported",
+            "validation_status": "ready",
+            "publication_status": publication_status,
+            "playback_readiness": "ready",
+            "failed_condition": None,
+            "existing_content_preserved": True,
+            "retry_possible": False,
+            "next_action": (
+                "No action is required."
+                if publication_status == "published"
+                else "An administrator must explicitly publish and separately activate this special event."
+            ),
+        }
+
+    def _revision_directory(self, adventure_id, revision):
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+        ):
+            raise PreparedAdventureError(
+                "invalid_revision_reference",
+                "The requested adventure revision is invalid.",
+                expected="known permanent ID and positive revision",
+                actual="invalid identity",
+                stage="registry",
+            )
+        adventure_directory = self.root / adventure_id
+        revisions_directory = adventure_directory / "revisions"
+        candidate = revisions_directory / str(revision)
+        try:
+            if any(
+                _is_link_or_reparse_point(path)
+                for path in (adventure_directory, revisions_directory, candidate)
+            ):
+                raise ValueError("revision path contains a link or reparse point")
+            resolved_root = self.root.resolve(strict=True)
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(resolved_root)
+        except (OSError, ValueError) as error:
+            raise PreparedAdventureError(
+                "revision_unavailable",
+                "The pinned adventure revision is unavailable or outside protected storage.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="published revision contained by the protected store",
+                actual="missing or escaped revision path",
+                stage="playback_resolution",
+                next_action="Restore the exact revision from backup; do not substitute another revision.",
+            ) from error
+        return resolved
+
+    def _read_installed_adventure(self, adventure_id, revision, revision_info):
+        revision_root = self._revision_directory(adventure_id, revision)
+        try:
+            manifest_bytes = (revision_root / "manifest.json").read_bytes()
+            adventure_bytes = (revision_root / "adventure.json").read_bytes()
+            file_hashes = revision_info["file_hashes"]
+            for name, content in (
+                ("manifest.json", manifest_bytes),
+                ("adventure.json", adventure_bytes),
+            ):
+                digest = file_hashes.get(name)
+                if (
+                    not isinstance(digest, str)
+                    or not hmac.compare_digest(
+                        hashlib.sha256(content).hexdigest(), digest
+                    )
+                ):
+                    raise PreparedAdventureError(
+                        "published_revision_hash_mismatch",
+                        "A published adventure control file no longer matches its registry hash.",
+                        field=name,
+                        adventure_id=adventure_id,
+                        revision=revision,
+                        expected="registered SHA-256",
+                        actual="hash mismatch",
+                        affected_file=name,
+                        stage="revision_integrity",
+                        retry_possible=False,
+                        next_action="Restore the exact immutable revision from backup.",
+                    )
+            manifest = _strict_json(
+                manifest_bytes,
+                field="manifest.json",
+            )
+            adventure = _strict_json(
+                adventure_bytes,
+                field="adventure.json",
+            )
+            if (
+                not isinstance(manifest, dict)
+                or set(manifest) != {"package_schema_version", "files"}
+                or manifest.get("package_schema_version") != PACKAGE_SCHEMA_VERSION
+                or not isinstance(manifest.get("files"), dict)
+                or set(manifest["files"]) != set(file_hashes) - {"manifest.json"}
+                or any(
+                    manifest["files"].get(name) != digest
+                    for name, digest in file_hashes.items()
+                    if name != "manifest.json"
+                )
+                or not isinstance(adventure, dict)
+                or adventure.get("adventure_id") != adventure_id
+                or adventure.get("revision") != revision
+            ):
+                raise PreparedAdventureError(
+                    "revision_identity_mismatch",
+                    "The stored package or manifest does not match its registry pin.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    expected=f"{adventure_id}@{revision}",
+                    actual="different stored identity",
+                    stage="playback_resolution",
+                    next_action="Restore the exact published revision from backup.",
+                )
+            return revision_root, manifest, adventure
+        except PreparedAdventureError:
+            raise
+        except (OSError, AttributeError, TypeError, ValueError) as error:
+            raise PreparedAdventureError(
+                "revision_unreadable",
+                "A published adventure revision could not be read.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="readable manifest and adventure source",
+                actual=type(error).__name__,
+                stage="playback_resolution",
+                retry_possible=False,
+                next_action="Preserve the revision and support report; restore from backup before retrying.",
+            ) from error
+
+    def resolve_event(self, adventure_id, revision, event_id):
+        registry = self._read_registry()
+        record = registry["adventures"].get(adventure_id)
+        version = (
+            record.get("revisions", {}).get(str(revision))
+            if isinstance(record, dict)
+            else None
+        )
+        if (
+            not isinstance(version, dict)
+            or version.get("validation_status") != "ready"
+            or version.get("publication_status") != "published"
+        ):
+            raise PreparedAdventureError(
+                "revision_not_playable",
+                "The pinned adventure revision is not published and ready.",
+                adventure_id=adventure_id,
+                revision=revision,
+                expected="published and ready revision",
+                actual="unavailable revision",
+                stage="playback_resolution",
+                next_action="Import and validate the pinned revision; do not fall back to live generation.",
+            )
+        revision_root, manifest, adventure = self._read_installed_adventure(
+            adventure_id, revision, version
+        )
+        event = adventure.get("playback_events", {}).get(event_id)
+        if not isinstance(event, dict):
+            raise PreparedAdventureError(
+                "playback_event_missing",
+                "The pinned adventure revision is missing a required local event.",
+                field=f"playback_events.{event_id}",
+                expected="validated playback event",
+                actual="missing event",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="playback_resolution",
+                retry_possible=False,
+                next_action="Restore the published revision from backup; do not consume a life or substitute generated audio.",
+            )
+        name = _safe_package_path(event.get("file"))
+        digest = manifest.get("files", {}).get(name) if name else None
+        path = revision_root.joinpath(*PurePosixPath(name).parts) if name else None
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(revision_root.resolve(strict=True))
+            content = resolved.read_bytes()
+        except (OSError, ValueError, AttributeError) as error:
+            raise PreparedAdventureError(
+                "playback_audio_missing",
+                "A required local recording is missing or escaped its revision.",
+                field=f"playback_events.{event_id}.file",
+                expected="existing audio in the pinned revision",
+                actual="missing or unsafe file",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=name,
+                stage="playback_resolution",
+                retry_possible=False,
+                next_action="Restore the pinned recording from backup; gameplay state remains unchanged.",
+            ) from error
+        if (
+            not isinstance(digest, str)
+            or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), digest)
+        ):
+            raise PreparedAdventureError(
+                "playback_hash_mismatch",
+                "A local recording no longer matches the published content hash.",
+                field=f"playback_events.{event_id}.file",
+                expected=digest if isinstance(digest, str) else "declared SHA-256",
+                actual=hashlib.sha256(content).hexdigest(),
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=name,
+                stage="playback_resolution",
+                retry_possible=False,
+                next_action="Restore the exact published recording from backup; do not republish modified bytes as the same revision.",
+            )
+        actual = _validate_wav_bytes(content)
+        if actual is None or (
+            actual["channels"] != 1
+            or actual["sample_width_bytes"] != 2
+            or actual["sample_rate_hz"] != 8000
+            or actual["frames"] <= 0
+            or actual["compression"] != "NONE"
+        ):
+            raise PreparedAdventureError(
+                "playback_audio_format_invalid",
+                "A required local recording is corrupt or no longer telephone-compatible.",
+                field=f"playback_events.{event_id}.file",
+                expected="mono, 16-bit PCM, 8000 Hz, non-empty WAV",
+                actual="invalid stored WAV",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=name,
+                stage="playback_resolution",
+                retry_possible=False,
+                next_action="Restore the exact published recording from backup; the pending game transition is preserved.",
+            )
+        return resolved
+
+    def select(
+        self,
+        *,
+        adventure_id=None,
+        theme_id=None,
+        difficulty=None,
+        random_surprise=False,
+        allow_played=False,
+        allow_special=False,
+    ):
+        registry = self._read_registry()
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        if theme_id is not None:
+            requested_profile = creative_resources.THEME_PROFILES.get(theme_id)
+            if not isinstance(requested_profile, dict) or not requested_profile.get(
+                "selectable"
+            ):
+                return None
+        candidates = []
+        for candidate_id, record in registry["adventures"].items():
+            if not isinstance(record, dict):
+                continue
+            if adventure_id is not None and candidate_id != adventure_id:
+                continue
+            if theme_id is not None and record.get("theme_id") != theme_id:
+                continue
+            if difficulty is not None and record.get("difficulty") != difficulty:
+                continue
+            if record.get("event_kind") != "ordinary" and not allow_special:
+                continue
+            if random_surprise and record.get("event_kind") != "ordinary":
+                continue
+            profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
+            if not isinstance(profile, dict) or not profile.get("selectable"):
+                continue
+            if not record.get("enabled"):
+                continue
+            if not allow_played and record.get("played_at"):
+                continue
+            active_revision = record.get("active_revision")
+            if type(active_revision) is not int:
+                continue
+            revision_info = record.get("revisions", {}).get(str(active_revision))
+            if (
+                not isinstance(revision_info, dict)
+                or revision_info.get("validation_status") != "ready"
+                or revision_info.get("publication_status") != "published"
+            ):
+                continue
+            candidates.append((candidate_id, active_revision, record))
+        if random_surprise:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+        if not candidates:
+            return None
+        import random
+
+        adventure_id, revision, record = random.choice(candidates)
+        revision_info = record["revisions"][str(revision)]
+        _, _, adventure = self._read_installed_adventure(
+            adventure_id, revision, revision_info
+        )
+        return {
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "theme_id": record["theme_id"],
+            "difficulty": record["difficulty"],
+            "title": record["title"],
+            "description": record["description"],
+            "case": adventure["case"],
+        }
+
+    def mark_played(self, adventure_id, revision):
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            revision_record = (
+                record.get("revisions", {}).get(str(revision))
+                if isinstance(record, dict)
+                else None
+            )
+            if not isinstance(revision_record, dict):
+                raise PreparedAdventureError(
+                    "played_revision_missing",
+                    "The completed game references an unknown prepared revision.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="played_history",
+                    retry_possible=False,
+                    next_action="Preserve the active save and restore its pinned revision before changing history.",
+                )
+            from datetime import datetime, timezone
+
+            record["played_at"] = record.get("played_at") or datetime.now(
+                timezone.utc
+            ).isoformat(timespec="seconds")
+            revisions = record.setdefault("played_revisions", [])
+            if revision not in revisions:
+                revisions.append(revision)
+                revisions.sort()
+            self._write_registry(registry)
+
+    def rollback(self, adventure_id, revision):
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            target = (
+                record.get("revisions", {}).get(str(revision))
+                if isinstance(record, dict)
+                else None
+            )
+            if (
+                not isinstance(target, dict)
+                or target.get("validation_status") != "ready"
+                or target.get("publication_status") != "published"
+                or record.get("event_kind") != "ordinary"
+            ):
+                raise PreparedAdventureError(
+                    "rollback_target_unavailable",
+                    "The requested rollback revision is not a published ordinary adventure.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    expected="published, ready ordinary revision",
+                    actual="unavailable rollback target",
+                    stage="rollback",
+                    next_action="Select an existing published revision; no active revision was changed.",
+                )
+            self._read_installed_adventure(adventure_id, revision, target)
+            previous_revision = record.get("active_revision")
+            record["active_revision"] = revision
+            self._write_registry(registry)
+        return {
+            "adventure_id": adventure_id,
+            "previous_revision": previous_revision,
+            "active_revision": revision,
+            "publication_status": "published",
+            "existing_content_preserved": True,
+        }
+
+    def publish_special(self, adventure_id, revision, *, confirm=False):
+        if confirm is not True:
+            raise PreparedAdventureError(
+                "explicit_publication_required",
+                "Publishing a special event requires explicit confirmation.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_publication",
+                next_action="Use the separately authorized special-event publication workflow.",
+            )
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            target = (
+                record.get("revisions", {}).get(str(revision))
+                if isinstance(record, dict)
+                else None
+            )
+            if (
+                not isinstance(target, dict)
+                or target.get("validation_status") != "ready"
+                or record.get("event_kind") != "special"
+            ):
+                raise PreparedAdventureError(
+                    "special_publication_unavailable",
+                    "The requested special event is not ready for publication.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="special_publication",
+                    next_action="Complete independent validation before publication.",
+                )
+            self._read_installed_adventure(adventure_id, revision, target)
+            target["publication_status"] = "published"
+            self._write_registry(registry)
+        return {"adventure_id": adventure_id, "revision": revision, "publication_status": "published"}
+
+    def activate_special(self, adventure_id, revision, *, confirm=False):
+        if confirm is not True:
+            raise PreparedAdventureError(
+                "explicit_activation_required",
+                "Activating a special event requires a separate explicit confirmation.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_activation",
+                next_action="Keep the special event inactive until the dedicated readiness phase authorizes activation.",
+            )
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            target = (
+                record.get("revisions", {}).get(str(revision))
+                if isinstance(record, dict)
+                else None
+            )
+            if (
+                not isinstance(target, dict)
+                or target.get("publication_status") != "published"
+                or target.get("validation_status") != "ready"
+                or record.get("event_kind") != "special"
+            ):
+                raise PreparedAdventureError(
+                    "special_activation_unavailable",
+                    "The requested special event is not published and ready.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="special_activation",
+                    next_action="Publish and validate the special event first.",
+                )
+            self._read_installed_adventure(adventure_id, revision, target)
+            record["active_revision"] = revision
+            record["enabled"] = True
+            target["enabled"] = True
+            self._write_registry(registry)
+        return {"adventure_id": adventure_id, "revision": revision, "activation_status": "active"}
+
+
+def _now_utc():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _report_field(value):
+    if not isinstance(value, str):
+        return "not identified"
+    if value.startswith("case.stages."):
+        match = re.match(r"case\.stages\.\d+", value)
+        return match.group(0) if match else "case.stages"
+    if value.startswith("case.narrative_scenes"):
+        return "case.narrative_scenes"
+    if value.startswith("playback_events"):
+        return "playback_events"
+    if value.startswith("manifest.json.files"):
+        return "manifest.json.files"
+    if value.startswith("shared_assets"):
+        return "shared_assets"
+    if len(value) <= 80 and re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        return value
+    return "not identified"
+
+
+def _report_file(value):
+    if value in {"manifest.json", "adventure.json", "registry.json"}:
+        return value
+    if isinstance(value, str):
+        parts = PurePosixPath(value).parts
+        if parts and parts[0] in _ALLOWED_DIRECTORIES:
+            return f"{parts[0]}/[filename omitted]"
+    return "not identified"
+
+
+def support_report(results, destination, *, operation="package import"):
+    """Write one readable spoiler-free report and return its path."""
+    destination = Path(destination)
+    lines = [
+        "BooMyers Prepared Adventure Support Report",
+        f"Operation: {operation}",
+        f"Generated: {_now_utc()}",
+        "",
+    ]
+    for result in results:
+        lines.extend([
+            f"Package {result.get('package_index', '?')}: {result.get('package_id', 'unknown')}",
+            f"  Import: {result.get('import_operation_status', 'unknown')}",
+            f"  Validation: {result.get('validation_status', 'unknown')}",
+            f"  Publication: {result.get('publication_status', 'unknown')}",
+            f"  Playback readiness: {result.get('playback_readiness', 'unknown')}",
+            f"  Gameplay state: {result.get('gameplay_state', 'not_started')}",
+            f"  Existing content preserved: {'yes' if result.get('existing_content_preserved') else 'no'}",
+        ])
+        failure = result.get("failed_condition")
+        if isinstance(failure, dict):
+            lines.extend([
+                f"  Failed condition: {failure.get('code', 'unknown')}",
+                f"  Stage: {failure.get('stage', 'validation')}",
+                f"  Field/event: {_report_field(failure.get('field'))}",
+                f"  File: {_report_file(failure.get('affected_file'))}",
+                f"  Expected: {failure.get('expected') or 'valid package content'}",
+                f"  Actual: {failure.get('actual') or 'rejected'}",
+            ])
+        lines.append(
+            f"  Retry possible: {'yes' if result.get('retry_possible') else 'no'}"
+        )
+        lines.append(f"  Next action: {result.get('next_action', 'Review the package and retry.')}")
+        lines.append("")
+    lines.extend([
+        "Story text, puzzle answers, review notes, credentials, and private profile data are not included.",
+        "",
+    ])
+    try:
+        _write_atomic(destination, "\n".join(lines).encode("utf-8"))
+    except OSError as error:
+        LOGGER.exception(
+            "Could not write prepared-adventure support report path=%s error_type=%s",
+            destination.name,
+            type(error).__name__,
+        )
+        raise
+    return destination
+
+
+__all__ = [
+    "PACKAGE_SCHEMA_VERSION",
+    "PreparedAdventureError",
+    "PreparedAdventureStore",
+    "required_playback_events",
+    "support_report",
+]

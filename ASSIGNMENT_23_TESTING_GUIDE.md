@@ -1,5 +1,12 @@
 # Assignment 23: owner-controlled comparison guide
 
+> **Historical scope:** This is an optional, owner-controlled diagnostic for
+> the retained production and modular generation experiments. It is not
+> normal gameplay, is not required for Assignment 24 acceptance, and does not
+> override the prepared-only architecture in
+> [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md). No paid action is
+> authorized by this document.
+
 This is a local Windows diagnostic for comparing the production and modular
 adventure pipelines. It uses the checked-in game engine and modular generator;
 it is not a second generator. It does not deploy to Home Assistant, touch live

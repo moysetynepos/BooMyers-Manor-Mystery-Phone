@@ -24,6 +24,7 @@ options:
   gemini_api_key: ""
   gemini_request_timeout_seconds: 120
   generation_pipeline: production
+  experimental_generation_enabled: false
   preparation_deadline_seconds: 1800
   request_token: ""
   home_assistant_url: http://homeassistant:8123
@@ -47,6 +48,7 @@ schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
   generation_pipeline: str
+  experimental_generation_enabled: bool
   preparation_deadline_seconds: int(900,3600)
   request_token: password
   home_assistant_url: str

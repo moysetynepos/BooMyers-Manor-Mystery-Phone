@@ -1695,7 +1695,9 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
             patch.object(engine, "_replay_duplicate_gameplay_action", return_value=False),
             patch.object(engine, "_begin_gameplay_transition") as begin,
         ):
-            engine._handle_dial("2468", str(self.root / "next.wav"))
+            engine._handle_dial_experimental(
+                "2468", str(self.root / "next.wav")
+            )
 
         audio = begin.call_args.args[4]
         self.assertEqual(audio["kind"], "stage")
@@ -1963,8 +1965,11 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
                 engine,
                 "get_api_key",
                 side_effect=AssertionError("prepared replay must be offline"),
+            ), patch.dict(
+                "os.environ",
+                {"MYSTERY_EXPERIMENTAL_GENERATION_ENABLED": "true"},
             ):
-                engine.handle_dial("SURPRISE_CHRISTMAS", str(output))
+                engine.handle_dial_experimental("SURPRISE_CHRISTMAS", str(output))
             status_after_replay = engine.load_christmas_status()["status"]
 
         self.assertGreater(mixed_duration, 6.0)
