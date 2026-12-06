@@ -20,6 +20,12 @@ These standards apply to every change in this repository:
 - Never include credentials, tokens, or other secrets in diagnostic output.
 - Preserve successful work if later processing fails. Never automatically
   repeat a paid provider request; require appropriate, explicit authorization.
+- Never infer success from output-file existence. Validate the output content,
+  required metadata, and the underlying operation outcome.
+- Never discard accepted or recoverable paid work, reset a cumulative request
+  ceiling, or increase spending authority implicitly.
+- Do not weaken validation to obtain a passing test, and do not introduce
+  unbounded retry loops. A billing-uncertain request is not safe to repeat.
 - Test failure handling and recovery alongside successful operation, including
   relevant platform-specific behavior.
 - Keep owner-facing recovery usable without programming knowledge, manual JSON
@@ -30,6 +36,9 @@ These standards apply to every change in this repository:
   filesystem behavior rather than assuming path strings are identical.
 - Carry resolved CI failures forward as regression cases. Fix compatibility
   assumptions instead of weakening tests to make checks pass.
+- Report offline tests, simulated-provider tests, Linux/Windows CI, live-provider
+  verification, and owner acceptance as separate evidence; never claim an
+  unperformed check.
 - Run relevant automated checks before completion. When Windows is unavailable
   locally, use the Windows GitHub check and distinguish CI coverage from owner
   machine testing.

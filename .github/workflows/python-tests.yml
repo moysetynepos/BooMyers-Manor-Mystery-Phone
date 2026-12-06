@@ -60,17 +60,11 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
-      - name: Run real procedural collection preparation
-        run: python -m unittest discover -s tests -p test_audio_preparation.py -k christmas_procedural_collection_installs_persists_and_previews -v
+      - name: Run complete offline test suite on Windows
+        run: python -m unittest discover -s tests -v
 
-      - name: Run mocked Commons media discovery and validation checks
-        run: python -m unittest discover -s tests -p test_audio_preparation.py -k commons_ -v
+      - name: Check Python compilation on Windows
+        run: python -m compileall -q .
 
-      - name: Check missing local Lyria credentials before attempts
-        run: python -m unittest discover -s tests -p test_audio_preparation.py -k missing_local_lyria_credential -v
-
-      - name: Check explicit music selection on resume
-        run: python -m unittest discover -s tests -p test_audio_preparation.py -k collection_resume_requires_explicit_selection -v
-
-      - name: Run isolated diagnostic menu integration checks
-        run: python -m unittest discover -s tests -p test_comparative_test.py -v
+      - name: Check patch whitespace on Windows
+        run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.sha }}"

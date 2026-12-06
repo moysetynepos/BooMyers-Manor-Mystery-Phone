@@ -233,9 +233,11 @@ class MysteryPhoneServerTests(unittest.TestCase):
             f"{self.base_url}{path}", data=body, headers=headers, method="POST"
         )
         try:
-            return urllib.request.urlopen(request, timeout=2)
+            response = urllib.request.urlopen(request, timeout=2)
         except urllib.error.HTTPError as error:
-            return error
+            response = error
+        self.addCleanup(response.close)
+        return response
 
     def get(self, path, token=None):
         headers = {}
@@ -243,9 +245,11 @@ class MysteryPhoneServerTests(unittest.TestCase):
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(f"{self.base_url}{path}", headers=headers)
         try:
-            return urllib.request.urlopen(request, timeout=2)
+            response = urllib.request.urlopen(request, timeout=2)
         except urllib.error.HTTPError as error:
-            return error
+            response = error
+        self.addCleanup(response.close)
+        return response
 
     def write_asterisk_wav(self, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)

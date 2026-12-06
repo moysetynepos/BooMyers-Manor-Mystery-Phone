@@ -548,9 +548,26 @@ def run_confirmed_live_test(
     artifact_directory=None,
     saved_responses=None,
     progress_callback=None,
+    continuation_budget_state=None,
+    approved_additional_requests=None,
 ):
-    if confirmation != "RUN":
-        raise PermissionError("Explicit RUN confirmation is required")
+    checkpoint_assessment = (
+        continuation_budget_state is not None and confirmation == "ASSESS"
+    )
+    continuing = (
+        continuation_budget_state is not None and not checkpoint_assessment
+    )
+    expected_confirmation = (
+        "ASSESS"
+        if checkpoint_assessment
+        else "CONTINUE"
+        if continuing
+        else "RUN"
+    )
+    if confirmation != expected_confirmation:
+        raise PermissionError(
+            f"Explicit {expected_confirmation} confirmation is required"
+        )
     if (
         not isinstance(generation_path, str)
         or generation_path not in PIPELINE_REQUEST_BUDGETS
@@ -573,6 +590,78 @@ def run_confirmed_live_test(
         else PIPELINE_RECOVERY_REQUEST_BUDGETS
     )
     maximum_request_count = request_limits[generation_path]
+    prior_provider_request_count = 0
+    prior_uncertain_request_count = 0
+    if continuation_budget_state is not None:
+        if generation_path != "modular_experimental":
+            raise ValueError(
+                "Checkpoint continuation is available only for modular generation."
+            )
+        if saved_responses is not None:
+            raise ValueError(
+                "Checkpoint continuation cannot combine replay and new requests."
+            )
+        if (
+            not isinstance(continuation_budget_state, dict)
+            or continuation_budget_state.get("pipeline") != "modular"
+            or continuation_budget_state.get(
+                "maximum_authorized_requests"
+            ) != maximum_request_count
+            or type(continuation_budget_state.get(
+                "submitted_request_count"
+            )) is not int
+            or type(approved_additional_requests) is not int
+            or approved_additional_requests < (0 if checkpoint_assessment else 1)
+        ):
+            raise ValueError(
+                "The saved request budget or additional authorization is invalid."
+            )
+        prior_provider_request_count = continuation_budget_state[
+            "submitted_request_count"
+        ]
+        if (
+            prior_provider_request_count > maximum_request_count
+            or (
+                not checkpoint_assessment
+                and prior_provider_request_count >= maximum_request_count
+            )
+            or approved_additional_requests
+            > maximum_request_count - prior_provider_request_count
+            or not isinstance(
+                continuation_budget_state.get("approved_context"), dict
+            )
+            or not isinstance(
+                continuation_budget_state.get("accepted_checkpoints"), dict
+            )
+            or not continuation_budget_state["accepted_checkpoints"].get(
+                "accepted_stages"
+            )
+        ):
+            raise ValueError(
+                "No compatible request authority or validated checkpoint remains."
+            )
+        prior_uncertain_request_count = sum(
+            1
+            for attempt in continuation_budget_state.get("attempts", [])
+            if isinstance(attempt, dict)
+            and (
+                attempt.get("billing_status_uncertain") is True
+                or attempt.get("status") == "in_progress"
+                or attempt.get("billing_status") in {
+                    "uncertain",
+                    "uncertain_until_response",
+                    "unknown",
+                }
+            )
+        )
+        if checkpoint_assessment and approved_additional_requests != 0:
+            raise ValueError(
+                "Offline checkpoint assessment cannot authorize provider requests."
+            )
+    elif approved_additional_requests is not None:
+        raise ValueError(
+            "Additional request authorization is only valid for continuation."
+        )
 
     base_config = engine.GEMINI_TEXT_CONFIG
     config = engine.GeminiTextConfig(
@@ -675,6 +764,15 @@ def run_confirmed_live_test(
                 "model": config.model,
                 "maximum_authorized_requests": maximum_request_count,
                 "attempted_provider_requests": metrics["request_count"],
+                "prior_cumulative_provider_requests": (
+                    prior_provider_request_count
+                ),
+                "cumulative_provider_requests": (
+                    prior_provider_request_count + metrics["request_count"]
+                ),
+                "approved_additional_requests": (
+                    approved_additional_requests
+                ),
                 "successful_provider_requests": metrics[
                     "successful_request_count"
                 ],
@@ -688,10 +786,21 @@ def run_confirmed_live_test(
         )
 
     def measured_api_post(model, payload, request_key, timeout=None):
+        if checkpoint_assessment:
+            raise RuntimeError(
+                "offline_checkpoint_assessment_blocked_provider_request"
+            )
         if model != config.model:
             metrics["errors"].append({"category": "unexpected_model"})
             raise RuntimeError("Unexpected model selection")
-        if metrics["request_count"] >= maximum_request_count:
+        if (
+            prior_provider_request_count + metrics["request_count"]
+            >= maximum_request_count
+            or (
+                continuing
+                and metrics["request_count"] >= approved_additional_requests
+            )
+        ):
             metrics["errors"].append({"category": "request_limit_exceeded"})
             raise RuntimeError("The live request limit was reached")
 
@@ -856,7 +965,10 @@ def run_confirmed_live_test(
         raise RuntimeError("saved_response_replay_provider_call_blocked")
 
     def measured_gemini_text_json(
-        prompt, request_key, request_purpose="story_generation"
+        prompt,
+        request_key,
+        request_purpose="story_generation",
+        request_timeout_seconds=None,
     ):
         metrics["request_purposes"].append(request_purpose)
         if replay_queue is not None:
@@ -895,9 +1007,18 @@ def run_confirmed_live_test(
                 next_action="Continue local validation; no provider request was made.",
             )
             return parsed
+        if (
+            request_timeout_seconds is not None
+            and request_timeout_seconds != config.request_timeout_seconds
+        ):
+            metrics["errors"].append({"category": "unexpected_timeout"})
+            raise RuntimeError("Unexpected Gemini request timeout")
         try:
             parsed = real_gemini_text_json(
-                prompt, request_key, request_purpose=request_purpose
+                prompt,
+                request_key,
+                request_purpose=request_purpose,
+                request_timeout_seconds=request_timeout_seconds,
             )
         except (KeyError, IndexError, TypeError, ValueError) as error:
             _record_validation_failure(metrics, error)
@@ -1012,6 +1133,8 @@ def run_confirmed_live_test(
                 creative_context=creative_context,
                 private_profile=private_profile,
                 max_text_requests=maximum_request_count,
+                generation_budget_state=continuation_budget_state,
+                additional_request_limit=approved_additional_requests,
             )
             generation_duration = round(
                 time.monotonic() - generation_started_at, 3
@@ -1049,6 +1172,46 @@ def run_confirmed_live_test(
         if metrics["validation_failures"]
         else failure.get("category") if failure else None
     )
+    accepted_checkpoint = (
+        continuation_budget_state.get("accepted_checkpoints")
+        if checkpoint_assessment
+        and isinstance(continuation_budget_state, dict)
+        else None
+    )
+    checkpoint_remaining_stages = (
+        accepted_checkpoint.get("remaining_mandatory_stages", [])
+        if isinstance(accepted_checkpoint, dict)
+        else []
+    )
+    checkpoint_assessment_valid_prefix = (
+        checkpoint_assessment
+        and failure is not None
+        and failure.get("category") == "request_budget_exhausted"
+        and metrics["request_count"] == 0
+        and isinstance(checkpoint_remaining_stages, list)
+        and bool(checkpoint_remaining_stages)
+    )
+    assessment_stop_reason = (
+        failure.get("category")
+        if checkpoint_assessment_valid_prefix
+        else None
+    )
+    if checkpoint_assessment_valid_prefix:
+        error_category = None
+    recovery_archive_reference = next(
+        (
+            error.get("report_reference")
+            for error in reversed(errors)
+            if isinstance(error, dict)
+            and isinstance(error.get("report_reference"), str)
+        ),
+        (
+            state.get("generation_recovery_report")
+            if isinstance(state, dict)
+            and isinstance(state.get("generation_recovery_report"), str)
+            else None
+        ),
+    )
     last_attempt = (
         metrics["request_attempts"][-1]
         if metrics["request_attempts"]
@@ -1059,6 +1222,10 @@ def run_confirmed_live_test(
         if failure is None
         else last_attempt.get("purpose")
         if isinstance(last_attempt, dict)
+        else failure.get("processing_stage")
+        if isinstance(failure.get("processing_stage"), str)
+        else failure.get("category")
+        if checkpoint_assessment_valid_prefix
         else metrics["request_purposes"][-1]
         if metrics["request_purposes"]
         else "isolated_setup"
@@ -1086,6 +1253,34 @@ def run_confirmed_live_test(
             "next_action": (
                 "Check the request journal and saved responses. Treat an "
                 "interrupted request as billing-uncertain and do not repeat it."
+            ),
+        }
+    elif checkpoint_assessment_valid_prefix:
+        remaining_budget = max(
+            0,
+            maximum_request_count - prior_provider_request_count,
+        )
+        final_progress = {
+            "status": "completed",
+            "provider_request_active": False,
+            "provider_request_status": "not_started",
+            "outcome": "valid_checkpoint_assessed_adventure_incomplete",
+            "next_action": (
+                "Offline checkpoint assessment completed; the adventure "
+                "remains incomplete. Outstanding mandatory stages: "
+                f"{', '.join(checkpoint_remaining_stages)}. No provider "
+                f"request was made. Review the cumulative request count "
+                f"({prior_provider_request_count}/{maximum_request_count}) "
+                f"and billing uncertainty ({prior_uncertain_request_count}); "
+                "a separate bounded CONTINUE authorization is required."
+                if remaining_budget
+                else (
+                    "Offline checkpoint assessment completed; the adventure "
+                    "remains incomplete and the original request ceiling is "
+                    f"exhausted. Outstanding mandatory stages: "
+                    f"{', '.join(checkpoint_remaining_stages)}. No provider "
+                    "request was made; do not increase the ceiling."
+                )
             ),
         }
     elif last_attempt and last_attempt.get("status") == "succeeded":
@@ -1161,9 +1356,35 @@ def run_confirmed_live_test(
     report = {
         "status": "passed"
         if failure is None
+        else "assessed"
+        if checkpoint_assessment_valid_prefix
         else "cancelled"
         if failure.get("category") == "cancelled"
         else "failed",
+        "operation_status": (
+            "completed"
+            if failure is None or checkpoint_assessment_valid_prefix
+            else "cancelled"
+            if failure.get("category") == "cancelled"
+            else "failed"
+        ),
+        "adventure_status": (
+            "ready"
+            if failure is None
+            else "incomplete"
+            if checkpoint_assessment_valid_prefix
+            else "failed"
+        ),
+        "checkpoint_assessment_status": (
+            "complete"
+            if checkpoint_assessment and failure is None
+            else "valid_prefix"
+            if checkpoint_assessment_valid_prefix
+            else "failed"
+            if checkpoint_assessment
+            else None
+        ),
+        "checkpoint_assessment_stop_reason": assessment_stop_reason,
         "generation_path": generation_path,
         "request_policy": request_policy,
         "theme_code": theme_code,
@@ -1178,9 +1399,36 @@ def run_confirmed_live_test(
         "thinking_level": config.thinking_level,
         "request_timeout_seconds": config.request_timeout_seconds,
         "maximum_request_count": maximum_request_count,
+        "continuation": continuing,
+        "checkpoint_assessment": checkpoint_assessment,
+        "last_validated_stage": (
+            accepted_checkpoint.get("last_validated_stage")
+            if isinstance(accepted_checkpoint, dict)
+            else None
+        ),
+        "remaining_mandatory_stages": (
+            list(checkpoint_remaining_stages)
+            if isinstance(checkpoint_remaining_stages, list)
+            else []
+        ),
+        "prior_cumulative_provider_requests": prior_provider_request_count,
+        "prior_billing_uncertain_request_count": (
+            prior_uncertain_request_count
+        ),
+        "approved_additional_requests": approved_additional_requests,
+        "cumulative_provider_requests": (
+            prior_provider_request_count + metrics["request_count"]
+        ),
+        "remaining_request_budget": max(
+            0,
+            maximum_request_count
+            - prior_provider_request_count
+            - metrics["request_count"],
+        ),
         "recovery_request_allowance": (
             maximum_request_count - PIPELINE_REQUEST_BUDGETS[generation_path]
         ),
+        "generation_recovery_archive_reference": recovery_archive_reference,
         "actual_request_count": metrics["request_count"],
         "successful_request_count": metrics["successful_request_count"],
         "failed_request_count": metrics["failed_request_count"],

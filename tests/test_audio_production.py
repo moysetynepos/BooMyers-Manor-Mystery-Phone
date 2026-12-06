@@ -594,6 +594,93 @@ class AudioMixerAndPuzzleTests(unittest.TestCase):
         with self.assertRaises(AudioMixError):
             mix_telephone_wav(speech, [cue], self.library)
 
+    def test_mix_diagnostics_distinguish_missing_disabled_and_contributing_cues(self):
+        speech = make_wav(rate=8000, seconds=0.5, amplitude=2000)
+        cue_asset = make_asset(
+            self.library,
+            "shared.rain.diagnostic",
+            make_wav(rate=8000, seconds=0.25, amplitude=12000),
+            category="ambience",
+            speech_overlap_behavior="between_dialogue_only",
+        )
+        selected_cue = {
+            "asset_id": cue_asset["id"],
+            "revision": cue_asset["revision"],
+            "content_sha256": cue_asset["content_sha256"],
+            "file_reference": cue_asset["telephone_file_reference"],
+            "placement": "after_dialogue",
+            "category": "ambience",
+            "gain_db": -6,
+            "speech_overlap_behavior": "between_dialogue_only",
+        }
+        diagnostics = {}
+        output = mix_telephone_wav(
+            speech, [selected_cue], self.library, diagnostics=diagnostics
+        )
+        self.assertTrue(_validate_final_wav(output)["valid"])
+        self.assertEqual(diagnostics["status"], "mixed")
+        self.assertEqual(diagnostics["mode"], "full_mix")
+        self.assertEqual(diagnostics["cues"][0]["asset_id"], cue_asset["id"])
+        self.assertEqual(diagnostics["cues"][0]["status"], "mixed")
+        self.assertGreater(diagnostics["cues"][0]["applied_frames"], 0)
+        self.assertIsNotNone(diagnostics["cues"][0]["contribution_peak_dbfs"])
+        self.assertIn("does not establish perceived audibility",
+                      diagnostics["contribution_level_method"])
+
+        missing = {
+            **selected_cue,
+            "asset_id": "missing.optional.cue",
+            "file_reference": "telephone/missing.wav",
+        }
+        missing_diagnostics = {}
+        mix_telephone_wav(
+            speech, [missing], self.library, diagnostics=missing_diagnostics
+        )
+        self.assertEqual(
+            missing_diagnostics["cues"][0]["status"],
+            "missing_or_invalid_optional_asset",
+        )
+
+        disabled_diagnostics = {}
+        mix_telephone_wav(
+            speech,
+            [selected_cue],
+            self.library,
+            settings={"speech_only": True},
+            diagnostics=disabled_diagnostics,
+        )
+        self.assertEqual(disabled_diagnostics["mode"], "speech_only")
+        self.assertEqual(
+            disabled_diagnostics["cues"][0]["status"],
+            "disabled_speech_only",
+        )
+
+        sequence_diagnostics = {}
+        mix_telephone_wav(
+            speech,
+            [],
+            self.library,
+            essential_sequence_pcm=array("h", [1200] * 800).tobytes(),
+            diagnostics=sequence_diagnostics,
+        )
+        self.assertEqual(
+            sequence_diagnostics["essential_sequence"]["status"],
+            "present_in_final_mix",
+        )
+        self.assertGreater(
+            sequence_diagnostics["essential_sequence"][
+                "rendered_peak_sample"
+            ],
+            0,
+        )
+        with self.assertRaisesRegex(AudioMixError, "empty or silent"):
+            mix_telephone_wav(
+                speech,
+                [],
+                self.library,
+                essential_sequence_pcm=array("h", [0] * 800).tobytes(),
+            )
+
     def test_between_segment_effect_uses_bounded_gap_and_preserves_output_duration(self):
         speech = make_wav(rate=8000, seconds=0.8, amplitude=1500)
         cue = {

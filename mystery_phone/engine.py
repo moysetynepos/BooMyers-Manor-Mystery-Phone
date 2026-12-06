@@ -1956,6 +1956,50 @@ def _stage_dialogue_turns(stage, villain_name="The caller"):
     return [{"speaker": villain_name or "The caller", "text": speech}]
 
 
+def _performance_directions_for_stage(stage):
+    production_directions = stage.get("production_directions", {})
+    if not isinstance(production_directions, dict):
+        production_directions = {}
+    directions = stage.get(
+        "performance_directions",
+        production_directions.get("performance", stage.get("performance", [])),
+    )
+    if not isinstance(directions, list):
+        directions = [directions]
+    return directions
+
+
+def _apply_performance_directions(profiles, turns, directions, scene):
+    result = copy.deepcopy(profiles)
+    for turn in turns:
+        speaker = turn.get("speaker") if isinstance(turn, dict) else None
+        if not isinstance(speaker, str):
+            continue
+        profile = result.get(speaker)
+        if not isinstance(profile, dict):
+            continue
+        speaker_key = creative_resources._normalize_name(speaker)
+        matching = []
+        for item in directions:
+            if (
+                not isinstance(item, dict)
+                or item.get("scene") != scene
+                or not isinstance(item.get("speaker"), str)
+                or creative_resources._normalize_name(item["speaker"])
+                != speaker_key
+                or not isinstance(item.get("direction"), str)
+            ):
+                continue
+            direction = item["direction"].strip()
+            if direction:
+                matching.append(direction)
+        if matching:
+            profile["style"] = " ".join(
+                item for item in (profile.get("style", ""), *matching) if item
+            )
+    return result
+
+
 def _stage_spoken_text(stage):
     return " ".join(
         turn["text"].strip()
@@ -3542,7 +3586,12 @@ def _log_gemini_text_request(
     )
 
 
-def gemini_text_json(prompt, api_key, request_purpose="story_generation"):
+def gemini_text_json(
+    prompt,
+    api_key,
+    request_purpose="story_generation",
+    request_timeout_seconds=None,
+):
     if request_purpose not in {
         "story_generation",
         "puzzle_review",
@@ -3550,6 +3599,18 @@ def gemini_text_json(prompt, api_key, request_purpose="story_generation"):
     }:
         raise ValueError("Unsupported Gemini request purpose.")
     config = GEMINI_TEXT_CONFIG
+    request_timeout = (
+        config.request_timeout_seconds
+        if request_timeout_seconds is None
+        else request_timeout_seconds
+    )
+    if (
+        type(request_timeout) is not int
+        or not MIN_GEMINI_REQUEST_TIMEOUT_SECONDS
+        <= request_timeout
+        <= MAX_GEMINI_REQUEST_TIMEOUT_SECONDS
+    ):
+        raise ValueError("Gemini request timeout is outside the supported range.")
     started_at = time.monotonic()
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -3565,7 +3626,7 @@ def gemini_text_json(prompt, api_key, request_purpose="story_generation"):
             config.model,
             payload,
             api_key,
-            timeout=config.request_timeout_seconds,
+            timeout=request_timeout,
         )
         raw = _candidate_text(response).strip()
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
@@ -3668,16 +3729,11 @@ def gemini_tts_pcm24k(
             before_provider_request=before_provider_request,
         )
 
-    attempts = (
-        [(TTS_PRIMARY_MODEL, True), (TTS_FALLBACK_MODEL, False)]
-        if max_attempts <= 2 else
-        [
-            (TTS_PRIMARY_MODEL, True),
-            (TTS_PRIMARY_MODEL, False),
-            (TTS_FALLBACK_MODEL, True),
-            (TTS_FALLBACK_MODEL, False),
-        ]
-    )[:max_attempts]
+    use_style_metadata = bool(style_prompt)
+    attempts = [
+        (TTS_PRIMARY_MODEL, use_style_metadata),
+        (TTS_FALLBACK_MODEL, use_style_metadata),
+    ][:max_attempts]
     last_error = None
     for model, use_meta in attempts:
         try:
@@ -3818,13 +3874,40 @@ def _apply_local_audio_mix(
     essential_sequence_pcm=None,
     segment_boundaries=(),
     segment_gaps=(),
+    diagnostics=None,
 ):
     if not audio_cues and essential_sequence_pcm is None:
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({
+                "status": "not_required",
+                "reason": "No local audio cues or required sound evidence were supplied.",
+                "cues": [],
+            })
         return False
+    skipped_optional_cues = []
     if AUDIO_LIBRARY is None and audio_cues:
         if any(cue.get("essential") is True for cue in audio_cues):
+            if diagnostics is not None:
+                diagnostics.clear()
+                diagnostics.update({
+                    "status": "failed",
+                    "reason": "Required sound evidence has no available audio library.",
+                    "cues": [],
+                })
             raise RuntimeError("Required sound evidence has no available audio library.")
         LOGGER.warning("Optional local sound cues were skipped because the library is unavailable.")
+        if diagnostics is not None:
+            skipped_optional_cues = [
+                    {
+                        "asset_id": cue.get("asset_id"),
+                        "revision": cue.get("revision"),
+                        "category": cue.get("category"),
+                        "placement": cue.get("placement"),
+                        "status": "skipped_audio_library_unavailable",
+                    }
+                    for cue in audio_cues
+                ]
         audio_cues = []
 
     if __package__:
@@ -3843,18 +3926,50 @@ def _apply_local_audio_mix(
             essential_sequence_pcm=essential_sequence_pcm,
             segment_boundaries=segment_boundaries,
             segment_gaps=segment_gaps,
+            diagnostics=diagnostics,
         )
     except AudioMixError as error:
         if (
             essential_sequence_pcm is not None
             or any(cue.get("essential") is True for cue in audio_cues)
         ):
+            if diagnostics is not None:
+                diagnostics.clear()
+                diagnostics.update({
+                    "status": "failed_required_audio_mix",
+                    "error_type": type(error).__name__,
+                    "reason": str(error),
+                    "required_audio_evidence_preserved": False,
+                })
             raise
         LOGGER.warning(
             "Optional sound cues were skipped; the telephone speech recording is unchanged (%s).",
             type(error).__name__,
         )
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update({
+                "status": "speech_only_fallback",
+                "error_type": type(error).__name__,
+                "reason": str(error),
+                "cues": [
+                    {
+                        "asset_id": cue.get("asset_id"),
+                        "revision": cue.get("revision"),
+                        "category": cue.get("category"),
+                        "placement": cue.get("placement"),
+                        "status": "skipped_after_optional_mix_failure",
+                    }
+                    for cue in audio_cues
+                ],
+            })
         return False
+    if diagnostics is not None and skipped_optional_cues:
+        diagnostics["status"] = "mixed_with_optional_cues_skipped"
+        diagnostics["optional_cue_skip_reason"] = (
+            "The local audio library is unavailable."
+        )
+        diagnostics.setdefault("cues", []).extend(skipped_optional_cues)
 
     output_directory = os.path.dirname(os.path.abspath(output_wav))
     descriptor, temporary_path = tempfile.mkstemp(
@@ -3964,7 +4079,8 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                 dialogue_cache_key=None, operator_cache_key=None,
                 update_latest=True, write_fallback=True, audio_cues=None,
                 performance_directions=None, essential_sequence_pcm=None,
-                reusable_operator_asset=None, mix_settings=None):
+                reusable_operator_asset=None, mix_settings=None,
+                mix_diagnostics=None):
     """Synthesize a call with per-turn and single-voice fallbacks."""
     turns = dialogue_turns or []
     profiles = speaker_profiles or {
@@ -4024,67 +4140,81 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
     render_path = output_wav
     if update_latest and output_wav == OUTPUT_WAV:
         render_path = f"{OUTPUT_WAV}.{uuid.uuid4().hex}.tmp"
-    segment_boundaries, segment_gaps = _telephone_segment_timing(segments)
-    build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=render_path)
-    audio_mix_key = None
-    if audio_cues is not None or essential_sequence_pcm is not None:
-        if __package__:
-            from . import audio_mixer
-        else:
-            import audio_mixer
-        effective_mix_settings = {
-            **audio_mixer.DEFAULT_MIX_SETTINGS,
-            **(mix_settings if isinstance(mix_settings, dict) else AUDIO_MIX_SETTINGS),
-        }
-        audio_manifest = {
-            "cues": audio_cues or [],
-            "essential_sequence_sha256": (
-                hashlib.sha256(essential_sequence_pcm).hexdigest()
-                if essential_sequence_pcm is not None
-                else None
-            ),
-        }
-        audio_mix_key = audio_mixer.mix_cache_key(
-            {
-                "operator": clean_spoken(op_text or ""),
-                "caller": clean_spoken(caller_text or ""),
-                "dialogue": [
-                    {
-                        "speaker": turn.get("speaker"),
-                        "text": clean_spoken(turn.get("text", "")),
-                    }
-                    for turn in turns
-                ],
-            },
-            profiles,
-            performance_directions or [],
-            audio_manifest,
-            effective_mix_settings,
-        )
-        if not effective_mix_settings["speech_only"] or essential_sequence_pcm is not None:
-            _apply_local_audio_mix(
-                render_path,
-                audio_cues or [],
+    try:
+        segment_boundaries, segment_gaps = _telephone_segment_timing(segments)
+        build_final_call_wav(segments, sfx_tag=sfx_tag, output_wav=render_path)
+        audio_mix_key = None
+        if audio_cues is not None or essential_sequence_pcm is not None:
+            if __package__:
+                from . import audio_mixer
+            else:
+                import audio_mixer
+            effective_mix_settings = {
+                **audio_mixer.DEFAULT_MIX_SETTINGS,
+                **(mix_settings if isinstance(mix_settings, dict) else AUDIO_MIX_SETTINGS),
+            }
+            audio_manifest = {
+                "cues": audio_cues or [],
+                "essential_sequence_sha256": (
+                    hashlib.sha256(essential_sequence_pcm).hexdigest()
+                    if essential_sequence_pcm is not None
+                    else None
+                ),
+            }
+            audio_mix_key = audio_mixer.mix_cache_key(
+                {
+                    "operator": clean_spoken(op_text or ""),
+                    "caller": clean_spoken(caller_text or ""),
+                    "dialogue": [
+                        {
+                            "speaker": turn.get("speaker"),
+                            "text": clean_spoken(turn.get("text", "")),
+                        }
+                        for turn in turns
+                    ],
+                },
+                profiles,
+                performance_directions or [],
+                audio_manifest,
                 effective_mix_settings,
-                essential_sequence_pcm=essential_sequence_pcm,
-                segment_boundaries=segment_boundaries,
-                segment_gaps=segment_gaps,
             )
-    if update_latest:
-        if not _validate_asterisk_wav(render_path):
-            try:
-                os.remove(render_path)
-            except FileNotFoundError:
-                pass
-            raise RuntimeError("Prepared telephone audio failed WAV validation.")
-        if render_path != OUTPUT_WAV:
-            copy_audio(render_path, OUTPUT_WAV)
+            if (
+                not effective_mix_settings["speech_only"]
+                or essential_sequence_pcm is not None
+            ):
+                mix_options = {}
+                if mix_diagnostics is not None:
+                    mix_options["diagnostics"] = mix_diagnostics
+                _apply_local_audio_mix(
+                    render_path,
+                    audio_cues or [],
+                    effective_mix_settings,
+                    essential_sequence_pcm=essential_sequence_pcm,
+                    segment_boundaries=segment_boundaries,
+                    segment_gaps=segment_gaps,
+                    **mix_options,
+                )
+            elif mix_diagnostics is not None:
+                mix_diagnostics.clear()
+                mix_diagnostics.update({
+                    "status": "not_mixed_speech_only",
+                    "reason": (
+                        "Speech-only mode intentionally bypassed local cue mixing."
+                    ),
+                    "cues": [],
+                })
+        if update_latest:
+            if not _validate_asterisk_wav(render_path):
+                raise RuntimeError("Prepared telephone audio failed WAV validation.")
+            if render_path != OUTPUT_WAV:
+                copy_audio(render_path, OUTPUT_WAV)
+        return audio_mix_key
+    finally:
         if render_path != output_wav and render_path != OUTPUT_WAV:
             try:
                 os.remove(render_path)
             except FileNotFoundError:
                 pass
-    return audio_mix_key
 
 
 def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_style, api_key):
@@ -4133,9 +4263,37 @@ def synthesize_dialogue_pcm24k(turns, speaker_profiles, caller_voice, caller_sty
         spoken_dialogue = " ".join(
             clean_spoken(turn["text"]) for turn in turns if turn.get("text")
         )
-        return gemini_tts_pcm24k(
-            spoken_dialogue, caller_voice, caller_style, api_key, max_attempts=2
+        combined_style = _combined_dialogue_style(
+            turns, speaker_profiles, caller_style
         )
+        return gemini_tts_pcm24k(
+            spoken_dialogue,
+            caller_voice,
+            combined_style,
+            api_key,
+            max_attempts=2,
+        )
+
+
+def _combined_dialogue_style(turns, speaker_profiles, caller_style):
+    profile_directions = []
+    seen = set()
+    for turn in turns:
+        speaker = turn.get("speaker") if isinstance(turn, dict) else None
+        if not isinstance(speaker, str) or speaker in seen:
+            continue
+        seen.add(speaker)
+        profile = speaker_profiles.get(speaker)
+        style = profile.get("style") if isinstance(profile, dict) else None
+        if isinstance(style, str) and style.strip():
+            profile_directions.append(f"{speaker}: {style.strip()}")
+    parts = [caller_style.strip()] if isinstance(caller_style, str) and caller_style.strip() else []
+    if profile_directions:
+        parts.append(
+            "Preserve these character-specific performance distinctions in "
+            "the combined dialogue: " + "; ".join(profile_directions)
+        )
+    return " ".join(parts)
 
 
 def _cached_stage_pcm(cache_name, cache_key, render):
@@ -4337,7 +4495,7 @@ def _reusable_operator_pcm(text, asset=None):
 def _render_case_stage(
     state, api_key, op_text, theme, output_wav=OUTPUT_WAV, update_latest=True,
     write_fallback=True, opening_turns=None, audio_cues=None,
-    sound_puzzle_recipe=None, mix_settings=None
+    sound_puzzle_recipe=None, mix_settings=None, mix_diagnostics=None
 ):
     if state.get("game_mode") == "christmas":
         prepared = load_christmas_prepared()
@@ -4358,9 +4516,9 @@ def _render_case_stage(
             json.dumps(case, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
 
-    turns = list(opening_turns or []) + _stage_dialogue_turns(
-        stage, state.get("villain_name")
-    )
+    stage_turns = _stage_dialogue_turns(stage, state.get("villain_name"))
+    turns = list(opening_turns or []) + stage_turns
+    performance_directions = _performance_directions_for_stage(stage)
     stored_profiles = case.get("voice_profiles", {})
     profiles = {}
     for turn in turns:
@@ -4377,6 +4535,18 @@ def _render_case_stage(
                 else voice_profile_for_character(speaker)
             )
         profiles[speaker] = profile
+    profiles = _apply_performance_directions(
+        profiles, stage_turns, performance_directions, "investigation"
+    )
+    if opening_turns and stage_index > 0:
+        previous_stage = case["stages"][stage_index - 1]
+        if previous_stage.get("success_transition") == opening_turns:
+            profiles = _apply_performance_directions(
+                profiles,
+                opening_turns,
+                _performance_directions_for_stage(previous_stage),
+                "success_transition",
+            )
 
     dialogue_descriptor = {
         "case_id": case_id,
@@ -4387,15 +4557,6 @@ def _render_case_stage(
     dialogue_key = hashlib.sha256(
         json.dumps(dialogue_descriptor, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-    production_directions = stage.get("production_directions", {})
-    if not isinstance(production_directions, dict):
-        production_directions = {}
-    performance_directions = stage.get(
-        "performance_directions",
-        production_directions.get("performance", stage.get("performance", [])),
-    )
-    if not isinstance(performance_directions, list):
-        performance_directions = [performance_directions]
     selected_audio_cues = (
         _snapshot_stage_audio_cues(state, stage, stage_index, "recovery")
         if audio_cues is None
@@ -4494,6 +4655,8 @@ def _render_case_stage(
         "reusable_operator_asset": operator_asset,
         "mix_settings": mix_settings,
     }
+    if mix_diagnostics is not None:
+        render_options["mix_diagnostics"] = mix_diagnostics
     if __package__:
         from . import audio_mixer
     else:
@@ -4529,11 +4692,29 @@ def _render_case_stage(
             case_id, stage_index, fallback_text, fallback_asset
         )
         render_options["reusable_operator_asset"] = fallback_asset
-        return render_call(
+        original_error = mix_diagnostics.copy() if isinstance(
+            mix_diagnostics, dict
+        ) else {}
+        fallback_diagnostics = {}
+        if mix_diagnostics is not None:
+            render_options["mix_diagnostics"] = fallback_diagnostics
+        result = render_call(
             api_key,
             op_text=fallback_text,
             **render_options,
         )
+        if isinstance(mix_diagnostics, dict):
+            fallback_diagnostics["recovery"] = {
+                "action": "replaced_required_sound_sequence_with_spoken_recovery",
+                "original_mix_failure": {
+                    "error_type": original_error.get("error_type"),
+                    "reason": original_error.get("reason"),
+                },
+                "status": "succeeded",
+            }
+            mix_diagnostics.clear()
+            mix_diagnostics.update(fallback_diagnostics)
+        return result
 
 
 # =============================================================================
@@ -6606,6 +6787,14 @@ mere copying, instruction-following without thought, unsupported assumptions,
 obscure knowledge, visual-only information, ambiguous names or pronunciation,
 and punctuation-dependent meaning. A text-level check cannot establish rendered
 speech intelligibility.
+For chronological, ranking, or ordering puzzles, check that the player must
+actually infer an order from evidence: reject puzzles whose facts are already
+presented in the answer order, whose answer is obtained by merely copying a
+list, or whose convention for resolving ties or placing digits is unstated.
+Check that every fact needed from an earlier stage is repeated or recoverable
+before it is required, and that each hint leaves a meaningful inference rather
+than disclosing answer values, their order, or the complete answer across
+multiple hints or clauses.
 If an answer contains zero, explicitly determine whether the evidence fixes
 each zero's exact digit position. Reject arbitrary zero padding, silence-as-zero,
 unsupported AM/PM or 24-hour assumptions, and an unexplained pause used as a
@@ -6779,7 +6968,14 @@ class GenerationRequestBudget:
     STANDARD_LIMITS = {"production": 2, "modular": 5}
     RECOVERY_LIMITS = {"production": 4, "modular": 7}
 
-    def __init__(self, pipeline, maximum_requests=None, report_id=None):
+    def __init__(
+        self,
+        pipeline,
+        maximum_requests=None,
+        report_id=None,
+        resume_state=None,
+        additional_request_limit=None,
+    ):
         if pipeline not in self.STANDARD_LIMITS:
             raise ValueError("Unsupported adventure generation pipeline.")
         if maximum_requests is None:
@@ -6789,6 +6985,52 @@ class GenerationRequestBudget:
             self.RECOVERY_LIMITS[pipeline],
         }:
             raise ValueError("The selected request ceiling is not authorized.")
+        if resume_state is not None and additional_request_limit is None:
+            raise ValueError(
+                "Continuation requires a separately approved request limit."
+            )
+        if resume_state is not None:
+            if (
+                not isinstance(resume_state, dict)
+                or resume_state.get("pipeline") != pipeline
+                or resume_state.get("maximum_authorized_requests")
+                != maximum_requests
+                or type(resume_state.get("submitted_request_count")) is not int
+                or not 0
+                <= resume_state["submitted_request_count"]
+                <= maximum_requests
+                or type(resume_state.get("recovery_request_count", 0))
+                is not int
+                or not 0
+                <= resume_state.get("recovery_request_count", 0)
+                <= resume_state["submitted_request_count"]
+                or not isinstance(resume_state.get("attempts", []), list)
+                or not isinstance(
+                    resume_state.get("accepted_checkpoints", {}), dict
+                )
+                or not isinstance(
+                    resume_state.get("continuation_history", []), list
+                )
+            ):
+                raise ValueError("The saved request budget is incompatible.")
+            saved_id = resume_state.get("report_id")
+            if not isinstance(saved_id, str) or not re.fullmatch(
+                r"[a-f0-9]{32}", saved_id
+            ):
+                raise ValueError("The saved request budget identifier is invalid.")
+            report_id = saved_id
+        if additional_request_limit is not None and (
+            type(additional_request_limit) is not int
+            or additional_request_limit < 0
+            or additional_request_limit
+            > maximum_requests
+            - (
+                resume_state["submitted_request_count"]
+                if resume_state is not None
+                else 0
+            )
+        ):
+            raise ValueError("The separately approved request limit is invalid.")
         self.pipeline = pipeline
         self.standard_limit = self.STANDARD_LIMITS[pipeline]
         self.maximum_requests = maximum_requests
@@ -6797,11 +7039,56 @@ class GenerationRequestBudget:
             "generation-recovery", f"{self.report_id}.json"
         )
         self.report_path = os.path.join(BASE_DIR, self.report_reference)
-        self.request_count = 0
-        self.recovery_count = 0
-        self.attempts = []
-        self.local_corrections = []
-        self.started_at = datetime.now(timezone.utc).isoformat()
+        self.initial_request_count = (
+            resume_state["submitted_request_count"]
+            if resume_state is not None
+            else 0
+        )
+        self.additional_request_limit = additional_request_limit
+        self.request_count = self.initial_request_count
+        self.recovery_count = (
+            resume_state.get("recovery_request_count", 0)
+            if resume_state is not None
+            else 0
+        )
+        self.attempts = copy.deepcopy(
+            resume_state.get("attempts", [])
+            if resume_state is not None
+            else []
+        )
+        self.local_corrections = copy.deepcopy(
+            resume_state.get("local_corrections", [])
+            if resume_state is not None
+            else []
+        )
+        self.accepted_checkpoints = copy.deepcopy(
+            resume_state.get("accepted_checkpoints", {})
+            if resume_state is not None
+            else {}
+        )
+        self.approved_context = copy.deepcopy(
+            resume_state.get("approved_context")
+            if resume_state is not None
+            else None
+        )
+        self.started_at = (
+            resume_state.get("started_at")
+            if resume_state is not None
+            else None
+        ) or datetime.now(timezone.utc).isoformat()
+        self.continuation_history = copy.deepcopy(
+            resume_state.get("continuation_history", [])
+            if resume_state is not None
+            else []
+        )
+        if resume_state is not None:
+            self.continuation_history.append({
+                "previous_status": resume_state.get("status"),
+                "previous_failure": copy.deepcopy(
+                    resume_state.get("failure")
+                ),
+                "continued_at": datetime.now(timezone.utc).isoformat(),
+            })
         self.status = "in_progress"
         self.failure = None
         directory = os.path.dirname(self.report_path)
@@ -6815,7 +7102,40 @@ class GenerationRequestBudget:
         return self.maximum_requests > self.standard_limit
 
     def can_request(self, reserve_after=0):
-        return self.request_count + 1 + reserve_after <= self.maximum_requests
+        if self.request_count + 1 + reserve_after > self.maximum_requests:
+            return False
+        return (
+            self.additional_request_limit is None
+            or self.request_count
+            - self.initial_request_count
+            + 1
+            + reserve_after
+            <= self.additional_request_limit
+        )
+
+    def record_context(self, context):
+        if not isinstance(context, dict):
+            raise ValueError("Approved generation context must be a mapping.")
+        self.approved_context = copy.deepcopy(context)
+        self._save()
+
+    def record_checkpoint(self, checkpoint):
+        if (
+            not isinstance(checkpoint, dict)
+            or checkpoint.get("schema_version") != 1
+            or not isinstance(checkpoint.get("binding_sha256"), str)
+            or not re.fullmatch(
+                r"[a-f0-9]{64}", checkpoint["binding_sha256"]
+            )
+            or not isinstance(checkpoint.get("accepted_stages"), dict)
+            or not isinstance(checkpoint.get("last_validated_stage"), str)
+            or not isinstance(
+                checkpoint.get("remaining_mandatory_stages"), list
+            )
+        ):
+            raise ValueError("The generation checkpoint is invalid.")
+        self.accepted_checkpoints = copy.deepcopy(checkpoint)
+        self._save()
 
     def _save(self):
         value = {
@@ -6829,6 +7149,11 @@ class GenerationRequestBudget:
             "maximum_authorized_requests": self.maximum_requests,
             "submitted_request_count": self.request_count,
             "recovery_request_count": self.recovery_count,
+            "starting_request_count": self.initial_request_count,
+            "additional_request_limit": self.additional_request_limit,
+            "approved_context": self.approved_context,
+            "accepted_checkpoints": self.accepted_checkpoints,
+            "continuation_history": self.continuation_history,
             "failure": self.failure,
             "attempts": self.attempts,
             "local_corrections": self.local_corrections,
@@ -6854,8 +7179,10 @@ class GenerationRequestBudget:
         request_purpose,
         *,
         recovery=False,
+        recovery_reason=None,
         reserve_after=0,
         retry_transient=True,
+        request_timeout_seconds=None,
     ):
         if not self.can_request(reserve_after):
             raise GeminiGenerationError(
@@ -6877,6 +7204,13 @@ class GenerationRequestBudget:
             "status": "in_progress",
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
+        if recovery:
+            if not isinstance(recovery_reason, str) or not re.fullmatch(
+                r"[a-z0-9_,:-]{1,120}", recovery_reason
+            ):
+                recovery_reason = "unspecified_recovery_reason"
+            attempt["recovery_reason"] = recovery_reason
+            attempt["recovery_result"] = "provider_request_in_progress"
         self.attempts.append(attempt)
         self._save()
         emit_preparation_progress(
@@ -6888,8 +7222,16 @@ class GenerationRequestBudget:
             report_reference=self.report_reference,
         )
         try:
+            request_options = {}
+            if request_timeout_seconds is not None:
+                request_options["request_timeout_seconds"] = (
+                    request_timeout_seconds
+                )
             response = gemini_text_json(
-                prompt, api_key, request_purpose=request_purpose
+                prompt,
+                api_key,
+                request_purpose=request_purpose,
+                **request_options,
             )
         except GeminiRequestError as error:
             attempt.update({
@@ -6900,6 +7242,8 @@ class GenerationRequestBudget:
                 "provider_reason": error.provider_reason,
                 "billing_status_uncertain": _billing_status_uncertain(error),
             })
+            if recovery:
+                attempt["recovery_result"] = "provider_failed"
             if error.response_text is not None:
                 attempt["response_text"] = error.response_text
             if not error.request_submitted:
@@ -6932,8 +7276,14 @@ class GenerationRequestBudget:
                     api_key,
                     request_purpose,
                     recovery=True,
+                    recovery_reason=(
+                        f"{error.category}_{error.status_code}"
+                        if error.status_code is not None
+                        else error.category
+                    ),
                     reserve_after=reserve_after,
                     retry_transient=False,
+                    request_timeout_seconds=request_timeout_seconds,
                 )
             raise
         except GeminiGenerationError:
@@ -6944,6 +7294,8 @@ class GenerationRequestBudget:
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "failure_category": "unexpected_error",
             })
+            if recovery:
+                attempt["recovery_result"] = "provider_failed"
             self._save()
             raise GeminiGenerationError(
                 "generation_request_failed",
@@ -6958,6 +7310,8 @@ class GenerationRequestBudget:
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "response": copy.deepcopy(response),
         })
+        if recovery:
+            attempt["recovery_result"] = "response_received_pending_validation"
         self._save()
         emit_preparation_progress(
             request_purpose,
@@ -6969,12 +7323,41 @@ class GenerationRequestBudget:
         )
         return response
 
+    def record_recovery_result(
+        self, request_number, outcome, validation_category=None
+    ):
+        if outcome not in {"accepted", "rejected"}:
+            raise ValueError("The recovery outcome is invalid.")
+        attempt = next(
+            (
+                item for item in reversed(self.attempts)
+                if isinstance(item, dict)
+                and item.get("request_number") == request_number
+                and item.get("request_kind") == "recovery"
+            ),
+            None,
+        )
+        if attempt is None:
+            raise ValueError("The recovery request could not be located.")
+        attempt["recovery_result"] = outcome
+        if validation_category is not None:
+            attempt["validation_category"] = (
+                validation_category
+                if isinstance(validation_category, str)
+                and re.fullmatch(
+                    r"[a-z0-9_,:-]{1,120}", validation_category
+                )
+                else "validation_failed"
+            )
+        self._save()
+
     def record_local_correction(
         self, request_purpose, category, original_response, corrected_response
     ):
         self.local_corrections.append({
             "request_purpose": request_purpose,
             "category": category,
+            "outcome": "accepted_and_revalidated",
             "original_response": copy.deepcopy(original_response),
             "corrected_response": copy.deepcopy(corrected_response),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -7093,7 +7476,8 @@ def _configured_generation_path(generation_path, christmas):
 def _generate_modular_case_state(
     theme_code, theme, difficulty, diff, api_key, persist_active,
     selected_creative_context=None, selected_private_profile=None,
-    max_text_requests=None,
+    max_text_requests=None, generation_budget_state=None,
+    additional_request_limit=None,
 ):
     private_profile = (
         validate_private_profile(selected_private_profile)
@@ -7170,8 +7554,61 @@ def _generate_modular_case_state(
 
     private_context = _profile_prompt_context(private_profile, theme_code)
     request_budget = GenerationRequestBudget(
-        "modular", maximum_requests=max_text_requests
+        "modular",
+        maximum_requests=max_text_requests,
+        resume_state=generation_budget_state,
+        additional_request_limit=additional_request_limit,
     )
+    audio_catalogue_sha256 = None
+    if AUDIO_LIBRARY is not None:
+        catalogue_path = os.path.join(AUDIO_LIBRARY.root, "catalog.v1.json")
+        try:
+            with open(catalogue_path, "rb") as catalogue_file:
+                audio_catalogue_sha256 = hashlib.sha256(
+                    catalogue_file.read()
+                ).hexdigest()
+        except OSError:
+            if generation_budget_state is not None:
+                raise ValueError(
+                    "The frozen audio catalogue is unavailable for continuation."
+                ) from None
+    approved_context = {
+        "theme_code": theme_code,
+        "theme_name": theme["name"],
+        "difficulty": difficulty,
+        "interpretation_id": audio_selection["interpretation_id"],
+        "character_ids": audio_selection["character_ids"],
+        "authoritative_characters": copy.deepcopy(
+            creative_context.get("characters", [])
+        ),
+        "private_profile_selected": selected_private_profile is not None,
+        "private_prompt_context_sha256": hashlib.sha256(
+            private_context.encode("utf-8")
+        ).hexdigest(),
+        "audio_catalogue_sha256": audio_catalogue_sha256,
+        "model": GEMINI_TEXT_CONFIG.model,
+        "thinking_level": GEMINI_TEXT_CONFIG.thinking_level,
+        "request_timeout_seconds": GEMINI_TEXT_CONFIG.request_timeout_seconds,
+        "max_output_tokens": GEMINI_TEXT_CONFIG.max_output_tokens,
+        "maximum_authorized_requests": request_budget.maximum_requests,
+        "schema_version": modular_generation.SCHEMA_VERSION,
+        "adventure_contract_version": (
+            modular_generation.ADVENTURE_CONTRACT_VERSION
+        ),
+        "generation_prompt_version": (
+            modular_generation.GENERATION_PROMPT_VERSION
+        ),
+        "validator_version": modular_generation.VALIDATOR_VERSION,
+    }
+    if (
+        generation_budget_state is not None
+        and request_budget.approved_context is not None
+        and request_budget.approved_context != approved_context
+    ):
+        raise ValueError(
+            "The saved generation context or frozen audio catalogue changed."
+        )
+    request_budget.record_context(approved_context)
     previous_state = load_state()
     recent_history = _recent_case_history()
     if previous_state and isinstance(previous_state.get("case"), dict):
@@ -7230,6 +7667,10 @@ def _generate_modular_case_state(
             puzzle_audio_catalog=puzzle_audio_catalog,
             validate_puzzle_audio=validate_puzzle_audio,
             generation_request_budget=request_budget,
+            resume_checkpoint=(
+                request_budget.accepted_checkpoints or None
+            ),
+            checkpoint_callback=request_budget.record_checkpoint,
         )
     except modular_generation.ModularGenerationError as error:
         request_budget.finish(
@@ -7442,7 +7883,8 @@ def _validate_comparison_creative_context(theme_code, context):
 def generate_full_case(
     theme_code, difficulty, api_key, stage_count=None, persist_active=True,
     christmas=False, generation_path=None, creative_context=None,
-    private_profile=None, max_text_requests=None
+    private_profile=None, max_text_requests=None, generation_budget_state=None,
+    additional_request_limit=None,
 ):
     if theme_code == "50" and creative_context is not None:
         theme_code = creative_context.get("dial_code")
@@ -7471,6 +7913,13 @@ def generate_full_case(
         }
         if max_text_requests is not None:
             modular_options["max_text_requests"] = max_text_requests
+        if generation_budget_state is not None:
+            modular_options["generation_budget_state"] = (
+                generation_budget_state
+            )
+            modular_options["additional_request_limit"] = (
+                additional_request_limit
+            )
         return _generate_modular_case_state(
             theme_code,
             theme,

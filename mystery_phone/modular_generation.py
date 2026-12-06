@@ -1,6 +1,7 @@
 """Bounded, provider-neutral experimental adventure generation contracts."""
 
 import copy
+import hashlib
 import json
 import logging
 import random
@@ -21,6 +22,8 @@ else:
 LOGGER = logging.getLogger(__name__)
 SCHEMA_VERSION = 2
 ADVENTURE_CONTRACT_VERSION = 1
+GENERATION_PROMPT_VERSION = 1
+VALIDATOR_VERSION = 1
 STAGE_COUNT = 5
 MAX_REQUESTS = 5
 MAX_DIALOGUE_TURNS = 12
@@ -1515,10 +1518,7 @@ def _validate_puzzle_blueprint(
             or len(hints) != 3
             or not all(_is_text(hint, 500) for hint in hints)
             or len({_normalized_text(hint) for hint in hints}) != 3
-            or any(
-                puzzle_quality.answer_sequence_in_text(hint, answer)
-                for hint in hints
-            )
+            or puzzle_quality.answer_sequence_in_hints(hints, answer)
         ):
             _reject("puzzle_blueprint_hints_invalid")
 
@@ -2195,6 +2195,11 @@ local details but must not overwrite canonical facts, motivations, major
 events, secrets, twists, or endings. Confirm required evidence is spoken
 before its answer is required. Assess the multi-character success and failure
 conversations; failure must not claim the player solved the problem.
+For chronological or ordering puzzles, reject a puzzle that can be solved by
+copying facts already presented in the answer order, and check that all earlier
+facts and ordering conventions are available before they are needed. Check all
+hints together as well as individually; a sequence of hints or clauses must not
+reveal the complete answer or its ordered values.
 Production directions and atmospheric notes are non-spoken and must remain
 separate from dialogue. Do not request protected recordings, and never rely on
 sound cues to convey essential clues or obscure spoken information.
@@ -2450,6 +2455,8 @@ def generate_modular_case(
     puzzle_audio_catalog=None,
     validate_puzzle_audio=None,
     generation_request_budget=None,
+    resume_checkpoint=None,
+    checkpoint_callback=None,
 ):
     """Run the fixed modular pipeline, reserving all five mandatory stages."""
     if (
@@ -2464,12 +2471,106 @@ def generate_modular_case(
         or not 30 <= request_timeout_seconds <= 300
     ):
         raise ModularGenerationError("request_timeout_invalid")
+    if checkpoint_callback is not None and not callable(checkpoint_callback):
+        raise ModularGenerationError("checkpoint_callback_invalid")
+    checkpoint_order = REQUEST_SEQUENCE
+    binding = {
+        "theme": theme,
+        "setting": setting,
+        "difficulty": difficulty,
+        "max_lives": max_lives,
+        "reserved_codes": sorted(reserved_codes),
+        "creative_context": creative_context,
+        "personalization_context": personalization_context,
+        "schema_version": SCHEMA_VERSION,
+        "contract_version": ADVENTURE_CONTRACT_VERSION,
+        "generation_prompt_version": GENERATION_PROMPT_VERSION,
+        "validator_version": VALIDATOR_VERSION,
+    }
+    binding_sha256 = hashlib.sha256(
+        json.dumps(
+            binding,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    accepted_stages = {}
+    if resume_checkpoint is not None:
+        if (
+            not isinstance(resume_checkpoint, dict)
+            or resume_checkpoint.get("schema_version") != 1
+            or resume_checkpoint.get("binding_sha256") != binding_sha256
+            or not isinstance(
+                resume_checkpoint.get("accepted_stages"), dict
+            )
+        ):
+            raise ModularGenerationError("continuation_checkpoint_incompatible")
+        accepted_stages = copy.deepcopy(
+            resume_checkpoint["accepted_stages"]
+        )
+        unknown_stages = set(accepted_stages) - set(checkpoint_order)
+        if unknown_stages:
+            raise ModularGenerationError("continuation_checkpoint_stage_unknown")
+        accepted_prefix = [
+            stage for stage in checkpoint_order
+            if stage in accepted_stages
+        ]
+        if accepted_prefix != list(checkpoint_order[:len(accepted_prefix)]):
+            raise ModularGenerationError(
+                "continuation_checkpoint_dependency_gap"
+            )
+        if not accepted_prefix:
+            raise ModularGenerationError("continuation_checkpoint_empty")
+        if any(
+            not isinstance(accepted_stages[stage], dict)
+            or accepted_stages[stage].get("status") != "accepted"
+            or accepted_stages[stage].get("validator_version")
+            != VALIDATOR_VERSION
+            or accepted_stages[stage].get("depends_on")
+            != list(checkpoint_order[:checkpoint_order.index(stage)])
+            or not isinstance(accepted_stages[stage].get("output"), dict)
+            for stage in accepted_prefix
+        ):
+            raise ModularGenerationError(
+                "continuation_checkpoint_metadata_invalid"
+            )
+        if (
+            resume_checkpoint.get("last_validated_stage") != accepted_prefix[-1]
+            or resume_checkpoint.get("remaining_mandatory_stages")
+            != list(checkpoint_order[len(accepted_prefix):])
+        ):
+            raise ModularGenerationError(
+                "continuation_checkpoint_progress_invalid"
+            )
 
     def catalogue(source, context):
         return source(context) if callable(source) else source
 
+    def save_checkpoint(stage, output):
+        accepted_stages[stage] = {
+            "status": "accepted",
+            "validator_version": VALIDATOR_VERSION,
+            "depends_on": list(checkpoint_order[:checkpoint_order.index(stage)]),
+            "output": copy.deepcopy(output),
+        }
+        if checkpoint_callback is not None:
+            checkpoint_callback({
+                "schema_version": 1,
+                "binding_sha256": binding_sha256,
+                "last_validated_stage": stage,
+                "remaining_mandatory_stages": list(
+                    checkpoint_order[checkpoint_order.index(stage) + 1:]
+                ),
+                "accepted_stages": copy.deepcopy(accepted_stages),
+            })
+
     architect_audio_catalog = catalogue(audio_catalog, None)
-    request_count = 0
+    request_count = (
+        generation_request_budget.request_count
+        if generation_request_budget is not None
+        else 0
+    )
     maximum_requests = (
         generation_request_budget.maximum_requests
         if generation_request_budget is not None
@@ -2478,7 +2579,13 @@ def generate_modular_case(
     started_at = time.monotonic()
     request_durations = []
 
-    def request(prompt, purpose, reserve_after=0, recovery=False):
+    def request(
+        prompt,
+        purpose,
+        reserve_after=0,
+        recovery=False,
+        recovery_reason=None,
+    ):
         nonlocal request_count
         if request_count + 1 + reserve_after > maximum_requests:
             _reject("request_budget_exceeded")
@@ -2498,7 +2605,9 @@ def generate_modular_case(
                     api_key,
                     purpose,
                     recovery=recovery,
+                    recovery_reason=recovery_reason,
                     reserve_after=reserve_after,
+                    request_timeout_seconds=request_timeout_seconds,
                 )
                 request_count = generation_request_budget.request_count
             succeeded = True
@@ -2522,6 +2631,9 @@ def generate_modular_case(
                     purpose,
                     reserve_after=reserve_after,
                     recovery=True,
+                    recovery_reason=getattr(
+                        error, "category", "response_json_invalid"
+                    ),
                 )
             raise
         finally:
@@ -2564,15 +2676,30 @@ def generate_modular_case(
                 purpose,
                 reserve_after=reserve_after,
                 recovery=True,
+                recovery_reason=category,
+            )
+            correction_request_number = (
+                generation_request_budget.request_count
             )
             try:
-                return validator(corrected_response)
+                corrected = validator(corrected_response)
             except (ModularGenerationError, KeyError, IndexError, TypeError, ValueError) as correction_error:
                 last_error = correction_error
                 category = getattr(correction_error, "category", None)
                 if not isinstance(category, str):
                     category = case_validation_category(correction_error)
+                generation_request_budget.record_recovery_result(
+                    correction_request_number,
+                    "rejected",
+                    category,
+                )
                 response = corrected_response
+            else:
+                generation_request_budget.record_recovery_result(
+                    correction_request_number,
+                    "accepted",
+                )
+                return corrected
         raise last_error
 
     def validate_review_correction(candidate, original_case):
@@ -2617,220 +2744,299 @@ def generate_modular_case(
         )
         return candidate
 
-    try:
-        architect_prompt = story_architect_prompt(
+    if REQUEST_SEQUENCE[0] in accepted_stages:
+        foundation = _validate_foundation(
+            accepted_stages[REQUEST_SEQUENCE[0]]["output"].get("foundation"),
             theme,
             difficulty,
-            setting,
-            creative_context=creative_context,
-            personalization_context=personalization_context,
-            audio_catalog=architect_audio_catalog,
         )
-        architect_response = request(
-            architect_prompt, REQUEST_SEQUENCE[0], reserve_after=4
-        )
+    else:
         try:
-            foundation = _validate_foundation(
-                architect_response,
+            architect_prompt = story_architect_prompt(
                 theme,
                 difficulty,
+                setting,
+                creative_context=creative_context,
+                personalization_context=personalization_context,
+                audio_catalog=architect_audio_catalog,
             )
-        except ModularGenerationError as error:
-            repaired = (
-                _repair_same_stage_revelation_timing(architect_response)
-                if error.category == "foundation_revelations_invalid"
-                else None
+            architect_response = request(
+                architect_prompt, REQUEST_SEQUENCE[0], reserve_after=4
             )
-            if repaired is None:
-                foundation = recover_validation(
-                    architect_response,
-                    REQUEST_SEQUENCE[0],
-                    "story_architect",
-                    architect_prompt,
-                    lambda value: _validate_foundation(
-                        value, theme, difficulty
-                    ),
-                    error,
-                    reserve_after=4,
-                )
-            else:
+            try:
                 foundation = _validate_foundation(
-                    repaired,
+                    architect_response,
                     theme,
                     difficulty,
                 )
-                if generation_request_budget is not None:
-                    generation_request_budget.record_local_correction(
-                        REQUEST_SEQUENCE[0],
-                        error.category,
-                        architect_response,
-                        repaired,
-                    )
-                LOGGER.warning(
-                    "Modular story foundation recovered locally "
-                    "stage=story_architect repair=same_stage_revelation_timing "
-                    "requests=%d/%d additional_requests=0",
-                    request_count,
-                    maximum_requests,
+            except ModularGenerationError as error:
+                repaired = (
+                    _repair_same_stage_revelation_timing(architect_response)
+                    if error.category == "foundation_revelations_invalid"
+                    else None
                 )
-    except ModularGenerationError as error:
-        LOGGER.warning(
-            "Modular adventure rejected stage=story_architect "
-            "category=%s requests=%d/%d",
-            error.category,
-            request_count,
-            maximum_requests,
+                if repaired is None:
+                    foundation = recover_validation(
+                        architect_response,
+                        REQUEST_SEQUENCE[0],
+                        "story_architect",
+                        architect_prompt,
+                        lambda value: _validate_foundation(
+                            value, theme, difficulty
+                        ),
+                        error,
+                        reserve_after=4,
+                    )
+                else:
+                    foundation = _validate_foundation(
+                        repaired,
+                        theme,
+                        difficulty,
+                    )
+                    if generation_request_budget is not None:
+                        generation_request_budget.record_local_correction(
+                            REQUEST_SEQUENCE[0],
+                            error.category,
+                            architect_response,
+                            repaired,
+                        )
+                    LOGGER.warning(
+                        "Modular story foundation recovered locally "
+                        "stage=story_architect repair=same_stage_revelation_timing "
+                        "requests=%d/%d additional_requests=0",
+                        request_count,
+                        maximum_requests,
+                    )
+        except ModularGenerationError as error:
+            LOGGER.warning(
+                "Modular adventure rejected stage=story_architect "
+                "category=%s requests=%d/%d",
+                error.category,
+                request_count,
+                maximum_requests,
+            )
+            raise
+        save_checkpoint(
+            REQUEST_SEQUENCE[0], {"foundation": foundation}
         )
-        raise
 
     scene_audio_catalog = catalogue(audio_catalog, foundation)
     selected_puzzle_audio_catalog = catalogue(
         puzzle_audio_catalog, foundation
     )
-    try:
-        puzzle_prompt = puzzle_designer_prompt(
+    def validate_blueprint(value):
+        return _validate_puzzle_blueprint(
+            value,
             foundation,
-            difficulty,
             reserved_codes,
-            repetition_history=repetition_history,
             puzzle_audio_catalog=selected_puzzle_audio_catalog,
         )
-        puzzle_response = request(
-            puzzle_prompt, REQUEST_SEQUENCE[1], reserve_after=3
-        )
 
-        def validate_blueprint(value):
-            return _validate_puzzle_blueprint(
-                value,
-                foundation,
-                reserved_codes,
-                puzzle_audio_catalog=selected_puzzle_audio_catalog,
-            )
-
-        try:
-            puzzle_blueprint = validate_blueprint(puzzle_response)
-        except ModularGenerationError as error:
-            puzzle_blueprint = recover_validation(
-                puzzle_response,
-                REQUEST_SEQUENCE[1],
-                "puzzle_designer",
-                puzzle_prompt,
-                validate_blueprint,
-                error,
-                reserve_after=3,
+    if REQUEST_SEQUENCE[1] in accepted_stages:
+        saved = accepted_stages[REQUEST_SEQUENCE[1]]["output"]
+        puzzle_blueprint = validate_blueprint(saved.get("puzzle_blueprint"))
+        raw_snapshots = saved.get("puzzle_audio_snapshots")
+        if not isinstance(raw_snapshots, list):
+            raise ModularGenerationError(
+                "continuation_checkpoint_audio_snapshots_invalid"
             )
         puzzle_audio_snapshots = {}
-        if any(
-            puzzle.get("sound_puzzle") is not None
-            or puzzle.get("countable_audio_clue") is not None
-            for puzzle in puzzle_blueprint["puzzles"]
-        ):
-            if not callable(validate_puzzle_audio):
-                _reject("puzzle_blueprint_audio_asset_invalid")
-            try:
-                puzzle_audio_snapshots = validate_puzzle_audio(
-                    foundation,
-                    puzzle_blueprint,
-                    selected_puzzle_audio_catalog,
-                )
-            except (
-                audio_library.AudioLibraryError,
-                audio_puzzles.SoundPuzzleError,
-                OSError,
-                ValueError,
+        for item in raw_snapshots:
+            if (
+                not isinstance(item, dict)
+                or type(item.get("stage")) is not int
+                or item["stage"] in puzzle_audio_snapshots
+                or not isinstance(item.get("snapshot"), dict)
             ):
-                _reject("puzzle_blueprint_audio_asset_invalid")
-            puzzle_audio_snapshots = _validate_puzzle_audio_snapshots(
-                puzzle_blueprint, puzzle_audio_snapshots
-            )
-    except ModularGenerationError as error:
-        LOGGER.warning(
-            "Modular adventure rejected stage=puzzle_designer "
-            "category=%s requests=%d/%d",
-            error.category,
-            request_count,
-            maximum_requests,
+                raise ModularGenerationError(
+                    "continuation_checkpoint_audio_snapshots_invalid"
+                )
+            puzzle_audio_snapshots[item["stage"]] = item["snapshot"]
+        puzzle_audio_snapshots = _validate_puzzle_audio_snapshots(
+            puzzle_blueprint, puzzle_audio_snapshots
         )
-        raise
+    else:
+        try:
+            puzzle_prompt = puzzle_designer_prompt(
+                foundation,
+                difficulty,
+                reserved_codes,
+                repetition_history=repetition_history,
+                puzzle_audio_catalog=selected_puzzle_audio_catalog,
+            )
+            puzzle_response = request(
+                puzzle_prompt, REQUEST_SEQUENCE[1], reserve_after=3
+            )
+            try:
+                puzzle_blueprint = validate_blueprint(puzzle_response)
+            except ModularGenerationError as error:
+                puzzle_blueprint = recover_validation(
+                    puzzle_response,
+                    REQUEST_SEQUENCE[1],
+                    "puzzle_designer",
+                    puzzle_prompt,
+                    validate_blueprint,
+                    error,
+                    reserve_after=3,
+                )
+            puzzle_audio_snapshots = {}
+            if any(
+                puzzle.get("sound_puzzle") is not None
+                or puzzle.get("countable_audio_clue") is not None
+                for puzzle in puzzle_blueprint["puzzles"]
+            ):
+                if not callable(validate_puzzle_audio):
+                    _reject("puzzle_blueprint_audio_asset_invalid")
+                try:
+                    puzzle_audio_snapshots = validate_puzzle_audio(
+                        foundation,
+                        puzzle_blueprint,
+                        selected_puzzle_audio_catalog,
+                    )
+                except (
+                    audio_library.AudioLibraryError,
+                    audio_puzzles.SoundPuzzleError,
+                    OSError,
+                    ValueError,
+                ):
+                    _reject("puzzle_blueprint_audio_asset_invalid")
+                puzzle_audio_snapshots = _validate_puzzle_audio_snapshots(
+                    puzzle_blueprint, puzzle_audio_snapshots
+                )
+        except ModularGenerationError as error:
+            LOGGER.warning(
+                "Modular adventure rejected stage=puzzle_designer "
+                "category=%s requests=%d/%d",
+                error.category,
+                request_count,
+                maximum_requests,
+            )
+            raise
+        save_checkpoint(
+            REQUEST_SEQUENCE[1],
+            {
+                "puzzle_blueprint": puzzle_blueprint,
+                "puzzle_audio_snapshots": [
+                    {"stage": stage, "snapshot": snapshot}
+                    for stage, snapshot in puzzle_audio_snapshots.items()
+                ],
+            },
+        )
 
-    try:
-        script_prompt = radio_drama_writer_prompt(
+    def validate_script_response(value):
+        script = _validate_script(
+            value,
             foundation,
             puzzle_blueprint,
             max_lives,
-            creative_context=creative_context,
             audio_catalog=scene_audio_catalog,
+        )
+        script_case = _build_case(
+            foundation,
+            puzzle_blueprint,
+            script,
+            puzzle_audio_snapshots=puzzle_audio_snapshots,
             puzzle_audio_catalog=selected_puzzle_audio_catalog,
         )
-        script_response = request(
-            script_prompt, REQUEST_SEQUENCE[2], reserve_after=2
+        _validate_player_text(script_case)
+        validate_case_data(
+            script_case,
+            max_lives,
+            expected_stage_count=STAGE_COUNT,
+            require_speaker_dialogue=True,
+            min_dialogue_words=1,
+            max_dialogue_words=MAX_INVESTIGATION_WORDS,
+            max_dialogue_turns=MAX_DIALOGUE_TURNS,
+            difficulty=difficulty,
+            christmas=False,
+            require_puzzle_metadata=True,
         )
+        return script, script_case
 
-        def validate_script_response(value):
-            script = _validate_script(
-                value,
+    if REQUEST_SEQUENCE[2] in accepted_stages:
+        saved = accepted_stages[REQUEST_SEQUENCE[2]]["output"]
+        script, case = validate_script_response(saved.get("script"))
+        if saved.get("case") != case:
+            raise ModularGenerationError(
+                "continuation_checkpoint_case_mismatch"
+            )
+    else:
+        try:
+            script_prompt = radio_drama_writer_prompt(
                 foundation,
                 puzzle_blueprint,
                 max_lives,
+                creative_context=creative_context,
                 audio_catalog=scene_audio_catalog,
-            )
-            case = _build_case(
-                foundation,
-                puzzle_blueprint,
-                script,
-                puzzle_audio_snapshots=puzzle_audio_snapshots,
                 puzzle_audio_catalog=selected_puzzle_audio_catalog,
             )
-            _validate_player_text(case)
-            validate_case_data(
-                case,
-                max_lives,
-                expected_stage_count=STAGE_COUNT,
-                require_speaker_dialogue=True,
-                min_dialogue_words=1,
-                max_dialogue_words=MAX_INVESTIGATION_WORDS,
-                max_dialogue_turns=MAX_DIALOGUE_TURNS,
-                difficulty=difficulty,
-                christmas=False,
-                require_puzzle_metadata=True,
+            script_response = request(
+                script_prompt, REQUEST_SEQUENCE[2], reserve_after=2
             )
-            return case
-
-        try:
-            case = validate_script_response(script_response)
-        except (ModularGenerationError, KeyError, IndexError, TypeError, ValueError) as error:
-            if not isinstance(error, ModularGenerationError):
-                raise ModularGenerationError(
-                    case_validation_category(error)
-                ) from None
-            case = recover_validation(
-                script_response,
-                REQUEST_SEQUENCE[2],
-                "radio_drama_writer",
-                script_prompt,
-                validate_script_response,
-                error,
-                reserve_after=2,
+            try:
+                script, case = validate_script_response(script_response)
+            except (
+                ModularGenerationError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ) as error:
+                if not isinstance(error, ModularGenerationError):
+                    raise ModularGenerationError(
+                        case_validation_category(error)
+                    ) from None
+                script, case = recover_validation(
+                    script_response,
+                    REQUEST_SEQUENCE[2],
+                    "radio_drama_writer",
+                    script_prompt,
+                    validate_script_response,
+                    error,
+                    reserve_after=2,
+                )
+        except ModularGenerationError as error:
+            LOGGER.warning(
+                "Modular adventure rejected stage=radio_drama_writer "
+                "category=%s requests=%d/%d",
+                error.category,
+                request_count,
+                maximum_requests,
             )
-    except ModularGenerationError as error:
-        LOGGER.warning(
-            "Modular adventure rejected stage=radio_drama_writer "
-            "category=%s requests=%d/%d",
-            error.category,
-            request_count,
-            maximum_requests,
+            raise
+        save_checkpoint(
+            REQUEST_SEQUENCE[2], {"script": script, "case": case}
         )
-        raise
 
-    review = request(
-        case_review_prompt(case, difficulty, christmas=False),
-        REQUEST_SEQUENCE[3],
-        reserve_after=1,
-    )
+    if REQUEST_SEQUENCE[3] in accepted_stages:
+        review_output = accepted_stages[REQUEST_SEQUENCE[3]]["output"]
+        saved_case = review_output.get("case")
+        try:
+            case = (
+                validate_review_correction(saved_case, case)
+                if saved_case != case
+                else case
+            )
+        except ModularGenerationError as error:
+            raise ModularGenerationError(
+                "continuation_checkpoint_case_mismatch"
+            ) from error
+        review = review_output.get("review")
+    else:
+        review = request(
+            case_review_prompt(case, difficulty, christmas=False),
+            REQUEST_SEQUENCE[3],
+            reserve_after=1,
+        )
     review_diagnostics = puzzle_quality.review_diagnostics(
         review, case, difficulty=difficulty, christmas=False
     )
     if review_diagnostics:
+        if REQUEST_SEQUENCE[3] in accepted_stages:
+            raise ModularGenerationError(
+                "continuation_checkpoint_review_rejected",
+                diagnostics=review_diagnostics,
+            )
         if (
             generation_request_budget is None
             or not generation_request_budget.can_request(reserve_after=2)
@@ -2851,27 +3057,63 @@ def generate_modular_case(
                 "puzzle_review_rejected",
                 diagnostics=review_diagnostics,
             )
+        correction_request_number = None
+        correction_outcome_recorded = False
         try:
             corrected_case = request(
                 _review_correction_prompt(case, review_diagnostics),
                 "modular_puzzle_review_correction",
                 reserve_after=2,
                 recovery=True,
+                recovery_reason=",".join(review_diagnostics),
+            )
+            correction_request_number = (
+                generation_request_budget.request_count
             )
             case = validate_review_correction(corrected_case, case)
+            generation_request_budget.record_recovery_result(
+                correction_request_number,
+                "accepted",
+            )
+            correction_outcome_recorded = True
             review = request(
                 case_review_prompt(case, difficulty, christmas=False),
                 REQUEST_SEQUENCE[3],
                 reserve_after=1,
                 recovery=True,
+                recovery_reason="independent_review_of_corrected_case",
             )
+            review_request_number = generation_request_budget.request_count
             review_diagnostics = puzzle_quality.review_diagnostics(
                 review, case, difficulty=difficulty, christmas=False
             )
-        except ModularGenerationError:
+            generation_request_budget.record_recovery_result(
+                review_request_number,
+                "rejected" if review_diagnostics else "accepted",
+                "puzzle_review_rejected" if review_diagnostics else None,
+            )
+        except ModularGenerationError as error:
+            if (
+                correction_request_number is not None
+                and not correction_outcome_recorded
+            ):
+                generation_request_budget.record_recovery_result(
+                    correction_request_number,
+                    "rejected",
+                    error.category,
+                )
             raise
         except (KeyError, IndexError, TypeError, ValueError) as error:
             correction_category = case_validation_category(error)
+            if (
+                correction_request_number is not None
+                and not correction_outcome_recorded
+            ):
+                generation_request_budget.record_recovery_result(
+                    correction_request_number,
+                    "rejected",
+                    correction_category,
+                )
             LOGGER.warning(
                 "Modular adventure correction rejected "
                 "stage=answer_blind_puzzle_review_correction category=%s",
@@ -2893,17 +3135,34 @@ def generate_modular_case(
                 "puzzle_review_rejected",
                 diagnostics=review_diagnostics,
             )
+    if REQUEST_SEQUENCE[3] not in accepted_stages:
+        save_checkpoint(
+            REQUEST_SEQUENCE[3], {"case": case, "review": review}
+        )
 
-    editor_review = request(
-        _story_editor_prompt(
-            case,
-            creative_context=creative_context,
-            audio_catalog=scene_audio_catalog,
-        ),
-        REQUEST_SEQUENCE[4],
-    )
+    if REQUEST_SEQUENCE[4] in accepted_stages:
+        editor_output = accepted_stages[REQUEST_SEQUENCE[4]]["output"]
+        if editor_output.get("case") != case:
+            raise ModularGenerationError(
+                "continuation_checkpoint_case_mismatch"
+            )
+        editor_review = editor_output.get("editor_review")
+    else:
+        editor_review = request(
+            _story_editor_prompt(
+                case,
+                creative_context=creative_context,
+                audio_catalog=scene_audio_catalog,
+            ),
+            REQUEST_SEQUENCE[4],
+        )
     editor_diagnostics = _validate_story_editor_review(editor_review)
     if editor_diagnostics:
+        if REQUEST_SEQUENCE[4] in accepted_stages:
+            raise ModularGenerationError(
+                "continuation_checkpoint_editor_review_rejected",
+                diagnostics=editor_diagnostics,
+            )
         LOGGER.warning(
             "Modular adventure rejected stage=full_story_editor "
             "category=%s requests=%d/%d",
@@ -2912,6 +3171,11 @@ def generate_modular_case(
             maximum_requests,
         )
         raise ModularGenerationError("story_editor_rejected")
+    if REQUEST_SEQUENCE[4] not in accepted_stages:
+        save_checkpoint(
+            REQUEST_SEQUENCE[4],
+            {"case": case, "editor_review": editor_review},
+        )
 
     duration = duration_diagnostics(case, difficulty)
     LOGGER.info(

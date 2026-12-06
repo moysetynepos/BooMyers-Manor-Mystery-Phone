@@ -69,6 +69,24 @@ Reports include only safe error categories, exception types, HTTP status codes
 and a recommended next action; raw exception text is omitted. A returned error
 status does not establish whether the provider billed the request.
 
+For an incomplete modular adventure, choose **Assess and continue an incomplete
+modular adventure**. The first step revalidates the saved responses and
+dependency-aware stage checkpoints offline, with zero provider requests. It
+reports the last valid stage, outstanding mandatory stages and reviews,
+cumulative submitted request count, existing ceiling, requests still
+authorized, billing-uncertain requests, and any known token-usage estimate
+separately from usage that is not recorded. A list-price estimate is not a
+provider invoice. If the checkpoint or cumulative request history cannot be
+verified, the tool stops without falling back to an older budget.
+
+Only after reviewing that assessment can you separately authorize
+continuation. Enter `CONTINUE` and a request count that covers the remaining
+mandatory stages without exceeding the original per-adventure ceiling. The
+ceiling is cumulative across attempts; it is never reset or increased. A
+request with uncertain billing is not automatically repeated. If offline
+validation finds the adventure already complete, no continuation request is
+needed. Use the same local private profile if the original run used one.
+
 ## Offline recovery checks
 
 The focused automated regression checks do not make paid provider requests:
