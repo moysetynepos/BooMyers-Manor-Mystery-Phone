@@ -419,6 +419,16 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _send_download(self, content, content_type, filename):
+        self.send_response(200)
+        self._headers(content_type, len(content))
+        self.send_header(
+            "Content-Disposition",
+            f'attachment; filename="{filename}"',
+        )
+        self.end_headers()
+        self.wfile.write(content)
+
     def _send_json(self, status, value):
         content = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, content, "application/json; charset=utf-8")
@@ -873,14 +883,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "The support report could not be saved.",
                 )
             content = report.encode("utf-8")
-            self.send_response(200)
-            self._headers("text/plain; charset=utf-8", len(content))
-            self.send_header(
-                "Content-Disposition",
-                'attachment; filename="boomyers-support-report.txt"',
+            return self._send_download(
+                content,
+                "text/plain; charset=utf-8",
+                "boomyers-support-report.txt",
             )
-            self.end_headers()
-            return self.wfile.write(content)
         if path == "/api/boomyers/import/report":
             application = self._mobile_application()
             if application is None:
@@ -901,14 +908,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     500,
                     "The package import report could not be read.",
                 )
-            self.send_response(200)
-            self._headers("text/plain; charset=utf-8", len(content))
-            self.send_header(
-                "Content-Disposition",
-                'attachment; filename="prepared-adventure-support-report.txt"',
+            return self._send_download(
+                content,
+                "text/plain; charset=utf-8",
+                "prepared-adventure-support-report.txt",
             )
-            self.end_headers()
-            return self.wfile.write(content)
         fixture_match = re.fullmatch(r"/api/boomyers/fixture\.zip", path)
         if fixture_match:
             self._mobile_application()
@@ -925,23 +929,31 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     fixture_path = Path(temporary_directory) / "fixture.zip"
                     build_fixture_package(fixture_path)
                     content = fixture_path.read_bytes()
-            except (OSError, RuntimeError, ValueError) as error:
+            except (ImportError, OSError, RuntimeError, ValueError) as error:
                 LOG.error(
-                    "Technical fixture export failed error_type=%s.",
+                    "Technical fixture export failed stage=package_generation "
+                    "error_type=%s.",
                     type(error).__name__,
                 )
-                return self._send_error(
+                return self._send_json(
                     500,
-                    "The deterministic fixture package could not be created.",
+                    {
+                        "error": (
+                            "The deterministic test package could not be prepared "
+                            "by the installed add-on."
+                        ),
+                        "code": "fixture_export_failed",
+                        "next_action": (
+                            "No package was downloaded. Export the support report "
+                            "and retry after the add-on is updated."
+                        ),
+                    },
                 )
-            self.send_response(200)
-            self._headers("application/zip", len(content))
-            self.send_header(
-                "Content-Disposition",
-                'attachment; filename="BooMyers-Prepared-Test-Fixture.zip"',
+            return self._send_download(
+                content,
+                "application/zip",
+                "BooMyers-Prepared-Test-Fixture.zip",
             )
-            self.end_headers()
-            return self.wfile.write(content)
         adventure_match = re.fullmatch(
             r"/api/boomyers/adventures/([a-z0-9][a-z0-9_-]{1,63})",
             path,
@@ -1011,6 +1023,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._delivery_response(
                     application,
                     lambda: application.initiate_telephone_delivery(body),
+                )
+            if path == "/api/boomyers/silent-test":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.set_silent_test_mode(body),
                 )
             if path == "/api/boomyers/deliveries/answer":
                 body = self._json_body()

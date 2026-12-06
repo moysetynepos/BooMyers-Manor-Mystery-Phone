@@ -246,6 +246,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "adventure_id": FIXTURE_ID,
             })
         self.assertEqual(invalid.exception.code, "invalid_destination")
+        self.assertEqual(
+            invalid.exception.details["rejection_reason"],
+            "destination_not_allowlisted",
+        )
+        self.assertTrue(
+            invalid.exception.details["requested_value_redacted"]
+        )
         self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
@@ -278,6 +285,62 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(duplicate["status"], "duplicate")
         self.assertEqual(duplicate["state"]["active_adventure"]["lives_left"], 5)
         self.assertEqual(journal.get(delivery["delivery_id"])["status"], "answered")
+        self.assertEqual(self.provider_calls, [])
+
+    def test_silent_test_mode_is_explicit_fixture_only_and_cancels_pending_test(self):
+        journal, _ = self.configure_delivery()
+        enabled = self.application.set_silent_test_mode({
+            "enabled": True,
+            "expected_enabled": False,
+        })
+        self.assertTrue(enabled["state"]["silent_test_mode"])
+        self.assertTrue(enabled["state"]["silent_test_fixture_available"])
+
+        with self.assertRaises(MobileInterfaceError) as non_fixture:
+            self.application.reserve_visual_delivery({
+                "action": "start",
+                "action_id": "e" * 32,
+                "state_version": enabled["state"]["state_version"],
+                "adventure_id": "not-the-test-fixture",
+            })
+        self.assertEqual(
+            non_fixture.exception.code,
+            "silent_test_fixture_required",
+        )
+
+        with self.assertRaises(MobileInterfaceError) as telephone:
+            self.application.initiate_telephone_delivery({
+                "action": "start",
+                "action_id": "f" * 32,
+                "state_version": enabled["state"]["state_version"],
+                "destination": "physical_telephone",
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+            })
+        self.assertEqual(
+            telephone.exception.code,
+            "silent_test_mode_active",
+        )
+
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "1" * 32,
+            "state_version": enabled["state"]["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        delivery_id = incoming["delivery"]["delivery_id"]
+        attempt = journal.get(delivery_id)
+        self.assertTrue(attempt["silent_test"])
+        self.assertEqual(attempt["status"], "visual_pending")
+
+        disabled = self.application.set_silent_test_mode({
+            "enabled": False,
+            "expected_enabled": True,
+        })
+        self.assertFalse(disabled["state"]["silent_test_mode"])
+        self.assertEqual(journal.get(delivery_id)["status"], "cancelled")
         self.assertEqual(self.provider_calls, [])
 
     def test_paused_visual_adventure_hands_off_to_independent_linphone_destination(self):
@@ -868,6 +931,17 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertIn("dashboard_originated", report)
         self.assertIn("linphone", report)
         self.assertIn("ready_webhook_accepted", report)
+        self.assertIn("Generated local:", report)
+        self.assertIn("Generated UTC (technical):", report)
+        self.assertIn(
+            "Acknowledgement meaning: Home Assistant accepted the handoff; "
+            "endpoint ringing and playback remain unconfirmed.",
+            report,
+        )
+        self.assertIn(
+            "Playback events are transport acknowledgements, not proof of human listening.",
+            report,
+        )
 
         invalid = {
             **request_body,
@@ -888,5 +962,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         report = report_path.read_text(encoding="utf-8")
         self.assertIn("Most recent delivery operation failure", report)
         self.assertIn("invalid_destination", report)
+        self.assertIn("Component: dashboard delivery request", report)
+        self.assertIn("Rejection reason: destination_not_allowlisted", report)
         self.assertNotIn("arbitrary@example.invalid", report)
         self.assertEqual(self.provider_calls, [])

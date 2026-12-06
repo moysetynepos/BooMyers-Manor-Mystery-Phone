@@ -267,3 +267,94 @@ visual gameplay.
 **Stage G — optional Android background behavior:** separately observe
 Linphone while backgrounded and screen-locked. Record actual results and
 limitations; make no reliability claim without this device test.
+
+## Assignment 25C — installed build status and owner checks
+
+The approved priority is Home Assistant visual gameplay on mobile, the
+existing Asterisk/Linksys telephone for traditional calls, optional Linphone,
+and optional Tailscale. Nabu Casa remains the owner's existing authenticated
+remote-access path; visual gameplay must not depend on the Linksys, Linphone,
+or a VPN.
+
+### Silent Test Mode (available; visual-only)
+
+Use the deterministic, non-spoiler fixture only:
+
+1. Open the installed BooMyers panel and go to **Control Room**.
+2. Select **Enable Silent Test Mode** and confirm the explicit warning. Verify
+   the visible **SILENT TEST MODE IS ON** indicator.
+3. Keep the Linksys unplugged. Select the non-spoiler visual test delivery.
+   The custom incoming screen should open without audible browser ringing.
+   Answer to enter the fixture, or Decline to leave it unstarted.
+4. Select **Leave Silent Test Mode**. An unanswered test delivery is cancelled;
+   verify the visible mode indicator is gone. Add-on restart also resets this
+   volatile mode to off.
+
+This mode blocks telephone origination and local browser ringing, uses only
+the deterministic test fixture, and cannot activate Christmas content. It
+currently sends **no Companion App push notification** and cannot prove
+notification routing, Android channel sound, permissions, background behavior,
+or Nabu Casa deep links. Do not treat it as full Assignment 25C acceptance.
+
+### Companion App notifications (not implemented in this build)
+
+No incoming-call notification, one-use delivery link, notification actions, or
+owner-device routing is sent by this build. Do not enable the separate
+operational-failure notification setting as a substitute. Android 8 and newer
+create notification channels when the first notification using a channel is
+delivered; the owner then controls that channel's sound and behavior in Android
+settings. Granting notification permission and selecting a channel sound are
+device-side requirements. A Home Assistant audio file cannot be assumed to
+become an Android notification sound. Do not use full-screen intent or Do Not
+Disturb workarounds. The channel cannot be created or tested until a future
+build implements the dedicated, authenticated notification route.
+
+### Verify the installed download correction
+
+The root cause of the reported 502 was a package-relative fixture import used
+by the standalone preview, while the production add-on loads the fixture as a
+top-level module. The correction and production-image ingress smoke test are
+in the development branch. They do not prove the owner's installed add-on is
+fixed. After an explicitly approved update, retry **Download Deterministic
+Test Fixture** from Android Companion App, Android Chrome, and Windows Chrome
+against the installed add-on. Confirm the downloaded ZIP opens and passes the
+normal import validation. Record each result separately; if any download
+fails, export the support report and include the platform, local time, and
+visible HTTP error without sharing credentials. A successful Windows preview
+download is not a production acceptance result.
+
+### Asterisk integration compatibility (unmanaged)
+
+BooMyers cannot inspect, back up, validate, or update the separate Asterisk
+add-on through supported Supervisor boundaries. Compatibility therefore
+remains **unknown**; the BooMyers update does not update the Asterisk dialplan.
+Do not overwrite or merge `extensions.conf` automatically. The lowest-risk
+future mechanism is a dedicated versioned BooMyers include loaded through the
+installed Asterisk add-on's supported custom-include mechanism, maintained by
+an Asterisk-side action that can fingerprint, back up, detect conflicts,
+validate, and roll back. That include capability has not yet been verified.
+Until a supported mechanism is approved and implemented, retain the current
+owner-managed configuration and use its existing backup/restore procedure.
+
+### Complete backup, restore, and token rotation
+
+Before any upgrade, use a full Home Assistant backup and verify that it covers
+the BooMyers add-on's protected `/data`, the Supervisor add-on options,
+and separately mounted Asterisk media/configuration as appropriate. `/data`
+contains prepared adventure revisions and catalogue data, game/history state,
+delivery records, checkpoints, and application-managed audio; backing up only
+the shared audio library is incomplete. Never reset or recreate valid data
+during startup or migration.
+
+Do not rotate the live request token during development. For a separately
+approved coordinated rotation, first back up the BooMyers add-on options and
+the Asterisk custom dialplan without putting token values in notes, shell
+arguments, screenshots, or reports. Generate a replacement in a password
+manager, update both BooMyers and the Asterisk-side consumer during one
+maintenance window with telephone origination disabled, then verify the
+authenticated no-call health path and confirm logs contain no token. If
+coordination or verification fails, restore both matching backups; never leave
+the two sides on different values. Keep the old value protected until
+verification succeeds. The existing owner's startup-log exposure originated
+in the separately managed Asterisk configuration and has not been corrected
+by this add-on branch.

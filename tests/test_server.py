@@ -154,6 +154,24 @@ class MysteryPhoneServerTests(unittest.TestCase):
         ):
             server.load_options(str(self.options_path))
 
+    def test_silent_test_mode_is_volatile_and_starts_disabled_after_restart(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options["silent_test_mode"] = True
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+
+        options, _ = server.load_options(str(self.options_path))
+
+        self.assertFalse(options["silent_test_mode"])
+        self.assertTrue(
+            json.loads(
+                self.options_path.read_text(encoding="utf-8")
+            )["silent_test_mode"]
+        )
+
     def test_mobile_notification_route_requires_an_owner_supplied_service(self):
         configured_options = json.loads(
             self.options_path.read_text(encoding="utf-8")

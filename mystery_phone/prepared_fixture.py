@@ -9,8 +9,18 @@ import struct
 import wave
 import zipfile
 
-from . import engine
-from .prepared_adventures import PACKAGE_SCHEMA_VERSION, required_playback_events
+if __package__:
+    from . import engine
+    from .prepared_adventures import (
+        PACKAGE_SCHEMA_VERSION,
+        required_playback_events,
+    )
+else:
+    import engine
+    from prepared_adventures import (
+        PACKAGE_SCHEMA_VERSION,
+        required_playback_events,
+    )
 
 
 FIXTURE_ID = "a24-lantern-room-rehearsal"

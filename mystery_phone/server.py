@@ -116,6 +116,7 @@ def load_options(options_path=OPTIONS_PATH):
         options.setdefault(name, default)
         if type(options[name]) is not bool:
             raise RuntimeError(f"{name} must be enabled or disabled.")
+    options["silent_test_mode"] = False
     for name in (
         "owner_mobile_notification_service",
         "owner_mobile_notification_target",
@@ -1241,6 +1242,17 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": "not found"})
 
     def claim_ordinary_delivery(self, body):
+        if OPTIONS.get("silent_test_mode") is True:
+            self.send_json(
+                409,
+                {
+                    "error": (
+                        "Telephone origination is disabled while Silent Test "
+                        "Mode is active."
+                    )
+                },
+            )
+            return
         job_id = body.get("job_id")
         attempt_id = body.get("attempt_id")
         transition_id = body.get("transition_id") or None

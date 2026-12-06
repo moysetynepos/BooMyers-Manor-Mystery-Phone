@@ -457,6 +457,65 @@ hardware. See `INSTALLATION.md` for the owner-only preflight and acceptance
 sequence. No endpoint configuration value has been verified on the owner's
 Home Assistant/Asterisk installation.
 
+### Assignment 25C — mobile-first refinement and installed-container reliability
+
+The approved priority is the Home Assistant visual player for mobile,
+the existing Asterisk/Linksys telephone for traditional calls, optional
+Linphone, and optional Tailscale infrastructure. Remote visual play is intended
+to use the owner's authenticated Home Assistant Cloud access; it must not
+depend on Linphone, the Linksys, a local IP, or a VPN. Keep every transport on
+the shared prepared-adventure engine, pinned immutable revisions, and local
+recordings. Do not introduce a native mobile app or public SIP exposure.
+
+The current incoming-call screen and user-gesture ringtone are foreground
+browser behavior only. This build does not send an incoming-call Companion App
+notification, create a notification reference, or provide notification Answer
+and Decline actions. Do not describe those capabilities as implemented.
+Companion App notification channels are device-side Android settings; Android
+8+ creates a channel when the first notification using it arrives, after which
+the owner can select the channel sound and behavior. Notification permissions
+and sound remain subject to Android and Companion App settings. A Home
+Assistant audio file does not automatically become an Android channel sound.
+Do not use full-screen-intent or Do Not Disturb workarounds. The ingress URL is
+session-specific: never hard-code an ingress token or local address into
+browser code or a notification link. A notification deep link must use an
+authenticated Home Assistant route and an expiring, one-use delivery reference
+before this capability can be enabled.
+
+Silent Test Mode is volatile, starts disabled after every add-on startup, and
+is restricted to the deterministic non-spoiler fixture. It blocks telephone
+origination and local browser ringing; its visual test delivery sends no push
+notification and cannot select or activate Christmas content. Leaving the mode
+explicitly cancels an unanswered test delivery. This is not a substitute for
+testing Android channel silence or notification permissions.
+
+The installed add-on's authenticated fixture download previously failed
+because the production top-level import layout differed from the package
+imports used by the standalone preview. Production-container ingress tests now
+exercise the fixture ZIP and support/import report attachments. This is
+development evidence only; owner Home Assistant downloads must be retested
+before declaring the cross-platform 502 resolved. Any new downloadable
+attachment must use the shared response handling and production-image test.
+
+The Asterisk integration is a separate add-on. BooMyers has no supported
+permission to inspect, back up, validate, or modify that sibling add-on's
+configuration, and no managed updater is implemented. Do not silently write
+to a Samba share, use privileged host access, or claim automatic compatibility
+management. Keep compatibility unknown until an approved Asterisk-side
+integration exists. The least intrusive future approach is a versioned
+BooMyers-specific include loaded by Asterisk's own supported custom-include
+mechanism, with backup, fingerprint/conflict detection, validation, rollback,
+and an Asterisk-side update action; confirm the installed add-on's include
+support before implementing it.
+
+Back up the complete Home Assistant installation, not only the shared audio
+library: include add-on `/data` (prepared registry and immutable revisions,
+published catalogue, dedicated media, game/history state, DeliveryJournal,
+checkpoints and special-event protection), Supervisor add-on options, and any
+separately mounted `/media/asterisk` files. Verify restore access before an
+upgrade. Add-on options contain credentials and must be backed up only through
+Home Assistant's protected backup/settings path, never a support report.
+
 ### Assignment 26 — authored audio production
 
 Adapt existing preparation and mixing infrastructure for reviewed external
@@ -498,6 +557,7 @@ does not prepare the special or activate automation.
 | --- | --- |
 | Assignment 24 | Package/registry foundation, prepared-only ordinary gameplay, provider isolation, diagnostics, fixture, and owner acceptance workflow. |
 | Assignment 25 | Authenticated responsive mobile player and seven-area dashboard foundation; owner Home Assistant and Android acceptance remain separate. |
+| Assignment 25C | Installed-container download reliability, dashboard synchronization, fixture-only Silent Test Mode, and operational documentation; Companion App incoming-call notifications, managed Asterisk updates, owner Home Assistant/Android acceptance remain incomplete until separately verified. |
 | Assignment 26 | Reviewed authored-script preparation and bounded audio production workflow. |
 | Later readiness | Proven end-to-end rehearsal, dedicated fail-closed Christmas state correction, independently reviewed special, then separately approved delivery readiness. |
 | Future enhancements | 56–80 adventure catalogue, seasons, archive/deletion UX, ratings/feedback analysis, automated artwork, and additional production conveniences. |
@@ -509,6 +569,12 @@ autonomous paid replenishment, actual Christmas preparation, Christmas
 scheduling activation, or Home Assistant deployment. Do not claim Android,
 Supervisor-ingress, Windows, live-provider, or owner acceptance that has not
 actually been performed.
+
+Assignment 25C's local browser, production-container, and simulated tests do
+not constitute owner acceptance. In particular, incoming-call Companion App
+notifications, remote Nabu Casa gameplay, Asterisk-side managed updates,
+installed Home Assistant downloads, and real-device background behavior remain
+unverified until the owner separately exercises the installed build.
 
 ## 7. Owner installation preflight — read-only
 

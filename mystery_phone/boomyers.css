@@ -677,6 +677,15 @@ a { color: var(--brass-highlight); }
   font-size: 13px;
 }
 
+.control-room-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.control-room-actions > * { min-width: 0; }
+.control-room-actions .button { width: 100%; }
+
 .player-shell { width: min(100%, 620px); margin-inline: auto; }
 .player-status-card { margin-bottom: 13px; }
 .player-title { margin: 0; font: 700 23px/1.2 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
@@ -1095,6 +1104,7 @@ a { color: var(--brass-highlight); }
 
 @media (max-width: 599px) {
   .application-navigation { flex-wrap: wrap; }
+  .control-room-actions { grid-template-columns: minmax(0, 1fr); }
   .archive-navigation-actions {
     width: 100%;
     flex: 1 1 100%;

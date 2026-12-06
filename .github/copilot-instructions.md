@@ -58,6 +58,30 @@ adventure library, advanced archive/deletion workflows, and Christmas story
 content deferred. Do not make paid provider requests or live calls, alter the
 owner's Home Assistant installation, or activate Christmas schedules.
 
+Assignment 25C prioritizes the Home Assistant visual player for mobile,
+the existing Asterisk/Linksys telephone for traditional calls, optional
+Linphone, and optional Tailscale. Remote gameplay must use authenticated Home
+Assistant Cloud/ingress access and remain independent of Linphone, Linksys, and
+VPN connectivity. Do not hard-code local addresses or ingress session tokens.
+The current incoming-call screen is foreground-only: do not claim Companion
+App notification delivery, deep links, notification actions, or locked-screen
+support until authenticated, expiring, one-use delivery references and the
+owner's actual Android acceptance are implemented.
+
+Silent Test Mode is volatile and resets off at startup. Restrict its delivery
+to the deterministic non-spoiler fixture, block all telephone origination and
+browser ringtone while enabled, and cancel unanswered test deliveries when it
+is explicitly disabled. It currently sends no mobile push notification; never
+use it to test or activate Christmas content.
+
+The Asterisk integration is isolated in a separate add-on. Do not bypass
+Supervisor boundaries, edit sibling add-on files, or claim managed updates
+without a supported Asterisk-side include and backup/conflict/validation/
+rollback workflow. Treat compatibility as unknown until verified. Production
+download regressions must run inside the built add-on image through an
+ingress-compatible request; Windows preview success is not evidence that
+installed Home Assistant downloads work.
+
 These standards apply to every change in this repository:
 
 - **ANTICIPATE FAILURES. DIAGNOSE FAILURES. RECOVER FROM FAILURES. REPORT THE

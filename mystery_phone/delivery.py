@@ -507,6 +507,7 @@ class DeliveryJournal:
         expires_in=90,
         expected_state_version=None,
         allow_replay=False,
+        silent_test=False,
     ):
         if action not in {"start", "random", "resume"}:
             raise ValueError("Invalid visual delivery action.")
@@ -523,6 +524,8 @@ class DeliveryJournal:
             raise ValueError("Invalid visual delivery state version.")
         if type(allow_replay) is not bool:
             raise ValueError("Invalid visual delivery replay choice.")
+        if type(silent_test) is not bool:
+            raise ValueError("Invalid silent test delivery flag.")
         attempt, created = self.create(
             job_id,
             attempt_id,
@@ -548,6 +551,7 @@ class DeliveryJournal:
             current["source_action"] = action
             current["expected_state_version"] = expected_state_version
             current["allow_replay"] = allow_replay
+            current["silent_test"] = silent_test
             current["status"] = "visual_pending"
             current["expires_at"] = self.clock() + expires_in
             current["acknowledgement_state"] = "awaiting_owner"

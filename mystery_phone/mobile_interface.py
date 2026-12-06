@@ -22,7 +22,8 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.8"
+APPLICATION_VERSION = "0.1.9"
+SILENT_TEST_ADVENTURE_ID = "a24-lantern-room-rehearsal"
 MAX_IMPORTED_PACKAGES = 8
 MAX_MOBILE_AUDIO_TOKENS = 32
 MOBILE_AUDIO_TOKEN_SECONDS = 4 * 60 * 60
@@ -472,6 +473,12 @@ class BooMyersApplication:
                 if isinstance(status, str) and status in SAFE_DELIVERY_EVENTS
                 else "unknown"
             ),
+            "action": (
+                attempt.get("source_action")
+                if attempt.get("source_action") in {"start", "random", "resume"}
+                else "unknown"
+            ),
+            "silent_test": attempt.get("silent_test") is True,
             "acknowledgement_state": (
                 acknowledgement
                 if isinstance(acknowledgement, str)
@@ -720,6 +727,7 @@ class BooMyersApplication:
         catalog = self.catalog({"status": "all"})
         state = self.engine.load_state()
         destinations = self._destination_settings()
+        fixture = self._silent_test_fixture()
         result = {
             "application_version": APPLICATION_VERSION,
             "system_status": "local gameplay available",
@@ -737,7 +745,14 @@ class BooMyersApplication:
             "current_audio_url": None,
             "current_audio_status": "unavailable",
             "transport": "mobile",
+            "silent_test_mode": self.options.get("silent_test_mode") is True,
+            "silent_test_fixture_available": fixture is not None,
         }
+        if fixture is not None:
+            result["silent_test_fixture"] = {
+                "adventure_id": SILENT_TEST_ADVENTURE_ID,
+                "revision": fixture["revision"],
+            }
         current_delivery = self._physical_attempt(state)
         if current_delivery:
             result["current_delivery"] = self._safe_delivery(current_delivery)
@@ -827,6 +842,81 @@ class BooMyersApplication:
                 "was preserved; use Replay Scene after the recording is repaired."
             )
         return result
+
+    def _silent_test_fixture(self):
+        fixture = self._store().public_adventure(SILENT_TEST_ADVENTURE_ID)
+        return fixture if isinstance(fixture, dict) else None
+
+    def set_silent_test_mode(self, body):
+        if (
+            not isinstance(body, dict)
+            or type(body.get("enabled")) is not bool
+            or type(body.get("expected_enabled")) is not bool
+        ):
+            raise MobileInterfaceError(
+                "invalid_silent_test_setting",
+                "Choose whether Silent Test Mode should be enabled.",
+            )
+        current = self.options.get("silent_test_mode") is True
+        if current != body["expected_enabled"]:
+            raise MobileInterfaceError(
+                "stale_silent_test_setting",
+                "Silent Test Mode changed in another open session.",
+                status=409,
+                next_action="Refresh the Control Room and review the current mode.",
+            )
+        if current == body["enabled"]:
+            return {"status": "unchanged", "state": self.state()}
+        if body["enabled"]:
+            if self._silent_test_fixture() is None:
+                raise MobileInterfaceError(
+                    "silent_test_fixture_unavailable",
+                    "The deterministic, non-spoiler test adventure is not imported and ready.",
+                    status=409,
+                    next_action="Import the deterministic test fixture before enabling Silent Test Mode.",
+                )
+            attempts = (
+                self.delivery_journal.all_attempts()
+                if self.delivery_journal
+                else []
+            )
+            pending_phone = [
+                attempt
+                for attempt in attempts
+                if attempt.get("destination") in {"physical_telephone", "linphone"}
+                and attempt.get("status") not in TERMINAL_STATES
+            ]
+            if pending_phone:
+                raise MobileInterfaceError(
+                    "telephone_delivery_in_progress",
+                    "Silent Test Mode cannot start while a telephone delivery is still active.",
+                    status=409,
+                    next_action="Wait for or safely cancel the existing delivery before enabling Silent Test Mode.",
+                )
+        else:
+            attempts = (
+                self.delivery_journal.all_attempts()
+                if self.delivery_journal
+                else []
+            )
+            for attempt in attempts:
+                if (
+                    attempt.get("silent_test") is True
+                    and attempt.get("status") == "visual_pending"
+                ):
+                    try:
+                        self.delivery_journal.cancel_visual_delivery(
+                            attempt["job_id"], attempt["attempt_id"]
+                        )
+                    except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                        raise MobileInterfaceError(
+                            "silent_test_delivery_not_cancelled",
+                            "A pending silent test delivery could not be safely cancelled.",
+                            status=503,
+                            next_action="Keep Silent Test Mode enabled and cancel the pending incoming call before leaving the mode.",
+                        ) from error
+        self.options["silent_test_mode"] = body["enabled"]
+        return {"status": "updated", "state": self.state()}
 
     def _check_transport(self, state, allow_delivery_job_id=None):
         attempt = self._physical_attempt(state)
@@ -1214,6 +1304,14 @@ class BooMyersApplication:
                 "unsupported_delivery_action",
                 "Choose a prepared adventure or resume the paused adventure.",
             )
+        silent_test = self.options.get("silent_test_mode") is True
+        if silent_test and action == "random":
+            raise MobileInterfaceError(
+                "silent_test_fixture_required",
+                "Silent Test Mode can use only the deterministic test adventure.",
+                status=409,
+                next_action="Choose the Control Room's test-delivery action.",
+            )
         with self._lock:
             state = self.engine.load_state()
             self._require_state_version(state, body.get("state_version"))
@@ -1242,6 +1340,13 @@ class BooMyersApplication:
                     )
                 adventure_id = state.get("prepared_adventure_id")
                 revision = state.get("prepared_revision")
+                if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
+                    raise MobileInterfaceError(
+                        "silent_test_fixture_required",
+                        "Silent Test Mode cannot resume a non-test adventure.",
+                        status=409,
+                        next_action="Keep the existing adventure unchanged and leave Silent Test Mode before resuming it.",
+                    )
             else:
                 if isinstance(state, dict) and state.get(
                     "terminal_outcome"
@@ -1259,6 +1364,13 @@ class BooMyersApplication:
                     allow_replay = False
                 else:
                     adventure_id = body.get("adventure_id")
+                    if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
+                        raise MobileInterfaceError(
+                            "silent_test_fixture_required",
+                            "Silent Test Mode can use only the deterministic test adventure.",
+                            status=409,
+                            next_action="Choose the Control Room's test-delivery action.",
+                        )
                     adventure = self._store().public_adventure(adventure_id)
                     requested_revision = body.get("revision")
                     if (
@@ -1327,6 +1439,7 @@ class BooMyersApplication:
                         transaction_id=transaction_id,
                         expected_state_version=body["state_version"],
                         allow_replay=allow_replay,
+                        silent_test=silent_test,
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     raise MobileInterfaceError(
@@ -1626,11 +1739,27 @@ class BooMyersApplication:
                 "Telephone delivery is not available.",
                 status=503,
             )
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_mode_active",
+                "Telephone delivery is disabled while Silent Test Mode is active.",
+                status=409,
+                next_action="Use the local Home Assistant test delivery or explicitly leave Silent Test Mode first.",
+            )
         destination = body.get("destination")
         if destination not in {"physical_telephone", "linphone"}:
             raise MobileInterfaceError(
                 "invalid_destination",
                 "Choose a configured telephone destination.",
+                details={
+                    "component": "dashboard delivery request",
+                    "rejection_reason": "destination_not_allowlisted",
+                    "allowed_destinations": [
+                        "physical_telephone",
+                        "linphone",
+                    ],
+                    "requested_value_redacted": True,
+                },
             )
         settings = self._destination_settings()[destination]
         if not settings["enabled"]:
@@ -2139,7 +2268,8 @@ class BooMyersApplication:
             "BooMyers Manor Mystery Phone Support Report",
             f"Application version: {APPLICATION_VERSION}",
             f"Operation identity: {operation_id}",
-            f"Generated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+            f"Generated local: {datetime.now().astimezone().isoformat(timespec='seconds')}",
+            f"Generated UTC (technical): {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
             f"Local gameplay: {state_info.get('system_status', 'unknown')}",
             f"Prepared adventures ready: {state_info['library']['ready']}",
             f"Prepared adventures unplayed: {state_info['library']['unplayed']}",
@@ -2245,8 +2375,15 @@ class BooMyersApplication:
                         and event.get("event") in SAFE_DELIVERY_EVENTS
                         and isinstance(event.get("at"), (int, float))
                     ):
+                        try:
+                            local_event_time = datetime.fromtimestamp(
+                                event["at"]
+                            ).astimezone().isoformat(timespec="seconds")
+                        except (OverflowError, OSError, ValueError):
+                            local_event_time = "unavailable (invalid timestamp)"
                         lines.append(
-                            f"  Event: {event['event']} at {event['at']}"
+                            f"  Event: {event['event']} | local: "
+                            f"{local_event_time} | epoch: {event['at']}"
                         )
                 if safe_status in SAFE_DELIVERY_FAILURES:
                     lines.append(f"  Failed condition: {safe_status}")
@@ -2258,14 +2395,21 @@ class BooMyersApplication:
                     "  Recovery: choose the same or another destination explicitly; "
                     "no automatic call is started."
                 )
+                if safe_status == "ready_webhook_accepted":
+                    lines.append(
+                        "  Acknowledgement meaning: Home Assistant accepted the "
+                        "handoff; endpoint ringing and playback remain unconfirmed."
+                    )
         else:
             lines.append("Recent delivery attempts: delivery journal is not configured.")
         if self._last_delivery_failure:
             failure = self._last_delivery_failure
             lines.extend([
                 "Most recent delivery operation failure:",
+                f"  Component: {failure['component']}",
                 f"  Stage: {failure['stage']}",
                 f"  Condition: {failure['condition']}",
+                f"  Rejection reason: {failure['rejection_reason']}",
                 f"  Error type: {failure['error_type']}",
                 f"  Next action: {failure['next_action']}",
             ])
@@ -2311,6 +2455,8 @@ class BooMyersApplication:
     def record_report(self, failure=None):
         if failure is not None:
             code = getattr(failure, "code", "local_processing_failure")
+            details = getattr(failure, "details", None)
+            details = details if isinstance(details, dict) else {}
             next_action = getattr(
                 failure,
                 "next_action",
@@ -2323,6 +2469,17 @@ class BooMyersApplication:
                     if isinstance(code, str)
                     and re.fullmatch(r"[a-z0-9_]{1,64}", code)
                     else "unknown_failure"
+                ),
+                "component": (
+                    details["component"]
+                    if details.get("component") == "dashboard delivery request"
+                    else "dashboard delivery"
+                ),
+                "rejection_reason": (
+                    details["rejection_reason"]
+                    if details.get("rejection_reason")
+                    == "destination_not_allowlisted"
+                    else "not recorded"
                 ),
                 "error_type": type(failure).__name__,
                 "next_action": (
