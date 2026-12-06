@@ -19,6 +19,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
     from . import creative_resources
+    from .mobile_interface import (
+        APPLICATION_VERSION,
+        BooMyersApplication,
+        MobileInterfaceError,
+    )
+    from . import prepared_adventures
     from .audio_collections import OPERATOR_SPEECH_MESSAGES
     from .audio_library import (
         ASSET_ID_PATTERN,
@@ -34,6 +40,12 @@ if __package__:
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
 else:
     import creative_resources
+    from mobile_interface import (
+        APPLICATION_VERSION,
+        BooMyersApplication,
+        MobileInterfaceError,
+    )
+    import prepared_adventures
     from audio_collections import OPERATOR_SPEECH_MESSAGES
     from audio_library import (
         ASSET_ID_PATTERN,
@@ -312,6 +324,8 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         max_upload_bytes=MAX_UPLOAD_BYTES,
         trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
         preparation_manager=None,
+        delivery_journal=None,
+        delivery_dispatcher=None,
     ):
         super().__init__(address, handler_class)
         self.library = library
@@ -320,8 +334,20 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.max_upload_bytes = max_upload_bytes
         self.trusted_proxy_ip = trusted_proxy_ip
         self.enabled = options.get("audio_library_management_enabled", True)
+        self.delivery_dispatcher = delivery_dispatcher
         self.preparation = preparation_manager or AudioPreparationManager(
             library, engine
+        )
+        self.mobile_application = (
+            BooMyersApplication(
+                engine,
+                delivery_journal,
+                options=options,
+                delivery_dispatcher=delivery_dispatcher,
+            )
+            if hasattr(engine, "BASE_DIR")
+            and callable(getattr(engine, "_prepared_store", None))
+            else None
         )
         self._request_slots = threading.BoundedSemaphore(
             MAX_CONCURRENT_MANAGEMENT_REQUESTS
@@ -517,6 +543,549 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             "categories": categories,
         }
 
+    def _mobile_application(self):
+        application = self.server.mobile_application
+        if application is None:
+            self._send_error(
+                503,
+                "The prepared-adventure interface is unavailable because its game engine did not initialize.",
+            )
+            return None
+        return application
+
+    def _mobile_error(self, error, diagnostic_warning=None):
+        body = {
+            "error": str(error),
+            "code": getattr(error, "code", "mobile_interface_failure"),
+            "next_action": getattr(error, "next_action", None),
+        }
+        details = getattr(error, "details", None)
+        if isinstance(details, dict):
+            body["details"] = details
+        if diagnostic_warning:
+            body["diagnostic_warning"] = diagnostic_warning
+        self._send_json(getattr(error, "status", 400), body)
+
+    def _save_delivery_report(self, application, failure=None):
+        try:
+            application.record_report(failure=failure)
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Delivery diagnostic report save failed stage=dashboard_delivery "
+                "error_type=%s.",
+                type(error).__name__,
+            )
+            return False
+        return True
+
+    def _delivery_response(self, application, operation, *, persist_success=True):
+        try:
+            result = operation()
+        except MobileInterfaceError as error:
+            saved = self._save_delivery_report(application, error)
+            warning = (
+                None
+                if saved
+                else "Automatic diagnostics could not be saved; use Export Delivery Report."
+            )
+            return self._mobile_error(error, diagnostic_warning=warning)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._save_delivery_report(application, error)
+            raise
+        if persist_success and not self._save_delivery_report(application):
+            result["diagnostic_warning"] = (
+                "The delivery operation succeeded, but its automatic report "
+                "could not be saved. Export a support report."
+            )
+        return self._send_json(200, result)
+
+    def _read_prepared_uploads(self):
+        content_type = self.headers.get("Content-Type", "")
+        if (
+            len(content_type) > 500
+            or "\r" in content_type
+            or "\n" in content_type
+            or not content_type.lower().startswith("multipart/form-data;")
+        ):
+            raise MobileInterfaceError(
+                "invalid_upload_form",
+                "Choose one or more prepared adventure ZIP packages.",
+                next_action="Use the operating-system file picker to select complete ZIP packages.",
+            )
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise MobileInterfaceError(
+                "invalid_upload_size",
+                "The package upload size is invalid.",
+                next_action="Select the package again and retry the import.",
+            ) from None
+        maximum = prepared_adventures.MAX_ARCHIVE_BYTES + MAX_FORM_BYTES_OVERHEAD
+        if content_length <= 0 or content_length > maximum:
+            raise MobileInterfaceError(
+                "upload_too_large",
+                "The combined prepared-package upload exceeds 64 MiB.",
+                status=413,
+                next_action="Import a smaller batch; package outcomes are processed independently.",
+            )
+        body = self.rfile.read(content_length)
+        if len(body) != content_length:
+            raise MobileInterfaceError(
+                "incomplete_upload",
+                "The package upload ended before its declared length.",
+                status=400,
+                next_action="Check the connection and select the package again.",
+            )
+        try:
+            message = BytesParser(policy=email.policy.default).parsebytes(
+                f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
+                    "ascii"
+                )
+                + body
+            )
+        except (UnicodeEncodeError, ValueError):
+            raise MobileInterfaceError(
+                "invalid_upload_form",
+                "The package upload form is invalid.",
+                next_action="Select the ZIP packages again and retry.",
+            ) from None
+        if not message.is_multipart():
+            raise MobileInterfaceError(
+                "invalid_upload_form",
+                "The package upload must be a multipart form.",
+                next_action="Select the ZIP packages again and retry.",
+            )
+        uploads = []
+        total_size = 0
+        for part in message.iter_parts():
+            if part.is_multipart():
+                raise MobileInterfaceError(
+                    "nested_upload_form",
+                    "Nested package upload forms are not supported.",
+                    next_action="Select ZIP files directly from the file picker.",
+                )
+            name = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if name != "packages" or not filename:
+                raise MobileInterfaceError(
+                    "unexpected_upload_field",
+                    "Only prepared ZIP packages may be uploaded here.",
+                    next_action="Remove other fields and select only complete ZIP packages.",
+                )
+            if len(uploads) >= 8:
+                raise MobileInterfaceError(
+                    "too_many_packages",
+                    "A single import can contain at most eight packages.",
+                    status=413,
+                    next_action="Import the remaining packages in a separate batch.",
+                )
+            if not filename.lower().endswith(".zip") or not payload:
+                raise MobileInterfaceError(
+                    "invalid_package_upload",
+                    "Every selected file must be a non-empty ZIP package.",
+                    next_action="Choose complete prepared adventure ZIP files.",
+                )
+            if len(payload) > prepared_adventures.MAX_ARCHIVE_BYTES:
+                raise MobileInterfaceError(
+                    "package_too_large",
+                    "A prepared package exceeds the 64 MiB package limit.",
+                    status=413,
+                    next_action="Select a package within the documented size limit.",
+                )
+            total_size += len(payload)
+            if total_size > prepared_adventures.MAX_ARCHIVE_BYTES:
+                raise MobileInterfaceError(
+                    "batch_too_large",
+                    "The combined package upload exceeds 64 MiB.",
+                    status=413,
+                    next_action="Import fewer packages in each batch.",
+                )
+            uploads.append((filename, payload))
+        if not uploads:
+            raise MobileInterfaceError(
+                "no_packages_selected",
+                "Select at least one prepared adventure ZIP.",
+                next_action="Choose one or more complete packages.",
+            )
+        return uploads
+
+    def _serve_mobile_audio(self, application, token):
+        path = application.audio_for_token(token)
+        if path is None:
+            return self._send_error(
+                404,
+                "The local recording is no longer available to this adventure.",
+            )
+        try:
+            resolved = path.resolve(strict=True)
+            allowed_roots = [
+                Path(self.server.engine.BASE_DIR).resolve(strict=True),
+                Path(self.server.engine.MEDIA_DIR).resolve(strict=True),
+            ]
+            if not any(
+                resolved.is_relative_to(root) for root in allowed_roots
+            ):
+                return self._send_error(404, "The local recording is unavailable.")
+            size = resolved.stat().st_size
+            if size <= 0 or size > prepared_adventures.MAX_MEMBER_BYTES:
+                return self._send_error(404, "The local recording is unavailable.")
+            range_header = self.headers.get("Range")
+            start = 0
+            end = size - 1
+            status = 200
+            if range_header:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+                if not match or "," in range_header:
+                    self.send_response(416)
+                    self._headers("text/plain; charset=utf-8", 0)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                first, last = match.groups()
+                if not first:
+                    suffix = int(last) if last else 0
+                    if suffix <= 0:
+                        start = size
+                    else:
+                        start = max(0, size - suffix)
+                else:
+                    start = int(first)
+                if last and first:
+                    end = min(int(last), size - 1)
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self._headers("text/plain; charset=utf-8", 0)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                status = 206
+            length = end - start + 1
+            with resolved.open("rb") as audio_file:
+                audio_file.seek(start)
+                content = audio_file.read(length)
+            if len(content) != length:
+                return self._send_error(
+                    503,
+                    "The local recording changed during playback delivery.",
+                )
+        except (OSError, RuntimeError, ValueError):
+            LOG.warning("Mobile recording delivery failed stage=local_audio.")
+            return self._send_error(
+                503,
+                "The prepared local recording could not be served.",
+            )
+        self.send_response(status)
+        self._headers("audio/wav", len(content))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Disposition", 'inline; filename="transmission.wav"')
+        if status == 206:
+            self.send_header(
+                "Content-Range", f"bytes {start}-{end}/{size}"
+            )
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _serve_boomyers_get(self, path):
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            return
+        if path in {"/", "/index.html"}:
+            asset_path = Path(__file__).with_name("boomyers.html")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/html; charset=utf-8"
+            )
+        if path == "/boomyers.css":
+            asset_path = Path(__file__).with_name("boomyers.css")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/css; charset=utf-8"
+            )
+        if path == "/boomyers.js":
+            asset_path = Path(__file__).with_name("boomyers.js")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/javascript; charset=utf-8"
+            )
+        if path in {"/sound-archive", "/sound-archive/"}:
+            asset_path = Path(__file__).with_name("audio_library.html")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/html; charset=utf-8"
+            )
+        if path == "/audio_library.js":
+            asset_path = Path(__file__).with_name("audio_library.js")
+            return self._send_bytes(
+                200, asset_path.read_bytes(), "text/javascript; charset=utf-8"
+            )
+        if path == "/api/boomyers/state":
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                return self._send_json(200, application.state())
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Mobile state read failed stage=registry error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Prepared adventure state could not be read safely.",
+                )
+        if path == "/api/boomyers/library":
+            application = self._mobile_application()
+            if application is None:
+                return
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query, keep_blank_values=True
+            )
+            filters = {
+                name: (query.get(name, [""])[0] or "")
+                for name in ("q", "status", "theme", "difficulty", "length")
+            }
+            try:
+                return self._send_json(200, application.catalog(filters))
+            except MobileInterfaceError as error:
+                return self._mobile_error(error)
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Prepared library read failed stage=registry error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The prepared library could not be read safely.",
+                )
+        if path == "/api/boomyers/support-report":
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                _, report = application.record_report()
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Support report export failed error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    500,
+                    "The support report could not be saved.",
+                )
+            content = report.encode("utf-8")
+            self.send_response(200)
+            self._headers("text/plain; charset=utf-8", len(content))
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="boomyers-support-report.txt"',
+            )
+            self.end_headers()
+            return self.wfile.write(content)
+        if path == "/api/boomyers/import/report":
+            application = self._mobile_application()
+            if application is None:
+                return
+            report_path = (
+                Path(application.engine.BASE_DIR)
+                / "prepared-adventure-support-report.txt"
+            )
+            try:
+                content = report_path.read_bytes()
+            except FileNotFoundError:
+                return self._send_error(
+                    404,
+                    "No package import report is available yet.",
+                )
+            except OSError:
+                return self._send_error(
+                    500,
+                    "The package import report could not be read.",
+                )
+            self.send_response(200)
+            self._headers("text/plain; charset=utf-8", len(content))
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="prepared-adventure-support-report.txt"',
+            )
+            self.end_headers()
+            return self.wfile.write(content)
+        fixture_match = re.fullmatch(r"/api/boomyers/fixture\.zip", path)
+        if fixture_match:
+            self._mobile_application()
+            if self.server.mobile_application is None:
+                return
+            try:
+                if __package__:
+                    from .prepared_fixture import build_fixture_package
+                else:
+                    from prepared_fixture import build_fixture_package
+                with tempfile.TemporaryDirectory(
+                    prefix="boomyers-fixture-"
+                ) as temporary_directory:
+                    fixture_path = Path(temporary_directory) / "fixture.zip"
+                    build_fixture_package(fixture_path)
+                    content = fixture_path.read_bytes()
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Technical fixture export failed error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    500,
+                    "The deterministic fixture package could not be created.",
+                )
+            self.send_response(200)
+            self._headers("application/zip", len(content))
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="BooMyers-Prepared-Test-Fixture.zip"',
+            )
+            self.end_headers()
+            return self.wfile.write(content)
+        adventure_match = re.fullmatch(
+            r"/api/boomyers/adventures/([a-z0-9][a-z0-9_-]{1,63})",
+            path,
+        )
+        if adventure_match:
+            application = self._mobile_application()
+            if application is None:
+                return
+            adventure = application.adventure(adventure_match.group(1))
+            if adventure is None:
+                return self._send_error(
+                    404,
+                    "That adventure is not available in the ordinary library.",
+                )
+            return self._send_json(200, adventure)
+        cover_match = re.fullmatch(
+            r"/api/boomyers/adventures/([a-z0-9][a-z0-9_-]{1,63})/cover",
+            path,
+        )
+        if cover_match:
+            application = self._mobile_application()
+            if application is None:
+                return
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query, keep_blank_values=True
+            )
+            revision_text = query.get("revision", [""])[0]
+            revision = None
+            if revision_text:
+                if not re.fullmatch(r"[1-9]\d{0,5}", revision_text):
+                    return self._send_error(400, "The artwork revision is invalid.")
+                revision = int(revision_text)
+            cover = application.cover(cover_match.group(1), revision)
+            if cover is None:
+                return self._send_error(404, "No published adventure artwork is available.")
+            return self._send_bytes(200, cover[0], cover[1])
+        audio_match = re.fullmatch(r"/api/boomyers/audio/([0-9a-f]{32})", path)
+        if audio_match:
+            application = self._mobile_application()
+            if application is None:
+                return
+            return self._serve_mobile_audio(application, audio_match.group(1))
+        return False
+
+    def _serve_boomyers_post(self, path):
+        if not path.startswith("/api/boomyers/"):
+            return False
+        if self.headers.get("X-BooMyers-Request") != "same-origin":
+            return self._send_error(
+                403,
+                "A same-origin BooMyers action header is required.",
+            )
+        application = self._mobile_application()
+        if application is None:
+            return
+        try:
+            if path == "/api/boomyers/actions":
+                body = self._json_body()
+                return self._send_json(200, application.act(body))
+            if path == "/api/boomyers/deliveries":
+                body = self._json_body()
+                if body.get("destination") == "home_assistant":
+                    return self._delivery_response(
+                        application,
+                        lambda: application.reserve_visual_delivery(body),
+                    )
+                return self._delivery_response(
+                    application,
+                    lambda: application.initiate_telephone_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/answer":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.answer_visual_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/decline":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.decline_visual_delivery(body),
+                )
+            if path == "/api/boomyers/deliveries/status":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.delivery_status(body),
+                    persist_success=False,
+                )
+            if path == "/api/boomyers/deliveries/cancel":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.cancel_telephone_delivery(body),
+                )
+            if path == "/api/boomyers/test-dial":
+                body = self._json_body()
+                return self._send_json(200, application.direct_dial(body))
+            if path == "/api/boomyers/import":
+                uploads = self._read_prepared_uploads()
+                return self._send_json(200, application.import_packages(uploads))
+            if path == "/api/boomyers/playback-event":
+                body = self._json_body()
+                result = application.record_playback_event(
+                    body.get("token"), body.get("event")
+                )
+                return self._send_json(200, result)
+            played_match = re.fullmatch(
+                r"/api/boomyers/adventures/([a-z0-9][a-z0-9_-]{1,63})/played",
+                path,
+            )
+            if played_match:
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.set_played_status(
+                        played_match.group(1), body
+                    ),
+                )
+            return self._send_error(404, "Not found.")
+        except MobileInterfaceError as error:
+            return self._mobile_error(error)
+        except prepared_adventures.PreparedAdventureError as error:
+            LOG.warning(
+                "Mobile prepared operation failed code=%s stage=%s.",
+                error.code,
+                error.stage,
+            )
+            return self._send_json(error.status if hasattr(error, "status") else 409, {
+                "error": "The prepared adventure operation could not be completed.",
+                "code": prepared_adventures._report_value(error.code),
+                "field": prepared_adventures._report_field(error.field),
+                "next_action": prepared_adventures._report_value(error.next_action),
+            })
+        except (OSError, RuntimeError, ValueError) as error:
+            LOG.error(
+                "Mobile operation failed stage=local_processing error_type=%s.",
+                type(error).__name__,
+            )
+            return self._send_error(
+                503,
+                "The local operation could not be completed. Existing content and gameplay state were preserved.",
+            )
+
     def _speech_metadata(self, body):
         text = self.server.engine.clean_spoken(body.get("text", ""))
         if not text or len(text) > 800:
@@ -581,16 +1150,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
         path = self._path()
-        if path in {"/", "/index.html"}:
-            asset_path = Path(__file__).with_name("audio_library.html")
-            return self._send_bytes(
-                200, asset_path.read_bytes(), "text/html; charset=utf-8"
-            )
-        if path == "/audio_library.js":
-            asset_path = Path(__file__).with_name("audio_library.js")
-            return self._send_bytes(
-                200, asset_path.read_bytes(), "text/javascript; charset=utf-8"
-            )
+        if self._serve_boomyers_get(path) is not False:
+            return
         if path == "/api/options":
             return self._send_json(200, self._options())
         if path == "/api/diagnostics":
@@ -727,6 +1288,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
         path = self._path()
+        if self._serve_boomyers_post(path) is not False:
+            return
         if path == "/api/library/import":
             content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if content_type not in {
@@ -1226,6 +1789,8 @@ def create_server(
     max_upload_bytes=MAX_UPLOAD_BYTES,
     trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
     preparation_manager=None,
+    delivery_journal=None,
+    delivery_dispatcher=None,
 ):
     return AudioLibraryManagementServer(
         address,
@@ -1236,6 +1801,8 @@ def create_server(
         max_upload_bytes=max_upload_bytes,
         trusted_proxy_ip=trusted_proxy_ip,
         preparation_manager=preparation_manager,
+        delivery_journal=delivery_journal,
+        delivery_dispatcher=delivery_dispatcher,
     )
 
 

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#100E0C">
+  <title>BooMyers Manor Mystery Phone</title>
+  <link rel="stylesheet" href="boomyers.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="application-navigation">
+      <a class="brand-mark" href="#dashboard" aria-label="BooMyers main dashboard">
+        <span class="brand-icon" aria-hidden="true">
+          <svg class="ui-icon" viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <path d="M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z"/>
+          </svg>
+        </span>
+        <span class="brand-wordmark">BOOMYERS</span>
+      </a>
+      <button id="open-navigation" class="button button-secondary nav-trigger" type="button" aria-haspopup="dialog">
+        <svg class="ui-icon button-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M4 6h16M4 12h16M4 18h16"/>
+        </svg>
+        <span>Sections</span>
+      </button>
+    </header>
+    <main id="app" class="page-content" tabindex="-1">
+      <section class="loading-card" aria-live="polite">
+        <span class="loading-indicator" aria-hidden="true"></span>
+        <p>Opening the manor exchange…</p>
+      </section>
+    </main>
+    <aside id="notification" class="notification" role="status" aria-live="polite" hidden>
+      <span class="notification-icon" aria-hidden="true"></span>
+      <p class="notification-text"></p>
+      <button class="icon-button notification-dismiss" type="button" aria-label="Dismiss message">
+        <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true" focusable="false">
+          <path d="m6 6 12 12M18 6 6 18"/>
+        </svg>
+      </button>
+    </aside>
+    <dialog id="application-dialog" class="application-dialog" aria-labelledby="dialog-title">
+      <form method="dialog" class="dialog-frame">
+        <span id="dialog-icon" class="dialog-icon" aria-hidden="true">
+          <svg class="ui-icon" viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/>
+          </svg>
+        </span>
+        <h2 id="dialog-title" class="dialog-title"></h2>
+        <div id="dialog-content" class="dialog-content"></div>
+        <div id="dialog-actions" class="dialog-actions"></div>
+      </form>
+    </dialog>
+    <audio id="transmission-audio" preload="none"></audio>
+  </div>
+  <script src="boomyers.js" defer></script>
+</body>
+</html>

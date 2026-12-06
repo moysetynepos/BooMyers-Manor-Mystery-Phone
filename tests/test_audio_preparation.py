@@ -2410,6 +2410,10 @@ class AudioPreparationTests(unittest.TestCase):
         collection = self._single_lyria_collection()
         spec = collection["assets"][0]
         response_audio = make_wav(seconds=2.0)
+        # This test mocks validation, so satisfy the capability preflight without
+        # depending on FFmpeg being installed on the test host.
+        self.library.ffmpeg_path = "test-ffmpeg"
+        self.library.ffprobe_path = "test-ffprobe"
 
         class FixedMusicSource:
             def generate(self, _asset, _engine, before_request, after_response):

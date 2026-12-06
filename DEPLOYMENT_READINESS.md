@@ -1,4 +1,11 @@
-# Assignment 15: Home Assistant deployment readiness
+# Historical Assignment 15: Home Assistant deployment readiness
+
+> **Historical only.** This document describes the Assignment 15 source and
+> owner-provided environment snapshot; its add-on versions, destination routing,
+> and Wednesday rehearsal steps are not current. Do not use it to install or
+> test Assignment 25B. The current read-only preflight and owner-only staged
+> acceptance instructions are in [`INSTALLATION.md`](INSTALLATION.md). No
+> Assignment 25B installation or hardware readiness has been verified.
 
 This checklist is based on the repository's `main` branch at `7df176e` and the
 checked-in BooMyers add-on version `0.1.6`. It is not evidence that the owner's

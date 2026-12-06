@@ -1,0 +1,2886 @@
+"use strict";
+
+(() => {
+  const app = document.getElementById("app");
+  const dialog = document.getElementById("application-dialog");
+  const dialogTitle = document.getElementById("dialog-title");
+  const dialogIcon = document.getElementById("dialog-icon");
+  const dialogContent = document.getElementById("dialog-content");
+  const dialogActions = document.getElementById("dialog-actions");
+  const notification = document.getElementById("notification");
+  const audio = document.getElementById("transmission-audio");
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICON_SHAPES = {
+    home: [["path", { d: "m3 10 9-7 9 7M5 9v11h14V9M9 20v-6h6v6" }]],
+    phone: [["path", { d: "M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z" }]],
+    phoneOff: [
+      ["path", { d: "M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z" }],
+      ["path", { d: "m3 3 18 18" }],
+    ],
+    library: [
+      ["path", { d: "M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5zM4 5.5v12M8 7h8M8 10h8M8 13h5" }],
+    ],
+    shuffle: [["path", { d: "m16 3 5 4-5 4M3 7h2.5a5 5 0 0 1 4 2l5 6a5 5 0 0 0 4 2H21M16 13l5 4-5 4M3 17h2.5a5 5 0 0 0 3-1" }]],
+    play: [["path", { d: "m8 5 11 7-11 7z" }]],
+    playCircle: [
+      ["circle", { cx: "12", cy: "12", r: "9" }],
+      ["path", { d: "m10 8 6 4-6 4z" }],
+    ],
+    pause: [
+      ["path", { d: "M8 5v14M16 5v14" }],
+    ],
+    gift: [
+      ["path", { d: "M20 12v9H4v-9M2 7h20v5H2zM12 7v14" }],
+      ["path", { d: "M12 7H8.5a2.5 2.5 0 1 1 2.5-2.5V7ZM12 7h3.5A2.5 2.5 0 1 0 13 4.5V7Z" }],
+    ],
+    archive: [
+      ["path", { d: "M3 4h18v5H3zM5 9v11h14V9M9 13h6M10 16h4" }],
+    ],
+    radio: [
+      ["rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }],
+      ["path", { d: "M7 9h6M7 12h6M7 15h.01" }],
+      ["circle", { cx: "17", cy: "12", r: "2" }],
+    ],
+    waveform: [["path", { d: "M3 12h2l2-6 4 12 3-9 2 6 2-3h3" }]],
+    package: [
+      ["path", { d: "m12 3 9 5-9 5-9-5zM3 8v9l9 5 9-5V8M12 13v9M7.5 5.5l9 5" }],
+    ],
+    settings: [
+      ["path", { d: "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" }],
+      ["path", { d: "m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7L6.3 16l1.4-1.1a8 8 0 0 1 0-1.8L6.3 12l1.4-2.4 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8H14l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a8 8 0 0 1-.1 1.9Z" }],
+    ],
+    microphone: [
+      ["rect", { x: "9", y: "2.5", width: "6", height: "12", rx: "3" }],
+      ["path", { d: "M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M8 22h8" }],
+    ],
+    headset: [["path", { d: "M3 13v-1a9 9 0 0 1 18 0v1M3 13v5h5v-6H5a2 2 0 0 0-2 1ZM21 13v5h-5v-6h3a2 2 0 0 1 2 1ZM16 20a4 4 0 0 1-4 2" }]],
+    music: [["path", { d: "M9 18V5l12-2v13M9 18a3 3 0 1 1-3-3c1.7 0 3 1.3 3 3ZM21 16a3 3 0 1 1-3-3c1.7 0 3 1.3 3 3ZM9 8l12-2" }]],
+    cloud: [["path", { d: "M7 18h10a4 4 0 0 0 .4-8A6 6 0 0 0 6 8.5 4.8 4.8 0 0 0 7 18Z" }]],
+    activity: [["path", { d: "M3 12h4l3-8 4 16 3-8h4" }]],
+    harddrive: [
+      ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }],
+      ["path", { d: "M3 14h18M7 17h.01M11 17h.01" }],
+    ],
+    database: [
+      ["ellipse", { cx: "12", cy: "5", rx: "8", ry: "3" }],
+      ["path", { d: "M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" }],
+      ["path", { d: "m16 18 2 2 4-4" }],
+    ],
+    bulb: [
+      ["path", { d: "M9 18h6M10 22h4M8.2 14.5A7 7 0 1 1 15.8 14.5c-.9.7-1.3 1.4-1.5 2.5h-4.6c-.2-1.1-.6-1.8-1.5-2.5Z" }],
+    ],
+    replay: [["path", { d: "M4 11a8 8 0 1 1 2.3 6M4 5v6h6" }]],
+    delete: [["path", { d: "M9 5H20v14H9l-6-7zM12 9l5 6M17 9l-5 6" }]],
+    keypad: [["rect", { x: "4", y: "2.5", width: "16", height: "19", rx: "2" }], ["path", { d: "M8 7h.01M12 7h.01M16 7h.01M8 11h.01M12 11h.01M16 11h.01M8 15h.01M12 15h.01M16 15h.01M9 19h6" }]],
+    info: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 11v5M12 8h.01" }]],
+    menu: [["path", { d: "M4 6h16M4 12h16M4 18h16" }]],
+    check: [["path", { d: "m5 12 4 4L19 6" }]],
+    warning: [["path", { d: "M10.3 4.3 2.5 18a2 2 0 0 0 1.7 3h15.6a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z" }], ["path", { d: "M12 9v4M12 17h.01" }]],
+    close: [["path", { d: "m6 6 12 12M18 6 6 18" }]],
+    caretDown: [["path", { d: "m6 9 6 6 6-6" }]],
+    chevronLeft: [["path", { d: "m15 18-6-6 6-6" }]],
+    chevronRight: [["path", { d: "m9 18 6-6-6-6" }]],
+    clock: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 7v5l3 2" }]],
+    sparkle: [["path", { d: "m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3ZM19 16l1 2.5 2.5 1-2.5 1L19 23l-1-2.5-2.5-1 2.5-1L19 16Z" }]],
+    heart: [["path", { d: "M20.8 8.8c0 5.2-8.8 11-8.8 11s-8.8-5.8-8.8-11A4.8 4.8 0 0 1 12 6.2a4.8 4.8 0 0 1 8.8 2.6Z" }]],
+    upload: [["path", { d: "M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4" }]],
+    download: [["path", { d: "M12 4v12m-5-5 5 5 5-5M4 16v4h16v-4" }]],
+    document: [["path", { d: "M6 3h8l4 4v14H6zM14 3v5h5M9 12h6M9 16h6" }]],
+  };
+  const sections = [
+    ["dashboard", "Main Dashboard", "home"],
+    ["telephone", "The Telephone", "phone"],
+    ["library", "Adventure Library", "library"],
+    ["sound-archive", "The Sound Archive", "waveform"],
+    ["production", "The Production Office", "package"],
+    ["christmas", "Christmas Eve", "gift"],
+    ["control-room", "The Control Room", "settings"],
+  ];
+  const filters = {
+    status: "unplayed",
+    theme: "",
+    difficulty: "",
+    length: "",
+    q: "",
+  };
+  let state = null;
+  let catalog = null;
+  let selectedAdventure = null;
+  let keypadDraft = "";
+  let directDialDraft = "";
+  let directDialActionId = "";
+  let directDialRecoveryRequired = false;
+  let selectedPackages = [];
+  let importReportAvailable = false;
+  let busy = false;
+  let currentPage = "dashboard";
+  let lastNotificationTimer = null;
+  let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
+  let currentAudioUrl = "";
+  let libraryRequestId = 0;
+  let librarySearchTimer = null;
+  let randomCatalog = null;
+  let randomCatalogRequestId = 0;
+  let playbackMessage = "";
+  let playbackErrorMessage = "";
+  let playbackSeeked = false;
+  let pendingDelivery = null;
+  let deliveryAvailability = "unknown";
+  let deliveryPollTimer = null;
+  let deliveryPollCount = 0;
+  let ringtoneContext = null;
+  let ringtoneTimer = null;
+  let ringtoneOscillators = [];
+  let ringtoneMessage = "";
+
+  const node = (tag, className, text) => {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  };
+
+  function svgIcon(name, size = 24, className = "") {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", `ui-icon ${className}`.trim());
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    for (const [tag, attributes] of ICON_SHAPES[name] || []) {
+      const shape = document.createElementNS(SVG_NS, tag);
+      for (const [key, value] of Object.entries(attributes)) {
+        shape.setAttribute(key, value);
+      }
+      svg.append(shape);
+    }
+    return svg;
+  }
+
+  function button(label, className, action, options = {}) {
+    const element = node("button", `button ${className || ""}`.trim());
+    element.type = "button";
+    element.textContent = label;
+    if (options.label) element.setAttribute("aria-label", options.label);
+    if (options.disabled) element.disabled = true;
+    if (options.id) element.id = options.id;
+    if (action) element.addEventListener("click", action);
+    return element;
+  }
+
+  function iconText(iconName, text, size = 22) {
+    const span = node("span");
+    span.append(svgIcon(iconName, size, "button-icon"), document.createTextNode(text));
+    return span;
+  }
+
+  function prependIcon(control, iconName, size = 22) {
+    control.prepend(svgIcon(iconName, size, "button-icon"));
+  }
+
+  function sectionHeading(iconName, title, subtitle) {
+    const header = node("header", "page-title-card");
+    const mark = node("span", "page-title-icon");
+    mark.append(svgIcon(iconName, 34));
+    const copy = node("div", "page-title-copy");
+    copy.append(node("h1", "", title), node("p", "", subtitle));
+    header.append(mark, copy);
+    return header;
+  }
+
+  function tileIcon(iconName, className = "") {
+    const wrapper = node("span", `tile-icon-wrap ${className}`.trim());
+    wrapper.append(svgIcon(iconName, 34, "tile-icon"));
+    return wrapper;
+  }
+
+  function backLink(label, action) {
+    const link = node("button", "back-link");
+    link.type = "button";
+    link.append(svgIcon("chevronLeft", 18), document.createTextNode(label));
+    link.addEventListener("click", action);
+    return link;
+  }
+
+  function themeArtwork(theme) {
+    const artwork = node("span", "theme-art");
+    const fallback = () => {
+      artwork.classList.add("theme-art-fallback");
+      artwork.replaceChildren(svgIcon("library", 30));
+    };
+    if (theme.artwork_available && theme.artwork_url) {
+      const image = node("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.src = theme.artwork_url;
+      image.onerror = fallback;
+      artwork.append(image);
+    } else {
+      fallback();
+    }
+    return artwork;
+  }
+
+  function themeTile(theme, onOpen) {
+    const tile = button("", "theme-tile", onOpen);
+    const empty = theme.ready_count === 0;
+    if (empty) tile.classList.add("theme-empty");
+    tile.setAttribute(
+      "aria-label",
+      `${theme.name}, ${theme.ready_count} ready adventures, ${theme.unplayed_count} unplayed; browse theme`,
+    );
+    tile.append(
+      themeArtwork(theme),
+      node("span", "theme-name", theme.name),
+      node(
+        "span",
+        "theme-count",
+        empty
+          ? "NO ADVENTURES AVAILABLE"
+          : `${theme.ready_count} ready · ${theme.unplayed_count} unplayed`,
+      ),
+    );
+    return tile;
+  }
+
+  function card(title, body) {
+    const section = node("section", "surface-card");
+    if (title) section.append(node("h2", "section-heading", title));
+    if (body) section.append(body);
+    return section;
+  }
+
+  function statusRow(label, value, className = "") {
+    const row = node("div", "status-row");
+    row.append(node("span", "status-label", label));
+    row.append(node("span", `status-value ${className}`.trim(), value));
+    return row;
+  }
+
+  async function api(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (options.method && options.method !== "GET") {
+      headers.set("X-BooMyers-Request", "same-origin");
+    }
+    const response = await fetch(path, {
+      cache: "no-store",
+      credentials: "same-origin",
+      ...options,
+      headers,
+    });
+    const contentType = response.headers.get("content-type") || "";
+    const body = contentType.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    if (!response.ok) {
+      const error = new Error(
+        body && typeof body === "object" && body.error
+          ? body.error
+          : `The request failed (${response.status}).`,
+      );
+      error.code = body && typeof body === "object" ? body.code : "";
+      error.nextAction = body && typeof body === "object" ? body.next_action : "";
+      error.status = response.status;
+      error.details = body && typeof body === "object" ? body.details : null;
+      throw error;
+    }
+    return body;
+  }
+
+  function notify(message, type = "info", persistent = false) {
+    const currentFailure = !notification.hidden
+      && (notification.classList.contains("warning") || notification.classList.contains("error"));
+    if (currentFailure && !["warning", "error"].includes(type)) return;
+    window.clearTimeout(lastNotificationTimer);
+    notification.className = `notification ${type}`;
+    const notificationIcons = {
+      success: "check",
+      warning: "warning",
+      error: "close",
+      processing: "activity",
+      info: "info",
+    };
+    notification.querySelector(".notification-icon").replaceChildren(
+      svgIcon(notificationIcons[type] || "info", 20),
+    );
+    notification.querySelector(".notification-text").textContent = message;
+    notification.hidden = false;
+    notification.querySelector(".notification-dismiss").onclick = () => {
+      notification.hidden = true;
+    };
+    if (!persistent && type === "success") {
+      lastNotificationTimer = window.setTimeout(() => {
+        notification.hidden = true;
+      }, 4500);
+    }
+  }
+
+  function showErrorPage(message, retry) {
+    const section = node("section", "empty-state");
+    section.append(
+      node("h2", "", "The manor exchange is unavailable"),
+      node("p", "", message),
+      button("Retry", "button-primary", retry),
+    );
+    app.replaceChildren(section);
+  }
+
+  function setDialog({ icon = "sparkle", title, content, actions = [], danger = false }) {
+    dialogIcon.replaceChildren(svgIcon(icon, 30));
+    dialogTitle.textContent = title;
+    dialogContent.replaceChildren();
+    dialogActions.replaceChildren();
+    if (content) dialogContent.append(content);
+    dialog.dataset.destructive = danger ? "true" : "false";
+    for (const action of actions) {
+      const control = button(
+        action.label,
+        action.className || "button-secondary",
+        action.onClick,
+        { disabled: action.disabled, id: action.id },
+      );
+      dialogActions.append(control);
+    }
+    if (!dialog.open) dialog.showModal();
+  }
+
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    if (dialog.dataset.destructive === "true") return;
+    dialog.close();
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog && dialog.dataset.destructive !== "true") {
+      dialog.close();
+    }
+  });
+
+  function confirmAction({
+    icon = "info", title, message, confirm = "Confirm",
+    destructive = false, onConfirm,
+  }) {
+    const copy = node("p", "body-copy", message);
+    setDialog({
+      icon,
+      title,
+      content: copy,
+      danger: destructive,
+      actions: [
+        {
+          label: "Cancel",
+          className: "button-quiet",
+          onClick: () => dialog.close(),
+        },
+        {
+          label: confirm,
+          className: destructive ? "button-danger" : "button-primary",
+          onClick: async (event) => {
+            event?.currentTarget?.setAttribute("aria-busy", "true");
+            if (event?.currentTarget) event.currentTarget.disabled = true;
+            try {
+              await onConfirm();
+              if (dialog.open) dialog.close();
+            } catch (error) {
+              if (event?.currentTarget) event.currentTarget.disabled = false;
+              showDialogError(error.message);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function showDialogError(message) {
+    let panel = dialogContent.querySelector(".dialog-error");
+    if (!panel) {
+      panel = node("p", "dialog-error");
+      panel.setAttribute("role", "alert");
+      dialogContent.append(panel);
+    }
+    panel.textContent = message;
+  }
+
+  function chooseOne(title, choices, selectedValue, onChoose, icon = "caretDown") {
+    const content = node("div");
+    const list = node("div", "dialog-options");
+    for (const choice of choices) {
+      const option = button(
+        "",
+        "dialog-option",
+        () => {
+          dialog.close();
+          onChoose(choice.value);
+        },
+      );
+      option.setAttribute("aria-pressed", String(choice.value === selectedValue));
+      const copy = node("span");
+      copy.append(node("span", "", choice.label));
+      if (choice.meta) copy.append(node("span", "dialog-option-meta", choice.meta));
+      option.append(copy);
+      if (choice.value === selectedValue) option.append(svgIcon("check", 18));
+      list.append(option);
+    }
+    content.append(list);
+    setDialog({
+      icon,
+      title,
+      content,
+      actions: [
+        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
+      ],
+    });
+    list.querySelector("button")?.focus();
+  }
+
+  function themedSelector(label, value, open) {
+    const wrapper = node("div");
+    wrapper.append(node("span", "field-label", label));
+    const control = button(
+      "",
+      "filter-trigger",
+      open,
+    );
+    control.setAttribute("aria-haspopup", "dialog");
+    control.append(
+      node("span", "filter-current", value || "Any"),
+      svgIcon("caretDown", 18, "filter-caret"),
+    );
+    wrapper.append(control);
+    return wrapper;
+  }
+
+  function goto(page, options = {}) {
+    if (
+      currentPage === "incoming"
+      && page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
+    if (currentPage === "player" && page !== "player" && page !== "keypad") {
+      pauseForNavigation();
+    }
+    currentPage = page;
+    if (page !== "adventure") selectedAdventure = options.adventure || selectedAdventure;
+    const hash = page === "adventure" && selectedAdventure
+      ? `#adventure:${selectedAdventure.adventure_id}`
+      : page === "theme" && options.themeId
+        ? `#theme:${options.themeId}`
+      : `#${page}`;
+    if (window.location.hash !== hash) window.history.pushState({ page }, "", hash);
+    render();
+  }
+
+  function currentPageFromHash() {
+    const value = window.location.hash.slice(1);
+    if (value.startsWith("adventure:")) {
+      return { page: "adventure", id: value.slice("adventure:".length) };
+    }
+    if (value.startsWith("theme:")) {
+      return { page: "theme", id: value.slice("theme:".length) };
+    }
+    return { page: sections.some(([id]) => id === value) || [
+      "archives", "player", "keypad", "dial-keypad", "incoming", "delivery",
+    ].includes(value) ? value : "dashboard" };
+  }
+
+  function openNavigation() {
+    const content = node("div", "dialog-options");
+    for (const [id, label, iconName] of sections) {
+      const option = button(
+        "",
+        "dialog-option",
+        () => {
+          dialog.close();
+          goto(id);
+        },
+      );
+      option.setAttribute("aria-current", String(currentPage === id));
+      option.append(iconText(iconName, label, 22));
+      if (currentPage === id) option.append(node("span", "", "Current"));
+      content.append(option);
+    }
+    setDialog({
+      icon: "menu",
+      title: "BooMyers Sections",
+      content,
+      actions: [
+        { label: "Close", className: "button-quiet", onClick: () => dialog.close() },
+      ],
+    });
+    content.querySelector("button")?.focus();
+  }
+
+  document.getElementById("open-navigation").addEventListener("click", openNavigation);
+
+  async function loadState() {
+    state = await api("api/boomyers/state");
+    pendingDelivery = state.current_delivery || null;
+    return state;
+  }
+
+  function destinationStatus(destination) {
+    if (
+      state?.delivery_simulation === true
+      && ["linphone", "physical_telephone"].includes(destination?.destination)
+    ) {
+      if (destination.availability === "unavailable") {
+        return "Preview only · simulated unavailable";
+      }
+      if (destination.availability === "available") {
+        return "Preview only · simulated available";
+      }
+      return "Preview only · availability unknown";
+    }
+    if (!destination?.enabled) {
+      return destination?.reason || "Not configured";
+    }
+    if (destination.availability === "unknown") {
+      return "Configured · availability unknown";
+    }
+    return destination.availability === "available"
+      ? "Available on this local interface"
+      : destination.availability;
+  }
+
+  function destinationCards(action, extra = {}, selected = "home_assistant", compact = false) {
+    const destinations = state?.delivery_destinations || {};
+    const choices = [
+      destinations.home_assistant,
+      destinations.linphone,
+      destinations.physical_telephone,
+    ].filter(Boolean);
+    const grid = node("div", `destination-grid${compact ? " destination-grid-compact" : ""}`);
+    for (const destination of choices) {
+      const usable = destination.destination === "home_assistant"
+        ? destination.enabled === true
+        : destination.enabled === true;
+      const control = button(
+        "",
+        `destination-card${selected === destination.destination ? " destination-selected" : ""}`,
+        () => {
+          if (compact) {
+            randomChoices.destination = destination.destination;
+            drawRandomDialog();
+          } else {
+            void requestDelivery(destination.destination, action, extra);
+          }
+        },
+        { disabled: !usable },
+      );
+      control.setAttribute("aria-pressed", selected === destination.destination ? "true" : "false");
+      const heading = node("span", "destination-card-heading");
+      heading.append(
+        svgIcon(destination.icon || "phone", 25),
+        node("strong", "", destination.title),
+      );
+      control.append(
+        heading,
+        node("span", "destination-card-copy", destination.subtitle),
+        node(
+          "span",
+          `destination-state ${destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-muted"}`,
+          destinationStatus(destination),
+        ),
+      );
+      grid.append(control);
+    }
+    return grid;
+  }
+
+  function prepareRingtone() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      ringtoneMessage = "Local ringtone is not supported by this browser.";
+      return;
+    }
+    try {
+      ringtoneContext ||= new AudioContextClass();
+      const resumed = ringtoneContext.resume();
+      if (resumed?.catch) {
+        resumed.catch(() => {
+          ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+        });
+      }
+    } catch {
+      ringtoneMessage = "Local ringtone could not start. Use the on-screen Answer control.";
+    }
+  }
+
+  function playRingtonePulse() {
+    if (!ringtoneContext || ringtoneContext.state !== "running") {
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      return;
+    }
+    const startTone = (when, frequency) => {
+      const oscillator = ringtoneContext.createOscillator();
+      const gain = ringtoneContext.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.exponentialRampToValueAtTime(0.035, when + 0.04);
+      gain.gain.setValueAtTime(0.035, when + 0.38);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.45);
+      oscillator.connect(gain);
+      gain.connect(ringtoneContext.destination);
+      oscillator.start(when);
+      oscillator.stop(when + 0.46);
+      ringtoneOscillators.push(oscillator);
+      oscillator.addEventListener("ended", () => {
+        ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
+        oscillator.disconnect();
+        gain.disconnect();
+      }, { once: true });
+    };
+    const now = ringtoneContext.currentTime;
+    startTone(now, 440);
+    startTone(now + 0.5, 480);
+  }
+
+  function startRingtone() {
+    prepareRingtone();
+    stopRingtone(false);
+    const showBlocked = () => {
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      if (currentPage === "incoming") render();
+    };
+    if (ringtoneContext?.resume) {
+      ringtoneContext.resume().then(() => {
+        if (currentPage !== "incoming") return;
+        ringtoneMessage = "Local ringtone is playing on this device.";
+        playRingtonePulse();
+        render();
+      }).catch(showBlocked);
+    } else {
+      showBlocked();
+    }
+    ringtoneTimer = window.setInterval(playRingtonePulse, 3000);
+  }
+
+  function stopRingtone(clearMessage = true) {
+    if (ringtoneTimer !== null) {
+      window.clearInterval(ringtoneTimer);
+      ringtoneTimer = null;
+    }
+    for (const oscillator of ringtoneOscillators) {
+      try {
+        oscillator.stop();
+      } catch {
+        // The oscillator may already have stopped at the end of its local pulse.
+      }
+    }
+    ringtoneOscillators = [];
+    if (clearMessage) ringtoneMessage = "";
+  }
+
+  function stopDeliveryPolling() {
+    if (deliveryPollTimer !== null) {
+      window.clearTimeout(deliveryPollTimer);
+      deliveryPollTimer = null;
+    }
+  }
+
+  function isDeliveryTerminal(status) {
+    return [
+      "audio_preparation_failed",
+      "playback_completed",
+      "playback_failed",
+      "playback_interrupted",
+      "busy",
+      "unanswered",
+      "declined",
+      "unavailable",
+      "origination_failed",
+      "ready_webhook_failed",
+      "cancelled",
+      "expired",
+    ].includes(status);
+  }
+
+  function scheduleDeliveryPoll() {
+    stopDeliveryPolling();
+    if (!pendingDelivery || isDeliveryTerminal(pendingDelivery.status) || deliveryPollCount >= 120) {
+      return;
+    }
+    deliveryPollTimer = window.setTimeout(async () => {
+      deliveryPollTimer = null;
+      deliveryPollCount += 1;
+      try {
+        const result = await api("api/boomyers/deliveries/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            delivery_id: pendingDelivery.delivery_id,
+            attempt_id: pendingDelivery.attempt_id,
+          }),
+        });
+        pendingDelivery = result.delivery;
+        deliveryAvailability = result.availability || "unknown";
+        state = result.state;
+        render();
+      } catch (error) {
+        notify(`Delivery status could not be refreshed: ${error.message}`, "error", true);
+      }
+      scheduleDeliveryPoll();
+    }, 2500);
+  }
+
+  async function requestDelivery(destination, action, extra = {}) {
+    if (busy) return null;
+    stopDeliveryPolling();
+    busy = true;
+    if (destination === "home_assistant") prepareRingtone();
+    notify("Preparing the selected local delivery…", "processing", true);
+    try {
+      if (!state) await loadState();
+      const result = await api("api/boomyers/deliveries", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          action_id: createActionId(),
+          state_version: state.state_version,
+          destination,
+          ...extra,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      deliveryAvailability = result.availability || "unknown";
+      deliveryPollCount = 0;
+      if (destination === "home_assistant" && result.status === "incoming") {
+        currentPage = "incoming";
+        window.history.pushState({ page: "incoming" }, "", "#incoming");
+        startRingtone();
+      } else {
+        currentPage = "delivery";
+        window.history.pushState({ page: "delivery" }, "", "#delivery");
+      }
+      if (dialog.open) dialog.close();
+      notify(
+        result.status === "incoming"
+          ? "The local incoming-call presentation is ready."
+          : result.message
+            || "This delivery request was already recorded; its current status is shown below.",
+        result.status === "incoming" || result.status === "requested"
+          ? "success"
+          : "info",
+      );
+      render();
+      scheduleDeliveryPoll();
+      return result;
+    } catch (error) {
+      stopRingtone();
+      const reason = error.nextAction ? `${error.message} ${error.nextAction}` : error.message;
+      if (dialog.open) showDialogError(reason);
+      else notify(reason, "error", true);
+      if (error.code === "replay_confirmation_required" && extra.adventure_id) {
+        confirmAction({
+          icon: "replay",
+          title: "Replay this adventure?",
+          message: "A deliberate replay starts the same selected revision as a new game. No destination is called until you confirm.",
+          confirm: "Continue to Destination",
+          onConfirm: () => requestDelivery(
+            destination,
+            action,
+            { ...extra, allow_replay: true },
+          ),
+        });
+      }
+      return null;
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function openDestinationDialog(action, extra = {}, title = "Choose how to play") {
+    const content = node("div");
+    content.append(
+      node("p", "body-copy", "Choose one delivery method. Telephone reachability is not observed; an unavailable destination is never redirected automatically."),
+      destinationCards(action, extra),
+    );
+    setDialog({
+      icon: "phone",
+      title,
+      content,
+      actions: [
+        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
+      ],
+    });
+  }
+
+  function setAudioSource(url) {
+    if (!url) {
+      if (audio.src) audio.removeAttribute("src");
+      currentAudioUrl = "";
+      audio.load();
+      return;
+    }
+    if (url !== currentAudioUrl) {
+      currentAudioUrl = url;
+      playbackMessage = "";
+      playbackErrorMessage = "";
+      playbackSeeked = false;
+      audio.src = url;
+      audio.load();
+    }
+  }
+
+  function audioToken() {
+    return currentAudioUrl.split("/").pop() || "";
+  }
+
+  async function recordPlaybackEvent(eventName) {
+    const token = audioToken();
+    if (!token) return;
+    try {
+      await api("api/boomyers/playback-event", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, event: eventName }),
+      });
+    } catch {
+      // Transport lifecycle reporting is best-effort; gameplay state is independent.
+    }
+  }
+
+  audio.addEventListener("play", () => {
+    playbackMessage = "Starting playback";
+    playbackErrorMessage = "";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
+    const control = document.getElementById("playback-toggle");
+    if (control) {
+      control.replaceChildren(svgIcon("pause", 30));
+      control.setAttribute("aria-label", "Pause local recording");
+    }
+  });
+  audio.addEventListener("playing", () => {
+    playbackMessage = "Playing";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
+    recordPlaybackEvent("started");
+  });
+  audio.addEventListener("waiting", () => {
+    playbackMessage = "Buffering recording";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
+  });
+  audio.addEventListener("pause", () => {
+    const control = document.getElementById("playback-toggle");
+    if (control && !audio.ended) {
+      control.replaceChildren(svgIcon("play", 30));
+      control.setAttribute("aria-label", "Play local recording");
+    }
+    if (audio.dataset.interrupted === "true" && !audio.ended) {
+      recordPlaybackEvent("interrupted");
+      audio.dataset.interrupted = "false";
+      playbackMessage = "Playback interrupted — tap to continue";
+      const status = document.getElementById("transmission-status");
+      if (status) status.textContent = playbackMessage;
+    } else if (audio.dataset.userPause === "true" && !audio.ended) {
+      playbackMessage = "Recording paused";
+      const status = document.getElementById("transmission-status");
+      if (status) status.textContent = playbackMessage;
+      audio.dataset.userPause = "false";
+    }
+  });
+  audio.addEventListener("ended", () => {
+    playbackMessage = playbackSeeked
+      ? "Recording ended after seeking"
+      : "Recording complete";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = playbackMessage;
+    const control = document.getElementById("playback-toggle");
+    if (control) {
+      control.replaceChildren(svgIcon("play", 30));
+      control.setAttribute("aria-label", "Play local recording");
+    }
+    recordPlaybackEvent(playbackSeeked ? "interrupted" : "completed");
+  });
+  audio.addEventListener("error", () => {
+    playbackMessage = "Playback unavailable";
+    playbackErrorMessage = "The local recording could not be played. Your adventure is safe; use Replay Scene or export a support report.";
+    const status = document.getElementById("transmission-status");
+    if (status) status.textContent = "Playback unavailable";
+    const control = document.getElementById("playback-toggle");
+    if (control) {
+      control.replaceChildren(svgIcon("play", 30));
+      control.setAttribute("aria-label", "Play local recording");
+    }
+    const message = document.getElementById("playback-error");
+    if (message) message.textContent = "The local recording could not be played. Your adventure is safe; use Replay Scene or export a support report.";
+    recordPlaybackEvent("failed");
+  });
+  audio.addEventListener("timeupdate", updatePlaybackPosition);
+  audio.addEventListener("loadedmetadata", updatePlaybackPosition);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && !audio.paused && !audio.ended) {
+      audio.dataset.interrupted = "true";
+    }
+  });
+
+  function updatePlaybackPosition() {
+    const slider = document.getElementById("playback-position");
+    const elapsed = document.getElementById("playback-elapsed");
+    const total = document.getElementById("playback-total");
+    if (!slider || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const progress = Math.round((audio.currentTime / audio.duration) * 1000);
+    slider.value = String(progress);
+    slider.style.setProperty("--progress", `${(progress / 10).toFixed(1)}%`);
+    slider.disabled = false;
+    slider.closest(".playback-position").hidden = false;
+    if (elapsed) elapsed.textContent = formatTime(audio.currentTime);
+    if (total) total.textContent = formatTime(audio.duration);
+  }
+
+  function formatTime(seconds) {
+    if (!Number.isFinite(seconds)) return "0:00";
+    const minutes = Math.floor(seconds / 60);
+    const remainder = Math.floor(seconds % 60).toString().padStart(2, "0");
+    return `${minutes}:${remainder}`;
+  }
+
+  function pauseForNavigation() {
+    if (!audio.paused && !audio.ended) {
+      audio.dataset.interrupted = "true";
+      audio.pause();
+    }
+  }
+
+  async function render() {
+    app.replaceChildren();
+    const page = currentPageFromHash();
+    if (page.page !== "incoming") stopRingtone();
+    if (page.page !== "delivery") stopDeliveryPolling();
+    if (page.page === "adventure") {
+      currentPage = "adventure";
+      await renderAdventureDetail(page.id);
+      return;
+    }
+    currentPage = page.page;
+    if (
+      currentPage === "incoming"
+      && pendingDelivery?.status === "visual_pending"
+      && ringtoneTimer === null
+    ) {
+      startRingtone();
+    }
+    try {
+      if (!state) await loadState();
+    } catch (error) {
+      showErrorPage(
+        `${error.message} Your saved adventure has not been changed.`,
+        async () => {
+          try {
+            await loadState();
+            render();
+          } catch (retryError) {
+            showErrorPage(retryError.message, () => render());
+          }
+        },
+      );
+      return;
+    }
+    const renderers = {
+      dashboard: renderDashboard,
+      telephone: renderTelephone,
+      "dial-keypad": renderDirectDialKeypad,
+      library: renderLibrary,
+      theme: () => renderTheme(page.id),
+      "sound-archive": renderSoundArchive,
+      production: renderProduction,
+      christmas: renderChristmas,
+      "control-room": renderControlRoom,
+      archives: renderArchives,
+      player: renderPlayer,
+      keypad: renderAnswerKeypad,
+      incoming: renderIncoming,
+      delivery: renderDelivery,
+    };
+    (renderers[currentPage] || renderDashboard)();
+  }
+
+  function renderDashboard() {
+    const hero = node("header", "dashboard-hero");
+    const heroIcon = node("span", "hero-icon");
+    heroIcon.append(svgIcon("phone", 36));
+    const heroCopy = node("div");
+    heroCopy.append(
+      node("h1", "", "BOOMYERS MANOR"),
+      node("p", "hero-subtitle", "MYSTERY PHONE"),
+      node("p", "dashboard-status", state.system_status || "System status unavailable"),
+    );
+    hero.append(heroIcon, heroCopy);
+    app.append(hero);
+
+    const active = state.active_adventure;
+    const nav = node("div", "navigation-grid");
+    const tiles = [
+      {
+        page: "library",
+        title: "Adventure Library",
+        subtitle: "Browse ready stories.",
+        icon: "library",
+        status: `${state.library.unplayed} unplayed · ${state.library.ready} ready`,
+      },
+      {
+        page: "telephone",
+        title: "The Telephone",
+        subtitle: "Continue your game.",
+        icon: "phone",
+        status: active?.adventure_id ? `${active.title} · ${active.status}` : "No active adventure",
+      },
+      {
+        page: "random",
+        title: "Random Surprise",
+        subtitle: "Choose an unplayed mystery.",
+        icon: "shuffle",
+        status: state.library.unplayed ? `${state.library.unplayed} eligible` : "No eligible adventures",
+        disabled: state.library.unplayed === 0,
+      },
+      {
+        page: "resume",
+        title: "Resume Adventure",
+        subtitle: active?.can_resume ? active.title : "Return to a paused game.",
+        icon: "playCircle",
+        status: active?.can_resume ? "Paused and ready" : "No paused adventure",
+        disabled: !active?.can_resume,
+      },
+      {
+        page: "christmas",
+        title: "Christmas Eve",
+        subtitle: "Protected event status.",
+        icon: "gift",
+        status: "Not available for play",
+      },
+      {
+        page: "archives",
+        title: "The Archives",
+        subtitle: "Sound archive and tools.",
+        icon: "archive",
+        status: "Management",
+      },
+    ];
+    for (const tile of tiles) {
+      const item = button("", "navigation-tile", () => {
+        if (tile.disabled) return;
+        if (tile.page === "random") {
+          openRandomDialog();
+        } else if (tile.page === "resume") {
+          openDestinationDialog("resume", {}, "Resume Adventure");
+        } else {
+          goto(tile.page);
+        }
+      }, { disabled: tile.disabled });
+      item.append(
+        tileIcon(tile.icon),
+        node("span", "tile-title", tile.title),
+        node("span", "tile-subtitle", tile.subtitle),
+        node("span", "tile-status", tile.status),
+      );
+      if (tile.page === "resume" && tile.disabled) {
+        item.setAttribute("aria-disabled", "true");
+      }
+      if (tile.page === "random" && tile.disabled) {
+        item.setAttribute("aria-disabled", "true");
+      }
+      nav.append(item);
+    }
+    app.append(nav);
+  }
+
+  async function loadLibrary() {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== "") query.set(key, value);
+    }
+    catalog = await api(`api/boomyers/library?${query.toString()}`);
+    return catalog;
+  }
+
+  function renderLibrary() {
+    const requestId = ++libraryRequestId;
+    app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."));
+    const loading = node("section", "loading-card");
+    loading.append(node("span", "loading-indicator"), node("p", "", "Loading the prepared library…"));
+    app.append(loading);
+    loadLibrary().then((data) => {
+      if (currentPage !== "library" || requestId !== libraryRequestId) return;
+      drawLibrary(data);
+    }).catch((error) => {
+      if (currentPage !== "library" || requestId !== libraryRequestId) return;
+      const errorCard = node("section", "empty-state");
+      errorCard.append(
+        node("h2", "", "Library information unavailable"),
+        node("p", "", `${error.message} Adventure data was not changed.`),
+        button("Retry", "button-secondary", () => renderLibrary()),
+      );
+      app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), errorCard);
+    });
+  }
+
+  function drawLibrary(data, searchFocus = null) {
+    const fragment = document.createDocumentFragment();
+    const summary = node("div", "summary-grid");
+    for (const [label, value] of [
+      ["Ready", data.summary.ready],
+      ["Unplayed", data.summary.unplayed],
+      ["Played", data.summary.played],
+    ]) {
+      const item = node("div", "summary-card");
+      item.append(node("strong", "summary-value", String(value)), node("span", "summary-label", label));
+      summary.append(item);
+    }
+    fragment.append(summary);
+
+    const segmented = node("div", "segmented-control");
+    segmented.setAttribute("role", "group");
+    segmented.setAttribute("aria-label", "Played status filter");
+    for (const [value, label] of [
+      ["unplayed", "Unplayed"],
+      ["played", "Played"],
+      ["all", "All"],
+    ]) {
+      const option = button(label, "segment-button", () => {
+        filters.status = value;
+        renderLibrary();
+      });
+      option.setAttribute("aria-pressed", String(filters.status === value));
+      segmented.append(option);
+    }
+    fragment.append(segmented);
+
+    const themesSection = node("details", "surface-card theme-browse-panel");
+    themesSection.append(node("summary", "", `Browse all ${data.themes.length} active themes`));
+    themesSection.append(node(
+      "p",
+      "muted-copy",
+      "Browse the active theme collection. Empty themes stay visible and never start or generate an adventure.",
+    ));
+    const themeGrid = node("div", "theme-grid");
+    for (const theme of data.themes) {
+      themeGrid.append(themeTile(theme, () => goto("theme", { themeId: theme.id })));
+    }
+    themesSection.append(themeGrid);
+    fragment.append(themesSection);
+
+    const details = node("details", "surface-card filter-panel");
+    const summaryLabel = node("summary", "", "Additional filters");
+    details.append(summaryLabel);
+    const filterGrid = node("div", "filter-grid");
+    const theme = data.themes.find((item) => item.id === filters.theme);
+    filterGrid.append(themedSelector(
+      "Theme",
+      theme?.name || "Any theme",
+      () => chooseOne(
+        "Choose a theme",
+        [{ value: "", label: "Any theme" }, ...data.themes.map((item) => ({
+          value: item.id,
+          label: item.name,
+          meta: `${item.ready_count} ready adventures`,
+        }))],
+        filters.theme,
+        (value) => { filters.theme = value; renderLibrary(); },
+        "library",
+      ),
+    ));
+    filterGrid.append(themedSelector(
+      "Difficulty",
+      filters.difficulty ? `Level ${filters.difficulty}` : "Any difficulty",
+      () => chooseOne(
+        "Choose a difficulty",
+        [{ value: "", label: "Any difficulty" }, ...[1, 2, 3, 4, 5].map((value) => ({
+          value: String(value),
+          label: `Level ${value}`,
+          meta: "Fixed adventure difficulty",
+        }))],
+        filters.difficulty,
+        (value) => { filters.difficulty = value; renderLibrary(); },
+        "settings",
+      ),
+    ));
+    filterGrid.append(themedSelector(
+      "Length",
+      filters.length ? filters.length.replace("_", " ") : "Any length",
+      () => chooseOne(
+        "Choose a length",
+        [
+          { value: "", label: "Any length" },
+          { value: "short", label: "Short" },
+          { value: "standard", label: "Standard" },
+          { value: "extended", label: "Extended" },
+          { value: "feature_special", label: "Feature special" },
+        ],
+        filters.length,
+        (value) => { filters.length = value; renderLibrary(); },
+        "clock",
+      ),
+    ));
+    const searchWrap = node("label", "title-search");
+    searchWrap.append(node("span", "field-label", "Title search"));
+    const search = node("input", "text-field");
+    search.type = "search";
+    search.maxLength = 120;
+    search.placeholder = "Search adventure titles";
+    search.value = filters.q;
+    search.setAttribute("aria-label", "Search adventure titles");
+    search.addEventListener("input", () => {
+      filters.q = search.value;
+      const requestId = ++libraryRequestId;
+      const selection = { start: search.selectionStart, end: search.selectionEnd };
+      window.clearTimeout(librarySearchTimer);
+      librarySearchTimer = window.setTimeout(() => {
+        loadLibrary().then((result) => {
+          if (currentPage === "library" && requestId === libraryRequestId) {
+            drawLibrary(result, selection);
+          }
+        }).catch((error) => {
+          if (currentPage !== "library" || requestId !== libraryRequestId) return;
+          showErrorPage(`${error.message} Your search did not change library data.`, renderLibrary);
+        });
+      }, 180);
+    });
+    searchWrap.append(search);
+    filterGrid.append(searchWrap);
+    details.append(filterGrid);
+    const filterActions = node("div", "filter-actions");
+    const activeCount = [
+      filters.theme,
+      filters.difficulty,
+      filters.length,
+      filters.q,
+    ].filter(Boolean).length;
+    filterActions.append(
+      node("span", "muted-copy filter-active", activeCount ? `${activeCount} active filter${activeCount > 1 ? "s" : ""}` : "No additional filters"),
+      button("Clear Filters", "button-quiet", () => {
+        filters.theme = "";
+        filters.difficulty = "";
+        filters.length = "";
+        filters.q = "";
+        renderLibrary();
+      }),
+    );
+    details.append(filterActions);
+    fragment.append(details);
+
+    const resultsHeading = node("h2", "section-heading", `Adventures (${data.adventures.length})`);
+    fragment.append(resultsHeading);
+    if (!data.adventures.length) {
+      const empty = node("section", "empty-state");
+      empty.append(
+        node("h2", "", data.summary.ready ? "No adventures match these filters" : "No ready adventures yet"),
+        node("p", "", data.summary.ready
+          ? "Try another theme, difficulty, length or title; or clear the current filters."
+          : "Import a complete prepared adventure in the Production Office. Live generation is not used."),
+      );
+      const actions = node("div", "button-row");
+      if (data.summary.ready) {
+        actions.append(button("Clear Filters", "button-secondary", () => {
+          filters.theme = "";
+          filters.difficulty = "";
+          filters.length = "";
+          filters.q = "";
+          renderLibrary();
+        }));
+      }
+      actions.append(button("Import Adventures", "button-primary", () => goto("production")));
+      empty.append(actions);
+      fragment.append(empty);
+    } else {
+      const results = node("div", "adventure-list");
+      for (const adventure of data.adventures) {
+        results.append(adventureCard(adventure));
+      }
+      fragment.append(results);
+    }
+    app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), fragment);
+    if (searchFocus) {
+      const restored = app.querySelector(".title-search input");
+      restored?.focus();
+      restored?.setSelectionRange(searchFocus.start, searchFocus.end);
+    }
+  }
+
+  async function renderTheme(themeId) {
+    const heading = sectionHeading(
+      "library",
+      "Adventure Library",
+      "Browse active themes and their published prepared adventures.",
+    );
+    const loading = node("section", "loading-card");
+    loading.append(
+      node("span", "loading-indicator"),
+      node("p", "", "Opening the selected theme…"),
+    );
+    app.replaceChildren(heading, loading);
+    try {
+      const query = new URLSearchParams({ status: "all", theme: themeId });
+      const data = await api(`api/boomyers/library?${query.toString()}`);
+      if (currentPage !== "theme" || window.location.hash !== `#theme:${themeId}`) return;
+      const theme = data.themes.find((item) => item.id === themeId);
+      if (!theme) throw new Error("This theme is not currently available.");
+      const content = node("section", "surface-card theme-detail");
+      content.append(
+        backLink("Back to Adventure Library", () => goto("library")),
+        themeArtwork(theme),
+        node("h2", "theme-detail-title", theme.name),
+        node(
+          "p",
+          "theme-detail-count",
+          `${theme.ready_count} ready · ${theme.unplayed_count} unplayed`,
+        ),
+      );
+      if (theme.ready_count === 0) {
+        const empty = node("section", "empty-state theme-empty-state");
+        empty.append(
+          node("h2", "", "NO ADVENTURES AVAILABLE"),
+          node(
+            "p",
+            "",
+            "This active theme has no published, locally ready adventures. Nothing will be generated or selected on your behalf.",
+          ),
+        );
+        const actions = node("div", "button-row");
+        actions.append(
+          button("Browse Another Theme", "button-secondary", () => goto("library")),
+          button("Import Prepared Adventures", "button-primary", () => goto("production")),
+        );
+        empty.append(actions);
+        content.append(empty);
+      } else {
+        content.append(node("h3", "section-heading", "Prepared adventures"));
+        const list = node("div", "adventure-list");
+        for (const adventure of data.adventures) {
+          list.append(adventureCard(adventure));
+        }
+        content.append(list);
+      }
+      app.replaceChildren(
+        sectionHeading("library", theme.name, "Prepared adventures in this active theme."),
+        content,
+      );
+    } catch (error) {
+      if (currentPage !== "theme") return;
+      const failed = node("section", "empty-state");
+      failed.append(
+        node("h2", "", "Theme information unavailable"),
+        node("p", "", `${error.message} No adventure was started or changed.`),
+        button("Back to Adventure Library", "button-primary", () => goto("library")),
+      );
+      app.replaceChildren(heading, failed);
+    }
+  }
+
+  function adventureCard(adventure) {
+    const item = button("", "adventure-card", async () => {
+      selectedAdventure = adventure;
+      goto("adventure", { adventure });
+    });
+    item.setAttribute("aria-label", `${adventure.title}, ${adventure.theme_name}, difficulty ${adventure.difficulty}, ${adventure.estimated_duration_minutes} minutes, ${adventure.played ? "played" : "unplayed"}`);
+    const cover = node("span", "cover-fallback");
+    cover.append(svgIcon("library", 30));
+    if (adventure.cover_available) {
+      const image = node("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.src = `api/boomyers/adventures/${encodeURIComponent(adventure.adventure_id)}/cover?revision=${adventure.revision}`;
+      image.onerror = () => image.remove();
+      cover.replaceChildren(image);
+    }
+    const copy = node("span", "adventure-card-copy");
+    copy.append(
+      node("h3", "", adventure.title),
+      node("p", "adventure-meta", `${adventure.theme_name} · Level ${adventure.difficulty}`),
+      node("p", "adventure-meta", `${adventure.estimated_duration_minutes} minutes · ${adventure.length_category.replace("_", " ")}`),
+      node("p", `adventure-state ${adventure.played ? "" : "state-positive"}`, adventure.played ? "Played" : "Unplayed"),
+    );
+    const arrow = node("span", "adventure-arrow");
+    arrow.append(svgIcon("chevronRight", 20));
+    item.append(cover, copy, arrow);
+    return item;
+  }
+
+  async function renderAdventureDetail(adventureId) {
+    app.append(sectionHeading("library", "Adventure Library", "A spoiler-free adventure card from the prepared library."));
+    const loading = node("section", "loading-card");
+    loading.append(node("span", "loading-indicator"), node("p", "", "Opening adventure details…"));
+    app.append(loading);
+    try {
+      const adventure = await api(`api/boomyers/adventures/${encodeURIComponent(adventureId)}`);
+      if (currentPage !== "adventure") return;
+      selectedAdventure = adventure;
+      drawAdventureDetail(adventure);
+    } catch (error) {
+      const missing = node("section", "empty-state");
+      missing.append(
+        node("h2", "", "Adventure information unavailable"),
+        node("p", "", `${error.message} Unpublished and protected adventures are not shown here.`),
+        button("Back to Adventure Library", "button-secondary", () => goto("library")),
+      );
+      app.replaceChildren(sectionHeading("library", "Adventure Library", "A spoiler-free adventure card from the prepared library."), missing);
+    }
+  }
+
+  function drawAdventureDetail(adventure) {
+    const detail = node("section", "surface-card adventure-detail");
+    const back = backLink("Back to Adventure Library", () => goto("library"));
+    const cover = node("div", "adventure-cover");
+    if (adventure.cover_available) {
+      const image = node("img");
+      image.alt = `Cover artwork for ${adventure.title}`;
+      image.src = `api/boomyers/adventures/${encodeURIComponent(adventure.adventure_id)}/cover?revision=${adventure.revision}`;
+      image.onerror = () => {
+        cover.replaceChildren(svgIcon("library", 38));
+      };
+      cover.append(image);
+    } else {
+      cover.append(svgIcon("library", 38));
+    }
+    const metadata = node("div", "detail-meta");
+    metadata.append(
+      node("span", "state-pill", `Difficulty ${adventure.difficulty}`),
+      node("span", "state-pill", `${adventure.estimated_duration_minutes} min`),
+      node("span", `state-pill ${adventure.played ? "" : "positive"}`, adventure.played ? "Played" : "Unplayed"),
+    );
+    const description = node("p", "detail-description", adventure.description);
+    const destinations = card("Choose a delivery method", null);
+    destinations.append(
+      node("p", "muted-copy", "Telephone reachability is not observed. Choose one destination explicitly; a failed call will not be redirected."),
+      destinationCards("start", {
+        adventure_id: adventure.adventure_id,
+        revision: adventure.revision,
+        allow_replay: false,
+      }),
+    );
+    const statusButton = button(
+      adventure.played ? "Mark as Unplayed" : "Mark as Played",
+      "button-quiet button-wide",
+      () => confirmPlayedOverride(adventure),
+    );
+    detail.append(
+      back,
+      cover,
+      node("p", "detail-theme", adventure.theme_name),
+      node("h2", "detail-title", adventure.title),
+      metadata,
+      description,
+      node("div", "detail-actions"),
+    );
+    if (adventure.played) {
+      const replay = button("Play Again", "button-quiet button-wide", () => openDestinationDialog("start", {
+        adventure_id: adventure.adventure_id,
+        revision: adventure.revision,
+        allow_replay: true,
+      }, "Play Again"));
+      prependIcon(replay, "replay", 20);
+      detail.querySelector(".detail-actions").append(replay);
+    }
+    detail.append(destinations, node("hr"), statusButton);
+    app.replaceChildren(sectionHeading("library", "Adventure Information", "Prepared, local and spoiler-free."), detail);
+  }
+
+  function confirmPlayedOverride(adventure) {
+    const willPlay = !adventure.played;
+    confirmAction({
+      icon: "check",
+      title: willPlay ? "Mark this adventure as played?" : "Mark this adventure as unplayed?",
+      message: willPlay
+        ? "This changes the library's played marker only. It does not change the prepared revision or gameplay history."
+        : "This returns the adventure to the Unplayed filter. Its historical revision records remain preserved.",
+      confirm: willPlay ? "Mark Played" : "Mark Unplayed",
+      onConfirm: async () => {
+        const result = await api(`api/boomyers/adventures/${encodeURIComponent(adventure.adventure_id)}/played`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            played: willPlay,
+            expected_played: adventure.played,
+          }),
+        });
+        notify(
+          result.status === "unchanged"
+            ? "Played status was already current."
+            : "Played status updated.",
+          "success",
+        );
+        goto("library");
+      },
+    });
+  }
+
+  function beginAdventure(adventure, allowReplay = false) {
+    if (adventure.played && !allowReplay) {
+      confirmAction({
+        icon: "replay",
+        title: "Replay this adventure?",
+        message: "This adventure is already marked Played. A deliberate replay will keep its played status.",
+        confirm: "Play Again",
+        onConfirm: () => performAction("start", { adventure_id: adventure.adventure_id, allow_replay: true }, { throwOnError: true }),
+      });
+      return;
+    }
+    performAction("start", {
+      adventure_id: adventure.adventure_id,
+      allow_replay: allowReplay,
+    });
+  }
+
+  async function openRandomDialog(preserveChoices = false) {
+    if (!preserveChoices) randomChoices = { theme: "", difficulty: "" };
+    if (!preserveChoices || !randomCatalog) {
+      const requestId = ++randomCatalogRequestId;
+      const loading = node("div", "loading-card");
+      loading.append(node("span", "loading-indicator"), node("p", "", "Checking eligible local adventures…"));
+      setDialog({
+        icon: "shuffle",
+        title: "Random Surprise",
+        content: loading,
+        actions: [{
+          label: "Cancel",
+          className: "button-quiet",
+          onClick: () => {
+            randomCatalogRequestId += 1;
+            dialog.close();
+          },
+        }],
+      });
+      try {
+        const result = await api("api/boomyers/library?status=unplayed");
+        if (requestId !== randomCatalogRequestId || !dialog.open) return;
+        randomCatalog = result;
+      } catch (error) {
+        if (requestId !== randomCatalogRequestId || !dialog.open) return;
+        const content = node("p", "body-copy", `${error.message} No adventure was started.`);
+        setDialog({
+          icon: "warning",
+          title: "Eligible adventures unavailable",
+          content,
+          actions: [
+            { label: "Close", className: "button-quiet", onClick: () => dialog.close() },
+            { label: "Retry", className: "button-primary", onClick: () => openRandomDialog(false) },
+          ],
+        });
+        return;
+      }
+    }
+    drawRandomDialog();
+  }
+
+  function drawRandomDialog() {
+    const content = node("div");
+    content.append(
+      node("p", "body-copy", "Choose any eligible theme and difficulty, or narrow the local unplayed selection. No provider or live generation is used."),
+    );
+    const themeChoices = (randomCatalog?.themes || []).filter((item) => item.unplayed_count > 0);
+    const availableDifficulties = [...new Set(
+      (randomCatalog?.adventures || []).map((item) => item.difficulty),
+    )].sort((a, b) => a - b);
+    const themeSelector = themedSelector("Theme", "Any eligible theme", () => chooseOne(
+      "Choose a theme",
+      [{ value: "", label: "Any eligible theme" }, ...themeChoices.map((item) => ({
+        value: item.id,
+        label: item.name,
+        meta: `${item.unplayed_count} unplayed`,
+      }))],
+      randomChoices.theme,
+      (value) => {
+        randomChoices.theme = value;
+        openRandomDialog(true);
+      },
+    ));
+    const difficultySelector = themedSelector("Difficulty", "Any available level", () => chooseOne(
+      "Choose a difficulty",
+      [{ value: "", label: "Any available level" }, ...availableDifficulties.map((value) => ({
+        value,
+        label: `Level ${value}`,
+        meta: `${randomCatalog.adventures.filter((item) => item.difficulty === value).length} unplayed`,
+      }))],
+      randomChoices.difficulty,
+      (value) => {
+        randomChoices.difficulty = value;
+        openRandomDialog(true);
+      },
+    ));
+    content.append(themeSelector, difficultySelector);
+    content.append(node("h3", "section-heading destination-choice-heading", "Delivery method"));
+    content.append(destinationCards("random", {
+      theme_id: randomChoices.theme || null,
+      difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
+    }, randomChoices.destination, true));
+    const name = themeChoices.find((item) => item.id === randomChoices.theme)?.name || "Any eligible theme";
+    const level = randomChoices.difficulty ? `Level ${randomChoices.difficulty}` : "Any available level";
+    themeSelector.querySelector(".filter-current").textContent = name;
+    difficultySelector.querySelector(".filter-current").textContent = level;
+    if (!randomCatalog?.adventures?.length) {
+      content.append(node("p", "empty-state", "No unplayed adventures are currently eligible. Import a ready package or change your filters in the Adventure Library."));
+    }
+    setDialog({
+      icon: "shuffle",
+      title: "Random Surprise",
+      content,
+      actions: [
+        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
+        {
+          label: randomChoices.destination === "home_assistant"
+            ? "Continue to Incoming Call"
+            : randomChoices.destination === "linphone"
+              ? "Call My Mobile"
+              : "Ring the Landline",
+          className: "button-primary",
+          disabled: !randomCatalog?.adventures?.length,
+          id: "random-play-button",
+          onClick: () => requestDelivery(
+            randomChoices.destination,
+            "random",
+            {
+              theme_id: randomChoices.theme || null,
+              difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
+            },
+          ),
+        },
+      ],
+    });
+    const playButton = document.getElementById("random-play-button");
+    if (playButton) prependIcon(playButton, "play", 20);
+  }
+
+  async function performAction(action, extra = {}, options = {}) {
+    if (busy) return null;
+    busy = true;
+    notify("Processing the local action…", "processing", true);
+    const processingControl = document.querySelector(`[data-game-action="${action}"]`)
+      || (action === "random" ? document.getElementById("random-play-button") : null);
+    const controlWasDisabled = processingControl?.disabled ?? false;
+    if (processingControl) {
+      processingControl.disabled = true;
+      processingControl.setAttribute("aria-busy", "true");
+    }
+    try {
+      if (!state) await loadState();
+      const actionId = createActionId();
+      const result = await api("api/boomyers/actions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          action_id: actionId,
+          state_version: state.state_version,
+          ...extra,
+        }),
+      });
+      state = result.state;
+      if ((action === "pause" || action === "end") && !audio.paused) {
+        audio.dataset.userPause = "true";
+        audio.pause();
+      }
+      if (result.audio_url) {
+        state.current_audio_url = result.audio_url;
+        state.current_audio_status = result.playback || "recording ready";
+      }
+      setAudioSource(result.audio_url || result.state.current_audio_url);
+      if (options.closeDialog && dialog.open) dialog.close();
+      notify(result.message || "The local action completed.", "success");
+      if (action === "start" || action === "random") {
+        selectedAdventure = state.active_adventure;
+        keypadDraft = "";
+        currentPage = "player";
+        window.history.pushState({ page: "player" }, "", "#player");
+      } else if (action === "answer" || action === "hint" || action === "replay" ||
+          action === "recap" || action === "pause" || action === "resume" || action === "end") {
+        if (action === "answer") keypadDraft = "";
+        currentPage = "player";
+        window.history.replaceState({ page: "player" }, "", "#player");
+      }
+      render();
+      return result;
+    } catch (error) {
+      if (error.code === "active_adventure_conflict") {
+        openActiveAdventureConflict(extra);
+        return null;
+      }
+      if (error.code === "replay_confirmation_required") {
+        const adventure = selectedAdventure || { adventure_id: extra.adventure_id, played: true };
+        beginAdventure(adventure, false);
+        return null;
+      }
+      if (error.code === "stale_action") {
+        try {
+          state = await loadState();
+          render();
+        } catch {
+          // Keep the current screen and surface the original stale-action outcome.
+        }
+      }
+      const reason = error.nextAction ? `${error.message} ${error.nextAction}` : error.message;
+      notify(reason, "error", true);
+      if (options.throwOnError) throw error;
+      return null;
+    } finally {
+      busy = false;
+      if (processingControl && processingControl.isConnected) {
+        processingControl.disabled = controlWasDisabled;
+        processingControl.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function openActiveAdventureConflict(newSelection) {
+    const content = node("p", "body-copy", "An adventure is already active or paused. Its pinned revision and lives were preserved.");
+    const existing = state?.active_adventure;
+    if (existing) content.append(node("p", "eyebrow", `${existing.title} · ${existing.status}`));
+    setDialog({
+      icon: "phone",
+      title: "Another adventure is in progress",
+      content,
+      danger: false,
+      actions: [
+        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
+        {
+          label: "Resume Existing",
+          className: "button-secondary",
+          onClick: async () => {
+            dialog.close();
+            if (existing?.status === "paused") await performAction("resume");
+            else goto("player");
+          },
+        },
+        {
+          label: "End Existing",
+          className: "button-danger",
+          onClick: () => {
+            confirmEndAdventure(async () => {
+              const ended = await performAction("end", {}, { throwOnError: true });
+              if (!ended) return;
+              if (newSelection.adventure_id) {
+                await beginAdventure(newSelection, Boolean(newSelection.allow_replay));
+              } else {
+                openRandomDialog(true);
+              }
+            });
+          },
+        },
+      ],
+    });
+  }
+
+  function confirmEndAdventure(onConfirm) {
+    confirmAction({
+      icon: "phoneOff",
+      title: "End this adventure?",
+      message: "This deliberately abandons the current adventure and marks it Played. The action cannot be undone. Cancel is the safe choice.",
+      confirm: "End Adventure",
+      destructive: true,
+      onConfirm,
+    });
+  }
+
+  function createActionId() {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID().replaceAll("-", "");
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function answerIncomingDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    notify("Answering the local incoming call…", "processing", true);
+    try {
+      const result = await api("api/boomyers/deliveries/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      setAudioSource(result.audio_url || result.state.current_audio_url);
+      currentPage = "player";
+      window.history.replaceState({ page: "player" }, "", "#player");
+      notify(result.message || "The prepared adventure is ready.", "success");
+      render();
+    } catch (error) {
+      notify(`${error.message} The prepared adventure remains unchanged.`, "error", true);
+      try {
+        const status = await api("api/boomyers/deliveries/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            delivery_id: pendingDelivery.delivery_id,
+            attempt_id: pendingDelivery.attempt_id,
+          }),
+        });
+        pendingDelivery = status.delivery;
+        state = status.state;
+        currentPage = "incoming";
+        render();
+      } catch {
+        render();
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function declineIncomingDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    notify("Declining the incoming call…", "processing", true);
+    try {
+      const result = await api("api/boomyers/deliveries/decline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      currentPage = "delivery";
+      window.history.replaceState({ page: "delivery" }, "", "#delivery");
+      notify(result.message, "warning", true);
+      render();
+    } catch (error) {
+      notify(`${error.message} No new adventure was started.`, "error", true);
+      render();
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function renderIncoming() {
+    if (pendingDelivery?.status !== "visual_pending") stopRingtone();
+    const answerRecoverable = ["visual_pending", "answer_claimed"].includes(
+      pendingDelivery?.status,
+    );
+    app.append(sectionHeading("phone", "Incoming BooMyers Call", "A local Home Assistant call presentation."));
+    const panel = node("section", "surface-card incoming-call-panel");
+    const phoneMark = node("span", "incoming-call-mark");
+    phoneMark.append(svgIcon("phone", 40));
+    panel.append(
+      phoneMark,
+      node("p", "eyebrow", "Prepared adventure"),
+      node("h2", "incoming-call-title", "A mystery is waiting"),
+      node("p", "body-copy", "Answer to open the existing local player. Declining does not start the adventure."),
+      statusRow("Destination", "Home Assistant visual player"),
+      statusRow("Delivery", pendingDelivery?.status || "unknown"),
+      node(
+        "p",
+        "ringtone-status",
+        ringtoneMessage || "Local ringtone is off. Use the on-screen controls.",
+      ),
+    );
+    const actions = node("div", "incoming-call-actions");
+    const decline = button("DECLINE", "button-danger", declineIncomingDelivery, {
+      disabled: busy || pendingDelivery?.status !== "visual_pending",
+    });
+    const answer = button("ANSWER", "button-positive", answerIncomingDelivery, {
+      disabled: busy || !answerRecoverable,
+    });
+    prependIcon(decline, "phoneOff", 20);
+    prependIcon(answer, "phone", 20);
+    actions.append(decline, answer);
+    panel.append(actions);
+    const cancel = button("Cancel and return", "button-quiet button-wide", declineIncomingDelivery, {
+      disabled: busy || pendingDelivery?.status !== "visual_pending",
+    });
+    panel.append(cancel);
+    if (pendingDelivery?.status !== "visual_pending") {
+      panel.append(
+        node("p", "delivery-warning", `${deliveryStatusText(pendingDelivery?.status)} No adventure started.`),
+        button("Return to Adventure Library", "button-quiet button-wide", () => goto("library")),
+      );
+    }
+    app.append(panel);
+  }
+
+  function deliveryStatusText(status) {
+    return ({
+      queued: "Saved; delivery has not been dispatched.",
+      audio_prepared: "Local prepared audio is ready.",
+      ready_webhook_dispatching: "Sending the request to Home Assistant.",
+      ready_webhook_accepted: "Home Assistant accepted the request; ringing is not confirmed.",
+      origination_claimed: "The one-use origination claim was accepted.",
+      origination_requested: "Asterisk was asked to call; ringing is not confirmed.",
+      ringing: "Ringing was reported by the configured transport.",
+      answered: "The endpoint answered; playback has not yet been confirmed.",
+      playback_started: "Prepared audio playback started.",
+      playback_completed: "The transport completed playback; this does not prove a person heard it.",
+      playback_failed: "Prepared audio playback failed.",
+      playback_interrupted: "The call ended before prepared playback completed.",
+      busy: "The selected endpoint reported busy.",
+      unanswered: "The selected endpoint did not answer.",
+      declined: "The selected endpoint declined the call.",
+      unavailable: "The selected endpoint is unreachable.",
+      unregistered: "The selected SIP endpoint is not registered.",
+      unreachable: "The selected endpoint cannot be reached.",
+      origination_failed: "Asterisk could not start the call.",
+      ready_webhook_failed: "Home Assistant did not accept the delivery request.",
+      audio_preparation_failed: "The local recording could not be prepared for this delivery.",
+      cancelled: "The delivery was cancelled; an already-originated call may still ring.",
+      expired: "The one-use delivery claim expired.",
+    })[status] || `Delivery state: ${status || "unknown"}.`;
+  }
+
+  async function startTransportOnDestination(destination) {
+    try {
+      await loadState();
+      if (state.active_adventure?.status === "active") {
+        const paused = await performAction("pause");
+        if (!paused) return;
+      }
+      if (state.active_adventure?.status !== "paused") {
+        notify("There is no safely paused adventure to switch. Its current state is unchanged.", "error", true);
+        return;
+      }
+      await requestDelivery(destination, "resume");
+    } catch (error) {
+      notify(`The transport switch could not start: ${error.message}`, "error", true);
+    }
+  }
+
+  async function openAlternativeDestinations() {
+    try {
+      await loadState();
+      if (state.active_adventure?.status === "active") {
+        const paused = await performAction("pause");
+        if (!paused) return;
+      }
+      if (state.active_adventure?.status !== "paused") {
+        notify("A transport switch requires a safely paused adventure.", "warning", true);
+        return;
+      }
+      openDestinationDialog("resume", {}, "Choose another destination");
+    } catch (error) {
+      notify(`The saved adventure could not be refreshed: ${error.message}`, "error", true);
+    }
+  }
+
+  async function cancelCurrentDelivery() {
+    if (busy || !pendingDelivery) return;
+    busy = true;
+    stopRingtone();
+    try {
+      const result = await api("api/boomyers/deliveries/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          delivery_id: pendingDelivery.delivery_id,
+          attempt_id: pendingDelivery.attempt_id,
+        }),
+      });
+      pendingDelivery = result.delivery;
+      state = result.state;
+      notify(result.message, result.delivery.call_may_still_ring ? "warning" : "success", true);
+      render();
+    } catch (error) {
+      notify(`${error.message} The delivery state was not assumed cancelled.`, "error", true);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function renderDelivery() {
+    const destination = state?.delivery_destinations?.[pendingDelivery?.destination];
+    const title = destination?.title || "Telephone delivery";
+    app.append(sectionHeading("phone", title, "Delivery status and explicit recovery controls."));
+    const panel = card("Current delivery", null);
+    if (state?.delivery_simulation === true) {
+      panel.append(node(
+        "p",
+        "delivery-warning",
+        "SIMULATED PREVIEW: no SIP request, telephone call, or endpoint registration is real.",
+      ));
+    }
+    panel.append(
+      statusRow("Destination", title),
+      statusRow("Endpoint availability", deliveryAvailability === "unknown"
+        ? "Unknown — this endpoint is not monitored"
+        : deliveryAvailability),
+      statusRow("Initiation", pendingDelivery?.initiation_type || "dashboard_originated"),
+      statusRow("Delivery state", pendingDelivery?.status || "unknown"),
+      node("p", "body-copy delivery-status-copy", deliveryStatusText(pendingDelivery?.status)),
+    );
+    if (pendingDelivery?.call_may_still_ring) {
+      panel.append(node("p", "delivery-warning", "Cancellation prevents playback authorization but cannot retract a call already accepted by Asterisk."));
+    }
+    if (pendingDelivery?.failure_condition) {
+      panel.append(node("p", "delivery-warning", `Failure: ${pendingDelivery.failure_condition}`));
+    }
+    if (pendingDelivery?.status === "playback_completed") {
+      panel.append(node("p", "muted-copy", "No Home Assistant call was played automatically; the shared gameplay state is preserved."));
+    }
+    const activeStatus = pendingDelivery?.status;
+    if (!isDeliveryTerminal(activeStatus)) {
+      panel.append(button("Cancel delivery", "button-danger button-wide", cancelCurrentDelivery, {
+        disabled: busy || activeStatus === "playback_started",
+      }));
+      panel.append(node("p", "muted-copy", "No alternate destination is called automatically. Cancel first if the outcome is uncertain."));
+    } else {
+      panel.append(
+        button("Choose another destination", "button-primary button-wide", openAlternativeDestinations, {
+          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
+        }),
+        button("Try this destination again", "button-secondary button-wide", () => {
+          void startTransportOnDestination(pendingDelivery.destination);
+        }, {
+          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
+        }),
+        button("Open Home Assistant Player", "button-quiet button-wide", () => goto("player"), {
+          disabled: !state?.active_adventure,
+        }),
+      );
+    }
+    panel.append(button("Export delivery report", "button-quiet button-wide", exportSupportReport));
+    app.append(panel);
+  }
+
+  function renderPlayer() {
+    const adventure = state?.active_adventure;
+    if (!adventure || !["active", "paused", "completed", "failed", "abandoned"].includes(adventure.status)) {
+      const empty = node("section", "empty-state");
+      empty.append(
+        node("h2", "", "No adventure is open"),
+        node("p", "", "Choose a ready prepared adventure from the library to begin."),
+        button("Open Adventure Library", "button-primary", () => goto("library")),
+      );
+      app.append(sectionHeading("phone", "The Telephone", "The dedicated mobile adventure player."), empty);
+      return;
+    }
+    app.append(sectionHeading("phone", "BooMyers Mystery Phone", "Prepared adventure player."));
+    const playerLocked = Boolean(
+      adventure.pending_action || state.transport === "physical_in_flight",
+    );
+    const player = node("div", "player-shell");
+    const statusCard = node("section", "surface-card player-status-card");
+    statusCard.append(
+      node("h2", "player-title", adventure.title),
+      node("p", "player-theme", `${adventure.theme} · Difficulty ${adventure.difficulty || "fixed"}`),
+      node("p", "player-interaction", playerStatusLabel(adventure.status)),
+    );
+    player.append(statusCard);
+
+    const lives = node("section", "surface-card lives-panel");
+    const hearts = node("span", "life-icons");
+    const remaining = Number.isInteger(adventure.lives_left)
+      ? Math.max(0, Math.min(5, adventure.lives_left))
+      : 0;
+    hearts.setAttribute("role", "img");
+    hearts.setAttribute("aria-label", `Lives: ${remaining} of 5`);
+    for (let index = 0; index < 5; index += 1) {
+      const heart = svgIcon("heart", 28, index < remaining ? "life-heart" : "life-heart life-lost");
+      hearts.append(heart);
+    }
+    lives.append(hearts, node("span", "life-count", `LIVES: ${remaining} OF 5`));
+    player.append(lives);
+
+    const audioPanel = node("section", "surface-card audio-panel");
+    const transmissionHeading = node("h3", "transmission-heading");
+    transmissionHeading.append(svgIcon("radio", 20), document.createTextNode("Live Transmission"));
+    const audioStatus = node("p", "transmission-status", playbackMessage || state.current_audio_status || "Recording ready");
+    audioStatus.id = "transmission-status";
+    const playButton = node("button", "playback-button");
+    playButton.type = "button";
+    playButton.id = "playback-toggle";
+    playButton.append(svgIcon(audio.paused ? "play" : "pause", 30));
+    playButton.setAttribute("aria-label", audio.paused ? "Play local recording" : "Pause local recording");
+    playButton.disabled = playerLocked || (!state.current_audio_url && !currentAudioUrl);
+    playButton.addEventListener("click", async () => {
+      if (audio.paused) {
+        try {
+          if (audio.ended) {
+            audio.currentTime = 0;
+            playbackSeeked = false;
+          }
+          if (audio.ended) playbackSeeked = false;
+          await audio.play();
+        } catch (error) {
+          playbackErrorMessage =
+            error.name === "NotAllowedError"
+              ? "Playback needs a user gesture. Tap Play again to continue."
+              : "The browser could not play this local recording. Your adventure is preserved; use Replay Scene.";
+          audioStatus.textContent = "Tap to continue";
+          document.getElementById("playback-error").textContent = playbackErrorMessage;
+          notify("The browser did not start local playback. Your adventure is safe.", "error", true);
+        }
+      } else {
+        audio.dataset.userPause = "true";
+        audio.pause();
+      }
+    });
+    const position = node("div", "playback-position");
+    position.hidden = true;
+    position.append(node("span", "", "0:00"));
+    position.lastChild.id = "playback-elapsed";
+    const slider = node("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "1000";
+    slider.value = "0";
+    slider.disabled = true;
+    slider.id = "playback-position";
+    slider.setAttribute("aria-label", "Current recording position");
+    slider.addEventListener("input", () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        playbackSeeked = true;
+        audio.currentTime = (Number(slider.value) / 1000) * audio.duration;
+      }
+    });
+    position.append(slider);
+    const duration = node("span", "", "0:00");
+    duration.id = "playback-total";
+    position.append(duration);
+    const playbackError = node("p", "playback-error");
+    playbackError.textContent = playbackErrorMessage;
+    playbackError.id = "playback-error";
+    playbackError.setAttribute("role", "status");
+    audioPanel.append(transmissionHeading, audioStatus, playButton, position, playbackError);
+    player.append(audioPanel);
+
+    const answer = button(
+      "ENTER ANSWER",
+      "button-primary button-wide answer-entry",
+      () => goto("keypad"),
+      { disabled: adventure.status !== "active" || playerLocked },
+    );
+    prependIcon(answer, "keypad", 22);
+    answer.dataset.gameAction = "answer";
+    player.append(answer);
+
+    const actions = node("div", "game-action-grid");
+    const hint = button("REQUEST HINT", "button-secondary", () => performAction("hint"), {
+      disabled: adventure.status !== "active" || playerLocked,
+    });
+    prependIcon(hint, "bulb", 22);
+    hint.dataset.gameAction = "hint";
+    const replay = button("REPLAY SCENE", "button-secondary", () => performAction("replay"), {
+      disabled: adventure.status !== "active" || playerLocked,
+    });
+    prependIcon(replay, "replay", 22);
+    replay.dataset.gameAction = "replay";
+    const pauseResume = adventure.status === "paused"
+      ? button("Resume Adventure", "button-positive", () => performAction("resume"), {
+        disabled: playerLocked,
+      })
+      : button("PAUSE ADVENTURE", "button-secondary", () => performAction("pause"), {
+        disabled: adventure.status !== "active" || playerLocked,
+      });
+    if (adventure.status === "paused") pauseResume.textContent = "RESUME ADVENTURE";
+    prependIcon(pauseResume, adventure.status === "paused" ? "play" : "pause", 22);
+    pauseResume.dataset.gameAction = adventure.status === "paused" ? "resume" : "pause";
+    const end = button("END ADVENTURE", "button-danger", () => confirmEndAdventure(() => performAction("end", {}, { throwOnError: true })), {
+      disabled: !adventure.can_end || playerLocked,
+    });
+    prependIcon(end, "phoneOff", 22);
+    end.dataset.gameAction = "end";
+    actions.append(hint, replay, pauseResume, end);
+    player.append(actions);
+
+    if (state.transport_message) {
+      const transportNote = node("section", "surface-card");
+      transportNote.append(node("p", "body-copy", state.transport_message));
+      player.append(transportNote);
+    }
+    app.append(player);
+    setAudioSource(state.current_audio_url);
+    updatePlaybackPosition();
+    window.requestAnimationFrame(updatePlaybackPosition);
+  }
+
+  function playerStatusLabel(status) {
+    return ({
+      active: "Adventure in progress",
+      paused: "Adventure paused safely",
+      completed: "Adventure complete",
+      failed: "Adventure ended after all lives were used",
+      abandoned: "Adventure deliberately abandoned",
+    })[status] || "Adventure state";
+  }
+
+  function renderAnswerKeypad() {
+    app.replaceChildren();
+    const adventure = state?.active_adventure;
+    if (!adventure || adventure.status !== "active") {
+      const info = node("section", "empty-state");
+      info.append(
+        node("h2", "", "Answer entry is unavailable"),
+        node("p", "", "Resume an active adventure before entering an answer."),
+        button("Back to Adventure", "button-primary", () => goto("player")),
+      );
+      app.append(sectionHeading("keypad", "Enter Answer", "Four digits are evaluated only after Submit."), info);
+      return;
+    }
+    const submissionLocked = Boolean(
+      adventure.pending_action || state.transport === "physical_in_flight",
+    );
+    app.append(sectionHeading("keypad", "Enter Answer", "Use the telephone-style keypad. Nothing is evaluated until you submit."));
+    const panel = node("section", "surface-card keypad-shell");
+    panel.append(node("p", "eyebrow", "Current adventure"));
+    panel.append(node("p", "body-copy", adventure.title));
+    const back = button("Back to Adventure", "button-quiet button-wide", () => goto("player"));
+    prependIcon(back, "chevronLeft", 18);
+    panel.append(back);
+    const display = node("div", `answer-display ${keypadDraft ? "" : "answer-placeholder"}`, keypadDraft || "----");
+    display.setAttribute("aria-live", "polite");
+    display.setAttribute("aria-label", keypadDraft ? `Entered digits ${keypadDraft}` : "No digits entered");
+    panel.append(display);
+    const grid = node("div", "keypad-grid");
+    for (const key of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]) {
+      const supported = /^\d$/.test(key);
+      const control = button(key, "keypad-key", () => {
+        if (!supported || keypadDraft.length >= 4) return;
+        keypadDraft += key;
+        renderAnswerKeypad();
+      }, { disabled: !supported || keypadDraft.length >= 4 || submissionLocked });
+      control.setAttribute("aria-label", supported ? `Enter ${key}` : `${key === "*" ? "Star" : "Hash"} not used for puzzle answers`);
+      grid.append(control);
+    }
+    panel.append(grid);
+    const edit = node("div", "keypad-edit-actions");
+    edit.append(
+      button("Delete", "button-secondary", () => {
+        keypadDraft = keypadDraft.slice(0, -1);
+        renderAnswerKeypad();
+      }, { disabled: keypadDraft.length === 0 }),
+      button("Clear", "button-quiet", () => {
+        keypadDraft = "";
+        renderAnswerKeypad();
+      }, { disabled: keypadDraft.length === 0 }),
+    );
+    prependIcon(edit.children[0], "delete", 20);
+    prependIcon(edit.children[1], "close", 20);
+    panel.append(edit);
+    const submit = button("Submit Answer", "button-primary keypad-submit", () => {
+      if (!/^\d{4}$/.test(keypadDraft) || busy) return;
+      const answerValue = keypadDraft;
+      performAction("answer", { answer: answerValue }).catch(() => {
+        if (currentPage === "player") keypadDraft = answerValue;
+      });
+      prependIcon(submit, "check", 20);
+    }, { disabled: !/^\d{4}$/.test(keypadDraft) || busy || submissionLocked });
+    submit.dataset.gameAction = "answer";
+    panel.append(submit);
+    panel.append(node("p", "keypad-note", submissionLocked
+      ? "The answer is preserved. Wait for the current transport or transaction to finish before submitting."
+      : "Leading zeroes are preserved. Editing and returning do not use a life."));
+    app.append(panel);
+  }
+
+  async function submitDirectDialCode() {
+    if (busy || !/^\d{4}$/.test(directDialDraft)) return;
+    busy = true;
+    notify("Checking the local test code…", "processing", true);
+    const control = document.getElementById("direct-dial-submit");
+    const wasDisabled = control?.disabled ?? false;
+    if (control) {
+      control.disabled = true;
+      control.setAttribute("aria-busy", "true");
+    }
+    try {
+      if (!state) await loadState();
+      if (!directDialActionId) directDialActionId = createActionId();
+      const result = await api("api/boomyers/test-dial", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: directDialDraft,
+          action_id: directDialActionId,
+          state_version: state.state_version,
+        }),
+      });
+      state = result.state;
+      setAudioSource(result.audio_url || state.current_audio_url);
+      directDialDraft = "";
+      directDialActionId = "";
+      directDialRecoveryRequired = false;
+      selectedAdventure = state.active_adventure || null;
+      currentPage = state.active_adventure ? "player" : "telephone";
+      window.history.pushState({ page: currentPage }, "", `#${currentPage}`);
+      notify(result.message || "The local test code completed.", "success");
+      render();
+    } catch (error) {
+      if (error.code === "stale_action") {
+        directDialActionId = "";
+        directDialRecoveryRequired = false;
+        try {
+          state = await loadState();
+        } catch {
+          // Keep the draft and surface the original stale-action outcome.
+        }
+      } else if (!error.status || error.status >= 500) {
+        directDialRecoveryRequired = true;
+      } else {
+        directDialActionId = "";
+        directDialRecoveryRequired = false;
+      }
+      const reason = error.nextAction
+        ? `${error.message} ${error.nextAction}`
+        : error.message;
+      notify(reason, "error", true);
+    } finally {
+      busy = false;
+      if (control?.isConnected) {
+        control.disabled = wasDisabled;
+        control.removeAttribute("aria-busy");
+      }
+      if (currentPage === "dial-keypad") renderDirectDialKeypad();
+    }
+  }
+
+  function renderDirectDialKeypad() {
+    app.replaceChildren(sectionHeading(
+      "keypad",
+      "Direct Dial Code",
+      "Enter a safe local theme and difficulty code. No telephone call is placed.",
+    ));
+    const active = state?.active_adventure;
+    const unavailable = state?.transport === "physical_in_flight"
+      || (active && ["active", "paused"].includes(active.status));
+    if (unavailable) {
+      const message = node("section", "empty-state");
+      message.append(
+        node("h2", "", "Direct test dialling is unavailable"),
+        node("p", "", "An adventure or physical transport is already in progress. Return to the current player without changing its state."),
+        button(
+          "Return to Current Adventure",
+          "button-primary",
+          () => goto("player"),
+        ),
+      );
+      app.append(message);
+      return;
+    }
+
+    const panel = node("section", "surface-card telephone-keypad");
+    panel.append(node("p", "eyebrow", "Local test keypad"));
+    const back = button("Back to Telephone", "button-quiet button-wide", () => goto("telephone"));
+    prependIcon(back, "chevronLeft", 18);
+    panel.append(back);
+    const display = node(
+      "div",
+      `answer-display telephone-code-display ${directDialDraft ? "" : "answer-placeholder"}`,
+      directDialDraft || "----",
+    );
+    display.setAttribute("aria-live", "polite");
+    display.setAttribute(
+      "aria-label",
+      directDialDraft ? `Entered dial code ${directDialDraft}` : "No dial code entered",
+    );
+    panel.append(display);
+
+    const grid = node("div", "keypad-grid telephone-grid");
+    grid.setAttribute("aria-label", "Direct dial code keypad");
+    for (const key of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]) {
+      const supported = /^\d$/.test(key);
+      const control = button(key, "keypad-key", () => {
+        if (!supported || directDialRecoveryRequired || directDialDraft.length >= 4) return;
+        directDialDraft += key;
+        directDialActionId = "";
+        renderDirectDialKeypad();
+      }, {
+        disabled: !supported || directDialDraft.length >= 4 || directDialRecoveryRequired || busy,
+      });
+      control.setAttribute(
+        "aria-label",
+        supported ? `Enter ${key}` : `${key === "*" ? "Star" : "Hash"} not used for test codes`,
+      );
+      grid.append(control);
+    }
+    panel.append(grid);
+
+    const edit = node("div", "keypad-edit-actions");
+    edit.append(
+      button("Delete", "button-secondary", () => {
+        directDialDraft = directDialDraft.slice(0, -1);
+        directDialActionId = "";
+        renderDirectDialKeypad();
+      }, { disabled: directDialDraft.length === 0 || directDialRecoveryRequired || busy }),
+      button("Clear", "button-quiet", () => {
+        directDialDraft = "";
+        directDialActionId = "";
+        renderDirectDialKeypad();
+      }, { disabled: directDialDraft.length === 0 || directDialRecoveryRequired || busy }),
+    );
+    prependIcon(edit.children[0], "delete", 20);
+    prependIcon(edit.children[1], "close", 20);
+    panel.append(edit);
+    panel.append(button(
+      directDialRecoveryRequired ? "Retry Same Code" : "Dial Code Locally",
+      "button-primary keypad-submit",
+      submitDirectDialCode,
+      {
+        id: "direct-dial-submit",
+        disabled: !/^\d{4}$/.test(directDialDraft) || busy,
+      },
+    ));
+    prependIcon(document.getElementById("direct-dial-submit"), "phone", 20);
+    panel.append(node(
+      "p",
+      "keypad-note",
+      directDialRecoveryRequired
+        ? "The first request may still be recovering. Retry the same code to safely resolve it."
+        : "Only server-approved non-destructive test codes are accepted. Star and hash are not used.",
+    ));
+    app.append(panel);
+  }
+
+  function renderTelephone() {
+    app.replaceChildren();
+    app.append(sectionHeading("phone", "The Telephone", "Your saved adventure and available transports."));
+    const active = state.active_adventure;
+    const hasAdventure = active && ["active", "paused", "completed", "failed", "abandoned"].includes(active.status);
+    const panel = card(hasAdventure ? "Current adventure" : "Ready when you are", null);
+    if (hasAdventure) {
+      panel.append(
+        statusRow("Adventure", active.title),
+        statusRow("Status", playerStatusLabel(active.status)),
+        statusRow("Lives remaining", `${active.lives_left} of ${active.maximum_lives}`),
+        button("Open Mobile Player", "button-primary button-wide", () => goto("player")),
+      );
+      if (
+        !["active", "paused"].includes(active.status)
+        && state.transport !== "physical_in_flight"
+      ) {
+        panel.append(button(
+          "Open Direct Dial Keypad",
+          "button-secondary button-wide",
+          () => goto("dial-keypad"),
+        ));
+      }
+    } else {
+      panel.append(
+        node("p", "body-copy", "Choose a prepared adventure to begin on this mobile device. Your game uses the same pinned revision and transactional rules as the physical telephone."),
+        button("Browse Adventure Library", "button-primary button-wide", () => goto("library")),
+        button("Open Direct Dial Keypad", "button-secondary button-wide", () => goto("dial-keypad")),
+      );
+    }
+    app.append(panel);
+    const transports = card("Independent delivery methods", null);
+    transports.append(
+      node(
+        "p",
+        "muted-copy",
+        state.delivery_simulation
+          ? "Home Assistant playback is local and independent. Telephone availability labels below are simulations, not real endpoint observations."
+          : "Home Assistant playback is local and does not depend on either SIP endpoint. Telephone reachability remains unknown unless an endpoint reports an outcome.",
+      ),
+    );
+    for (const destination of Object.values(state.delivery_destinations || {})) {
+      transports.append(
+        statusRow(destination.title, destinationStatus(destination),
+          destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-warning"),
+      );
+    }
+    if (active?.status === "paused") {
+      transports.append(button(
+        "Choose destination to resume",
+        "button-primary button-wide",
+        () => openDestinationDialog("resume", {}, "Resume Adventure"),
+      ));
+    }
+    app.append(transports);
+  }
+
+  function renderSoundArchive() {
+    app.append(sectionHeading("waveform", "The Sound Archive", "Manage the existing local audio catalogue."));
+    const intro = card("Local audio management", null);
+    intro.append(node(
+      "p",
+      "body-copy",
+      "Browse, audition, organize and validate local recordings and library bundles. Adventure playback uses reviewed local audio and does not start paid preparation.",
+    ));
+    const open = node("a", "navigation-tile archive-management-tile");
+    open.href = "sound-archive/";
+    open.append(
+      tileIcon("waveform"),
+      node("span", "tile-title", "OPEN AUDIO MANAGEMENT"),
+      node("span", "tile-subtitle", "Browse and validate local recordings."),
+    );
+    intro.append(open);
+    app.append(intro);
+    app.append(node(
+      "p",
+      "availability-note",
+      "Separate voice, music, effects and atmosphere collections are not available here. No audio production or regeneration was started.",
+    ));
+  }
+
+  function renderArchives() {
+    app.append(sectionHeading("archive", "The Archives", "Management tools, kept separate from everyday play."));
+    const grid = node("div", "management-grid");
+    const items = [
+      ["sound-archive", "The Sound Archive", "Browse local recordings.", "waveform"],
+      ["production", "The Production Office", "Import prepared adventures and review reports.", "package"],
+      ["control-room", "The Control Room", "System status and support diagnostics.", "settings"],
+    ];
+    for (const [page, title, subtitle, iconName] of items) {
+      const tile = button("", "navigation-tile", () => goto(page));
+      tile.append(tileIcon(iconName), node("span", "tile-title", title), node("span", "tile-subtitle", subtitle));
+      grid.append(tile);
+    }
+    app.append(grid);
+  }
+
+  function renderProduction() {
+    app.replaceChildren();
+    app.append(sectionHeading("package", "The Production Office", "Import complete, validated prepared adventures."));
+    const registry = card("Prepared library", null);
+    registry.append(
+      statusRow("Ready adventures", String(state.library.ready)),
+      statusRow("Unplayed adventures", String(state.library.unplayed)),
+      statusRow("Import validation", "Package, publication and playback checks"),
+      node("p", "muted-copy", "Ordinary valid packages publish automatically. Special-event packages remain unavailable and inactive."),
+    );
+    app.append(registry);
+
+    const importCard = card("Import Prepared Adventures", null);
+    const copy = node("p", "body-copy", "Select one or more complete prepared ZIP packages. Each package receives an independent import result. Uploads are limited to eight files and 64 MiB total.");
+    const download = button("Download Deterministic Test Fixture", "button-secondary button-wide", () => {
+      downloadFile("api/boomyers/fixture.zip", "BooMyers-Prepared-Test-Fixture.zip");
+    });
+    prependIcon(download, "download", 20);
+    const pickerLabel = node("label", "file-picker");
+    pickerLabel.append(
+      node("span", "", "Choose prepared adventure ZIP packages"),
+      node("span", "muted-copy", "The operating-system file picker is used only to select files."),
+    );
+    const picker = node("input");
+    picker.type = "file";
+    picker.multiple = true;
+    picker.accept = ".zip,application/zip,application/x-zip-compressed";
+    picker.disabled = busy;
+    picker.setAttribute("aria-label", "Choose prepared adventure ZIP packages");
+    picker.addEventListener("change", () => {
+      selectedPackages = Array.from(picker.files || []).map((file) => ({ file, key: createActionId() }));
+      renderProduction();
+    });
+    pickerLabel.append(picker);
+    importCard.append(copy, download, pickerLabel);
+    const list = node("ul", "selected-files");
+    list.setAttribute("aria-label", "Selected package files");
+    for (const selected of selectedPackages) {
+      const row = node("li");
+      row.append(node("span", "selected-file-name", `${selected.file.name} · ${formatBytes(selected.file.size)}`));
+      row.append(button("Remove", "button-quiet", () => {
+        selectedPackages = selectedPackages.filter((item) => item.key !== selected.key);
+        renderProduction();
+      }, { disabled: busy }));
+      list.append(row);
+    }
+    if (selectedPackages.length) {
+      importCard.append(node("p", "eyebrow", `${selectedPackages.length} package${selectedPackages.length === 1 ? "" : "s"} selected`), list);
+    }
+    const importButton = button(
+      busy ? "Importing packages…" : "Import Prepared Adventures",
+      "button-primary button-wide",
+      importSelectedPackages,
+      { disabled: busy || selectedPackages.length === 0 },
+    );
+    prependIcon(importButton, "upload", 20);
+    importCard.append(importButton);
+    const results = node("div", "import-results");
+    results.id = "import-results";
+    importCard.append(results);
+    if (importReportAvailable) {
+      const reportButton = button("Download Import Report", "button-secondary button-wide", () => {
+        downloadFile("api/boomyers/import/report", "prepared-adventure-support-report.txt");
+      });
+      prependIcon(reportButton, "download", 20);
+      importCard.append(reportButton);
+    }
+    app.append(importCard);
+  }
+
+  function formatBytes(value) {
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
+    return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+
+  async function importSelectedPackages() {
+    if (busy || !selectedPackages.length) return;
+    const chosen = selectedPackages.slice();
+    busy = true;
+    renderProduction();
+    const importContainer = document.getElementById("import-results");
+    importContainer?.append(node("p", "processing-message", "Validating and importing each package…"));
+    try {
+      const form = new FormData();
+      for (const selected of chosen) form.append("packages", selected.file, selected.file.name);
+      const result = await api("api/boomyers/import", {
+        method: "POST",
+        body: form,
+      });
+      selectedPackages = [];
+      importReportAvailable = true;
+      randomCatalog = null;
+      let refreshError = null;
+      try {
+        state = await loadState();
+      } catch (error) {
+        refreshError = error;
+      }
+      busy = false;
+      renderProduction();
+      showImportResults(result);
+      const hasPackageIssues = (result.summary?.rejected || 0) > 0
+        || (result.summary?.incomplete || 0) > 0;
+      if (refreshError) {
+        notify(
+          `Import processing returned its package results, but the library refresh failed: ${refreshError.message} Download the import report and retry the page refresh.`,
+          "warning",
+          true,
+        );
+      } else {
+        notify(
+          hasPackageIssues
+            ? "Import finished with rejected or incomplete packages. Review each result and the report."
+            : "Package checks completed. Review each package result.",
+          hasPackageIssues ? "warning" : "success",
+          true,
+        );
+      }
+    } catch (error) {
+      busy = false;
+      renderProduction();
+      if (error.status === undefined) {
+        importReportAvailable = true;
+        notify(
+          `The import response was interrupted, so its outcome is uncertain. Do not repeat the upload until you review the Import Report; accepted packages remain preserved.`,
+          "error",
+          true,
+        );
+      } else {
+        notify(error.nextAction ? `${error.message} ${error.nextAction}` : error.message, "error", true);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  function showImportResults(result) {
+    const content = node("div");
+    const summary = result.summary || {};
+    content.append(node("p", "body-copy", `${summary.imported || 0} imported or already available · ${summary.rejected || 0} rejected or conflicting · ${summary.incomplete || 0} incomplete.`));
+    for (const item of result.results || []) {
+      const passed = ["imported", "already_available"].includes(item.import_operation_status);
+      const outcome = node("section", `import-result ${passed ? "success" : "failure"}`);
+      outcome.append(
+        node("h3", "", `Package ${item.package_index}: ${item.package_id}`),
+        node("p", "", `Import: ${item.import_operation_status} · Validation: ${item.validation_status} · Publication: ${item.publication_status} · Playback: ${item.playback_readiness}`),
+      );
+      if (item.failed_condition) {
+        outcome.append(
+          node("p", "", `Failed condition: ${item.failed_condition.code} · ${item.failed_condition.field}`),
+          node("p", "", `Expected: ${item.failed_condition.expected} · Actual: ${item.failed_condition.actual}`),
+        );
+      }
+      outcome.append(node("p", "", `Next action: ${item.next_action}`));
+      content.append(outcome);
+    }
+    setDialog({
+      icon: summary.rejected || summary.incomplete ? "warning" : "check",
+      title: "Prepared package import results",
+      content,
+      actions: [
+        {
+          label: "Download Report",
+          className: "button-secondary",
+          onClick: () => {
+            dialog.close();
+            downloadFile("api/boomyers/import/report", "prepared-adventure-support-report.txt");
+          },
+        },
+        { label: "Close", className: "button-primary", onClick: () => dialog.close() },
+      ],
+    });
+  }
+
+  function renderChristmas() {
+    app.append(sectionHeading("gift", "Christmas Eve", "Protected special-event area."));
+    const readiness = card("Special-event readiness", null);
+    readiness.append(
+      node("span", "state-pill warning", "Not available for play"),
+      node("p", "body-copy", "The new prepared-architecture Christmas Eve adventure has not been produced or validated."),
+      node("p", "body-copy", "Special-event content is excluded from ordinary library selection. No start, schedule, rehearsal, or delivery action is enabled here."),
+      statusRow("Christmas delivery", "Inactive"),
+      statusRow("Activation blocker", "Fail-closed status-file recovery and separate readiness acceptance remain outstanding.", "state-warning"),
+      node("p", "muted-copy", "No Christmas story material is included in this interface or its support reports."),
+    );
+    app.append(readiness);
+  }
+
+  function renderControlRoom() {
+    app.append(sectionHeading("settings", "The Control Room", "Operational status and owner-friendly diagnostics."));
+    const status = card("System status", null);
+    status.append(
+      statusRow("Application version", state.application_version || "Unavailable"),
+      statusRow("Prepared adventures ready", String(state.library.ready)),
+      statusRow("Unplayed adventures", String(state.library.unplayed)),
+      statusRow("Local gameplay", state.system_status || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
+      statusRow("Local audio", state.local_playback || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
+    );
+    const destinationStatusCard = card("Delivery destinations", null);
+    for (const destination of Object.values(state.delivery_destinations || {})) {
+      destinationStatusCard.append(
+        statusRow(
+          destination.title,
+          destinationStatus(destination),
+          destination.availability === "unknown"
+            ? "state-warning"
+            : destination.enabled
+              ? "state-positive"
+              : "state-warning",
+        ),
+      );
+    }
+    const active = state.active_adventure;
+    if (active?.adventure_id) {
+      status.append(
+        statusRow("Current adventure", active.title),
+        statusRow("Pinned revision", `${active.adventure_id}@${active.revision}`),
+        statusRow("Gameplay state", active.status),
+        statusRow("Remaining lives", `${active.lives_left} of ${active.maximum_lives}`),
+      );
+    } else {
+      status.append(statusRow("Current adventure", "None"));
+    }
+    app.append(status, destinationStatusCard);
+    if (state.current_delivery) {
+      const current = card("Current delivery", null);
+      current.append(
+        statusRow("Destination", state.current_delivery.destination || "unknown"),
+        statusRow("Initiation", state.current_delivery.initiation_type || "unknown"),
+        statusRow("State", state.current_delivery.status || "unknown"),
+      );
+      app.append(current);
+    }
+
+    const diagnostics = button("", "navigation-tile diagnostics-tile", exportSupportReport);
+    diagnostics.append(
+      tileIcon("activity"),
+      node("span", "tile-title", "DIAGNOSTICS"),
+      node("span", "tile-subtitle", "Export a spoiler-safe support report."),
+      node("span", "tile-status state-positive", "Available"),
+    );
+    app.append(diagnostics);
+    app.append(node(
+      "p",
+      "availability-note",
+      "Preferences, notification settings, storage management, backup and restore, and hardware discovery are not available in this interface.",
+    ));
+  }
+
+  async function exportSupportReport() {
+    await downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
+  }
+
+  async function downloadFile(path, filename) {
+    try {
+      notify("Preparing the requested local download…", "processing", true);
+      const response = await fetch(path, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        let message = `The download failed (${response.status}).`;
+        if ((response.headers.get("content-type") || "").includes("application/json")) {
+          const error = await response.json();
+          if (error.error) message = error.error;
+          if (error.next_action) message += ` ${error.next_action}`;
+        }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      const objectUrl = URL.createObjectURL(blob);
+      link.href = objectUrl;
+      link.download = filename;
+      link.hidden = true;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      notify("The requested file is ready in the browser download list.", "success");
+    } catch (error) {
+      notify(error.message, "error", true);
+    }
+  }
+
+  document.querySelector(".notification-dismiss").addEventListener("click", () => {
+    notification.hidden = true;
+  });
+
+  window.addEventListener("popstate", () => {
+    const target = currentPageFromHash();
+    if (
+      currentPage === "incoming"
+      && target.page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
+    if (target.page === "adventure") {
+      currentPage = "adventure";
+      render();
+    } else {
+      currentPage = target.page;
+      render();
+    }
+  });
+  window.addEventListener("hashchange", () => {
+    const target = currentPageFromHash();
+    if (
+      currentPage === "incoming"
+      && target.page !== "incoming"
+      && pendingDelivery?.status === "visual_pending"
+    ) {
+      void declineIncomingDelivery();
+      return;
+    }
+    currentPage = target.page;
+    render();
+  });
+
+  window.addEventListener("focus", async () => {
+    if (busy) return;
+    try {
+      const oldVersion = state?.state_version;
+      await loadState();
+      if (oldVersion && state.state_version !== oldVersion && currentPage === "player") {
+        notify("The adventure changed on another transport. The server state is current.", "warning", true);
+        render();
+      }
+    } catch {
+      if (currentPage === "player") {
+        notify("Connection interrupted. Your saved adventure remains on the server; refresh when connected.", "error", true);
+      }
+    }
+  });
+
+  currentPage = currentPageFromHash().page;
+  if (currentPage === "adventure") {
+    render();
+  } else {
+    render();
+  }
+})();

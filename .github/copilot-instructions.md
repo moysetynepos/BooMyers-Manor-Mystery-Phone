@@ -16,13 +16,47 @@ import; pin active games to their selected revision; keep special events
 inactive unless a separately approved readiness phase explicitly activates
 them. Preserve existing Asterisk/DeliveryJournal safeguards and do not make
 live calls, paid requests, Home Assistant changes, deployments, or Christmas
-automation changes during development.
+automation changes during development. Assignment 25's authenticated responsive
+interface uses the existing registry, pinned revisions, transactional engine,
+and ingress; do not introduce a second game engine, native Android application,
+or browser-visible service credentials.
+Reuse the permanent responsive frontend and interaction requirements in
+`DEVELOPMENT_BASELINE.md` for all dashboard and player changes.
+
+Assignment 25B supports three separately selected transports over that same
+engine: Home Assistant visual playback, an independent Linphone SIP endpoint,
+and the existing physical telephone. Mobile gameplay must remain functional
+with the Linksys/PAP2 unplugged. Keep Linphone and physical SIP identities and
+extensions distinct; the Linphone extension stays unset until owner preflight.
+Never equate configured with reachable: unknown endpoint status must remain
+unknown. Keep telephone origination disabled by default, enforce server-side
+destination allowlists, and preserve destination-aware callbacks and the
+existing physical-call channel/hangup/safety-delay safeguards. Dashboard
+origination has a separate authenticated initiation type and must not invent
+an originating channel or bypass telephone-originated prerequisites.
+
+Use the common durable delivery state and diagnostics for every transport.
+Only explicitly selected, prepared local content may be delivered; ordinary
+play, hints, reactions, transitions, recaps, endings, and transport changes
+must remain provider-free. Require a safe pause before switching transports,
+preserve the pinned revision and complete puzzle state, revoke prior transport
+authority, and reject concurrent or replayed actions. Never automatically
+redial an uncertain attempt or silently redirect to another destination.
+Keep the Home Assistant incoming-call presentation custom and accessible, with
+local ringtone start/stop and visible controls if browser audio is blocked.
+Do not claim Android background or lock-screen reliability without owner device
+acceptance. The Windows preview must be loopback-only, visibly simulated, and
+incapable of real telephone calls. Scheduled delivery remains disabled future
+compatibility only.
 
 The current theme profile and historical dial assignments remain stable.
 Classic Pirates code 21 is retired from normal selection and Random Surprise
-and must not be reassigned. Avoid adding the deferred Android player, complete
-dashboards, authored-script production workflow, large adventure library, or
-Christmas content to Assignment 24.
+and must not be reassigned. Assignment 25 implements the mobile web player and
+seven-area dashboard foundation, but not owner deployment or Android
+acceptance. Keep Assignment 26's authored-script audio pipeline, large
+adventure library, advanced archive/deletion workflows, and Christmas story
+content deferred. Do not make paid provider requests or live calls, alter the
+owner's Home Assistant installation, or activate Christmas schedules.
 
 These standards apply to every change in this repository:
 

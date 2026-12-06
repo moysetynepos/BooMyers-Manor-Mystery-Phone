@@ -2,40 +2,36 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BooMyers Audio Library</title>
-  <style>
-    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
-    body { margin: 0 auto; max-width: 1200px; padding: 1rem; }
-    h1, h2 { margin-bottom: .35rem; }
-    .layout { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(22rem, 2fr); gap: 1rem; }
-    section, fieldset { border: 1px solid #8886; border-radius: .6rem; padding: 1rem; }
-    label { display: block; margin: .55rem 0; }
-    input, select, textarea, button { box-sizing: border-box; font: inherit; max-width: 100%; padding: .45rem; }
-    input[type="text"], input[type="number"], textarea, select { width: 100%; }
-    select[multiple] { min-height: 7rem; }
-    textarea { min-height: 4.5rem; }
-    button { cursor: pointer; margin: .25rem .25rem .25rem 0; }
-    .filters, .actions, .previews { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; }
-    .filters > label { flex: 1 1 9rem; }
-    #asset-list { list-style: none; margin: 0; padding: 0; max-height: 65vh; overflow: auto; }
-    #asset-list button { border: 0; border-radius: .35rem; display: block; text-align: left; width: 100%; }
-    #asset-list button[aria-current="true"] { outline: 2px solid currentColor; }
-    .muted { opacity: .75; }
-    .status { min-height: 1.4rem; white-space: pre-wrap; }
-    .technical { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .4rem; }
-    .technical div { overflow-wrap: anywhere; }
-    audio { width: min(100%, 28rem); }
-    @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } #asset-list { max-height: 30vh; } }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#100E0C">
+  <title>BooMyers — The Sound Archive</title>
+  <link rel="stylesheet" href="../boomyers.css">
 </head>
 <body>
-  <header>
-    <h1>BooMyers Audio Library</h1>
-    <p class="muted">Manage local recordings. Audio files stay in this add-on's persistent storage.</p>
-    <p id="storage" role="status">Loading storage information…</p>
+ <div class="app-shell">
+  <header class="application-navigation">
+    <a class="brand-mark" href="../#dashboard" aria-label="BooMyers main dashboard">
+      <span class="brand-icon" aria-hidden="true">☎</span>
+      <span class="brand-wordmark">BOOMYERS</span>
+    </a>
+    <div class="archive-navigation-actions">
+      <a class="button button-secondary nav-trigger" href="../#archives">‹  The Archives</a>
+      <button id="archive-open-navigation" class="button button-secondary nav-trigger" type="button" aria-haspopup="dialog">
+        <span aria-hidden="true">☷</span>
+        <span>Sections</span>
+      </button>
+    </div>
   </header>
-  <p id="status" class="status" role="status" aria-live="polite"></p>
+  <main class="archive-page">
+  <header class="page-title-card">
+    <span class="page-title-icon" aria-hidden="true">♫</span>
+    <div class="page-title-copy">
+      <h1>The Sound Archive</h1>
+      <p>Manage local recordings. Audio files stay in persistent storage.</p>
+    </div>
+  </header>
+  <p id="storage" class="surface-card archive-status" role="status">Loading storage information…</p>
+  <p id="status" class="archive-status" role="status" aria-live="polite"></p>
   <section aria-labelledby="bundle-heading">
     <h2 id="bundle-heading">Bulk transfer from Windows</h2>
     <p class="muted">Use the validated ZIP exported by the existing BooMyers Windows diagnostic. Copy the ZIP to the computer that opens this Home Assistant panel, select it here, then import it without unpacking or renaming it. The import preserves original masters, telephone derivatives, stable IDs, revisions, source/licence metadata, and current review and eligibility state. It validates the bundle, never approves recordings, and rejects conflicting destination IDs rather than replacing them.</p>
@@ -75,8 +71,8 @@
       <form id="metadata-form" hidden>
         <p><strong id="asset-title"></strong> <span id="asset-revision" class="muted"></span></p>
         <div class="previews">
-          <label>Original recording<audio id="original-preview" controls preload="none"></audio></label>
-          <label>Telephone-quality preview<audio id="telephone-preview" controls preload="none"></audio></label>
+          <label>Original recording<audio id="original-preview" preload="none"></audio></label>
+          <label>Telephone-quality preview<audio id="telephone-preview" preload="none"></audio></label>
         </div>
         <div id="technical" class="technical"></div>
         <details>
@@ -84,17 +80,7 @@
           <div id="provenance" class="technical"></div>
         </details>
         <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
-        <label>Category
-          <input name="category" list="category-suggestions" maxlength="48" required>
-          <datalist id="category-suggestions">
-            <option value="music"><option value="ambience"><option value="footsteps">
-            <option value="creature_sounds"><option value="machinery"><option value="weather">
-            <option value="doors"><option value="vehicles"><option value="bells">
-            <option value="radio_telephone"><option value="character_motif">
-            <option value="musical_transition"><option value="reusable_speech">
-            <option value="puzzle_sound">
-          </datalist>
-        </label>
+        <label>Category<input name="category" maxlength="48" required></label>
         <label>Theme associations (leave empty for shared use)
           <select id="themes" name="themes" multiple></select>
         </label>
@@ -270,7 +256,7 @@
       <details>
         <summary>Attribution and source-status export</summary>
         <p class="muted">The export includes source title and description, creator, source URL, licence, attribution, modifications, relevance, validation, and generation prompt details for every current and prior recording revision, including disabled assets.</p>
-        <a href="api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
+        <a href="../api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
       </details>
       <h3>Preparation jobs</h3>
       <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Check each waiting Lyria clip you want before resuming; unselected clips remain untouched. Paid request attempts are journalled before provider calls. If a paid result is interrupted or lost, it is marked uncertain and is never repeated automatically; retries require separate approval.</p>
@@ -332,6 +318,16 @@
       </form>
     </section>
   </div>
-  <script src="audio_library.js" defer></script>
+  </main>
+ </div>
+ <dialog id="archive-dialog" class="application-dialog" aria-labelledby="archive-dialog-title">
+   <form method="dialog" class="dialog-frame">
+     <span id="archive-dialog-icon" class="dialog-icon" aria-hidden="true">✦</span>
+     <h2 id="archive-dialog-title" class="dialog-title"></h2>
+     <div id="archive-dialog-content" class="dialog-content"></div>
+     <div id="archive-dialog-actions" class="dialog-actions"></div>
+   </form>
+ </dialog>
+  <script src="../audio_library.js" defer></script>
 </body>
 </html>

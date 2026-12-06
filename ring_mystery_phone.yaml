@@ -11,7 +11,19 @@ fields:
   transition_id:
     description: Gameplay transition linked to this recording, empty for non-game audio
     example: "0123456789abcdef0123456789abcdef"
+  destination:
+    description: Server-allowlisted telephone destination identity
+    example: physical_telephone
+  destination_extension:
+    description: Numeric endpoint supplied by the authenticated add-on
+    example: "8000"
 sequence:
+  - condition: template
+    value_template: >-
+      {{ destination | default('') in ['physical_telephone', 'linphone']
+         and (destination_extension | default('') | string) | length >= 3
+         and (destination_extension | default('') | string) | length <= 5
+         and (destination_extension | default('') | string).isdigit() }}
   - action: rest_command.mystery_phone_delivery_claim
     data:
       job_id: "{{ job_id }}"
@@ -38,6 +50,7 @@ sequence:
         Context: mystery-callback-post-answer
         Exten: "{{ job_id }}"
         Priority: 1
-        CallerID: "Switchboard <0000>"
+        CallerID: "BooMyers Exchange <0000>"
         Timeout: 60000
-        Variable: "MYSTERY_DELIVERY_IDS={{ attempt_id }}:{{ transition_id | default('') }}"
+        Variable: >-
+          MYSTERY_DELIVERY_IDS={{ attempt_id }}:{{ transition_id | default('') }}:{{ destination_extension }}
