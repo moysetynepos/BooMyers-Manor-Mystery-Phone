@@ -14,7 +14,7 @@ from mystery_phone import (
     engine,
     prepared_adventures,
 )
-from mystery_phone.mobile_interface import BooMyersApplication
+from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
 
 
@@ -256,6 +256,70 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "action_id": "b" * 32,
                 "state_version": duplicate["state"]["state_version"],
             })
+        self.assertEqual(self.provider_calls, [])
+
+    def test_physical_delivery_in_flight_blocks_mobile_resume_without_state_change(self):
+        before = self.application.state()
+        started = self.application.act({
+            "action": "start",
+            "action_id": "c" * 32,
+            "state_version": before["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        paused = self.application.act({
+            "action": "pause",
+            "action_id": "d" * 32,
+            "state_version": started["state"]["state_version"],
+        })
+        saved = self.application.engine.load_state()
+        preserved = (
+            saved["prepared_adventure_id"],
+            saved["prepared_revision"],
+            saved["current_stage"],
+            saved["lives_left"],
+        )
+        state_with_delivery = {
+            **saved,
+            "pending_transition": {"job_id": "123456789012"},
+        }
+
+        class InFlightJournal:
+            def get(self, job_id):
+                if job_id != "123456789012":
+                    raise AssertionError("Unexpected physical delivery identity.")
+                return {"status": "queued"}
+
+        self.application.delivery_journal = InFlightJournal()
+        with patch.object(
+            self.application.engine,
+            "load_state",
+            return_value=state_with_delivery,
+        ):
+            transport_state = self.application.state()
+            self.assertEqual(
+                transport_state["transport"], "physical_in_flight"
+            )
+            with self.assertRaises(MobileInterfaceError) as raised:
+                self.application.act({
+                    "action": "resume",
+                    "action_id": "e" * 32,
+                    "state_version": transport_state["state_version"],
+                })
+            self.assertEqual(
+                raised.exception.code, "physical_delivery_in_flight"
+            )
+            self.assertEqual(
+                (
+                    state_with_delivery["prepared_adventure_id"],
+                    state_with_delivery["prepared_revision"],
+                    state_with_delivery["current_stage"],
+                    state_with_delivery["lives_left"],
+                ),
+                preserved,
+            )
+
+        self.assertEqual(self.application.engine.load_state(), saved)
         self.assertEqual(self.provider_calls, [])
 
     def test_ingress_rejects_unauthorised_and_cross_site_actions_and_serves_ranges(self):
