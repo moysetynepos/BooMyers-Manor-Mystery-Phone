@@ -409,7 +409,14 @@ class BatchProducerTests(unittest.TestCase):
         )
         queued = self.producer.start_job(plan["plan_hash"], mode="mock")
         job = self._wait(queued["job_id"])
-        self.assertEqual(job["status"], "completed")
+        self.assertEqual(
+            job["status"],
+            "completed",
+            (
+                f"Failures: {job.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(job['job_id']) or b'').decode('utf-8')}"
+            ),
+        )
         with zipfile.ZipFile(io.BytesIO(self.producer.get_package(job["job_id"]))) as archive:
             self.assertEqual(
                 json.loads(archive.read("sources/audio_script.json")),
@@ -774,7 +781,14 @@ class BatchProducerTests(unittest.TestCase):
             plan = self.producer.create_plan(adventure)
             queued = self.producer.start_job(plan["plan_hash"], mode="mock")
             job = self._wait(queued["job_id"])
-        self.assertEqual(job["status"], "needs_review")
+        self.assertEqual(
+            job["status"],
+            "needs_review",
+            (
+                f"Failures: {job.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(job['job_id']) or b'').decode('utf-8')}"
+            ),
+        )
         self.assertTrue(job["package_available"])
         with zipfile.ZipFile(io.BytesIO(self.producer.get_package(job["job_id"]))) as archive:
             for name in archive.namelist():
