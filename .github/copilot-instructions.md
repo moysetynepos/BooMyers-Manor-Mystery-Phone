@@ -50,13 +50,29 @@ incapable of real telephone calls. Scheduled delivery remains disabled future
 compatibility only.
 
 The current theme profile and historical dial assignments remain stable.
-Classic Pirates code 21 is retired from normal selection and Random Surprise
-and must not be reassigned. Assignment 25 implements the mobile web player and
-seven-area dashboard foundation, but not owner deployment or Android
-acceptance. Keep Assignment 26's authored-script audio pipeline, large
-adventure library, advanced archive/deletion workflows, and Christmas story
-content deferred. Do not make paid provider requests or live calls, alter the
-owner's Home Assistant installation, or activate Christmas schedules.
+Theme 24 (`league_of_gentlemen_psychoville`) covers *The League of Gentlemen*
+and *Psychoville* only; *Inside No. 9* is permanently excluded, with no
+crossover. Classic Pirates theme 21 is retired and reserved: do not make it
+normally selectable, include it in Random Surprise, or reassign its dial.
+Assignment 25C is complete and accepted. Assignment 26 is now the active scope:
+implement reviewed authored-script batch audio production and deterministic
+five-layer mixing for Windows 11 and Home Assistant, reusing the existing
+prepared-adventure engine, package validation, and local audio library. Keep
+the large adventure library, advanced archive/deletion workflows, and
+Christmas story content deferred.
+
+Ordinary gameplay in `mystery_phone/engine.py` remains 100% prepared-only and
+offline, with zero runtime AI/TTS or provider calls. Assignment 26 provider use
+is advance-production tooling only and requires explicit, bounded spend
+authorization; never make paid requests or live calls during development, alter
+the owner's Home Assistant installation, or activate Christmas schedules.
+Christmas Eve 2026 content remains secret and its special must stay
+`awaiting_explicit_publication` with `initial_state: false` until separately
+rehearsed and owner-approved. Keep Kore exclusive to characters with
+`role == "operator"`. Never automatically retry a billing-uncertain request
+(including HTTP 408/504, socket timeouts, resets after send, or incomplete
+streams), and never expose secrets or puzzle answers in logs, UI payloads, or
+reports.
 
 Assignment 25C prioritizes the Home Assistant visual player for mobile,
 the existing Asterisk/Linksys telephone for traditional calls, optional

@@ -37,6 +37,10 @@ class AudioMixError(ValueError):
     """A telephone recording could not be mixed or validated."""
 
 
+class EssentialSFXError(AudioMixError):
+    """An essential authored sound-effect cue could not be validated."""
+
+
 def gain_from_db(decibels):
     return 10 ** (float(decibels) / 20.0)
 
@@ -609,13 +613,534 @@ def mix_cache_key(
     ).hexdigest()
 
 
+MASTER_SAMPLE_RATE = 24000
+MAX_AUTHORED_TURNS = 128
+MAX_AUTHORED_CUES = 32
+SFX_ANCHORS = (
+    "scene_opening",
+    "before_dialogue",
+    "between_segments",
+    "character_arrival",
+    "after_dialogue",
+    "scene_ending",
+    "dramatic_interruption",
+)
+
+
+def _read_master_wav(content, sample_rate=MASTER_SAMPLE_RATE):
+    try:
+        with wave.open(io.BytesIO(content), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            width = wav_file.getsampwidth()
+            source_rate = wav_file.getframerate()
+            frames = wav_file.getnframes()
+            if (
+                wav_file.getcomptype() != "NONE"
+                or channels not in {1, 2}
+                or width != 2
+                or not 8000 <= source_rate <= 96000
+                or frames <= 0
+                or frames > source_rate * MAX_MIX_DURATION_SECONDS
+            ):
+                raise AudioMixError("An authored master has an unsupported PCM format.")
+            raw = wav_file.readframes(frames)
+    except (OSError, EOFError, wave.Error) as error:
+        raise AudioMixError("An authored master is not a valid WAV recording.") from error
+    decoded = array("h")
+    decoded.frombytes(raw)
+    if sys.byteorder != "little":
+        decoded.byteswap()
+    if channels == 2:
+        mono = array("h")
+        mono.extend(
+            max(-32768, min(32767, (decoded[index] + decoded[index + 1]) // 2))
+            for index in range(0, len(decoded), 2)
+        )
+        decoded = mono
+    if source_rate == sample_rate:
+        return decoded
+    output_count = round(len(decoded) * sample_rate / source_rate)
+    resampled = array("h")
+    for output_index in range(output_count):
+        position = output_index * source_rate / sample_rate
+        left = min(len(decoded) - 1, int(position))
+        right = min(len(decoded) - 1, left + 1)
+        fraction = position - left
+        resampled.append(
+            max(-32768, min(32767, round(
+                decoded[left] * (1 - fraction) + decoded[right] * fraction
+            )))
+        )
+    return resampled
+
+
+def _master_wav_bytes(samples, sample_rate=MASTER_SAMPLE_RATE):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        if sys.byteorder == "little":
+            wav_file.writeframes(samples.tobytes())
+        else:
+            copied = array("h", samples)
+            copied.byteswap()
+            wav_file.writeframes(copied.tobytes())
+    return output.getvalue()
+
+
+def _equal_power_loop(samples, target_frames, crossfade_frames):
+    if not samples or target_frames <= 0:
+        return array("h")
+    overlap = min(
+        max(0, crossfade_frames),
+        max(0, len(samples) // 2),
+    )
+    if overlap == 0:
+        repeats = (target_frames + len(samples) - 1) // len(samples)
+        return array("h", (samples * repeats)[:target_frames])
+    output = array("d", samples)
+    step = len(samples) - overlap
+    while len(output) < target_frames:
+        start = len(output) - overlap
+        for index in range(overlap):
+            position = (index + 1) / (overlap + 1)
+            old_gain = math.cos(position * math.pi / 2)
+            new_gain = math.sin(position * math.pi / 2)
+            output[start + index] = (
+                output[start + index] * old_gain
+                + samples[index] * new_gain
+            )
+        output.extend(array("d", samples[overlap:]))
+        if step <= 0:
+            break
+    return array("h", (
+        max(-32768, min(32767, round(sample)))
+        for sample in output[:target_frames]
+    ))
+
+
+def mix_authored_script(
+    turns,
+    *,
+    ambience=None,
+    sound_effects=(),
+    music_cues=(),
+    turn_gap_ms=300,
+    turn_pause_ms=None,
+    ambience_crossfade_ms=150,
+    ambience_gain_db=-24.0,
+    ambience_mode="under_dialogue",
+    ambience_duck_db=-16.0,
+    diagnostics=None,
+):
+    """Render one authored event to an unfiltered full-bandwidth PCM WAV master."""
+    turns = list(turns or ())
+    sound_effects = list(sound_effects or ())
+    music_cues = list(music_cues or ())
+    if not turns or len(turns) > MAX_AUTHORED_TURNS:
+        raise AudioMixError("An authored event must contain 1 to 128 speech turns.")
+    if len(sound_effects) > MAX_AUTHORED_CUES or len(music_cues) > MAX_AUTHORED_CUES:
+        raise AudioMixError("An authored event contains too many audio cues.")
+    if turn_pause_ms is not None:
+        if turn_gap_ms != 300 and turn_gap_ms != turn_pause_ms:
+            raise AudioMixError("Only one dialogue-turn pause value may be supplied.")
+        turn_gap_ms = turn_pause_ms
+    if type(turn_gap_ms) is not int or not 0 <= turn_gap_ms <= 2000:
+        raise AudioMixError("Authored dialogue turn pauses must be between 0 and 2000 milliseconds.")
+    if type(ambience_crossfade_ms) is not int or ambience_crossfade_ms != 150:
+        raise AudioMixError("Looped ambience must use a 150-millisecond crossfade.")
+    if ambience_mode not in {"under_dialogue", "between_dialogue_only"}:
+        raise AudioMixError("The ambience mode is not supported.")
+    if (
+        isinstance(ambience_duck_db, bool)
+        or not isinstance(ambience_duck_db, (int, float))
+        or not math.isfinite(ambience_duck_db)
+        or not -18.0 <= ambience_duck_db <= -14.0
+    ):
+        raise AudioMixError("Under-dialogue ambience ducking must be between -14 and -18 dB.")
+    samples = array("h")
+    dialogue_intervals = []
+    speaker_trace = []
+    gap_frames = round(turn_gap_ms * MASTER_SAMPLE_RATE / 1000)
+    for index, turn in enumerate(turns):
+        if not isinstance(turn, dict) or not isinstance(turn.get("audio"), bytes):
+            raise AudioMixError("Every authored turn must include its local audio.")
+        rendered = _read_master_wav(turn["audio"])
+        if not rendered:
+            raise AudioMixError("An authored speech turn is empty.")
+        start = len(samples)
+        samples.extend(rendered)
+        dialogue_intervals.append((start, len(samples)))
+        speaker_trace.append({
+            "speaker_id": str(turn.get("speaker_id", ""))[:80],
+            "role": str(turn.get("role", ""))[:32],
+            "voice_id": str(turn.get("voice_id", ""))[:80],
+            "performance_direction": str(turn.get("performance_direction", ""))[:500],
+        })
+        if index + 1 < len(turns):
+            samples.extend([0] * gap_frames)
+    if len(samples) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
+        raise AudioMixError("The authored event exceeds the duration limit.")
+    mixed = array("d", samples)
+    cue_statuses = []
+    if ambience is not None:
+        ambience_essential = (
+            isinstance(ambience, dict) and ambience.get("essential") is True
+        )
+        ambience_warning = "optional_missing"
+        try:
+            if not isinstance(ambience, dict):
+                raise AudioMixError("The ambience instruction is invalid.")
+            ambience_samples = _read_master_wav(ambience["audio"])
+        except KeyError:
+            if ambience_essential:
+                raise AudioMixError("Required ambience is unavailable.") from None
+            ambience_samples = None
+            ambience_warning = "optional_missing"
+        except (TypeError, AudioMixError):
+            if ambience_essential:
+                raise AudioMixError("Required ambience is unavailable.") from None
+            ambience_samples = None
+            ambience_warning = "optional_corrupt"
+        if ambience_samples:
+            peak = max((abs(sample) for sample in ambience_samples), default=0)
+            rms = math.sqrt(
+                sum(sample * sample for sample in ambience_samples)
+                / max(1, len(ambience_samples))
+            )
+            if peak < 64 or rms < 16:
+                if ambience_essential:
+                    raise AudioMixError("Required ambience is silent or invalid.")
+                ambience_samples = None
+                ambience_warning = "optional_silent"
+        if ambience_samples:
+            loop = _equal_power_loop(
+                ambience_samples,
+                len(mixed),
+                round(ambience_crossfade_ms * MASTER_SAMPLE_RATE / 1000),
+            )
+            quiet_gain = gain_from_db(float(ambience_gain_db))
+            if ambience_mode == "under_dialogue":
+                duck_ratio = gain_from_db(float(ambience_duck_db))
+                duck_envelope = array("d", [1.0]) * len(mixed)
+                attack_frames = round(0.080 * MASTER_SAMPLE_RATE)
+                release_frames = round(0.250 * MASTER_SAMPLE_RATE)
+                for start, end in dialogue_intervals:
+                    attack = min(attack_frames, end - start)
+                    for frame in range(attack):
+                        duck_envelope[start + frame] = min(
+                            duck_envelope[start + frame],
+                            1.0 + (duck_ratio - 1.0) * (frame + 1) / max(1, attack),
+                        )
+                    for frame in range(start + attack, end):
+                        duck_envelope[frame] = min(
+                            duck_envelope[frame], duck_ratio
+                        )
+                    release_end = min(len(mixed), end + release_frames)
+                    for frame in range(end, release_end):
+                        position = (frame - end + 1) / max(1, release_frames)
+                        duck_envelope[frame] = min(
+                            duck_envelope[frame],
+                            duck_ratio + (1.0 - duck_ratio) * position,
+                        )
+                for sample_index, sample in enumerate(loop):
+                    mixed[sample_index] += (
+                        sample * quiet_gain * duck_envelope[sample_index]
+                    )
+                ambience_details = {
+                    "mode": ambience_mode,
+                    "duck_db": float(ambience_duck_db),
+                    "attack_ms": 80,
+                    "release_ms": 250,
+                    "active_gaps": 0,
+                }
+            else:
+                fade_frames = round(0.200 * MASTER_SAMPLE_RATE)
+                active_gaps = 0
+                for index in range(len(dialogue_intervals) - 1):
+                    gap_start = dialogue_intervals[index][1]
+                    gap_end = dialogue_intervals[index + 1][0]
+                    gap_length = gap_end - gap_start
+                    if gap_length <= round(0.600 * MASTER_SAMPLE_RATE):
+                        continue
+                    active_gaps += 1
+                    fade = min(fade_frames, gap_length // 2)
+                    for frame in range(gap_start, gap_end):
+                        envelope = 1.0
+                        if fade:
+                            envelope = min(
+                                envelope,
+                                (frame - gap_start + 1) / fade,
+                                (gap_end - frame) / fade,
+                            )
+                        mixed[frame] += (
+                            loop[frame] * quiet_gain * max(0.0, envelope)
+                        )
+                ambience_details = {
+                    "mode": ambience_mode,
+                    "duck_db": None,
+                    "attack_ms": 0,
+                    "release_ms": 0,
+                    "fade_ms": 200,
+                    "minimum_gap_ms": 600,
+                    "active_gaps": active_gaps,
+                }
+            cue_statuses.append({
+                "kind": "ambience",
+                "status": "mixed_with_equal_power_loop",
+                "crossfade_ms": ambience_crossfade_ms,
+                **ambience_details,
+            })
+        else:
+            cue_statuses.append({
+                "kind": "ambience",
+                "status": ambience_warning,
+            })
+
+    def place_cue(cue, kind):
+        if not isinstance(cue, dict):
+            raise AudioMixError(f"The {kind} cue is invalid.")
+        audio = cue.get("audio")
+        essential = cue.get("essential") is True
+        anchor = str(cue.get("anchor_id", ""))
+        if kind == "sound_effect":
+            groups = cue.get("countable_groups")
+            expected_count = cue.get("expected_count")
+            expected_event_groups = cue.get("expected_event_groups")
+            groups_valid = (
+                groups is None
+                or (
+                    isinstance(groups, list)
+                    and 1 <= len(groups) <= 32
+                    and all(type(group) is int and 1 <= group <= 99 for group in groups)
+                )
+            )
+            event_groups_valid = (
+                expected_event_groups is None
+                or (
+                    isinstance(expected_event_groups, list)
+                    and 1 <= len(expected_event_groups) <= 32
+                    and all(
+                        type(group) is int and 1 <= group <= 99
+                        for group in expected_event_groups
+                    )
+                )
+            )
+            count_valid = (
+                expected_count is None
+                or (
+                    type(expected_count) is int
+                    and expected_count > 0
+                    and groups is not None
+                    and groups_valid
+                    and sum(groups) == expected_count
+                )
+            )
+            event_match_valid = (
+                groups is None
+                and expected_count is None
+                or (
+                    event_groups_valid
+                    and expected_event_groups is not None
+                    and groups == expected_event_groups
+                    and expected_count == sum(expected_event_groups)
+                )
+            )
+            if (
+                anchor not in SFX_ANCHORS
+                or not groups_valid
+                or not event_groups_valid
+                or not count_valid
+                or not event_match_valid
+            ):
+                if essential:
+                    raise EssentialSFXError(
+                        "An essential sound-effect anchor or countable group is invalid."
+                    )
+                cue_statuses.append({
+                    "kind": kind,
+                    "anchor": anchor[:80],
+                    "status": "optional_invalid_anchor_or_groups",
+                })
+                return
+        if not isinstance(audio, bytes):
+            if essential:
+                if kind == "sound_effect":
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} is unavailable."
+                    )
+                raise AudioMixError(f"Required {kind} anchor is unavailable.")
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_missing",
+            })
+            return
+        try:
+            cue_samples = _read_master_wav(audio)
+        except AudioMixError:
+            if essential:
+                if kind == "sound_effect":
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} is corrupt."
+                    ) from None
+                raise
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_corrupt",
+            })
+            return
+        if not cue_samples:
+            if essential:
+                if kind == "sound_effect":
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} is empty."
+                    )
+                raise AudioMixError(f"Required {kind} anchor is empty.")
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_empty",
+            })
+            return
+        if kind == "sound_effect":
+            peak = max((abs(sample) for sample in cue_samples), default=0)
+            rms = math.sqrt(
+                sum(sample * sample for sample in cue_samples)
+                / max(1, len(cue_samples))
+            )
+            if peak < 64 or rms < 16:
+                if essential:
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} is silent."
+                    )
+                cue_statuses.append({
+                    "kind": kind,
+                    "anchor": anchor[:80],
+                    "status": "optional_silent",
+                })
+                return
+        offset = cue.get("start_seconds", 0.0)
+        duration = cue.get("duration_seconds")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, (int, float))
+            or not math.isfinite(offset)
+            or offset < 0
+            or isinstance(duration, bool)
+            or (duration is not None and (
+                not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration <= 0
+            ))
+        ):
+            if essential and kind == "sound_effect":
+                raise EssentialSFXError(
+                    f"Required sound-effect anchor {anchor} has invalid timing."
+                )
+            raise AudioMixError(f"The {kind} cue timing is invalid.")
+        start = round(float(offset) * MASTER_SAMPLE_RATE)
+        count = len(cue_samples)
+        if duration is not None:
+            count = min(count, round(float(duration) * MASTER_SAMPLE_RATE))
+        end = start + count
+        if end > len(mixed):
+            if essential:
+                if kind == "sound_effect":
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} is outside its authored event."
+                    )
+                raise AudioMixError(f"Required {kind} cue is outside its authored event.")
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_timing_out_of_range",
+            })
+            return
+        overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
+        speech_overlap = any(
+            start < dialogue_end and end > dialogue_start
+            for dialogue_start, dialogue_end in dialogue_intervals
+        )
+        if kind == "music" and overlap_behavior == "between_dialogue_only" and speech_overlap:
+            if cue.get("essential") is True:
+                raise AudioMixError("Required music is timed under dialogue.")
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_music_skipped_under_dialogue",
+            })
+            return
+        gain = gain_from_db(float(cue.get("gain_db", -18.0)))
+        duck_gain = gain_from_db(float(cue.get("duck_db", -10.0)))
+        interval_index = 0
+        for offset_index in range(count):
+            sample_index = start + offset_index
+            while (
+                interval_index < len(dialogue_intervals)
+                and sample_index >= dialogue_intervals[interval_index][1]
+            ):
+                interval_index += 1
+            speaking = (
+                interval_index < len(dialogue_intervals)
+                and dialogue_intervals[interval_index][0] <= sample_index
+                < dialogue_intervals[interval_index][1]
+            )
+            scale = duck_gain if speaking and overlap_behavior == "duck_under_dialogue" else 1.0
+            mixed[sample_index] += cue_samples[offset_index] * gain * scale
+        cue_statuses.append({
+            "kind": kind,
+            "anchor": anchor[:80],
+            "status": "mixed",
+            "start_seconds": round(float(offset), 3),
+            "duration_seconds": round(count / MASTER_SAMPLE_RATE, 3),
+        })
+
+    for cue in sound_effects:
+        place_cue(cue, "sound_effect")
+    for cue in music_cues:
+        place_cue(cue, "music")
+
+    peak = max((abs(value) for value in mixed), default=0.0)
+    output_gain = min(1.0, 30000 / peak) if peak else 1.0
+    rendered = array("h", (
+        max(-32768, min(32767, round(value * output_gain)))
+        for value in mixed
+    ))
+    result = _master_wav_bytes(rendered)
+    if diagnostics is not None:
+        diagnostics.clear()
+        diagnostics.update({
+            "sample_rate_hz": MASTER_SAMPLE_RATE,
+            "channels": 1,
+            "sample_width_bytes": 2,
+            "duration_seconds": round(len(rendered) / MASTER_SAMPLE_RATE, 3),
+            "turn_gap_ms": turn_gap_ms,
+            "ambience_crossfade_ms": ambience_crossfade_ms,
+            "ambience_mode": ambience_mode,
+            "speakers": speaker_trace,
+            "cues": cue_statuses,
+            "master_filtering": "none",
+            "master_headroom_gain_db": round(
+                20 * math.log10(output_gain), 2
+            ) if output_gain else None,
+        })
+    return result
+
+
 __all__ = [
     "AudioMixError",
     "BLOCK_FRAMES",
     "DEFAULT_MIX_SETTINGS",
+    "EssentialSFXError",
     "MAX_MIX_CUES",
     "MAX_MIX_DURATION_SECONDS",
+    "MASTER_SAMPLE_RATE",
+    "SFX_ANCHORS",
     "gain_from_db",
+    "mix_authored_script",
     "mix_cache_key",
     "mix_telephone_wav",
 ]

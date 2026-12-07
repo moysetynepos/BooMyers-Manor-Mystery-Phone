@@ -1,0 +1,2954 @@
+"""Reviewed authored-script batch production with explicit provider safeguards."""
+
+import copy
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import wave
+import zipfile
+
+if __package__:
+    from . import audio_collections, audio_library, audio_mixer, prepared_adventures
+    from .provider_audio import (
+        AudioProviderClient,
+        BillingUncertainTimeoutError,
+        GeminiAudioProvider,
+        LYRIA_MODELS,
+        MockAudioProvider,
+        ProviderAudioError,
+        TTS_MODELS,
+    )
+else:
+    import audio_collections
+    import audio_library
+    import audio_mixer
+    import prepared_adventures
+    from provider_audio import (
+        AudioProviderClient,
+        BillingUncertainTimeoutError,
+        GeminiAudioProvider,
+        LYRIA_MODELS,
+        MockAudioProvider,
+        ProviderAudioError,
+        TTS_MODELS,
+    )
+
+
+MIN_FREE_DISK_BYTES = 2 * 1024**3
+MAX_PROVIDER_REQUESTS = 10000
+TTS_PRICE_PER_MILLION_TEXT_TOKENS = 0.50
+TTS_PRICE_PER_MILLION_AUDIO_TOKENS = 9.00
+TTS_PRICING_SOURCE = "https://cloud.google.com/text-to-speech/pricing"
+MAX_EVENTS = 512
+MAX_SCRIPT_TURNS = 128
+MAX_MUSIC_CUES = 32
+SFX_ANCHORS = audio_mixer.SFX_ANCHORS
+TERMINAL_STATES = {
+    "completed",
+    "needs_review",
+    "failed",
+    "billing_uncertain",
+    "cancelled",
+}
+CHRISTMAS_GUARD = (
+    "christmas",
+    "xmas",
+    "december 25",
+    "december 24",
+    "eve 2026",
+    "christmas eve 2026",
+    "save santa",
+)
+CHRISTMAS_MUSIC_THEMES = {
+    "save_santa",
+    "christmas_murder_mystery",
+    "christmas_ghost_story",
+}
+CHRISTMAS_SECRET_GUARD = (
+    "christmas eve 2026",
+    "december 24 2026",
+    "secret christmas eve",
+    "save santa plot",
+)
+WINTER_MUSIC_GUIDANCE = (
+    "Favor original warm piano and strings with restrained sleigh bells, "
+    "celesta or glockenspiel and nostalgic Christmas-film orchestration; "
+    "avoid panpipe leads and do not reference any story, plot, character, or answer."
+)
+MUSIC_DURATION_RANGES = {
+    "opening_signature": (3.0, 8.0),
+    "transition": (1.0, 4.0),
+    "motif": (1.0, 4.0),
+    "sting": (1.0, 4.0),
+    "success_closing": (5.0, 12.0),
+    "failure_closing": (3.0, 10.0),
+}
+_WORKER_GUARD = threading.Lock()
+
+
+class BatchProductionError(ValueError):
+    """A safe, actionable authored-script production error."""
+
+    def __init__(self, code, message, *, stage="validation"):
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+
+
+def _canonical_json(value):
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write(path, content, *, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}-",
+        suffix=".pending",
+        dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+        if os.name == "posix":
+            os.chmod(temporary_name, mode)
+        os.replace(temporary_name, path)
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _no_christmas_material(value):
+    if isinstance(value, dict):
+        return any(_no_christmas_material(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_no_christmas_material(item) for item in value)
+    if isinstance(value, str):
+        lowered = value.casefold()
+        return any(term in lowered for term in CHRISTMAS_GUARD)
+    return False
+
+
+def _read_source(value):
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    path = Path(value)
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise BatchProductionError(
+            "authored_source_unreadable",
+            "The authored adventure source could not be read as UTF-8 JSON.",
+        ) from None
+    if not isinstance(result, dict):
+        raise BatchProductionError(
+            "authored_source_invalid",
+            "The authored adventure source must be a JSON object.",
+        )
+    return result
+
+
+def _safe_prompt(prompt, answers, *, seasonal_music=False):
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+        raise BatchProductionError(
+            "music_prompt_invalid",
+            "A music direction is empty or exceeds the supported length.",
+        )
+    lowered = prompt.casefold()
+    if any(term in lowered for term in CHRISTMAS_SECRET_GUARD):
+        raise BatchProductionError(
+            "special_prompt_blocked",
+            "Christmas Eve 2026 story or other guarded special-event material is not permitted.",
+        )
+    if any(answer and answer in prompt for answer in answers):
+        raise BatchProductionError(
+            "music_prompt_contains_answer",
+            "A music direction contains puzzle-answer material and was blocked.",
+        )
+    allowed_negation = re_sub_nonimitation(prompt)
+    if re_contains_protected_imitation(allowed_negation):
+        raise BatchProductionError(
+            "music_prompt_imitation_blocked",
+            "A music direction must describe original sound without naming protected works.",
+        )
+    if re.search(r"\bpanpipes?\b", lowered) and not re.search(
+        r"\b(?:no|without|avoid|exclude|never|do not use)\s+(?:any\s+)?panpipes?\b",
+        lowered,
+    ):
+        raise BatchProductionError(
+            "panpipe_lead_blocked",
+            "Panpipe leads are not permitted in authored music directions.",
+        )
+    result = prompt.strip()
+    if seasonal_music and WINTER_MUSIC_GUIDANCE.casefold() not in lowered:
+        result = f"{result} {WINTER_MUSIC_GUIDANCE}"
+    if len(result) > 4000:
+        raise BatchProductionError(
+            "music_prompt_invalid",
+            "The guarded music direction exceeds the supported length.",
+        )
+    return result
+
+
+def _contains_guarded_story_material(adventure, production):
+    reviewed_production = copy.deepcopy(production)
+    if isinstance(reviewed_production, dict):
+        cues = reviewed_production.get("music_cues")
+        if isinstance(cues, list):
+            for cue in cues:
+                if isinstance(cue, dict):
+                    cue.pop("prompt", None)
+    return _no_christmas_material({
+        "adventure": adventure,
+        "production": reviewed_production,
+    })
+
+
+def re_sub_nonimitation(value):
+    return re.sub(
+        r"\b(?:do not|don't|never)\s+(?:imitate|copy)\b",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+
+
+def re_contains_protected_imitation(value):
+    import re
+
+    return re.search(
+        r"\b(?:imitate|copy|sound like|in the style of)\b",
+        value,
+        re.IGNORECASE,
+    ) is not None
+
+
+def _character_table(adventure):
+    characters = adventure.get("characters")
+    if not isinstance(characters, list) or not characters:
+        raise BatchProductionError(
+            "characters_missing",
+            "The authored script must identify its speaking characters.",
+        )
+    case = adventure.get("case", {})
+    direction_entries = case.get("character_voice_directions")
+    if direction_entries is not None and not isinstance(direction_entries, list):
+        raise BatchProductionError(
+            "character_direction_invalid",
+            "Per-character voice directions must be a list.",
+        )
+    directions = {}
+    for entry in direction_entries or []:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("speaker"), str)
+            or not entry["speaker"].strip()
+            or not isinstance(entry.get("direction"), str)
+            or not entry["direction"].strip()
+            or len(entry["direction"]) > 500
+        ):
+            raise BatchProductionError(
+                "character_direction_invalid",
+                "A per-character voice direction is invalid.",
+            )
+        key = re.sub(r"[^a-z0-9]+", "", entry["speaker"].casefold())
+        if key in directions:
+            raise BatchProductionError(
+                "character_direction_invalid",
+                "A speaker has more than one per-character voice direction.",
+            )
+        directions[key] = entry
+    table = {}
+    operators = []
+    matched_directions = set()
+    for character in characters:
+        if not isinstance(character, dict):
+            raise BatchProductionError(
+                "character_invalid",
+                "A character record is invalid.",
+            )
+        character = copy.deepcopy(character)
+        name = character.get("name", character.get("id", ""))
+        keys = {
+            re.sub(r"[^a-z0-9]+", "", str(value).casefold())
+            for value in (character.get("id", ""), name)
+        }
+        matched_direction = next((key for key in keys if key in directions), None)
+        direction_entry = directions.get(matched_direction)
+        if direction_entry is not None:
+            matched_directions.add(matched_direction)
+            character["performance_direction"] = direction_entry["direction"]
+            supplied_voice = direction_entry.get(
+                "voice_id",
+                direction_entry.get("voice"),
+            )
+            if supplied_voice is not None:
+                character["voice_id"] = supplied_voice
+        character_id = character.get("id")
+        role = character.get("role")
+        voice = character.get("voice_id")
+        if (
+            not isinstance(character_id, str)
+            or not character_id
+            or character_id in table
+            or role not in {"operator", "narrator", "character"}
+            or not isinstance(voice, str)
+            or not voice.strip()
+            or len(voice) > 120
+            or not isinstance(character.get("performance_direction"), str)
+            or len(character.get("performance_direction", "")) > 500
+        ):
+            raise BatchProductionError(
+                "character_invalid",
+                "Every speaker needs a unique identity, voice, role, and direction.",
+            )
+        if role == "operator":
+            operators.append(character)
+            if voice != "Kore":
+                raise BatchProductionError(
+                    "operator_voice_invalid",
+                    "The Operator must use Kore.",
+                )
+        elif voice == "Kore":
+            raise BatchProductionError(
+                "kore_role_restricted",
+                "Kore is reserved exclusively for the Operator role.",
+            )
+        table[character_id] = character
+    if set(directions) - matched_directions:
+        raise BatchProductionError(
+            "character_direction_invalid",
+            "A per-character voice direction refers to an unknown speaker.",
+        )
+    if len(operators) != 1:
+        raise BatchProductionError(
+            "operator_identity_invalid",
+            "The authored script must identify exactly one Operator.",
+        )
+    return table, operators[0]
+
+
+def _case_script(adventure, production, required_events):
+    case = adventure["case"]
+    characters, operator = _character_table(adventure)
+    non_operators = [
+        character for character in characters.values()
+        if character["role"] != "operator"
+    ]
+    default_caller = non_operators[0] if non_operators else operator
+    stages = case.get("stages", [])
+    custom = production.get("event_scripts", {})
+    if not isinstance(custom, dict) or set(custom) - set(required_events):
+        raise BatchProductionError(
+            "event_script_invalid",
+            "Authored event scripts contain an unsupported playback event.",
+        )
+    audio_script = production.get("audio_script")
+    if audio_script is not None:
+        schema_version = (
+            audio_script.get("schema_version", 1)
+            if isinstance(audio_script, dict)
+            else None
+        )
+        if (
+            not isinstance(audio_script, dict)
+            or set(audio_script) - {"schema_version", "events"}
+            or type(schema_version) is not int
+            or schema_version != 1
+            or not isinstance(audio_script.get("events"), dict)
+            or set(audio_script["events"]) - set(required_events)
+        ):
+            raise BatchProductionError(
+                "audio_script_invalid",
+                "The optional sources/audio_script.json must use the supported event-script schema.",
+            )
+        if set(custom) & set(audio_script["events"]):
+            raise BatchProductionError(
+                "audio_script_invalid",
+                "An event cannot be authored in both script inputs.",
+            )
+        custom = {**custom, **audio_script["events"]}
+
+    def turn(speaker, text):
+        if isinstance(speaker, str):
+            matches = [
+                character for character in characters.values()
+                if character["id"] == speaker or character["name"] == speaker
+            ]
+            speaker = matches[0] if matches else None
+        if not isinstance(speaker, dict) or speaker.get("id") not in characters:
+            raise BatchProductionError(
+                "event_speaker_invalid",
+                "An authored dialogue turn refers to an unknown character.",
+            )
+        if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+            raise BatchProductionError(
+                "event_text_invalid",
+                "An authored dialogue turn is empty or too long.",
+            )
+        return {
+            "speaker_id": speaker["id"],
+            "role": speaker["role"],
+            "voice_id": speaker["voice_id"],
+            "performance_direction": speaker["performance_direction"],
+            "text": text.strip(),
+        }
+
+    first_stage = stages[0]
+    scripts = {}
+    for event_id in required_events:
+        if event_id in custom:
+            custom_turns = custom[event_id]
+            if not isinstance(custom_turns, list) or not 1 <= len(custom_turns) <= MAX_SCRIPT_TURNS:
+                raise BatchProductionError(
+                    "event_script_invalid",
+                    "Each authored event requires between 1 and 128 dialogue turns.",
+                )
+            scripts[event_id] = [
+                turn(item.get("speaker"), item.get("text"))
+                for item in custom_turns
+                if isinstance(item, dict) and set(item) == {"speaker", "text"}
+            ]
+            if len(scripts[event_id]) != len(custom_turns):
+                raise BatchProductionError(
+                    "event_script_invalid",
+                    "Each authored dialogue turn must identify a speaker and text.",
+                )
+            continue
+        operator_line = operator
+        caller_line = default_caller
+        lines = []
+        if event_id == "opening":
+            lines = [turn(operator_line, case["operator_intro"])]
+        elif event_id == "directory":
+            summary = case.get("case_summary") or case["case_title"]
+            lines = [turn(operator_line, f"The directory describes this case: {summary}")]
+        elif event_id == "pause":
+            lines = [turn(operator_line, "Your case is safely paused. You may resume when ready.")]
+        elif event_id == "ending:success":
+            lines = [
+                turn(operator_line, case["victory_operator"]),
+                turn(caller_line, case["victory_caller"]),
+            ]
+        elif event_id.startswith("stage:"):
+            index = int(event_id.split(":")[1]) - 1
+            stage = stages[index]
+            lines = [turn(caller_line, stage["caller_speech"])]
+        elif event_id.startswith("recap:"):
+            stage = stages[int(event_id.split(":")[1]) - 1]
+            lines = [turn(operator_line, stage["recap"])]
+        elif event_id.startswith(("replay:", "resume:")):
+            stage = stages[int(event_id.split(":")[1]) - 1]
+            lines = [turn(caller_line, stage["caller_speech"])]
+        elif event_id.startswith("hint:"):
+            _, stage_number, hint_number = event_id.split(":")
+            stage = stages[int(stage_number) - 1]
+            lines = [turn(operator_line, stage["hints"][int(hint_number) - 1])]
+        elif event_id.startswith("wrong:"):
+            remaining = int(event_id.split(":")[1])
+            reactions = first_stage.get("wrong_reactions", [])
+            reaction_index = max(0, min(len(reactions) - 1, 4 - remaining))
+            reaction = reactions[reaction_index] if reactions else "The line is quiet for a moment."
+            lines = [turn(caller_line, reaction)]
+        elif event_id.startswith("correct:"):
+            stage = stages[int(event_id.split(":")[1]) - 1]
+            transitions = stage.get("success_transition", [])
+            lines = [
+                turn(item["speaker"], item["text"])
+                for item in transitions
+            ]
+            if not lines:
+                lines = [turn(operator_line, "That evidence is recorded. The next part of the case follows.")]
+        elif event_id.startswith("ending:failure:"):
+            stage_number = int(event_id.rsplit(":", 1)[1])
+            endings = case["failure_endings"]
+            lines = [turn(caller_line, endings[(stage_number - 1) % len(endings)])]
+        elif event_id.startswith("give_up:"):
+            lines = [turn(caller_line, case["bad_ending_villain"])]
+        else:
+            lines = [turn(operator_line, "The line is quiet for a moment.")]
+        scripts[event_id] = lines
+    for event_id, lines in scripts.items():
+        if not lines:
+            raise BatchProductionError(
+                "event_script_empty",
+                "A required playback event contains no authored speech.",
+            )
+    return scripts, characters, operator
+
+
+def _eligible_reusable_phrase(library, turn, phrase_by_text):
+    if turn["role"] != "operator" or turn["voice_id"] != "Kore":
+        return None
+    phrase = phrase_by_text.get(turn["text"])
+    if not phrase:
+        return None
+    asset = library.get_asset(phrase["id"])
+    if (
+        not asset
+        or asset.get("id") != phrase["id"]
+        or asset.get("category") != "reusable_speech"
+        or asset.get("speech_voice") != "Kore"
+        or asset.get("speech_key") != phrase["speech_key"]
+        or asset.get("speech_text_sha256")
+        != audio_library.reusable_speech_text_sha256(phrase["text"])
+        or not asset.get("enabled")
+        or asset.get("technical_metadata", {}).get("approval_status") != "approved"
+        or not library._has_valid_recording(asset)
+    ):
+        return None
+    return asset
+
+
+def _safe_asset_audio(library, asset_id, theme_id, *, expected_categories=None):
+    if not isinstance(asset_id, str) or not asset_id:
+        return None
+    asset = library.get_asset(asset_id)
+    if not asset or (
+        expected_categories is not None
+        and asset.get("category") not in expected_categories
+    ):
+        return None
+    technical = asset.get("technical_metadata", {})
+    is_reusable_speech = asset.get("category") == "reusable_speech"
+    if (
+        not asset.get("enabled")
+        or technical.get("approval_status") != "approved"
+        or (
+            is_reusable_speech
+            and (
+                expected_categories is None
+                or "reusable_speech" not in expected_categories
+            )
+        )
+        or not library._has_valid_recording(asset)
+    ):
+        return None
+    try:
+        return {
+            "asset": asset,
+            "audio": library.read_audio(asset_id, kind="master"),
+        }
+    except (OSError, audio_library.AudioLibraryError):
+        return None
+
+
+def _sfx_anchor_event_defaults(event_ids):
+    first_stage = next(
+        (event_id for event_id in event_ids if event_id.startswith("stage:")),
+        "opening",
+    )
+    return {
+        "scene_opening": "opening",
+        "before_dialogue": "opening",
+        "between_segments": first_stage,
+        "character_arrival": first_stage,
+        "after_dialogue": "ending:success",
+        "scene_ending": "ending:success",
+        "dramatic_interruption": first_stage,
+    }
+
+
+def _read_wav_duration(content):
+    try:
+        with wave.open(__import__("io").BytesIO(content), "rb") as wav:
+            if (
+                wav.getnchannels() != 1
+                or wav.getsampwidth() != 2
+                or wav.getcomptype() != "NONE"
+                or wav.getframerate() != audio_mixer.MASTER_SAMPLE_RATE
+                or wav.getnframes() <= 0
+            ):
+                return None
+            return wav.getnframes() / wav.getframerate()
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def _pcm_to_wav(pcm):
+    import io
+
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(audio_mixer.MASTER_SAMPLE_RATE)
+        target.writeframes(pcm)
+    return stream.getvalue()
+
+
+def _wav_8khz(samples):
+    import io
+    import struct
+
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(8000)
+        target.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return stream.getvalue()
+
+
+def _safe_job(job):
+    keys = (
+        "job_id",
+        "plan_hash",
+        "mode",
+        "status",
+        "stage",
+        "completed_items",
+        "total_items",
+        "event_count",
+        "request_count",
+        "requests_started",
+        "reused_count",
+        "warnings",
+        "started_at",
+        "updated_at",
+        "report_available",
+        "package_available",
+        "outcome",
+        "next_action",
+    )
+    result = {key: copy.deepcopy(job.get(key)) for key in keys if key in job}
+    result["billing_uncertain"] = job.get("status") == "billing_uncertain"
+    result["max_requests"] = job.get("hard_request_limit", 0)
+    result["max_provider_requests"] = job.get("hard_request_limit", 0)
+    result["report_available"] = job.get("report_available") is True
+    result["package_available"] = job.get("package_available") is True
+    return result
+
+
+class BatchProducer:
+    """Plan, checkpoint, run, review, and package authored adventure audio."""
+
+    def __init__(
+        self,
+        library,
+        data_root,
+        *,
+        store=None,
+        provider=None,
+        disk_usage=shutil.disk_usage,
+        ffmpeg_path=None,
+    ):
+        self.library = library
+        self.root = Path(data_root).resolve()
+        self.batch_root = self.root / "batch_production"
+        self.plans_root = self.batch_root / "plans"
+        self.jobs_root = self.root / "preparation-progress"
+        self.cache_root = self.batch_root / "cache"
+        self.packages_root = self.batch_root / "packages"
+        self.reports_root = self.batch_root / "reports"
+        self.recovery_root = self.root / "generation-recovery"
+        for directory in (
+            self.batch_root,
+            self.plans_root,
+            self.jobs_root,
+            self.cache_root,
+            self.packages_root,
+            self.reports_root,
+            self.recovery_root,
+        ):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._legacy_jobs_roots = tuple(dict.fromkeys((
+            self.root / "jobs",
+            self.batch_root / "jobs",
+            self.batch_root / "preparation-progress",
+        )))
+        self._legacy_recovery_roots = tuple(dict.fromkeys((
+            self.batch_root / "generation-recovery",
+        )))
+        self._migrate_legacy_checkpoints()
+        self.store = store
+        self.provider = provider
+        self.disk_usage = disk_usage
+        self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
+        self._lock = threading.RLock()
+        self._worker = None
+        self._process_lock_descriptor = None
+        self._pause_requested = threading.Event()
+        self._cancel_requested = threading.Event()
+        self._recover_orphans()
+
+    def create_plan(self, adventure, production=None):
+        try:
+            result = self._create_plan(adventure, production)
+        except BatchProductionError as error:
+            self._write_preparation_failure(error.code, error.stage)
+            raise
+        except Exception:
+            self._write_preparation_failure("local_plan_failure", "plan")
+            raise BatchProductionError(
+                "local_plan_failure",
+                "The local batch plan could not be saved or validated.",
+                stage="plan",
+            ) from None
+        self._write_plan_report(result)
+        return result
+
+    def _create_plan(self, adventure, production=None):
+        source = _read_source(adventure)
+        production = copy.deepcopy(production or {})
+        if not isinstance(production, dict):
+            raise BatchProductionError(
+                "production_script_invalid",
+                "Production instructions must be a JSON object.",
+            )
+        if _contains_guarded_story_material(source, production):
+            raise BatchProductionError(
+                "guarded_special_content",
+                "Christmas story and guarded special-event content is not accepted; seasonal music directions are handled separately.",
+            )
+        try:
+            adventure_id, revision, _ = prepared_adventures._validate_metadata(source)
+            case = prepared_adventures._validate_case(source, adventure_id, revision)
+            prepared_adventures._validate_reviews(source, adventure_id, revision)
+        except prepared_adventures.PreparedAdventureError:
+            raise BatchProductionError(
+                "editorial_or_puzzle_review_invalid",
+                "Approved editorial and puzzle reviews from distinct reviewers are required.",
+                stage="review",
+            ) from None
+        if source.get("event_kind") not in {"ordinary", "special"}:
+            raise BatchProductionError(
+                "event_kind_invalid",
+                "The event kind must be ordinary or special.",
+            )
+        initial_state = production.get("initial_state", False)
+        if initial_state is not False:
+            raise BatchProductionError(
+                "initial_state_forbidden",
+                "Special production jobs must start inactive.",
+            )
+        required = prepared_adventures.required_playback_events(case)
+        if (
+            not required
+            or len(required) > MAX_EVENTS
+            or len(set(required)) != len(required)
+        ):
+            raise BatchProductionError(
+                "required_events_invalid",
+                "The authored case does not produce a bounded playback-event set.",
+            )
+        expected = 7 + 10 * len(case.get("stages", ()))
+        if len(required) != expected:
+            raise BatchProductionError(
+                "required_event_count_invalid",
+                "The case must contain the complete 7 + 10N playback event set.",
+            )
+        scripts, characters, operator = _case_script(source, production, required)
+        authored_audio_script = production.get("audio_script")
+        legacy_event_scripts = production.get("event_scripts", {})
+        if authored_audio_script is None and legacy_event_scripts:
+            authored_audio_script = {
+                "schema_version": 1,
+                "events": copy.deepcopy(legacy_event_scripts),
+            }
+        answers = [
+            str(stage.get("answer", ""))
+            for stage in case.get("stages", [])
+            if isinstance(stage, dict)
+        ]
+        phrase_by_text = {
+            phrase["text"]: phrase
+            for phrase in audio_collections.operator_phrase_manifest()
+        }
+        counts = {
+            model: {"reuse": 0, "billable": 0}
+            for model in sorted(TTS_MODELS | LYRIA_MODELS)
+        }
+        reusable_by_turn = {}
+        offline_assets = production.get("offline_assets", {})
+        if not isinstance(offline_assets, dict) or set(offline_assets) - set(required):
+            raise BatchProductionError(
+                "offline_asset_map_invalid",
+                "Offline recording references must use required playback events.",
+            )
+        tts_model = production.get("tts_model", "gemini-3.8-flash-tts")
+        if tts_model not in TTS_MODELS:
+            raise BatchProductionError(
+                "tts_model_invalid",
+                "The selected speech model is unsupported.",
+            )
+        for event_id, turns in scripts.items():
+            supplied = offline_assets.get(event_id)
+            if supplied is not None and (
+                not isinstance(supplied, list) or len(supplied) != len(turns)
+            ):
+                raise BatchProductionError(
+                    "offline_asset_map_invalid",
+                    "Each offline event must map one approved local recording per turn.",
+                )
+            for turn_index, turn in enumerate(turns):
+                if any(answer and answer in turn["text"] for answer in answers):
+                    raise BatchProductionError(
+                        "spoken_answer_blocked",
+                        "An authored playback line contains a puzzle answer and was blocked.",
+                    )
+                reusable = _eligible_reusable_phrase(
+                    self.library, turn, phrase_by_text
+                )
+                asset_id = reusable["id"] if reusable else None
+                if supplied is not None:
+                    candidate_id = supplied[turn_index]
+                    candidate = _safe_asset_audio(
+                        self.library,
+                        candidate_id,
+                        source["metadata"]["theme_id"],
+                        expected_categories={"reusable_speech"},
+                    )
+                    expected_hash = audio_library.reusable_speech_text_sha256(
+                        turn["text"]
+                    )
+                    if (
+                        candidate
+                        and candidate["asset"].get("speech_text_sha256") == expected_hash
+                        and candidate["asset"].get("speech_voice") == turn["voice_id"]
+                        and (
+                            turn["voice_id"] != "Kore"
+                            or (
+                                reusable is not None
+                                and candidate_id == reusable["id"]
+                            )
+                        )
+                    ):
+                        asset_id = candidate_id
+                reusable_by_turn[f"{event_id}\0{turn_index}"] = asset_id
+                counts[tts_model]["reuse" if asset_id else "billable"] += 1
+        if len(scripts) != len(required):
+            raise BatchProductionError(
+                "required_events_invalid",
+                "The resolved authored script does not match all required playback events.",
+            )
+        turn_gap_ms = production.get(
+            "turn_pause_ms",
+            production.get("turn_gap_ms", 300),
+        )
+        if type(turn_gap_ms) is not int or not 0 <= turn_gap_ms <= 2000:
+            raise BatchProductionError(
+                "turn_gap_invalid",
+                "The configured dialogue pause must be between 0 and 2000 milliseconds.",
+            )
+        ambience_crossfade_ms = production.get("ambience_crossfade_ms", 150)
+        if type(ambience_crossfade_ms) is not int or ambience_crossfade_ms != 150:
+            raise BatchProductionError(
+                "ambience_crossfade_invalid",
+                "Looped ambience must use the 150-millisecond equal-power crossfade.",
+            )
+        sfx = production.get("sfx_anchors", {})
+        if not isinstance(sfx, dict) or set(sfx) - set(SFX_ANCHORS):
+            raise BatchProductionError(
+                "sfx_anchor_invalid",
+                "The seven supported sound-effect anchors must be used.",
+            )
+        sfx = {anchor: sfx.get(anchor, {}) for anchor in SFX_ANCHORS}
+        anchor_event_defaults = _sfx_anchor_event_defaults(required)
+        countable_event_groups = {
+            f"stage:{index}": list(specification["groups"])
+            for index, stage in enumerate(case.get("stages", ()), start=1)
+            if isinstance(stage, dict)
+            for specification in (
+                stage.get("sound_puzzle")
+                or stage.get("countable_audio_clue"),
+            )
+            if isinstance(specification, dict)
+            and isinstance(specification.get("groups"), list)
+        }
+        warnings = []
+        for anchor, cue in sfx.items():
+            if not isinstance(cue, dict):
+                raise BatchProductionError(
+                    "sfx_anchor_invalid",
+                    "Every sound-effect anchor must be an object.",
+                )
+            if set(cue) - {
+                "asset_id",
+                "essential",
+                "event_id",
+                "start_seconds",
+                "gain_db",
+                "speech_overlap_behavior",
+                "countable_groups",
+                "expected_count",
+            }:
+                raise BatchProductionError(
+                    "sfx_anchor_invalid",
+                    "A sound-effect anchor contains unsupported fields.",
+                )
+            if "essential" in cue and type(cue["essential"]) is not bool:
+                raise BatchProductionError(
+                    "sfx_anchor_invalid",
+                    "Sound-effect essential flags must be true or false.",
+                )
+            groups = cue.get("countable_groups")
+            expected_count = cue.get("expected_count")
+            valid_groups = (
+                groups is None
+                or (
+                    isinstance(groups, list)
+                    and 1 <= len(groups) <= 32
+                    and all(type(group) is int and 1 <= group <= 99 for group in groups)
+                )
+            )
+            valid_expected_count = (
+                expected_count is None
+                or (
+                    type(expected_count) is int
+                    and expected_count > 0
+                    and groups is not None
+                    and valid_groups
+                    and sum(groups) == expected_count
+                )
+            )
+            if not valid_groups or not valid_expected_count:
+                raise BatchProductionError(
+                    "sfx_countable_groups_invalid",
+                    "Sound-effect countable groups do not match their expected count.",
+                )
+            event_id = cue.get("event_id", anchor_event_defaults[anchor])
+            if not isinstance(event_id, str) or event_id not in required:
+                raise BatchProductionError(
+                    "sfx_anchor_timing_invalid",
+                    "A sound-effect anchor references an unknown event.",
+                )
+            expected_event_groups = countable_event_groups.get(event_id)
+            if groups is not None or expected_count is not None:
+                if (
+                    expected_event_groups is None
+                    or groups != expected_event_groups
+                    or expected_count != sum(expected_event_groups)
+                ):
+                    raise BatchProductionError(
+                        "sfx_countable_groups_invalid",
+                        "Countable sound groups must match the validated groups for their playback event.",
+                    )
+                cue["_expected_event_groups"] = expected_event_groups
+            cue["event_id"] = event_id
+            gain = cue.get("gain_db", -18.0)
+            if (
+                isinstance(gain, bool)
+                or not isinstance(gain, (int, float))
+                or not math.isfinite(gain)
+                or not -60 <= gain <= 24
+            ):
+                raise BatchProductionError(
+                    "sfx_anchor_invalid",
+                    "Sound-effect gain must be between -60 and +24 dB.",
+                )
+            start_seconds = cue.get("start_seconds", 0.0)
+            if (
+                isinstance(start_seconds, bool)
+                or not isinstance(start_seconds, (int, float))
+                or not math.isfinite(start_seconds)
+                or start_seconds < 0
+                or cue.get(
+                    "speech_overlap_behavior",
+                    "between_dialogue_only",
+                ) not in audio_library.SPEECH_OVERLAP_BEHAVIORS
+            ):
+                raise BatchProductionError(
+                    "sfx_anchor_timing_invalid",
+                    "Sound-effect timing or overlap behavior is invalid.",
+                )
+            asset = _safe_asset_audio(
+                self.library,
+                cue.get("asset_id"),
+                source["metadata"]["theme_id"],
+            )
+            if asset is None and cue.get("essential") is True:
+                raise BatchProductionError(
+                    "essential_sfx_missing",
+                    "A required sound-effect anchor has no approved local recording.",
+                )
+            if not asset:
+                warnings.append(f"optional_sfx_missing:{anchor}")
+
+        production["sfx_anchors"] = sfx
+        ambience = production.get("ambience")
+        if ambience is not None:
+            if not isinstance(ambience, dict) or set(ambience) - {
+                "asset_id",
+                "essential",
+                "gain_db",
+                "duck_db",
+                "mode",
+            }:
+                raise BatchProductionError(
+                    "ambience_invalid",
+                    "The ambience instruction contains unsupported fields.",
+                )
+            if "essential" in ambience and type(ambience["essential"]) is not bool:
+                raise BatchProductionError(
+                    "ambience_invalid",
+                    "Ambience essential flag must be true or false.",
+                )
+            ambience_mode = ambience.get("mode", "under_dialogue")
+            if ambience_mode not in {"under_dialogue", "between_dialogue_only"}:
+                raise BatchProductionError(
+                    "ambience_invalid",
+                    "Choose under_dialogue or between_dialogue_only ambience.",
+                )
+            for name, default, minimum, maximum in (
+                ("gain_db", -24.0, -60.0, 0.0),
+                ("duck_db", -16.0, -18.0, -14.0),
+            ):
+                value = ambience.get(name, default)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or not minimum <= value <= maximum
+                ):
+                    raise BatchProductionError(
+                        "ambience_invalid",
+                        "Ambience gain and ducking values are outside supported limits.",
+                    )
+            asset = _safe_asset_audio(
+                self.library,
+                ambience.get("asset_id"),
+                source["metadata"]["theme_id"],
+            )
+            if (
+                asset
+                and asset["asset"].get("loop_suitable") is not True
+            ):
+                asset = None
+            if not asset and ambience.get("essential") is True:
+                raise BatchProductionError(
+                    "essential_ambience_missing",
+                    "Required loop ambience is unavailable or not approved for looping.",
+                )
+            if not asset:
+                warnings.append("optional_ambience_missing")
+
+        music = production.get("music_cues", [])
+        if not isinstance(music, list) or len(music) > MAX_MUSIC_CUES:
+            raise BatchProductionError(
+                "music_cues_invalid",
+                "Music cues must be a list of no more than 32 entries.",
+            )
+        music_plan = []
+        for cue in music:
+            if not isinstance(cue, dict) or set(cue) - {
+                "event_id",
+                "start_seconds",
+                "duration_seconds",
+                "cue_type",
+                "music_type",
+                "asset_id",
+                "prompt",
+                "model",
+                "essential",
+                "gain_db",
+            }:
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "A music cue contains unsupported fields.",
+                )
+            event_id = cue.get("event_id")
+            duration = cue.get("duration_seconds")
+            start = cue.get("start_seconds", 0)
+            default_type = (
+                "opening_signature"
+                if event_id == "opening"
+                else "success_closing"
+                if event_id == "ending:success"
+                else "failure_closing"
+                if isinstance(event_id, str) and event_id.startswith("ending:failure:")
+                else "transition"
+            )
+            supplied_types = {
+                value
+                for value in (cue.get("cue_type"), cue.get("music_type"))
+                if value is not None
+            }
+            if len(supplied_types) > 1:
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "A music cue cannot select conflicting cue types.",
+                )
+            cue_type = next(iter(supplied_types), default_type)
+            duration_range = MUSIC_DURATION_RANGES.get(cue_type)
+            if (
+                event_id not in required
+                or isinstance(start, bool)
+                or not isinstance(start, (int, float))
+                or not math.isfinite(start)
+                or start < 0
+                or isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or not 1 <= duration <= 180
+                or duration_range is None
+                or not duration_range[0] <= duration <= duration_range[1]
+            ):
+                raise BatchProductionError(
+                    "music_timing_invalid",
+                    "Music timing must match the selected cue type's exact duration range.",
+                )
+            if "essential" in cue and type(cue["essential"]) is not bool:
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "Music essential flag must be true or false.",
+                )
+            if "model" in cue and cue["model"] not in LYRIA_MODELS:
+                raise BatchProductionError(
+                    "music_model_invalid",
+                    "The selected Lyria model is unsupported.",
+                )
+            gain = cue.get("gain_db", -18.0)
+            if (
+                isinstance(gain, bool)
+                or not isinstance(gain, (int, float))
+                or not math.isfinite(gain)
+                or not -60 <= gain <= 24
+            ):
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "Music gain must be between -60 and +24 dB.",
+                )
+            asset = _safe_asset_audio(
+                self.library,
+                cue.get("asset_id"),
+                source["metadata"]["theme_id"],
+                expected_categories={"music", "musical_transition"},
+            ) if cue.get("asset_id") else None
+            if cue.get("asset_id") and asset is None and cue.get("essential") is True:
+                raise BatchProductionError(
+                    "essential_music_missing",
+                    "An essential music cue has no approved local recording.",
+                )
+            if asset:
+                model = asset["asset"].get("model")
+                if model in counts:
+                    counts[model]["reuse"] += 1
+                music_plan.append({
+                    **{
+                        "event_id": cue["event_id"],
+                        "start_seconds": float(start),
+                        "duration_seconds": float(duration),
+                        "cue_type": cue_type,
+                    },
+                    "asset_id": cue["asset_id"],
+                    "model": model,
+                    "reuse": True,
+                    "essential": cue.get("essential") is True,
+                    "gain_db": gain,
+                })
+                continue
+            if cue.get("asset_id"):
+                if cue.get("essential") is True:
+                    raise BatchProductionError(
+                        "essential_music_missing",
+                        "An essential music cue has no approved local recording.",
+                    )
+                warnings.append("optional_music_asset_missing")
+            theme_id = str(source["metadata"]["theme_id"]).casefold()
+            seasonal_music = (
+                source["event_kind"] == "special"
+                or theme_id in CHRISTMAS_MUSIC_THEMES
+                or theme_id in {"11", "12", "13"}
+            )
+            prompt = _safe_prompt(
+                cue.get("prompt"),
+                answers,
+                seasonal_music=seasonal_music,
+            )
+            model = audio_collections.select_lyria_model(
+                duration, model_override=cue.get("model")
+            )
+            if model == audio_collections.LYRIA_3_CLIP_MODEL and duration > 30:
+                raise BatchProductionError(
+                    "music_duration_invalid",
+                    "Lyria Clip Preview supports no more than 30 seconds.",
+                )
+            counts[model]["billable"] += 1
+            music_plan.append({
+                "event_id": event_id,
+                "start_seconds": float(start),
+                "duration_seconds": float(duration),
+                "cue_type": cue_type,
+                "model": model,
+                "prompt": prompt,
+                "reuse": False,
+                "essential": cue.get("essential") is True,
+                "gain_db": gain,
+            })
+        billable = sum(item["billable"] for item in counts.values())
+        if billable > MAX_PROVIDER_REQUESTS:
+            raise BatchProductionError(
+                "request_limit_exceeded",
+                "The batch exceeds the maximum supported provider request count.",
+            )
+        music_cost = sum(
+            audio_collections.LYRIA_MODEL_PRICES_USD[model] * counts[model]["billable"]
+            for model in LYRIA_MODELS
+        )
+        flash_tts_text_tokens = 0
+        flash_tts_audio_tokens = 0
+        for event_id, turns in scripts.items():
+            for turn_index, turn in enumerate(turns):
+                if (
+                    tts_model == "gemini-3.8-flash-tts"
+                    and not reusable_by_turn.get(f"{event_id}\0{turn_index}")
+                ):
+                    flash_tts_text_tokens += max(
+                        1,
+                        math.ceil(len(turn["text"].encode("utf-8")) / 4),
+                    )
+                    estimated_seconds = max(
+                        0.5,
+                        len(turn["text"].split()) / 2.5,
+                    )
+                    flash_tts_audio_tokens += math.ceil(estimated_seconds * 25)
+        tts_price_unknown = (
+            counts["gemini-3.8-flash-lite-tts"]["billable"] > 0
+        )
+        estimated_tts_cost = (
+            flash_tts_text_tokens * TTS_PRICE_PER_MILLION_TEXT_TOKENS / 1_000_000
+            + flash_tts_audio_tokens * TTS_PRICE_PER_MILLION_AUDIO_TOKENS / 1_000_000
+        )
+        complete_cost_estimate = (
+            None if tts_price_unknown else round(music_cost + estimated_tts_cost, 4)
+        )
+        descriptor = {
+            "adventure": source,
+            "production": production,
+            "events": required,
+            "script": scripts,
+            "audio_script": authored_audio_script,
+            "reusable": reusable_by_turn,
+            "offline_assets": offline_assets,
+            "music": music_plan,
+            "model_counts": counts,
+            "estimated_cost_usd": {
+                "known_lyria_usd": round(music_cost, 2),
+                "estimated_tts_usd": (
+                    None if tts_price_unknown else round(estimated_tts_cost, 4)
+                ),
+                "total_usd": complete_cost_estimate,
+            },
+            "warnings": warnings,
+        }
+        plan_hash = _sha256(_canonical_json(descriptor))
+        plan_path = self.plans_root / f"{plan_hash}.json"
+        if not plan_path.exists():
+            _atomic_write(plan_path, _canonical_json(descriptor))
+        public = {
+            "status": "plan",
+            "plan_hash": plan_hash,
+            "event_count": len(required),
+            "stage_count": len(case["stages"]),
+            "request_count": billable,
+            "reused_count": sum(item["reuse"] for item in counts.values()),
+            "model_counts": counts,
+            "estimated_cost_usd": {
+                "known_lyria_usd": round(music_cost, 2),
+                "estimated_tts_usd": (
+                    None if tts_price_unknown else round(estimated_tts_cost, 4)
+                ),
+                "estimated_tts_input_tokens": flash_tts_text_tokens,
+                "estimated_tts_audio_tokens": flash_tts_audio_tokens,
+                "tts_pricing": (
+                    "flash estimate uses published $0.50/M input and $9/M audio tokens; "
+                    "lite tariff is not published in the configured price table"
+                    if not tts_price_unknown
+                    else "unknown for gemini-3.8-flash-lite-tts; total estimate withheld"
+                ),
+                "pricing_source": TTS_PRICING_SOURCE,
+                "total_usd": complete_cost_estimate,
+            },
+            "warnings": warnings,
+            "special_event": source["event_kind"] == "special",
+            "initial_state": False,
+            "provider_calls": 0,
+            "network_free": True,
+            "report_available": True,
+        }
+        return public
+
+    def start_job(
+        self,
+        plan_hash,
+        *,
+        mode="plan",
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        try:
+            return self._start_job(
+                plan_hash,
+                mode=mode,
+                confirm_spend=confirm_spend,
+                approved_plan_hash=approved_plan_hash,
+                hard_request_limit=hard_request_limit,
+            )
+        except BatchProductionError as error:
+            self._write_preparation_failure(error.code, error.stage)
+            raise
+        except Exception:
+            self._write_preparation_failure("job_start_failure", "job_start")
+            raise BatchProductionError(
+                "job_start_failure",
+                "The local batch job could not be started.",
+                stage="job_start",
+            ) from None
+
+    def _start_job(
+        self,
+        plan_hash,
+        *,
+        mode="plan",
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        if mode not in {"mock", "offline-assets", "execute"}:
+            raise BatchProductionError(
+                "mode_invalid",
+                "Choose mock, offline-assets, or execute mode.",
+            )
+        if not isinstance(plan_hash, str) or len(plan_hash) != 64:
+            raise BatchProductionError(
+                "plan_hash_invalid",
+                "A valid plan hash is required.",
+            )
+        path = self.plans_root / f"{plan_hash}.json"
+        try:
+            descriptor = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "plan_unavailable",
+                "The approved local batch plan is unavailable; create a new plan.",
+            ) from None
+        if _sha256(_canonical_json(descriptor)) != plan_hash:
+            raise BatchProductionError(
+                "plan_hash_mismatch",
+                "The persisted plan no longer matches its approved hash.",
+            )
+        request_count = sum(
+            item["billable"]
+            for item in descriptor["model_counts"].values()
+        )
+        if mode == "execute":
+            if (
+                confirm_spend is not True
+                or approved_plan_hash != plan_hash
+                or type(hard_request_limit) is not int
+                or not request_count <= hard_request_limit <= MAX_PROVIDER_REQUESTS
+            ):
+                raise BatchProductionError(
+                    "spend_approval_required",
+                    "Provider execution requires explicit spend approval, the exact plan hash, and a sufficient hard request limit.",
+                )
+        else:
+            hard_request_limit = 0
+        with self._lock:
+            if self._worker and self._worker.is_alive():
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another batch production worker is already active.",
+                    stage="job_start",
+                )
+            self._pause_requested.clear()
+            self._cancel_requested.clear()
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another batch production worker is already active.",
+                    stage="job_start",
+                )
+            try:
+                job_id = uuid.uuid4().hex
+                job = {
+                    "job_id": job_id,
+                    "plan_hash": plan_hash,
+                    "mode": mode,
+                    "status": "queued",
+                    "stage": "queued",
+                    "completed_items": 0,
+                    "total_items": self._item_count(descriptor),
+                    "event_count": len(descriptor["events"]),
+                    "request_count": request_count,
+                    "requests_started": 0,
+                    "hard_request_limit": (
+                        hard_request_limit if mode == "execute" else 0
+                    ),
+                    "approved_plan_hash": (
+                        plan_hash if mode == "execute" and confirm_spend is True else None
+                    ),
+                    "reused_count": sum(
+                        bool(item) for item in descriptor["reusable"].values()
+                    ) + sum(
+                        1 for item in descriptor["music"] if item.get("reuse")
+                    ),
+                    "warnings": len(descriptor.get("warnings", [])),
+                    "started_at": time.time(),
+                    "updated_at": time.time(),
+                    "items": {},
+                    "warning_codes": list(descriptor.get("warnings", [])),
+                    "failures": [],
+                    "outcome": None,
+                    "next_action": "The production job is queued.",
+                    "in_flight": None,
+                    "paths": {},
+                }
+                self._save_job(job)
+                self._worker = threading.Thread(
+                    target=self._run_job,
+                    args=(job_id, descriptor),
+                    name=f"audio-batch-{job_id[:8]}",
+                    daemon=True,
+                )
+                self._worker.start()
+                return _safe_job(job)
+            except Exception:
+                _WORKER_GUARD.release()
+                raise
+
+    @staticmethod
+    def _item_count(descriptor):
+        return sum(
+            len(turns)
+            for turns in descriptor["script"].values()
+        ) + sum(not cue.get("reuse") for cue in descriptor["music"])
+
+    def get_job(self, job_id):
+        if not isinstance(job_id, str) or not re_full_job_id(job_id):
+            return None
+        for path in self._job_paths(job_id):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+                return _safe_job(job)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return None
+
+    def list_jobs(self):
+        jobs = []
+        paths = {
+            path.stem
+            for root in (self.jobs_root, *self._legacy_jobs_roots)
+            for path in root.glob("*.json")
+        }
+        for job_id in sorted(paths):
+            job = self.get_job(job_id)
+            if job:
+                jobs.append(job)
+        return jobs[-50:]
+
+    def pause_job(self, job_id):
+        job = self._load_job(job_id)
+        if job.get("status") not in {"queued", "running", "pause_requested"}:
+            raise BatchProductionError(
+                "job_not_pausable",
+                "Only a queued or running batch can be paused.",
+                stage="pause",
+            )
+        self._pause_requested.set()
+        job["status"] = "pause_requested"
+        job["stage"] = "pause_requested"
+        job["next_action"] = "The worker will pause safely after its current item."
+        self._save_job(job)
+        return _safe_job(job)
+
+    def resume_job(
+        self,
+        job_id,
+        *,
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        job = self._load_job(job_id)
+        if job.get("status") != "paused":
+            raise BatchProductionError(
+                "job_not_resumable",
+                "Only a safely paused batch can be resumed.",
+                stage="resume",
+            )
+        if job.get("mode") == "execute":
+            if (
+                confirm_spend is not True
+                or approved_plan_hash != job["plan_hash"]
+                or type(hard_request_limit) is not int
+                or hard_request_limit != job.get("hard_request_limit")
+            ):
+                raise BatchProductionError(
+                    "spend_approval_required",
+                    "Resume requires renewed explicit approval for the same plan and hard request limit.",
+                    stage="resume",
+                )
+        descriptor = self._load_plan(job["plan_hash"])
+        with self._lock:
+            if self._worker and self._worker.is_alive():
+                self._worker.join(timeout=5)
+                if self._worker.is_alive():
+                    raise BatchProductionError(
+                        "worker_busy",
+                        "Another batch production worker is still active.",
+                        stage="resume",
+                    )
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another batch production worker is already active.",
+                    stage="resume",
+                )
+            self._pause_requested.clear()
+            self._cancel_requested.clear()
+            job["status"] = "queued"
+            job["stage"] = "resuming"
+            job["updated_at"] = time.time()
+            self._save_job(job)
+            self._worker = threading.Thread(
+                target=self._run_job,
+                args=(job_id, descriptor),
+                name=f"audio-batch-{job_id[:8]}",
+                daemon=True,
+            )
+            try:
+                self._worker.start()
+            except Exception:
+                _WORKER_GUARD.release()
+                raise
+        return _safe_job(job)
+
+    def get_report(self, job_id):
+        if not re_full_job_id(job_id):
+            return None
+        path = self.reports_root / f"{job_id}.txt"
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def get_production_review_report(self, job_id):
+        if not re_full_job_id(job_id):
+            return None
+        job = self._load_job(job_id)
+        if not job or job.get("package_available") is not True:
+            return None
+        try:
+            path = self.packages_root / f"{job_id}.zip"
+            with zipfile.ZipFile(path, "r") as archive:
+                content = archive.read("sources/production-review-report.json")
+            value = json.loads(content.decode("utf-8"))
+            if (
+                not isinstance(value, dict)
+                or value.get("schema_version") != 1
+                or value.get("spoiler_policy")
+                != "No answers or authored story text included."
+            ):
+                return None
+            return content
+        except (
+            KeyError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            zipfile.BadZipFile,
+        ):
+            return None
+
+    def get_plan_report(self, plan_hash):
+        if (
+            not isinstance(plan_hash, str)
+            or re.fullmatch(r"[a-f0-9]{64}", plan_hash) is None
+        ):
+            return None
+        try:
+            return (self.reports_root / f"plan-{plan_hash}.txt").read_bytes()
+        except OSError:
+            return None
+
+    def get_package(self, job_id):
+        job = self._load_job(job_id)
+        if not job or job.get("status") not in {"completed", "needs_review"}:
+            return None
+        path = self.packages_root / f"{job_id}.zip"
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def _load_job(self, job_id):
+        if not re_full_job_id(job_id):
+            raise BatchProductionError("job_id_invalid", "The batch job identifier is invalid.")
+        for path in self._job_paths(job_id):
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        raise BatchProductionError("job_unavailable", "The batch job is unavailable.") from None
+
+    def _job_paths(self, job_id):
+        return (
+            self.jobs_root / f"{job_id}.json",
+            *(
+                root / f"{job_id}.json"
+                for root in self._legacy_jobs_roots
+            ),
+        )
+
+    def _migrate_legacy_checkpoints(self):
+        for legacy_root in self._legacy_jobs_roots:
+            if not legacy_root.is_dir() or legacy_root == self.jobs_root:
+                continue
+            for source in legacy_root.glob("*.json"):
+                destination = self.jobs_root / source.name
+                if destination.exists():
+                    continue
+                try:
+                    os.replace(source, destination)
+                except OSError:
+                    continue
+        for legacy_root in self._legacy_recovery_roots:
+            if not legacy_root.is_dir() or legacy_root == self.recovery_root:
+                continue
+            for source in legacy_root.glob("*.json"):
+                destination = self.recovery_root / source.name
+                if destination.exists():
+                    continue
+                try:
+                    os.replace(source, destination)
+                except OSError:
+                    continue
+
+    def _load_plan(self, plan_hash):
+        path = self.plans_root / f"{plan_hash}.json"
+        try:
+            descriptor = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError("plan_unavailable", "The batch plan is unavailable.") from None
+        if _sha256(_canonical_json(descriptor)) != plan_hash:
+            raise BatchProductionError("plan_hash_mismatch", "The batch plan integrity check failed.")
+        return descriptor
+
+    def _save_job(self, job):
+        job["updated_at"] = time.time()
+        _atomic_write(
+            self.jobs_root / f"{job['job_id']}.json",
+            _canonical_json(job),
+        )
+
+    def _recover_orphans(self):
+        if not self._acquire_process_lock():
+            return
+        try:
+            paths = {
+                path
+                for root in (self.jobs_root, *self._legacy_jobs_roots)
+                for path in root.glob("*.json")
+            }
+            for path in sorted(paths):
+                try:
+                    job = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                status = job.get("status")
+                if status in TERMINAL_STATES or status == "paused":
+                    continue
+                if job.get("in_flight"):
+                    self._persist_generation_recovery(
+                        job,
+                        status="billing_uncertain",
+                        failure_code="orphan_in_flight",
+                        stage="recovery",
+                    )
+                    job["status"] = "billing_uncertain"
+                    job["stage"] = "recovery"
+                    job["in_flight"] = None
+                    job["outcome"] = "billing_uncertain"
+                    job["next_action"] = (
+                        "Do not repeat the request. Review provider billing and the saved report."
+                    )
+                    job.setdefault("failures", []).append({
+                        "code": "orphan_in_flight",
+                        "stage": "recovery",
+                        "retry_possible": False,
+                    })
+                elif status in {"queued", "running", "pause_requested"}:
+                    job["status"] = "paused"
+                    job["stage"] = "recovery"
+                    job["next_action"] = (
+                        "Resume the safely checkpointed batch to continue."
+                    )
+                    job.setdefault("failures", []).append({
+                        "code": "worker_interrupted",
+                        "stage": "recovery",
+                        "retry_possible": True,
+                    })
+                else:
+                    continue
+                self._save_job(job)
+                try:
+                    descriptor = self._load_plan(job["plan_hash"])
+                except BatchProductionError:
+                    descriptor = {"adventure": {"event_kind": "unknown"}}
+                self._write_report(job, descriptor)
+        finally:
+            self._release_process_lock()
+
+    def _acquire_process_lock(self):
+        if self._process_lock_descriptor is not None:
+            return True
+        lock_path = self.root / ".worker.lock"
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.fstat(descriptor).st_size == 0:
+                os.write(descriptor, b"0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError):
+            os.close(descriptor)
+            return False
+        self._process_lock_descriptor = descriptor
+        return True
+
+    def _release_process_lock(self):
+        descriptor = self._process_lock_descriptor
+        if descriptor is None:
+            return
+        try:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(descriptor)
+        self._process_lock_descriptor = None
+
+    def _persist_generation_recovery(
+        self,
+        job,
+        *,
+        status="billing_uncertain",
+        failure_code="billing_uncertain",
+        stage="provider_request",
+    ):
+        in_flight = job.get("in_flight")
+        record = {
+            "job_id": job["job_id"],
+            "status": status,
+            "request_count": int(job.get("requests_started", 0)),
+            "failure_code": str(failure_code)[:80],
+            "stage": str(stage)[:80],
+            "item_key_sha256": (
+                in_flight.get("item_key_sha256")
+                if isinstance(in_flight, dict)
+                and isinstance(in_flight.get("item_key_sha256"), str)
+                else None
+            ),
+            "recorded_at": time.time(),
+        }
+        _atomic_write(
+            self.recovery_root / f"{job['job_id']}.json",
+            _canonical_json(record),
+        )
+
+    def _run_job(self, job_id, descriptor):
+        try:
+            job = self._load_job(job_id)
+        except Exception:
+            _WORKER_GUARD.release()
+            return
+        if not self._acquire_process_lock():
+            job.update({
+                "status": "failed",
+                "stage": "worker_lock",
+                "outcome": "recoverable",
+                "next_action": "Wait for the other production job to finish, then retry this batch.",
+            })
+            self._save_job(job)
+            self._write_report(job, descriptor)
+            _WORKER_GUARD.release()
+            return
+        try:
+            if job["mode"] == "execute":
+                provider = self.provider
+                if isinstance(provider, AudioProviderClient):
+                    provider = provider.provider
+                provider = provider or GeminiAudioProvider()
+                self.provider = AudioProviderClient(
+                    provider,
+                    max_requests=job.get("hard_request_limit", 0),
+                    request_count=job.get("requests_started", 0),
+                    on_request_start=lambda count: self._checkpoint_provider_start(
+                        job,
+                        count,
+                    ),
+                )
+            elif job["mode"] == "mock":
+                if not isinstance(self.provider, MockAudioProvider):
+                    self.provider = MockAudioProvider()
+            self._check_resources()
+            if os.name == "posix" and hasattr(os, "nice"):
+                try:
+                    os.nice(10)
+                except OSError:
+                    pass
+            job["status"] = "running"
+            job["stage"] = "speech"
+            self._save_job(job)
+            products = self._render_all(job, descriptor)
+            if job["status"] in TERMINAL_STATES or job["status"] == "paused":
+                return
+            package_path = self._build_package(job, descriptor, products)
+            job["paths"]["package"] = str(package_path)
+            job["package_available"] = True
+            needs_review = any(
+                item.get("status") == "needs_review"
+                for item in products["quality"].values()
+            )
+            job["stage"] = "package_import"
+            import_result = self._import_package(package_path)
+            job["paths"]["import_status"] = import_result.get(
+                "playback_readiness", "unknown"
+            )
+            if (
+                needs_review
+                or import_result.get("playback_readiness") == "needs_review"
+            ):
+                job["status"] = "needs_review"
+                job["stage"] = "review"
+                job["outcome"] = "not_ready"
+                job["next_action"] = (
+                    "Review the saved audio-quality report, make a local correction, then produce a new batch; this revision remains inactive."
+                )
+            else:
+                if import_result.get("playback_readiness") == "ready":
+                    job["status"] = "completed"
+                    job["outcome"] = "ready"
+                    job["next_action"] = (
+                        "The validated package is available in the prepared library."
+                        if descriptor["adventure"]["event_kind"] == "ordinary"
+                        else "The special package remains inactive and awaits separate explicit publication."
+                    )
+                else:
+                    job["status"] = "needs_review"
+                    job["outcome"] = "not_ready"
+                    job["next_action"] = (
+                        "Review the package import report; no adventure was activated."
+                    )
+            job["stage"] = "complete"
+            job["in_flight"] = None
+            self._save_job(job)
+            self._write_report(job, descriptor)
+        except ProviderAudioError as error:
+            if error.billing_uncertain:
+                try:
+                    self._persist_generation_recovery(
+                        job,
+                        status="billing_uncertain",
+                        failure_code=error.code,
+                        stage="provider_request",
+                    )
+                except OSError:
+                    job.setdefault("failures", []).append({
+                        "code": "recovery_checkpoint_failed",
+                        "stage": "recovery",
+                        "error_type": "OSError",
+                        "retry_possible": False,
+                    })
+            job["in_flight"] = None
+            job.setdefault("failures", []).append({
+                "code": error.code,
+                "stage": "provider_request",
+                "message": str(error)[:240],
+                "provider_http_status": error.status_code,
+                "retry_possible": False,
+            })
+            if error.billing_uncertain:
+                job["status"] = "billing_uncertain"
+                job["stage"] = "billing_uncertain"
+                job["outcome"] = "permanent_failure"
+                job["next_action"] = (
+                    "Do not repeat this request. Check provider billing before creating a new plan."
+                )
+            else:
+                job["status"] = "failed"
+                job["stage"] = "provider_request"
+                job["outcome"] = "recoverable"
+                job["next_action"] = (
+                    "Review the local provider configuration and start a new approved batch if appropriate."
+                )
+            self._save_job(job)
+            self._write_report(job, descriptor)
+        except BatchProductionError as error:
+            job["in_flight"] = None
+            job.setdefault("failures", []).append({
+                "code": error.code,
+                "stage": error.stage,
+                "message": str(error)[:240],
+                "retry_possible": error.code not in {"disk_space_low", "essential_sfx_missing"},
+            })
+            job["status"] = "needs_review" if error.code in {
+                "audio_quality_failed",
+                "essential_sfx_missing",
+                "essential_sfx_invalid",
+                "essential_audio_mix_failed",
+                "essential_ambience_missing",
+            } else "failed"
+            job["stage"] = error.stage
+            job["outcome"] = "not_ready" if job["status"] == "needs_review" else "recoverable"
+            job["next_action"] = "Review the saved spoiler-free report and correct the indicated production input."
+            self._save_job(job)
+            self._write_report(job, descriptor)
+        except Exception as error:
+            job["in_flight"] = None
+            job.setdefault("failures", []).append({
+                "code": "local_processing_failure",
+                "stage": job.get("stage", "local_processing"),
+                "error_type": type(error).__name__,
+                "retry_possible": False,
+            })
+            job["status"] = "failed"
+            job["outcome"] = "recoverable"
+            job["next_action"] = "Preserve the report and correct the local processing or storage issue before retrying."
+            self._save_job(job)
+            self._write_report(job, descriptor)
+        finally:
+            self._release_process_lock()
+            _WORKER_GUARD.release()
+
+    def _checkpoint_provider_start(self, job, request_count):
+        job["requests_started"] = request_count
+        self._save_job(job)
+
+    def cancel_job(self, job_id):
+        job = self._load_job(job_id)
+        if job.get("status") not in {
+            "queued",
+            "running",
+            "pause_requested",
+        }:
+            raise BatchProductionError(
+                "job_not_cancellable",
+                "Only a queued or running batch can be cancelled.",
+                stage="cancel",
+            )
+        self._cancel_requested.set()
+        job["status"] = "cancel_requested"
+        job["stage"] = "cancel_requested"
+        job["next_action"] = "The worker will cancel safely between provider requests."
+        self._save_job(job)
+        return _safe_job(job)
+
+    def _check_resources(self):
+        try:
+            free = self.disk_usage(self.root).free
+        except OSError:
+            raise BatchProductionError(
+                "disk_space_unknown",
+                "Free disk space could not be checked safely.",
+                stage="resources",
+            ) from None
+        if free < MIN_FREE_DISK_BYTES:
+            raise BatchProductionError(
+                "disk_space_low",
+                "At least 2 GiB of free space is required for audio production.",
+                stage="resources",
+            )
+
+    def _render_all(self, job, descriptor):
+        adventure = descriptor["adventure"]
+        production = descriptor["production"]
+        theme_id = adventure["metadata"]["theme_id"]
+        phrase_by_id = {
+            phrase["id"]: phrase
+            for phrase in audio_collections.operator_phrase_manifest()
+        }
+        scripts = descriptor["script"]
+        music = descriptor["music"]
+        sfx_config = production.get("sfx_anchors", {})
+        products = {
+            "audio": {},
+            "masters": {},
+            "quality": {},
+            "turn_assets": {},
+        }
+        event_ids = descriptor["events"]
+        sfx_events = {event_id: [] for event_id in event_ids}
+        anchor_event_defaults = _sfx_anchor_event_defaults(event_ids)
+        for anchor in SFX_ANCHORS:
+            cue = sfx_config.get(anchor, {})
+            asset = _safe_asset_audio(
+                self.library,
+                cue.get("asset_id"),
+                theme_id,
+            )
+            if not asset:
+                if cue.get("essential") is True:
+                    raise BatchProductionError(
+                        "essential_sfx_missing",
+                        "A required sound-effect anchor is unavailable.",
+                        stage="mix",
+                    )
+                job["warning_codes"].append(f"optional_sfx_missing:{anchor}")
+            event_id = cue.get("event_id", anchor_event_defaults[anchor])
+            if not isinstance(event_id, str) or event_id not in sfx_events:
+                raise BatchProductionError(
+                    "sfx_anchor_timing_invalid",
+                    "A sound-effect anchor references an unknown event.",
+                    stage="mix",
+                )
+            sfx_events[event_id].append({
+                "audio": asset["audio"] if asset else None,
+                "anchor_id": anchor,
+                "essential": cue.get("essential") is True,
+                "start_seconds": cue.get(
+                    "start_seconds",
+                    0.0 if anchor in {"scene_opening", "before_dialogue"} else 0.0,
+                ),
+                "gain_db": cue.get(
+                    "gain_db",
+                    asset["asset"].get("default_gain_db", -18) if asset else -18,
+                ),
+                "speech_overlap_behavior": cue.get(
+                    "speech_overlap_behavior",
+                    asset["asset"].get(
+                        "speech_overlap_behavior",
+                        "between_dialogue_only",
+                    ) if asset else "between_dialogue_only",
+                ),
+                "countable_groups": cue.get("countable_groups"),
+                "expected_count": cue.get("expected_count"),
+                "expected_event_groups": cue.get("_expected_event_groups"),
+            })
+        ambience_audio = None
+        ambience = production.get("ambience")
+        if ambience:
+            resolved = _safe_asset_audio(self.library, ambience.get("asset_id"), theme_id)
+            if resolved and resolved["asset"].get("loop_suitable") is True:
+                ambience_audio = {
+                    "audio": resolved["audio"],
+                    "essential": ambience.get("essential") is True,
+                }
+            elif ambience.get("essential") is True:
+                raise BatchProductionError(
+                    "essential_ambience_missing",
+                    "Required loop ambience is unavailable.",
+                    stage="mix",
+                )
+            else:
+                job["warning_codes"].append("optional_ambience_missing")
+
+        music_by_event = {event_id: [] for event_id in event_ids}
+        total_items = self._item_count(descriptor)
+        for cue_index, cue in enumerate(music):
+            if self._pause_or_cancel(job):
+                return products
+            audio = None
+            if cue.get("reuse"):
+                resolved = _safe_asset_audio(
+                    self.library,
+                    cue.get("asset_id"),
+                    theme_id,
+                    expected_categories={"music", "musical_transition"},
+                )
+                audio = resolved["audio"] if resolved else None
+            else:
+                audio = self._get_or_create_audio(
+                    job,
+                    descriptor,
+                    f"music:{cue_index}",
+                    cue.get("model"),
+                    cue.get("prompt"),
+                    None,
+                    duration=cue.get("duration_seconds"),
+                )
+            if not audio:
+                if cue.get("essential") is True:
+                    raise BatchProductionError(
+                        "essential_music_missing",
+                        "Required timed music is unavailable.",
+                        stage="mix",
+                    )
+                job["warning_codes"].append("optional_music_missing")
+                continue
+            try:
+                audio = self._normalize_music(audio, job["job_id"], cue_index)
+            except (OSError, BatchProductionError):
+                if cue.get("essential") is True:
+                    raise
+                job["warning_codes"].append("optional_music_invalid")
+                continue
+            music_by_event[cue["event_id"]].append({
+                "audio": audio,
+                "anchor_id": f"music-{cue_index + 1}",
+                "start_seconds": cue["start_seconds"],
+                "duration_seconds": cue["duration_seconds"],
+                "gain_db": production.get("music_gain_db", -18.0),
+                "speech_overlap_behavior": "between_dialogue_only",
+                "essential": cue.get("essential") is True,
+            })
+            if not cue.get("reuse"):
+                self._mark_item_complete(
+                    job,
+                    f"music:{cue_index}",
+                    total_items,
+                )
+                if self._pause_or_cancel(job):
+                    return products
+
+        for event_id in event_ids:
+            rendered_turns = []
+            for turn_index, turn in enumerate(scripts[event_id]):
+                if self._pause_or_cancel(job):
+                    return products
+                reusable_id = descriptor["reusable"].get(
+                    f"{event_id}\0{turn_index}"
+                )
+                if reusable_id:
+                    asset = self.library.get_asset(reusable_id)
+                    master = self.library.read_audio(reusable_id, kind="master")
+                    if not asset or not self.library._has_valid_recording(asset):
+                        reusable_id = None
+                    else:
+                        audio = master
+                        products["turn_assets"][f"{event_id}:{turn_index}"] = {
+                            "reuse": True,
+                            "asset_id": reusable_id,
+                        }
+                if not reusable_id:
+                    audio = self._get_or_create_audio(
+                        job,
+                        descriptor,
+                        f"speech:{event_id}:{turn_index}",
+                        production.get("tts_model", "gemini-3.8-flash-tts"),
+                        turn["text"],
+                        turn["voice_id"],
+                        direction=turn["performance_direction"],
+                    )
+                    products["turn_assets"][f"{event_id}:{turn_index}"] = {
+                        "reuse": False,
+                    }
+                if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
+                    audio = _pcm_to_wav(audio)
+                rendered_turns.append({
+                    **turn,
+                    "audio": audio,
+                })
+                self._mark_item_complete(
+                    job,
+                    f"speech:{event_id}:{turn_index}",
+                    total_items,
+                )
+                if self._pause_or_cancel(job):
+                    return products
+            mix_production = descriptor["production"]
+            ambience = mix_production.get("ambience") or {}
+            mix_diagnostics = {}
+            try:
+                master = audio_mixer.mix_authored_script(
+                    rendered_turns,
+                    ambience=ambience_audio,
+                    sound_effects=sfx_events[event_id],
+                    music_cues=music_by_event[event_id],
+                    turn_gap_ms=mix_production.get(
+                        "turn_pause_ms",
+                        mix_production.get("turn_gap_ms", 300),
+                    ),
+                    ambience_crossfade_ms=mix_production.get(
+                        "ambience_crossfade_ms",
+                        150,
+                    ),
+                    ambience_gain_db=ambience.get("gain_db", -24.0),
+                    ambience_mode=ambience.get("mode", "under_dialogue"),
+                    ambience_duck_db=ambience.get("duck_db", -16.0),
+                    diagnostics=mix_diagnostics,
+                )
+            except audio_mixer.EssentialSFXError as error:
+                raise BatchProductionError(
+                    "essential_sfx_invalid",
+                    str(error),
+                    stage="mix",
+                ) from None
+            except audio_mixer.AudioMixError as error:
+                raise BatchProductionError(
+                    "essential_audio_mix_failed",
+                    str(error),
+                    stage="mix",
+                ) from None
+            master_name = f"masters/{_safe_event_filename(event_id)}.wav"
+            master_hash = _sha256(master)
+            cache_content = self._cache_content(master)
+            master = cache_content
+            telephone, quality = self._telephone_derivative(master)
+            if quality.get("status") != "valid":
+                quality = {
+                    **quality,
+                    "status": "needs_review",
+                    "master_sha256": master_hash,
+                }
+            products["masters"][master_name] = master
+            products["audio"][f"audio/{_safe_event_filename(event_id)}.wav"] = telephone
+            products["quality"][event_id] = quality
+            job.setdefault("quality_summary", {})[event_id] = {
+                key: quality.get(key)
+                for key in (
+                    "status",
+                    "peak_dbfs",
+                    "rms_dbfs",
+                    "clipped_fraction",
+                    "telephone_gain_db",
+                )
+                if key in quality
+            }
+            if quality.get("status") == "needs_review":
+                job["warning_codes"].append("audio_quality_needs_review")
+            job["stage"] = (
+                f"mix:{job.get('completed_items', 0)}/{total_items}"
+            )
+            self._save_job(job)
+        return products
+
+    def _mark_item_complete(self, job, item_key, total_items):
+        digest = _sha256(item_key.encode("utf-8"))
+        completed = job.setdefault("completed_item_keys", [])
+        if digest not in completed:
+            completed.append(digest)
+        job["completed_items"] = min(total_items, len(completed))
+        self._save_job(job)
+
+    def _pause_or_cancel(self, job):
+        if self._cancel_requested.is_set():
+            job["status"] = "cancelled"
+            job["stage"] = "cancelled"
+            job["outcome"] = "cancelled"
+            job["next_action"] = "The batch was cancelled between provider requests; saved work was preserved."
+            self._save_job(job)
+            self._write_report(job, self._load_plan(job["plan_hash"]))
+            return True
+        if self._pause_requested.is_set():
+            job["status"] = "paused"
+            job["stage"] = "paused"
+            job["next_action"] = "Resume this job to continue from its verified local checkpoints."
+            self._save_job(job)
+            self._write_report(job, self._load_plan(job["plan_hash"]))
+            return True
+        return False
+
+    def _get_or_create_audio(
+        self,
+        job,
+        descriptor,
+        item_key,
+        model,
+        text,
+        voice,
+        *,
+        direction="",
+        duration=None,
+    ):
+        signature = _sha256(_canonical_json({
+            "plan_hash": job["plan_hash"],
+            "item_key": item_key,
+            "model": model,
+            "text": text,
+            "voice": voice,
+            "direction": direction,
+            "duration": duration,
+        }))
+        cached = self._read_cache(signature)
+        if cached is not None:
+            return cached
+        if job["mode"] == "offline-assets":
+            raise BatchProductionError(
+                "offline_asset_missing",
+                "An approved local audio asset is missing; offline-assets mode made no provider request.",
+                stage="audio_resolution",
+            )
+        provider = self.provider
+        if provider is None:
+            raise BatchProductionError(
+                "provider_unavailable",
+                "No provider adapter is configured.",
+                stage="provider_request",
+            )
+        job["in_flight"] = {
+            "item_key_sha256": _sha256(item_key.encode("utf-8")),
+            "model": model,
+            "started_at": time.time(),
+        }
+        if job["mode"] == "execute":
+            if job.get("approved_plan_hash") != job.get("plan_hash"):
+                job["in_flight"] = None
+                self._save_job(job)
+                raise BatchProductionError(
+                    "spend_approval_required",
+                    "The provider request lacks matching explicit approval.",
+                    stage="provider_request",
+                )
+        self._save_job(job)
+        try:
+            if model in TTS_MODELS:
+                result = provider.synthesize_speech(
+                    text,
+                    voice,
+                    direction=direction,
+                    model=model,
+                )
+                if job["mode"] == "mock":
+                    result = _pcm_to_wav(result)
+            elif model in LYRIA_MODELS:
+                result = provider.generate_music(text, model, duration)
+            else:
+                raise BatchProductionError(
+                    "provider_model_invalid",
+                    "The provider model is not approved.",
+                    stage="provider_request",
+                )
+        except ProviderAudioError as error:
+            if (
+                error.billing_uncertain
+                and not isinstance(error, BillingUncertainTimeoutError)
+            ):
+                raise BillingUncertainTimeoutError(
+                    str(error),
+                    status_code=error.status_code,
+                    code=error.code,
+                ) from None
+            raise
+        except Exception:
+            raise BillingUncertainTimeoutError(
+                "The provider adapter failed without a recoverable response.",
+                code="provider_error",
+            ) from None
+        if not isinstance(result, bytes) or not result:
+            raise BillingUncertainTimeoutError(
+                "The provider returned no complete audio content.",
+                code="incomplete_stream",
+            )
+        try:
+            cache_key = self._cache_content(result)
+            index_path = self.cache_root / f"{signature}.json"
+            _atomic_write(
+                index_path,
+                _canonical_json({
+                    "content_sha256": _sha256(cache_key),
+                    "filename": _sha256(cache_key) + ".audio",
+                }),
+            )
+            job["in_flight"] = None
+            job.setdefault("items", {})[signature] = {
+                "content_sha256": _sha256(cache_key),
+                "status": "completed",
+            }
+            self._save_job(job)
+        except (OSError, RuntimeError, ValueError):
+            raise BillingUncertainTimeoutError(
+                "Provider audio returned but could not be durably checkpointed; do not retry.",
+                code="checkpoint_failed",
+            ) from None
+        return cache_key
+
+    def _read_cache(self, signature):
+        index_path = self.cache_root / f"{signature}.json"
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            digest = index["content_sha256"]
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or index.get("filename") != f"{digest}.audio"
+            ):
+                return None
+            content = (self.cache_root / index["filename"]).read_bytes()
+        except (OSError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return content if _sha256(content) == digest else None
+
+    def _cache_content(self, content):
+        digest = _sha256(content)
+        path = self.cache_root / f"{digest}.audio"
+        if not path.exists():
+            _atomic_write(path, content)
+        return path.read_bytes()
+
+    def _normalize_music(self, content, job_id, cue_index):
+        try:
+            audio_mixer._read_master_wav(content)
+            return content
+        except audio_mixer.AudioMixError:
+            pass
+        if not self.ffmpeg_path:
+            raise BatchProductionError(
+                "music_decode_unavailable",
+                "FFmpeg is required to decode the music result.",
+                stage="music_decode",
+            )
+        source = self.root / "jobs" / f"{job_id}-music-{cue_index}.source"
+        destination = self.root / "jobs" / f"{job_id}-music-{cue_index}.wav"
+        _atomic_write(source, content)
+        try:
+            result = subprocess.run(
+                [
+                    self.ffmpeg_path,
+                    "-v", "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads", "1",
+                    "-i", str(source),
+                    "-map", "0:a:0",
+                    "-vn",
+                    "-threads", "1",
+                    "-ac", "1",
+                    "-ar", str(audio_mixer.MASTER_SAMPLE_RATE),
+                    "-c:a", "pcm_s16le",
+                    str(destination),
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                raise BatchProductionError(
+                    "music_decode_failed",
+                    "FFmpeg could not decode a complete music result.",
+                    stage="music_decode",
+                )
+            return destination.read_bytes()
+        except (OSError, subprocess.TimeoutExpired):
+            raise BatchProductionError(
+                "music_decode_failed",
+                "FFmpeg could not decode the music result within its time limit.",
+                stage="music_decode",
+            ) from None
+        finally:
+            for path in (source, destination):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _telephone_derivative(self, master):
+        attempts = [0]
+        for distance in range(1, 25):
+            attempts.extend((-distance, distance))
+        attempts = [gain for gain in attempts if -24 <= gain <= 24]
+        acceptable = None
+        candidates = []
+        for gain in attempts:
+            try:
+                technical = self.library.validate_audio_candidate(
+                    master,
+                    "authored-master.wav",
+                    telephone_gain_db=gain,
+                    resource_bounded=True,
+                )
+            except (audio_library.AudioLibraryError, OSError):
+                continue
+            quality = technical.get("quality", {})
+            candidates.append((self._quality_score(quality), gain, quality))
+            if self._quality_is_acceptable(quality):
+                acceptable = (gain, quality)
+                break
+        if acceptable is not None:
+            chosen, candidate_quality = acceptable
+        elif candidates:
+            _, chosen, candidate_quality = min(candidates, key=lambda item: item[0])
+        else:
+            chosen = 0
+            candidate_quality = {
+                "status": "needs_review",
+                "reason": "candidate_validation_failed",
+            }
+
+        telephone = None
+        conversion_error = None
+        if self.ffmpeg_path:
+            source = self.root / "jobs" / f"{_sha256(master)[:24]}.source.wav"
+            destination = self.root / "jobs" / f"{_sha256(master)[:24]}.telephone.wav"
+            _atomic_write(source, master)
+            command = [
+                self.ffmpeg_path,
+                "-v", "error",
+                "-nostdin",
+                "-y",
+                "-threads", "1",
+                "-i", str(source),
+                "-t", str(self.library.max_duration_seconds),
+                "-map", "0:a:0",
+                "-vn",
+                "-threads", "1",
+                "-ac", "1",
+                "-ar", "8000",
+                "-af", "highpass=f=280,lowpass=f=3400"
+                + (f",volume={chosen:.3f}dB" if chosen else ""),
+                "-c:a", "pcm_s16le",
+                str(destination),
+            ]
+            try:
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                if result.returncode == 0:
+                    telephone = destination.read_bytes()
+                else:
+                    conversion_error = "telephone_conversion_failed"
+            except (OSError, subprocess.TimeoutExpired):
+                conversion_error = "telephone_conversion_failed"
+            finally:
+                for path in (source, destination):
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+        else:
+            conversion_error = "ffmpeg_unavailable"
+        if telephone is None:
+            try:
+                telephone = self._fallback_telephone(master, chosen)
+            except (OSError, audio_library.AudioLibraryError, audio_mixer.AudioMixError):
+                raise BatchProductionError(
+                    "telephone_conversion_failed",
+                    "A valid bounded telephone WAV derivative could not be created.",
+                    stage="telephone_conversion",
+                ) from None
+        actual_quality = self._inspect_final_telephone(telephone)
+        if actual_quality.get("status") == "invalid_final_derivative":
+            telephone = self._fallback_telephone(master, chosen)
+            actual_quality = self._inspect_final_telephone(telephone)
+            conversion_error = conversion_error or "invalid_final_derivative"
+        quality_status = (
+            "valid"
+            if self._quality_is_acceptable(actual_quality) and conversion_error is None
+            else "needs_review"
+        )
+        return telephone, {
+            **candidate_quality,
+            **actual_quality,
+            "status": quality_status,
+            "telephone_gain_db": chosen,
+            "gain_search_db": [-24, 24],
+            "conversion": (
+                "FFmpeg highpass=280,lowpass=3400,mono,8kHz,pcm_s16le,threads=1"
+                if not conversion_error
+                else "valid PCM fallback after FFmpeg conversion failure; needs review"
+            ),
+            **({"reason": conversion_error} if conversion_error else {}),
+            **(
+                {}
+                if quality_status == "valid"
+                else {
+                    "reason": actual_quality.get("status", "quality_out_of_range"),
+                    "next_action": (
+                        "Review the recording on headphones and correct its source mix before re-exporting."
+                    ),
+                }
+            ),
+        }
+
+    @staticmethod
+    def _quality_is_acceptable(quality):
+        try:
+            peak = float(quality["peak_dbfs"])
+            rms = float(quality["rms_dbfs"])
+            clipped = float(quality["clipped_fraction"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            quality.get("status") == "valid"
+            and -54.19 <= peak < -0.46
+            and -66.23 <= rms < -6.23
+            and clipped <= 0.001
+        )
+
+    @classmethod
+    def _quality_score(cls, quality):
+        try:
+            peak = float(quality["peak_dbfs"])
+            rms = float(quality["rms_dbfs"])
+            clipped = float(quality["clipped_fraction"])
+        except (KeyError, TypeError, ValueError):
+            return float("inf")
+        violation = (
+            max(0.0, -54.19 - peak)
+            + max(0.0, peak + 0.46)
+            + max(0.0, -66.23 - rms)
+            + max(0.0, rms + 6.23)
+            + max(0.0, clipped - 0.001) * 1000
+        )
+        return violation + (0.0 if quality.get("status") == "valid" else 1.0)
+
+    def _fallback_telephone(self, master, gain):
+        samples = audio_mixer._read_master_wav(master)
+        samples = samples[
+            : round(self.library.max_duration_seconds * audio_mixer.MASTER_SAMPLE_RATE)
+        ]
+        scale = audio_mixer.gain_from_db(gain)
+        downsampled = []
+        for offset in range(0, len(samples), 3):
+            group = samples[offset:offset + 3]
+            if group:
+                sample = round(sum(group) / len(group) * scale)
+                downsampled.append(max(-32768, min(32767, sample)))
+        return _wav_8khz(downsampled)
+
+    def _inspect_final_telephone(self, content):
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="telephone-check-",
+                dir=self.jobs_root,
+            ) as directory:
+                path = Path(directory) / "telephone.wav"
+                path.write_bytes(content)
+                with wave.open(os.fspath(path), "rb") as wav:
+                    if (
+                        wav.getnchannels() != 1
+                        or wav.getsampwidth() != 2
+                        or wav.getframerate() != 8000
+                        or wav.getcomptype() != "NONE"
+                        or wav.getnframes() <= 0
+                        or wav.getnframes() > 8000 * self.library.max_duration_seconds
+                    ):
+                        raise audio_library.AudioLibraryError(
+                            "The final telephone WAV has an invalid format or duration."
+                        )
+                return self.library._inspect_telephone(path)
+        except (OSError, EOFError, wave.Error, audio_library.AudioLibraryError):
+            return {
+                "status": "invalid_final_derivative",
+                "peak_dbfs": None,
+                "rms_dbfs": None,
+                "clipped_fraction": None,
+            }
+
+    def _build_package(self, job, descriptor, products):
+        adventure = copy.deepcopy(descriptor["adventure"])
+        files = {}
+        for name, content in products["audio"].items():
+            files[name] = content
+        for name, content in products["masters"].items():
+            files[name] = content
+        event_map = {}
+        original_masters = []
+        for event_id in descriptor["events"]:
+            filename = f"audio/{_safe_event_filename(event_id)}.wav"
+            master_name = f"masters/{_safe_event_filename(event_id)}.wav"
+            event_map[event_id] = {
+                "file": filename,
+                "content_refs": (
+                    adventure.get("playback_events", {})
+                    .get(event_id, {})
+                    .get("content_refs", [])
+                ),
+            }
+            original_masters.append(master_name)
+        adventure["playback_events"] = event_map
+        adventure["original_masters"] = original_masters
+        files["adventure.json"] = _canonical_json(adventure)
+        source_note = {
+            "source": "authored-script batch production",
+            "plan_hash": job["plan_hash"],
+            "event_count": len(descriptor["events"]),
+            "master_format": "24 kHz mono 16-bit PCM WAV, unfiltered",
+            "telephone_format": "8 kHz mono 16-bit PCM WAV",
+            "quality": products["quality"],
+            "provider_models": {
+                model: {
+                    "reuse": counts["reuse"],
+                    "billable": counts["billable"],
+                }
+                for model, counts in descriptor["model_counts"].items()
+            },
+        }
+        files["sources/audio-production.json"] = _canonical_json(source_note)
+        if descriptor.get("audio_script") is not None:
+            files["sources/audio_script.json"] = _canonical_json(
+                descriptor["audio_script"]
+            )
+        files["sources/production-review-report.json"] = _canonical_json({
+            "schema_version": 1,
+            "outcome": (
+                "needs_review"
+                if any(
+                    item.get("status") != "valid"
+                    for item in products["quality"].values()
+                )
+                else "ready_for_import"
+            ),
+            "activation_blocked": any(
+                item.get("status") != "valid"
+                for item in products["quality"].values()
+            ),
+            "quality_measurements": products["quality"],
+            "expected_telephone_quality": {
+                "peak_dbfs": "at least -54.19 and below -0.46",
+                "rms_dbfs": "at least -66.23 and below -6.23",
+                "clipped_fraction": "at most 0.001",
+                "format": "8 kHz mono 16-bit PCM WAV",
+            },
+            "spoiler_policy": "No answers or authored story text included.",
+        })
+        manifest = {
+            "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
+            "files": {
+                name: _sha256(content)
+                for name, content in sorted(files.items())
+            },
+        }
+        files["manifest.json"] = _canonical_json(manifest)
+        destination = self.packages_root / f"{job['job_id']}.zip"
+        temporary = self.packages_root / f".{job['job_id']}.pending.zip"
+        try:
+            with zipfile.ZipFile(
+                temporary,
+                "w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+            ) as archive:
+                for name, content in sorted(files.items()):
+                    info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o100600 << 16
+                    archive.writestr(info, content)
+            with temporary.open("r+b") as archive_file:
+                archive_file.flush()
+                os.fsync(archive_file.fileno())
+            os.replace(temporary, destination)
+        except (OSError, zipfile.BadZipFile):
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise BatchProductionError(
+                "package_write_failed",
+                "The prepared package could not be written atomically.",
+                stage="package_write",
+            ) from None
+        return destination
+
+    def _import_package(self, package_path):
+        store = self.store
+        if store is None:
+            raise BatchProductionError(
+                "prepared_store_unavailable",
+                "The existing prepared-adventure import service is unavailable.",
+                stage="package_import",
+            )
+        results = store.import_packages([package_path])
+        if not results:
+            return {"playback_readiness": "not_ready"}
+        result = results[0]
+        if result.get("validation_status") != "ready":
+            return result
+        if result.get("playback_readiness") == "ready":
+            record = store._read_registry()["adventures"].get(
+                result.get("adventure_id"), {}
+            )
+            if record.get("event_kind") == "special":
+                if (
+                    record.get("enabled") is not False
+                    or result.get("publication_status") != "awaiting_explicit_publication"
+                ):
+                    raise BatchProductionError(
+                        "special_activation_guard",
+                        "A special event did not remain inactive pending explicit publication.",
+                        stage="package_import",
+                    )
+        return result
+
+    def _write_report(self, job, descriptor):
+        failures = job.get("failures", [])
+        lines = [
+            f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
+            f"Job: {job['job_id']}",
+            f"Status: {job.get('status')}",
+            f"Stage: {job.get('stage')}",
+            f"Plan SHA-256: {job.get('plan_hash')}",
+            f"Playback events: {job.get('event_count', 0)}",
+            f"Provider requests planned: {job.get('request_count', 0)}",
+            f"Provider request attempts started: {job.get('requests_started', 0)}",
+            f"Provider mode: {job.get('mode')}",
+            "Provider calls: " + (
+                "0 (offline mode)"
+                if job.get("mode") in {"mock", "offline-assets", "plan"}
+                else "only explicitly approved requests"
+            ),
+            "Audio quality measurements (expected peak -54.19 to below -0.46 dBFS; "
+            "RMS -66.23 to -6.23 dBFS; clipping <=0.001):",
+            *(
+                f"  {event_id}: status={item.get('status')}; "
+                f"peak_dbfs={item.get('peak_dbfs', 'not measured')}; "
+                f"rms_dbfs={item.get('rms_dbfs', 'not measured')}; "
+                f"clipped_fraction={item.get('clipped_fraction', 'not measured')}; "
+                f"telephone_gain_db={item.get('telephone_gain_db', 'not selected')}"
+                for event_id, item in sorted(job.get("quality_summary", {}).items())
+            ),
+            "Model counts: " + ", ".join(
+                f"{model} reuse={counts['reuse']} billable={counts['billable']}"
+                for model, counts in sorted(descriptor.get("model_counts", {}).items())
+            ),
+            f"Known Lyria estimate: ${descriptor.get('estimated_cost_usd', {}).get('known_lyria_usd', 0):.2f}",
+            (
+                "Estimated total: unavailable."
+                if descriptor.get("estimated_cost_usd", {}).get("total_usd") is None
+                else (
+                    "Estimated total: $"
+                    f"{descriptor['estimated_cost_usd']['total_usd']:.4f}."
+                )
+            ),
+            f"Recovered work: {len(job.get('items', {}))} cached item(s)",
+            "Warnings: " + (
+                ", ".join(sorted(set(job.get("warning_codes", []))))
+                if job.get("warning_codes")
+                else "none"
+            ),
+            "Puzzle answers and authored story text: excluded.",
+            f"Special event: {'yes; remains inactive' if descriptor['adventure']['event_kind'] == 'special' else 'no'}",
+            "Initial state: false",
+            "Failure codes: " + (
+                ", ".join(
+                    f"{item.get('stage')}:{item.get('code')}"
+                    + (
+                        f" (HTTP {item['provider_http_status']})"
+                        if type(item.get("provider_http_status")) is int
+                        else ""
+                    )
+                    + (
+                        f" ({item['error_type']})"
+                        if isinstance(item.get("error_type"), str)
+                        else ""
+                    )
+                    + (
+                        f": {item['message']}"
+                        if isinstance(item.get("message"), str)
+                        else ""
+                    )
+                    for item in failures
+                )
+                if failures else "none"
+            ),
+            f"Next action: {job.get('next_action') or 'Review the local result.'}",
+            "",
+        ]
+        _atomic_write(
+            self.reports_root / f"{job['job_id']}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+        job.setdefault("paths", {})["report"] = str(
+            self.reports_root / f"{job['job_id']}.txt"
+        )
+        job["report_available"] = True
+        self._save_job(job)
+
+    def _write_plan_report(self, plan):
+        lines = [
+            "Outcome: PLAN READY",
+            f"Plan SHA-256: {plan['plan_hash']}",
+            f"Playback events: {plan['event_count']}",
+            f"Provider requests planned: {plan['request_count']}",
+            "Network requests made: 0",
+            "Puzzle answers and authored story text: excluded.",
+            f"Special event: {'yes; remains inactive' if plan['special_event'] else 'no'}",
+            "Initial state: false",
+            "Model counts: " + ", ".join(
+                f"{model} reuse={counts['reuse']} billable={counts['billable']}"
+                for model, counts in sorted(plan["model_counts"].items())
+            ),
+            f"Known Lyria estimate: ${plan['estimated_cost_usd']['known_lyria_usd']:.2f}",
+            (
+                "TTS estimate: unavailable for the selected lite model."
+                if plan["estimated_cost_usd"]["estimated_tts_usd"] is None
+                else (
+                    "Estimated TTS cost: $"
+                    f"{plan['estimated_cost_usd']['estimated_tts_usd']:.4f} "
+                    "(approximate token counts; provider usage may differ)."
+                )
+            ),
+            (
+                "Total estimate: unavailable."
+                if plan["estimated_cost_usd"]["total_usd"] is None
+                else f"Estimated total: ${plan['estimated_cost_usd']['total_usd']:.4f}."
+            ),
+            "Warnings: " + (
+                ", ".join(sorted(set(plan["warnings"])))
+                if plan.get("warnings") else "none"
+            ),
+            "",
+        ]
+        _atomic_write(
+            self.reports_root / f"plan-{plan['plan_hash']}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _write_preparation_failure(self, code, stage):
+        lines = [
+            "Outcome: PLAN FAILED",
+            f"Stage: {stage}",
+            f"Failure code: {code}",
+            "Puzzle answers and authored story text: excluded.",
+            "Next action: Correct the approved source or review input and create a new plan.",
+            "",
+        ]
+        report_id = uuid.uuid4().hex
+        _atomic_write(
+            self.reports_root / f"plan-failure-{report_id}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+
+def _safe_event_filename(event_id):
+    return event_id.replace(":", "-")
+
+
+def re_full_job_id(value):
+    import re
+
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
+__all__ = [
+    "BatchProducer",
+    "BatchProductionError",
+    "MIN_FREE_DISK_BYTES",
+    "SFX_ANCHORS",
+]

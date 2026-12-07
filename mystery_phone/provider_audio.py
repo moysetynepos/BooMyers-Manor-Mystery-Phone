@@ -1,0 +1,380 @@
+"""Single-attempt audio provider adapters for advance production only."""
+
+import base64
+import hashlib
+import http.client
+import json
+import socket
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if __package__:
+    from . import audio_collections, engine
+else:
+    import audio_collections
+    import engine
+
+
+TTS_MODELS = frozenset({
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+})
+LYRIA_MODELS = frozenset({
+    audio_collections.LYRIA_3_CLIP_MODEL,
+    audio_collections.LYRIA_3_PRO_MODEL,
+})
+SUPPORTED_MODELS = TTS_MODELS | LYRIA_MODELS
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class ProviderAudioError(RuntimeError):
+    """A provider request failed without exposing request or credential data."""
+
+    def __init__(
+        self,
+        code,
+        message,
+        *,
+        billing_uncertain=False,
+        status_code=None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.billing_uncertain = bool(billing_uncertain)
+        self.status_code = status_code
+
+
+class BillingUncertainTimeoutError(ProviderAudioError):
+    """A provider timed out after a request may already have been billed."""
+
+    def __init__(
+        self,
+        message,
+        *,
+        status_code=None,
+        code="billing_uncertain_timeout",
+    ):
+        super().__init__(
+            code,
+            message,
+            billing_uncertain=True,
+            status_code=status_code,
+        )
+
+
+class AudioProviderClient:
+    """Hard-capped provider facade that checkpoints each request before dispatch."""
+
+    def __init__(
+        self,
+        provider=None,
+        *,
+        max_requests=0,
+        request_count=0,
+        on_request_start=None,
+    ):
+        if (
+            type(max_requests) is not int
+            or max_requests < 0
+            or type(request_count) is not int
+            or request_count < 0
+            or request_count > max_requests
+        ):
+            raise ValueError("The provider request ceiling is invalid.")
+        self.provider = provider or GeminiAudioProvider()
+        self.max_requests = max_requests
+        self.request_count = request_count
+        self.on_request_start = on_request_start
+        self._lock = threading.Lock()
+
+    def _before_send(self):
+        with self._lock:
+            if self.request_count >= self.max_requests:
+                raise ProviderAudioError(
+                    "hard_request_limit_reached",
+                    "The approved provider request ceiling has been reached; no request was sent.",
+                )
+            next_count = self.request_count + 1
+            if self.on_request_start is not None:
+                try:
+                    self.on_request_start(next_count)
+                except Exception:
+                    raise ProviderAudioError(
+                        "request_checkpoint_failed",
+                        "The request counter could not be saved; no provider request was sent.",
+                    ) from None
+            self.request_count = next_count
+
+    def synthesize_speech(self, *args, **kwargs):
+        self._before_send()
+        return self.provider.synthesize_speech(*args, **kwargs)
+
+    def generate_music(self, *args, **kwargs):
+        self._before_send()
+        return self.provider.generate_music(*args, **kwargs)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
+
+
+class MockAudioProvider:
+    """Deterministic, provider-free audio for tests and offline rehearsal."""
+
+    def synthesize_speech(self, text, voice, direction="", model=None):
+        return engine._tts_pcm_from_response({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "data": base64.b64encode(
+                                _mock_pcm(text, voice, direction, model)
+                            ).decode("ascii")
+                        }
+                    }]
+                }
+            }]
+        })
+
+    def generate_music(self, prompt, model, duration_seconds):
+        if model not in LYRIA_MODELS:
+            raise ProviderAudioError("unsupported_model", "The selected music model is unsupported.")
+        return _mock_pcm(prompt, model, str(duration_seconds), model, duration=duration_seconds)
+
+
+class GeminiAudioProvider:
+    """One HTTP request per item; uncertain outcomes are never retried."""
+
+    def __init__(self, provider_engine=None, opener=None, timeout_seconds=45):
+        self.engine = provider_engine or engine
+        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+        self.timeout_seconds = min(180.0, max(1.0, float(timeout_seconds)))
+
+    def synthesize_speech(self, text, voice, direction="", model="gemini-3.8-flash-tts"):
+        if model not in TTS_MODELS:
+            raise ProviderAudioError("unsupported_model", "The selected speech model is unsupported.")
+        if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+            raise ProviderAudioError("invalid_speech", "The authored speech item is invalid.")
+        if not isinstance(voice, str) or not voice.strip() or len(voice) > 120:
+            raise ProviderAudioError("invalid_voice", "The selected voice is invalid.")
+        part = {"text": text.strip()}
+        if direction:
+            part["speechMetadata"] = {"style": str(direction)[:500]}
+        payload = {
+            "contents": [{"role": "user", "parts": [part]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": voice}
+                    }
+                },
+            },
+        }
+        response = self._post_json(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            payload,
+        )
+        try:
+            pcm = engine._tts_pcm_from_response(response)
+        except Exception:
+            raise BillingUncertainTimeoutError(
+                "The provider response did not contain complete usable speech audio.",
+                code="incomplete_stream",
+            ) from None
+        if not pcm or len(pcm) % 2:
+            raise BillingUncertainTimeoutError(
+                "The provider response contained incomplete speech audio.",
+            )
+        return pcm
+
+    def generate_music(self, prompt, model, duration_seconds):
+        if model not in LYRIA_MODELS:
+            raise ProviderAudioError("unsupported_model", "The selected music model is unsupported.")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+            raise ProviderAudioError("invalid_prompt", "The authored music direction is invalid.")
+        payload = json.dumps(
+            {"model": model, "input": prompt.strip()},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": self._api_key(),
+            },
+            method="POST",
+        )
+        response_body = self._open(request)
+        try:
+            data = json.loads(response_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BillingUncertainTimeoutError(
+                "The provider response was incomplete or invalid.",
+                code="incomplete_stream",
+            ) from None
+        output = data.get("output_audio") if isinstance(data, dict) else None
+        encoded = output.get("data") if isinstance(output, dict) else None
+        if not isinstance(encoded, str):
+            for step in data.get("steps", []) if isinstance(data, dict) else []:
+                if not isinstance(step, dict) or step.get("type") != "model_output":
+                    continue
+                for block in step.get("content", []):
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "audio"
+                        and isinstance(block.get("data"), str)
+                    ):
+                        encoded = block["data"]
+                        break
+                if encoded:
+                    break
+        try:
+            audio = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise BillingUncertainTimeoutError(
+                "The provider response contained incomplete music audio.",
+                code="incomplete_stream",
+            ) from None
+        if not audio:
+            raise BillingUncertainTimeoutError(
+                "The provider response contained no usable music audio.",
+            )
+        return audio
+
+    def _api_key(self):
+        try:
+            value = self.engine.get_api_key()
+        except (OSError, RuntimeError, ValueError):
+            raise ProviderAudioError(
+                "credential_unavailable",
+                "The local provider credential could not be read; no request was sent.",
+            ) from None
+        if not isinstance(value, str) or not value.strip():
+            raise ProviderAudioError(
+                "credential_unavailable",
+                "The local provider credential is not configured; no request was sent.",
+            )
+        return value
+
+    def _post_json(self, url, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self._api_key(),
+            },
+            method="POST",
+        )
+        response_body = self._open(request)
+        try:
+            return json.loads(response_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BillingUncertainTimeoutError(
+                "The provider response was incomplete or invalid.",
+                code="incomplete_stream",
+            ) from None
+
+    def _open(self, request):
+        try:
+            with self.opener.open(request, timeout=self.timeout_seconds) as response:
+                final = urllib.parse.urlsplit(response.geturl())
+                if (
+                    final.scheme != "https"
+                    or final.hostname != "generativelanguage.googleapis.com"
+                    or final.port not in (None, 443)
+                ):
+                    raise BillingUncertainTimeoutError(
+                        "The provider redirected outside its approved HTTPS endpoint.",
+                        code="unsafe_redirect",
+                    )
+                if response.getcode() < 200 or response.getcode() >= 300:
+                    status_code = response.getcode()
+                    if status_code in {408, 429, 504} or status_code >= 500:
+                        raise BillingUncertainTimeoutError(
+                            f"The provider returned HTTP {status_code}; do not retry.",
+                            status_code=status_code,
+                            code="provider_rejected",
+                        )
+                    raise ProviderAudioError(
+                        "provider_rejected",
+                        f"The provider returned HTTP {status_code}.",
+                        status_code=status_code,
+                    )
+                content = response.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            if error.code in {408, 429, 504} or error.code >= 500:
+                raise BillingUncertainTimeoutError(
+                    f"The provider returned HTTP {error.code}; do not retry.",
+                    status_code=error.code,
+                    code="provider_rejected",
+                ) from None
+            raise ProviderAudioError(
+                "provider_rejected",
+                f"The provider returned HTTP {error.code}.",
+                status_code=error.code,
+            ) from None
+        except (TimeoutError, socket.timeout):
+            raise BillingUncertainTimeoutError(
+                "The provider request timed out or its response was incomplete; do not retry.",
+            ) from None
+        except http.client.IncompleteRead:
+            raise BillingUncertainTimeoutError(
+                "The provider response was incomplete; do not retry."
+            ) from None
+        except (OSError, urllib.error.URLError):
+            raise BillingUncertainTimeoutError(
+                "The provider connection ended unexpectedly; do not retry.",
+                code="billing_uncertain",
+            ) from None
+        if len(content) > MAX_RESPONSE_BYTES:
+            raise BillingUncertainTimeoutError(
+                "The provider response exceeded the safe size limit.",
+                code="incomplete_stream",
+            )
+        return content
+
+
+def _mock_pcm(text, voice, direction, model, duration=1.2):
+    """Return a stable, short 24 kHz WAV without touching the network."""
+    import io
+    import math
+    import struct
+    import wave
+
+    seed = hashlib.sha256(
+        "\0".join((str(text), str(voice), str(direction), str(model))).encode("utf-8")
+    ).digest()
+    frequency = 180 + int.from_bytes(seed[:2], "big") % 520
+    frame_count = max(1, min(24000 * 30, round(24000 * float(duration))))
+    pcm = bytearray(frame_count * 2)
+    for index in range(frame_count):
+        envelope = min(1.0, index / 240, (frame_count - index) / 480)
+        sample = int(2600 * envelope * math.sin(2 * math.pi * frequency * index / 24000))
+        struct.pack_into("<h", pcm, index * 2, sample)
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(24000)
+        target.writeframes(pcm)
+    return stream.getvalue()
+
+
+__all__ = [
+    "AudioProviderClient",
+    "BillingUncertainTimeoutError",
+    "GeminiAudioProvider",
+    "LYRIA_MODELS",
+    "MockAudioProvider",
+    "ProviderAudioError",
+    "SUPPORTED_MODELS",
+    "TTS_MODELS",
+]

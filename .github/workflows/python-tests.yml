@@ -42,6 +42,9 @@ jobs:
       - name: Run provider-free Assignment 25 mobile acceptance
         run: python mobile_interface_acceptance.py
 
+      - name: Run provider-free Assignment 26 audio production acceptance
+        run: python audio_production_acceptance.py
+
       - name: Check Python compilation
         run: python -m compileall -q .
 
@@ -88,6 +91,10 @@ jobs:
       - name: Run Assignment 25 acceptance launcher on Windows
         shell: cmd
         run: Run-Assignment25-MobileAcceptance.bat < NUL
+
+      - name: Run Assignment 26 audio production acceptance launcher on Windows
+        shell: cmd
+        run: Run-Assignment26-AudioProductionAcceptance.bat < NUL
 
       - name: Check Python compilation on Windows
         run: python -m compileall -q .

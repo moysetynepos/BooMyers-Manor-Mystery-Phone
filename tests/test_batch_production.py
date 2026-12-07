@@ -1,0 +1,1106 @@
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+import threading
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import patch
+import wave
+
+from mystery_phone import audio_collections, audio_library, prepared_adventures
+from mystery_phone.batch_producer import (
+    BatchProducer,
+    BatchProductionError,
+    SFX_ANCHORS,
+    _canonical_json,
+    _sha256,
+    _safe_asset_audio,
+)
+from mystery_phone.prepared_fixture import build_fixture_package
+from mystery_phone.provider_audio import (
+    AudioProviderClient,
+    BillingUncertainTimeoutError,
+    GeminiAudioProvider,
+    MockAudioProvider,
+    ProviderAudioError,
+)
+from mystery_phone.audio_management import create_server
+from produce_adventure_audio import _parser as _audio_cli_parser
+
+
+def _read_adventure(package_path):
+    with zipfile.ZipFile(package_path) as package:
+        return json.loads(package.read("adventure.json"))
+
+
+def _test_wav(amplitude=2400):
+    import math
+    import struct
+
+    frames = 2400
+    samples = (
+        int(amplitude * math.sin(2 * math.pi * 440 * index / 24000))
+        for index in range(frames)
+    )
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(24000)
+        target.writeframes(struct.pack(f"<{frames}h", *samples))
+    return stream.getvalue()
+
+
+class BatchProducerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch_root = Path.cwd() / ".test-work"
+        cls.scratch_root.mkdir(exist_ok=True)
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="batch-production-test-",
+            dir=self.scratch_root,
+        )
+        self.root = Path(self.temporary.name)
+        self.source_package = self.root / "source.zip"
+        build_fixture_package(
+            self.source_package,
+            adventure_id="assignment26-batch-fixture",
+        )
+        self.adventure = _read_adventure(self.source_package)
+        self.library = audio_library.AudioLibrary(
+            self.root / "audio-library",
+            low_space_min_bytes=0,
+            seed=False,
+        )
+        self.store = prepared_adventures.PreparedAdventureStore(
+            self.root / "prepared",
+        )
+        self.producer = BatchProducer(
+            self.library,
+            self.root / "batch",
+            store=self.store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _wait(self, job_id, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            job = self.producer.get_job(job_id)
+            if job and job["status"] in {
+                "completed",
+                "needs_review",
+                "failed",
+                "billing_uncertain",
+                "cancelled",
+                "paused",
+            } and job.get("report_available"):
+                return job
+            time.sleep(0.05)
+        self.fail("Batch producer worker did not reach a stable state.")
+
+    def test_plan_is_network_free_and_resolves_complete_event_set(self):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
+            plan = self.producer.create_plan(self.adventure)
+        self.assertEqual(plan["event_count"], 27)
+        self.assertEqual(plan["request_count"], 28)
+        self.assertEqual(plan["provider_calls"], 0)
+        self.assertTrue(plan["network_free"])
+        self.assertEqual(tuple(SFX_ANCHORS), (
+            "scene_opening",
+            "before_dialogue",
+            "between_segments",
+            "character_arrival",
+            "after_dialogue",
+            "scene_ending",
+            "dramatic_interruption",
+        ))
+        self.assertIn("plan_hash", plan)
+        self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
+
+    def test_legacy_batch_checkpoints_migrate_into_data_root_locations(self):
+        data_root = self.root / "data"
+        legacy_job_root = data_root / "batch_production" / "jobs"
+        legacy_recovery_root = (
+            data_root / "batch_production" / "generation-recovery"
+        )
+        legacy_job_root.mkdir(parents=True)
+        legacy_recovery_root.mkdir(parents=True)
+        job_id = "b" * 32
+        job = {
+            "job_id": job_id,
+            "plan_hash": "0" * 64,
+            "status": "paused",
+            "stage": "recovery",
+        }
+        recovery = {
+            "job_id": job_id,
+            "status": "billing_uncertain",
+            "request_count": 1,
+        }
+        (legacy_job_root / f"{job_id}.json").write_text(
+            json.dumps(job),
+            encoding="utf-8",
+        )
+        (legacy_recovery_root / f"{job_id}.json").write_text(
+            json.dumps(recovery),
+            encoding="utf-8",
+        )
+        producer = BatchProducer(
+            self.library,
+            data_root,
+            store=self.store,
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+        )
+        self.assertEqual(
+            producer.jobs_root,
+            data_root / "preparation-progress",
+        )
+        self.assertTrue((producer.jobs_root / f"{job_id}.json").is_file())
+        self.assertTrue(
+            (data_root / "generation-recovery" / f"{job_id}.json").is_file()
+        )
+        self.assertFalse((legacy_job_root / f"{job_id}.json").exists())
+
+    def test_reviewers_must_be_distinct_and_special_prompts_are_blocked(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["reviews"]["puzzle"]["reviewer_id"] = (
+            adventure["reviews"]["editorial"]["reviewer_id"]
+        )
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(adventure)
+        self.assertEqual(raised.exception.code, "editorial_or_puzzle_review_invalid")
+
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["metadata"]["description"] = "Christmas Eve 2026."
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(adventure)
+        self.assertEqual(raised.exception.code, "guarded_special_content")
+
+    def test_execute_needs_plan_hash_explicit_approval_and_hard_limit(self):
+        plan = self.producer.create_plan(self.adventure)
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.start_job(plan["plan_hash"], mode="execute")
+        self.assertEqual(raised.exception.code, "spend_approval_required")
+        with self.assertRaises(BatchProductionError):
+            self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash="0" * 64,
+                hard_request_limit=plan["request_count"],
+            )
+        with self.assertRaises(BatchProductionError):
+            self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"] - 1,
+            )
+
+    def test_execute_requires_explicit_max_requests_even_without_billable_items(self):
+        plan = self.producer.create_plan(self.adventure)
+        descriptor_path = self.producer.plans_root / f"{plan['plan_hash']}.json"
+        descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
+        for counts in descriptor["model_counts"].values():
+            counts["billable"] = 0
+        no_billable_plan_hash = _sha256(_canonical_json(descriptor))
+        (self.producer.plans_root / f"{no_billable_plan_hash}.json").write_bytes(
+            _canonical_json(descriptor)
+        )
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.start_job(
+                no_billable_plan_hash,
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=no_billable_plan_hash,
+            )
+        self.assertEqual(raised.exception.code, "spend_approval_required")
+
+    def test_music_duration_model_cost_and_essential_sfx_guard(self):
+        production = {
+            "music_cues": [
+                {
+                    "event_id": "opening",
+                    "cue_type": "opening_signature",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "An original restrained instrumental cue; do not imitate existing music.",
+                    "model": audio_collections.LYRIA_3_CLIP_MODEL,
+                },
+                {
+                    "event_id": "directory",
+                    "cue_type": "transition",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "An original quiet piano and strings passage.",
+                    "model": audio_collections.LYRIA_3_PRO_MODEL,
+                },
+            ],
+        }
+        plan = self.producer.create_plan(self.adventure, production)
+        self.assertEqual(
+            plan["model_counts"]["lyria-3-clip-preview"]["billable"],
+            1,
+        )
+        self.assertEqual(
+            plan["model_counts"]["lyria-3-pro-preview"]["billable"],
+            1,
+        )
+        self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0.12)
+        self.assertGreater(plan["estimated_cost_usd"]["estimated_tts_usd"], 0)
+        for cue_type, duration in (
+            ("opening_signature", 2),
+            ("transition", 5),
+            ("success_closing", 4),
+            ("failure_closing", 11),
+        ):
+            with self.subTest(cue_type=cue_type, duration=duration):
+                with self.assertRaises(BatchProductionError) as raised:
+                    self.producer.create_plan(
+                        self.adventure,
+                        {"music_cues": [{
+                            "event_id": "opening",
+                            "cue_type": cue_type,
+                            "start_seconds": 0,
+                            "duration_seconds": duration,
+                            "prompt": "An original restrained instrumental cue.",
+                        }]},
+                    )
+                self.assertEqual(raised.exception.code, "music_timing_invalid")
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(
+                self.adventure,
+                {"sfx_anchors": {"scene_opening": {"essential": True}}},
+            )
+        self.assertEqual(raised.exception.code, "essential_sfx_missing")
+
+    def test_sfx_countable_groups_must_match_their_validated_playback_event(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["case"]["stages"][0]["countable_audio_clue"] = {
+            "asset_id": "fixture-countable",
+            "groups": [1, 2],
+            "spoken_recovery": "The two separated groups contain distinct sounds.",
+        }
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(
+                adventure,
+                {"sfx_anchors": {
+                    "between_segments": {
+                        "event_id": "stage:1",
+                        "countable_groups": [2, 1],
+                        "expected_count": 3,
+                    },
+                }},
+            )
+        self.assertEqual(
+            raised.exception.code,
+            "sfx_countable_groups_invalid",
+        )
+
+    def test_every_music_cue_type_accepts_only_its_declared_duration_bounds(self):
+        bounds = {
+            "opening_signature": (3, 8, "opening"),
+            "transition": (1, 4, "directory"),
+            "motif": (1, 4, "directory"),
+            "sting": (1, 4, "directory"),
+            "success_closing": (5, 12, "ending:success"),
+            "failure_closing": (3, 10, "ending:failure:1"),
+        }
+        for cue_type, (minimum, maximum, event_id) in bounds.items():
+            for duration in {minimum, maximum}:
+                with self.subTest(cue_type=cue_type, duration=duration):
+                    plan = self.producer.create_plan(
+                        self.adventure,
+                        {"music_cues": [{
+                            "event_id": event_id,
+                            "music_type": cue_type,
+                            "start_seconds": 0,
+                            "duration_seconds": duration,
+                            "prompt": "An original short instrumental cue.",
+                        }]},
+                    )
+                    self.assertEqual(plan["request_count"], 29)
+
+    def test_seasonal_music_guidance_accepts_theme_but_blocks_secret_and_panpipes(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["metadata"]["theme_id"] = "save_santa"
+        production = {
+            "music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 4,
+                "prompt": "A warm Christmas musical theme with an original melody.",
+            }]
+        }
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        prompt = descriptor["music"][0]["prompt"]
+        self.assertIn("celesta", prompt)
+        self.assertIn("avoid panpipe leads", prompt)
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(
+                adventure,
+                {"music_cues": [{
+                    "event_id": "opening",
+                    "cue_type": "opening_signature",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "A Christmas Eve 2026 plot cue.",
+                }]},
+            )
+        self.assertEqual(raised.exception.code, "special_prompt_blocked")
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(
+                self.adventure,
+                {"music_cues": [{
+                    "event_id": "opening",
+                    "cue_type": "opening_signature",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "An original panpipe lead.",
+                }]},
+            )
+        self.assertEqual(raised.exception.code, "panpipe_lead_blocked")
+
+    def test_case_voice_directions_and_authored_audio_script_are_preserved(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["case"]["character_voice_directions"] = [{
+            "speaker": "Mara Vale",
+            "direction": "Gentle, observant, and quietly urgent.",
+        }]
+        audio_script = {
+            "schema_version": 1,
+            "events": {
+                "opening": [{
+                    "speaker": "switchboard_operator",
+                    "text": "Good evening. This authored line is locally reviewed.",
+                }],
+            },
+        }
+        production = {"audio_script": audio_script}
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(
+            descriptor["script"]["stage:1"][0]["performance_direction"],
+            "Gentle, observant, and quietly urgent.",
+        )
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "completed")
+        with zipfile.ZipFile(io.BytesIO(self.producer.get_package(job["job_id"]))) as archive:
+            self.assertEqual(
+                json.loads(archive.read("sources/audio_script.json")),
+                audio_script,
+            )
+            review_report = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+            self.assertEqual(review_report["outcome"], "ready_for_import")
+        report = self.producer.get_report(job["job_id"]).decode("utf-8")
+        self.assertNotIn("Good evening", report)
+        with self.assertRaises(BatchProductionError):
+            self.producer.create_plan(
+                self.adventure,
+                {"audio_script": {"events": {"not-a-playback-event": []}}},
+            )
+
+    def test_mock_production_imports_ready_package_without_network_or_spoilers(self):
+        plan = self.producer.create_plan(self.adventure)
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue(job["report_available"] if "report_available" in job else True)
+        report = self.producer.get_report(job["job_id"]).decode("utf-8")
+        self.assertIn("Outcome: READY", report)
+        self.assertIn("Puzzle answers and authored story text: excluded.", report)
+        self.assertNotIn("2846", report)
+        self.assertNotIn("7319", report)
+        package = self.producer.get_package(job["job_id"])
+        self.assertTrue(package.startswith(b"PK"))
+        with zipfile.ZipFile(io.BytesIO(package)) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            adventure = json.loads(archive.read("adventure.json"))
+            self.assertEqual(len(adventure["playback_events"]), 27)
+            self.assertEqual(set(manifest["files"]), set(archive.namelist()) - {"manifest.json"})
+            self.assertEqual(adventure["original_masters"][0].split("/")[0], "masters")
+        registry = self.store._read_registry()["adventures"]
+        self.assertEqual(
+            registry["assignment26-batch-fixture"]["revisions"]["1"]["validation_status"],
+            "ready",
+        )
+        stored_job = self.producer._load_job(job["job_id"])
+        stored_job["status"] = "failed"
+        self.producer._save_job(stored_job)
+        review_report = self.producer.get_production_review_report(job["job_id"])
+        self.assertEqual(
+            json.loads(review_report)["outcome"],
+            "ready_for_import",
+        )
+
+    def test_operator_reuse_is_limited_to_manifest_and_verified_text(self):
+        phrase = audio_collections.operator_phrase_manifest()[0]
+        self.assertEqual(len(audio_collections.operator_phrase_manifest()), 52)
+        metadata = {
+            "display_name": phrase["display_name"],
+            "category": "reusable_speech",
+            "themes": [],
+            "characters": [],
+            "description": "Approved exact Operator wording.",
+            "intended_use": "Manifest-matched Operator phrase.",
+            "owner_supplied": True,
+            "speech_key": phrase["speech_key"],
+            "speech_text": phrase["text"],
+            "speech_text_sha256": audio_library.reusable_speech_text_sha256(phrase["text"]),
+            "speech_voice": "Kore",
+            "source": "Owner supplied",
+            "licence": "Owner supplied",
+        }
+        self.library.add_recording(
+            phrase["id"],
+            _test_wav(),
+            "operator.wav",
+            metadata,
+        )
+        catalog = self.library._catalog()
+        stored = next(asset for asset in catalog["assets"] if asset["id"] == phrase["id"])
+        stored["technical_metadata"]["approval_status"] = "needs_review"
+        stored["revisions"][-1]["technical_metadata"]["approval_status"] = "needs_review"
+        self.library._write_catalog(catalog)
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["characters"][0]["voice_id"] = "Kore"
+        production = {
+            "offline_assets": {"opening": [phrase["id"]]},
+            "event_scripts": {
+                "opening": [{
+                    "speaker": "switchboard_operator",
+                    "text": phrase["text"],
+                }],
+            }
+        }
+        unapproved_plan = self.producer.create_plan(adventure, production)
+        self.assertEqual(
+            unapproved_plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
+            0,
+        )
+        catalog = self.library._catalog()
+        stored = next(asset for asset in catalog["assets"] if asset["id"] == phrase["id"])
+        stored["technical_metadata"]["approval_status"] = "approved"
+        stored["revisions"][-1]["technical_metadata"]["approval_status"] = "approved"
+        self.library._write_catalog(catalog)
+        plan = self.producer.create_plan(adventure, production)
+        self.assertEqual(plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"], 1)
+        self.assertEqual(plan["model_counts"]["gemini-3.8-flash-tts"]["billable"], 27)
+
+    def test_local_layer_assets_require_explicit_approval(self):
+        class FakeLibrary:
+            def __init__(self, approval_status):
+                self.asset = {
+                    "id": "test.ambience",
+                    "category": "ambience",
+                    "enabled": True,
+                    "technical_metadata": {
+                        "approval_status": approval_status,
+                    },
+                }
+
+            def get_asset(self, _asset_id):
+                return self.asset
+
+            @staticmethod
+            def _has_valid_recording(_asset):
+                return True
+
+            @staticmethod
+            def read_audio(_asset_id, *, kind):
+                return b"approved-test-audio"
+
+        for approval_status in (None, "pending", "needs_review", "rejected"):
+            with self.subTest(approval_status=approval_status):
+                self.assertIsNone(
+                    _safe_asset_audio(
+                        FakeLibrary(approval_status),
+                        "test.ambience",
+                        "any-theme",
+                        expected_categories={"ambience"},
+                    )
+                )
+        approved = _safe_asset_audio(
+            FakeLibrary("approved"),
+            "test.ambience",
+            "any-theme",
+            expected_categories={"ambience"},
+        )
+        self.assertEqual(approved["audio"], b"approved-test-audio")
+
+    def test_provider_uncertainty_is_not_retryable_and_orphans_quarantine(self):
+        class UncertainProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.calls += 1
+                raise ProviderAudioError(
+                    "timeout",
+                    "provider uncertain",
+                    billing_uncertain=True,
+                )
+
+        provider = UncertainProvider()
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure)
+        queued = self.producer.start_job(plan["plan_hash"], mode="execute",
+            confirm_spend=True, approved_plan_hash=plan["plan_hash"],
+            hard_request_limit=plan["request_count"])
+        job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "billing_uncertain")
+        self.assertEqual(provider.calls, 1)
+        recovery_path = (
+            self.root
+            / "batch"
+            / "generation-recovery"
+            / f"{queued['job_id']}.json"
+        )
+        self.assertEqual(
+            self.producer.jobs_root,
+            self.root / "batch" / "preparation-progress",
+        )
+        self.assertEqual(
+            self.producer.recovery_root,
+            self.root / "batch" / "generation-recovery",
+        )
+        recovery = json.loads(recovery_path.read_text(encoding="utf-8"))
+        self.assertEqual(recovery["status"], "billing_uncertain")
+        self.assertEqual(recovery["request_count"], 1)
+        self.assertNotIn("sensitive", recovery_path.read_text(encoding="utf-8"))
+        with self.assertRaises(BatchProductionError):
+            self.producer.resume_job(queued["job_id"])
+
+        orphan_id = "a" * 32
+        orphan = {
+            "job_id": orphan_id,
+            "plan_hash": plan["plan_hash"],
+            "status": "running",
+            "stage": "speech",
+            "in_flight": {"item_key_sha256": "f" * 64},
+            "failures": [],
+        }
+        legacy_job_path = self.root / "batch" / "jobs" / f"{orphan_id}.json"
+        legacy_job_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_job_path.write_text(
+            json.dumps(orphan),
+            encoding="utf-8",
+        )
+        recovered = BatchProducer(
+            self.library,
+            self.root / "batch",
+            store=self.store,
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+        )
+        self.assertEqual(recovered.get_job(orphan_id)["status"], "billing_uncertain")
+        orphan_recovery = json.loads(
+            (
+                self.root
+                / "batch"
+                / "generation-recovery"
+                / f"{orphan_id}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(orphan_recovery["status"], "billing_uncertain")
+        self.assertEqual(orphan_recovery["request_count"], 0)
+
+    def test_socket_reset_uses_billing_uncertain_exception_without_retry(self):
+        class ResettingOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, *args, **kwargs):
+                self.calls += 1
+                raise ConnectionResetError("private connection detail")
+
+        opener = ResettingOpener()
+        provider = GeminiAudioProvider(provider_engine=object(), opener=opener)
+        with self.assertRaises(BillingUncertainTimeoutError) as raised:
+            provider._open(
+                urllib.request.Request(
+                    "https://generativelanguage.googleapis.com/v1beta/test",
+                    data=b"{}",
+                    method="POST",
+                )
+            )
+        self.assertTrue(raised.exception.billing_uncertain)
+        self.assertEqual(raised.exception.code, "billing_uncertain")
+        self.assertEqual(opener.calls, 1)
+
+    def test_pause_resume_reuses_verified_audio_cache_without_rebilling(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class PausableMockProvider(MockAudioProvider):
+            def __init__(self):
+                self.calls = 0
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test release timeout")
+                return super().synthesize_speech(*args, **kwargs)
+
+        provider = PausableMockProvider()
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure)
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        self.assertTrue(entered.wait(5))
+        self.producer.pause_job(queued["job_id"])
+        release.set()
+        paused = self._wait(queued["job_id"])
+        self.assertEqual(paused["status"], "paused")
+        resumed = self.producer.resume_job(queued["job_id"])
+        completed = self._wait(resumed["job_id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(provider.calls, plan["request_count"])
+
+    def test_pause_and_cancel_are_checked_between_music_provider_items(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class PausableMusicProvider(MockAudioProvider):
+            def __init__(self):
+                self.music_calls = 0
+                self.speech_calls = 0
+
+            def generate_music(self, *args, **kwargs):
+                self.music_calls += 1
+                if self.music_calls == 1:
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test release timeout")
+                return super().generate_music(*args, **kwargs)
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.speech_calls += 1
+                return super().synthesize_speech(*args, **kwargs)
+
+        provider = PausableMusicProvider()
+        self.producer.provider = provider
+        plan = self.producer.create_plan(
+            self.adventure,
+            {"music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 3,
+                "prompt": "An original warm orchestral signature.",
+            }]},
+        )
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        self.assertTrue(entered.wait(5))
+        self.producer.pause_job(queued["job_id"])
+        release.set()
+        paused = self._wait(queued["job_id"])
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(provider.speech_calls, 0)
+        resumed = self.producer.resume_job(queued["job_id"])
+        complete = self._wait(resumed["job_id"])
+        self.assertEqual(complete["status"], "completed")
+        self.assertEqual(provider.music_calls, 1)
+
+        entered.clear()
+        release.clear()
+        cancelled_provider = PausableMusicProvider()
+        self.producer.provider = cancelled_provider
+        plan = self.producer.create_plan(
+            self.adventure,
+            {"music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 3,
+                "prompt": "A second original warm orchestral signature.",
+            }]},
+        )
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        self.assertTrue(entered.wait(5))
+        self.producer.cancel_job(queued["job_id"])
+        release.set()
+        cancelled = self._wait(queued["job_id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled_provider.speech_calls, 0)
+
+    def test_quality_failure_imports_revision_as_inactive_needs_review(self):
+        baseline = self.store.import_packages([self.source_package])[0]
+        self.assertEqual(baseline["playback_readiness"], "ready")
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["revision"] = 2
+        master = _test_wav()
+        telephone = self.producer._fallback_telephone(master, 0)
+        poor_quality = {
+            "status": "needs_review",
+            "peak_dbfs": -30.0,
+            "rms_dbfs": -35.0,
+            "clipped_fraction": 0.0,
+            "reason": "test_quality_failure",
+        }
+        with patch.object(
+            self.producer,
+            "_telephone_derivative",
+            return_value=(telephone, poor_quality),
+        ):
+            plan = self.producer.create_plan(adventure)
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "needs_review")
+        self.assertTrue(job["package_available"])
+        with zipfile.ZipFile(io.BytesIO(self.producer.get_package(job["job_id"]))) as archive:
+            for name in archive.namelist():
+                if name.startswith("audio/") and name.endswith(".wav"):
+                    with wave.open(io.BytesIO(archive.read(name)), "rb") as wav:
+                        self.assertEqual(wav.getframerate(), 8000)
+                        self.assertEqual(wav.getnchannels(), 1)
+                        self.assertEqual(wav.getsampwidth(), 2)
+                        self.assertGreater(wav.getnframes(), 0)
+            review = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+            self.assertEqual(review["outcome"], "needs_review")
+            self.assertTrue(review["activation_blocked"])
+        self.assertEqual(
+            self.producer._load_job(job["job_id"])["paths"]["import_status"],
+            "needs_review",
+        )
+        record = self.store._read_registry()["adventures"][
+            "assignment26-batch-fixture"
+        ]
+        self.assertTrue(record["enabled"])
+        self.assertEqual(record["active_revision"], 1)
+        self.assertEqual(
+            record["revisions"]["1"]["validation_status"],
+            "ready",
+        )
+        revision = record["revisions"]["2"]
+        self.assertEqual(revision["validation_status"], "needs_review")
+        self.assertFalse(revision["enabled"])
+
+    def test_actual_final_telephone_wav_is_revalidated_even_when_poor(self):
+        with patch.object(
+            self.library,
+            "validate_audio_candidate",
+            return_value={"quality": {
+                "status": "silent_or_near_silent",
+                "peak_dbfs": -90.0,
+                "rms_dbfs": -90.0,
+                "clipped_fraction": 0,
+            }},
+        ):
+            telephone, quality = self.producer._telephone_derivative(_test_wav(1))
+        with wave.open(io.BytesIO(telephone), "rb") as wav:
+            self.assertEqual(wav.getframerate(), 8000)
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertGreater(wav.getnframes(), 0)
+        self.assertEqual(quality["status"], "needs_review")
+
+    def test_provider_timeout_is_billing_uncertain_without_retry_or_secret(self):
+        class FakeEngine:
+            @staticmethod
+            def get_api_key():
+                return "sensitive-test-token"
+
+        class TimeoutOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    504,
+                    "gateway timeout",
+                    {},
+                    io.BytesIO(),
+                )
+
+        opener = TimeoutOpener()
+        provider = GeminiAudioProvider(
+            provider_engine=FakeEngine(),
+            opener=opener,
+        )
+        with self.assertRaises(BillingUncertainTimeoutError) as raised:
+            provider.synthesize_speech(
+                "A safe test phrase.",
+                "Kore",
+                model="gemini-3.8-flash-tts",
+            )
+        self.assertTrue(raised.exception.billing_uncertain)
+        self.assertEqual(raised.exception.status_code, 504)
+        self.assertEqual(opener.calls, 1)
+        self.assertNotIn("sensitive-test-token", str(raised.exception))
+
+    def test_audio_provider_client_enforces_hard_ceiling_before_dispatch(self):
+        class CountingProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.calls += 1
+                return b"audio"
+
+        provider = CountingProvider()
+        client = AudioProviderClient(provider, max_requests=1)
+        self.assertEqual(client.synthesize_speech("text", "voice"), b"audio")
+        with self.assertRaises(ProviderAudioError) as raised:
+            client.generate_music("prompt", "model", 4)
+        self.assertEqual(raised.exception.code, "hard_request_limit_reached")
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(client.request_count, 1)
+
+    def test_cli_paid_approval_uses_documented_flag_names_and_aliases(self):
+        primary = _audio_cli_parser().parse_args([
+            "adventure.json",
+            "--mode",
+            "execute",
+            "--enable-provider-execution",
+            "--approve-paid-spend",
+            "--plan-hash",
+            "a" * 64,
+            "--max-requests",
+            "7",
+        ])
+        self.assertTrue(primary.approve_paid_spend)
+        self.assertEqual(primary.plan_hash, "a" * 64)
+        self.assertEqual(primary.max_requests, 7)
+        self.assertIsNone(_audio_cli_parser().parse_args(["adventure.json"]).max_requests)
+        alias = _audio_cli_parser().parse_args([
+            "adventure.json",
+            "--confirm-spend",
+            "--approved-plan-hash",
+            "b" * 64,
+            "--hard-request-limit",
+            "9",
+        ])
+        self.assertTrue(alias.approve_paid_spend)
+        self.assertEqual(alias.plan_hash, "b" * 64)
+        self.assertEqual(alias.max_requests, 9)
+
+    def test_special_import_remains_inactive(self):
+        special_package = self.root / "special.zip"
+        build_fixture_package(
+            special_package,
+            adventure_id="assignment26-special-fixture",
+            event_kind="special",
+        )
+        adventure = _read_adventure(special_package)
+        plan = self.producer.create_plan(adventure)
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "completed")
+        entry = self.store._read_registry()["adventures"]["assignment26-special-fixture"]
+        self.assertFalse(entry["enabled"])
+        self.assertIsNone(entry["active_revision"])
+        self.assertEqual(
+            entry["revisions"]["1"]["publication_status"],
+            "awaiting_explicit_publication",
+        )
+
+    def test_authenticated_management_hooks_plan_job_progress_and_reports(self):
+        server_root = self.root / "management"
+        api_library = audio_library.AudioLibrary(
+            server_root / "audio-library",
+            low_space_min_bytes=0,
+            seed=False,
+        )
+        api_store = prepared_adventures.PreparedAdventureStore(
+            server_root / "prepared"
+        )
+        producer = BatchProducer(
+            api_library,
+            server_root / "batch",
+            store=api_store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+        )
+        server = create_server(
+            ("127.0.0.1", 0),
+            api_library,
+            type("EngineStub", (), {})(),
+            {
+                "audio_library_management_enabled": True,
+                "batch_audio_execution_enabled": True,
+            },
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=producer,
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        base = f"http://127.0.0.1:{server.server_port}{ingress}"
+
+        def request(path, method="GET", body=None, authenticated=True):
+            headers = {}
+            if authenticated:
+                headers["X-Ingress-Path"] = ingress
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            request_object = urllib.request.Request(
+                base + path,
+                data=body,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(request_object, timeout=5) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                try:
+                    return error.code, error.read()
+                finally:
+                    error.close()
+
+        try:
+            status, _ = request("api/batch-production/jobs", authenticated=False)
+            self.assertEqual(status, 403)
+            status, body = request(
+                "api/batch-production/plan",
+                "POST",
+                json.dumps({"adventure": self.adventure}).encode("utf-8"),
+            )
+            self.assertEqual(status, 200)
+            plan = json.loads(body)
+            self.assertEqual(plan["event_count"], 27)
+            status, body = request(
+                "api/batch-production/plans/"
+                + plan["plan_hash"]
+                + "/report"
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"2846", body)
+            status, body = request(
+                "api/batch-production/jobs",
+                "POST",
+                json.dumps({
+                    "plan_hash": plan["plan_hash"],
+                    "mode": "mock",
+                    "approve_paid_spend": False,
+                    "max_requests": 0,
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status, 202)
+            job = json.loads(body)
+            deadline = time.monotonic() + 30
+            progress = None
+            while time.monotonic() < deadline:
+                status, body = request(
+                    f"api/batch-production/jobs/{job['job_id']}/progress"
+                )
+                progress = json.loads(body)
+                if progress["status"] in {
+                    "completed", "needs_review", "failed", "billing_uncertain"
+                }:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(progress["status"], "completed")
+            status, report = request(
+                f"api/batch-production/jobs/{job['job_id']}/report"
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"2846", report)
+            status, package = request(
+                f"api/batch-production/jobs/{job['job_id']}/package"
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(package.startswith(b"PK"))
+            status, review_report = request(
+                f"api/batch-production/jobs/{job['job_id']}/production-review-report"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                json.loads(review_report)["outcome"],
+                "ready_for_import",
+            )
+            status, body = request(
+                "api/batch-production/jobs",
+                "POST",
+                json.dumps({
+                    "plan_hash": plan["plan_hash"],
+                    "mode": "execute",
+                    "approve_paid_spend": True,
+                    "max_provider_requests": plan["request_count"],
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status, 202)
+            simulated = json.loads(body)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                status, body = request(
+                    f"api/batch-production/jobs/{simulated['job_id']}/progress"
+                )
+                progress = json.loads(body)
+                if progress["status"] in {
+                    "completed", "needs_review", "failed", "billing_uncertain"
+                }:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(progress["status"], "completed")
+            # The prior mock job populated the content-addressed cache for
+            # this exact plan, so execute mode must reuse it without rebilling.
+            self.assertEqual(progress["requests_started"], 0)
+            self.assertEqual(progress["completed_items"], progress["total_items"])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_production_office_ui_exposes_authenticated_relative_batch_flow(self):
+        frontend = (
+            Path(__file__).resolve().parents[1]
+            / "mystery_phone"
+            / "boomyers.js"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "Separate voice, music, effects and atmosphere collections are not available here.",
+            frontend,
+        )
+        for endpoint in (
+            "api/batch-production/plan",
+            "api/batch-production/jobs",
+            "api/batch-production/jobs/${batchJob.job_id}/${action}",
+            "api/batch-production/jobs/${jobId}/progress",
+            "api/batch-production/jobs/${batchJob.job_id}/report",
+            "api/batch-production/jobs/${batchJob.job_id}/production-review-report",
+        ):
+            self.assertIn(endpoint, frontend)
+        self.assertIn("function pauseBatchJob", frontend)
+        self.assertIn("function resumeBatchJob", frontend)
+        self.assertIn("approve_paid_spend", frontend)
+        self.assertIn("max_requests", frontend)
+        self.assertIn("max_provider_requests", frontend)
+        self.assertIn("Open Production Office", frontend)
+
+
+if __name__ == "__main__":
+    unittest.main()
