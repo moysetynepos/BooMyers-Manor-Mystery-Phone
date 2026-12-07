@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,15 +15,19 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import creative_resources, prepared_adventures
+    from . import creative_resources, prepared_adventures, prepared_fixture
     from .delivery import DeliveryConflict, TERMINAL_STATES
 else:
     import creative_resources
     import prepared_adventures
+    import prepared_fixture
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.8"
+APPLICATION_VERSION = "0.1.10"
+SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
+MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
 MAX_MOBILE_AUDIO_TOKENS = 32
 MOBILE_AUDIO_TOKEN_SECONDS = 4 * 60 * 60
@@ -41,6 +46,10 @@ SAFE_DELIVERY_EVENTS = {
     "ready_webhook_dispatching",
     "ready_webhook_accepted",
     "ready_webhook_failed",
+    "mobile_notification_opened",
+    "mobile_notification_request_accepted",
+    "mobile_notification_request_failed",
+    "mobile_notification_webhook_accepted",
     "origination_claimed",
     "origination_requested",
     "ringing",
@@ -95,16 +104,27 @@ class BooMyersApplication:
         *,
         options=None,
         delivery_dispatcher=None,
+        mobile_notification_dispatcher=None,
+        silent_test_lock=None,
+        silent_test_delivery_active=None,
     ):
         self.engine = engine
         self.delivery_journal = delivery_journal
         self.options = options or {}
         self.delivery_dispatcher = delivery_dispatcher
+        self.mobile_notification_dispatcher = mobile_notification_dispatcher
+        self._silent_test_lock = (
+            silent_test_lock
+            or self.options.get("_silent_test_lock")
+            or threading.RLock()
+        )
+        self._silent_test_delivery_active = silent_test_delivery_active
         self.root = Path(engine.BASE_DIR)
         self._lock = threading.RLock()
         self._import_lock = threading.Lock()
         self._audio_tokens = {}
         self._playback_events = []
+        self._notification_expiry_timers = {}
         self._last_import = None
         self._last_operation_id = None
         self._last_delivery_failure = None
@@ -472,6 +492,22 @@ class BooMyersApplication:
                 if isinstance(status, str) and status in SAFE_DELIVERY_EVENTS
                 else "unknown"
             ),
+            "mobile_notification_request_status": (
+                attempt.get("mobile_notification_request_status")
+                if attempt.get("mobile_notification_request_status")
+                in {
+                    "dispatching",
+                    "home_assistant_webhook_accepted",
+                    "failed",
+                }
+                else None
+            ),
+            "action": (
+                attempt.get("source_action")
+                if attempt.get("source_action") in {"start", "random", "resume"}
+                else "unknown"
+            ),
+            "silent_test": attempt.get("silent_test") is True,
             "acknowledgement_state": (
                 acknowledgement
                 if isinstance(acknowledgement, str)
@@ -627,25 +663,31 @@ class BooMyersApplication:
         return token
 
     def audio_for_token(self, token):
-        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-            return None
-        with self._lock:
-            item = self._audio_tokens.get(token)
-            if not item or item["expires_at"] <= time.time():
-                self._audio_tokens.pop(token, None)
+        with self._silent_test_lock:
+            if self.options.get("silent_test_mode") is True:
                 return None
-            path = item["path"]
-            state = self.engine.load_state()
-            if (
-                not isinstance(state, dict)
-                or state.get("case_id") != item.get("case_id")
-                or state.get("prepared_adventure_id") != item.get("adventure_id")
-                or state.get("prepared_revision") != item.get("revision")
+            if not isinstance(token, str) or not re.fullmatch(
+                r"[0-9a-f]{32}", token
             ):
                 return None
-            if not self.engine._validate_asterisk_wav(path):
-                return None
-            return Path(path)
+            with self._lock:
+                item = self._audio_tokens.get(token)
+                if not item or item["expires_at"] <= time.time():
+                    self._audio_tokens.pop(token, None)
+                    return None
+                path = item["path"]
+                state = self.engine.load_state()
+                if (
+                    not isinstance(state, dict)
+                    or state.get("case_id") != item.get("case_id")
+                    or state.get("prepared_adventure_id")
+                    != item.get("adventure_id")
+                    or state.get("prepared_revision") != item.get("revision")
+                ):
+                    return None
+                if not self.engine._validate_asterisk_wav(path):
+                    return None
+                return Path(path)
 
     def record_playback_event(self, token, event):
         if event not in {"started", "completed", "interrupted", "failed"}:
@@ -720,6 +762,7 @@ class BooMyersApplication:
         catalog = self.catalog({"status": "all"})
         state = self.engine.load_state()
         destinations = self._destination_settings()
+        fixture = self._silent_test_fixture()
         result = {
             "application_version": APPLICATION_VERSION,
             "system_status": "local gameplay available",
@@ -737,7 +780,22 @@ class BooMyersApplication:
             "current_audio_url": None,
             "current_audio_status": "unavailable",
             "transport": "mobile",
+            "silent_test_mode": self.options.get("silent_test_mode") is True,
+            "silent_test_fixture_available": fixture is not None,
+            "mobile_incoming_notifications_enabled": (
+                self.options.get("owner_mobile_incoming_calls_enabled") is True
+                and bool(
+                    self.options.get(
+                        "owner_mobile_notification_service", ""
+                    ).strip()
+                )
+            ),
         }
+        if fixture is not None:
+            result["silent_test_fixture"] = {
+                "adventure_id": SILENT_TEST_ADVENTURE_ID,
+                "revision": fixture["revision"],
+            }
         current_delivery = self._physical_attempt(state)
         if current_delivery:
             result["current_delivery"] = self._safe_delivery(current_delivery)
@@ -812,7 +870,11 @@ class BooMyersApplication:
                 "submitting another gameplay action."
             )
         audio_path = self._state_audio_path(state)
-        if audio_path:
+        if self.options.get("silent_test_mode") is True:
+            result["current_audio_status"] = (
+                "Silent Test Mode is active; local prepared audio is suppressed."
+            )
+        elif audio_path:
             token = self._register_audio(os.fspath(audio_path), state)
             result["current_audio_url"] = f"api/boomyers/audio/{token}"
             result["current_audio_status"] = "recording ready"
@@ -827,6 +889,412 @@ class BooMyersApplication:
                 "was preserved; use Replay Scene after the recording is repaired."
             )
         return result
+
+    def _silent_test_fixture(self):
+        fixture = self._store().public_adventure(SILENT_TEST_ADVENTURE_ID)
+        if not isinstance(fixture, dict) or fixture.get("revision") != 1:
+            return None
+        registry = self._store()._read_registry()
+        entry = registry.get("adventures", {}).get(SILENT_TEST_ADVENTURE_ID)
+        revision_info = (
+            entry.get("revisions", {}).get("1")
+            if isinstance(entry, dict)
+            else None
+        )
+        if (
+            not isinstance(revision_info, dict)
+            or revision_info.get("content_sha256")
+            != prepared_fixture.FIXTURE_CONTENT_SHA256
+        ):
+            return None
+        return fixture
+
+    def _dispatch_mobile_notification(self, attempt, reference):
+        accepted = False
+        try:
+            current = self.delivery_journal.get(attempt["job_id"])
+            if (
+                not current
+                or current.get("attempt_id") != attempt["attempt_id"]
+                or current.get("status") != "visual_pending"
+            ):
+                return
+            accepted = bool(
+                self.mobile_notification_dispatcher(
+                    current,
+                    reference,
+                )
+            )
+        except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+            LOGGER.error(
+                "Incoming mobile notification request failed job_id=%s "
+                "stage=home_assistant_handoff category=%s.",
+                attempt["job_id"],
+                type(error).__name__,
+            )
+        try:
+            self.delivery_journal.record_mobile_notification_request(
+                attempt["job_id"],
+                attempt["attempt_id"],
+                accepted,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Incoming mobile notification outcome could not be saved "
+                "job_id=%s category=%s.",
+                attempt["job_id"],
+                type(error).__name__,
+            )
+
+    def _schedule_mobile_notification(self, attempt):
+        if (
+            self.options.get("owner_mobile_incoming_calls_enabled") is not True
+            or not callable(self.mobile_notification_dispatcher)
+        ):
+            return
+        reference = secrets.token_urlsafe(32)
+        reference_hash = hashlib.sha256(reference.encode("ascii")).hexdigest()
+        try:
+            self.delivery_journal.set_notification_reference(
+                attempt["job_id"],
+                attempt["attempt_id"],
+                reference_hash,
+            )
+        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Incoming mobile notification reference could not be saved "
+                "job_id=%s category=%s.",
+                attempt["job_id"],
+                type(error).__name__,
+            )
+            return
+        if not self._schedule_notification_expiry(attempt):
+            try:
+                self.delivery_journal.record_mobile_notification_request(
+                    attempt["job_id"],
+                    attempt["attempt_id"],
+                    False,
+                )
+            except (OSError, RuntimeError, ValueError):
+                LOGGER.error(
+                    "Incoming mobile notification failure outcome could not be "
+                    "saved job_id=%s.",
+                    attempt["job_id"],
+                )
+            return
+        worker = threading.Thread(
+            target=self._dispatch_mobile_notification,
+            args=(attempt, reference),
+            name="boomyers-mobile-notification",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            LOGGER.error(
+                "Incoming mobile notification worker could not start "
+                "job_id=%s category=%s.",
+                attempt["job_id"],
+                type(error).__name__,
+            )
+            try:
+                self.delivery_journal.record_mobile_notification_request(
+                    attempt["job_id"],
+                    attempt["attempt_id"],
+                    False,
+                )
+            except (OSError, RuntimeError, ValueError):
+                LOGGER.error(
+                    "Incoming mobile notification failure outcome could not be "
+                    "saved job_id=%s.",
+                    attempt["job_id"],
+                )
+
+    def _schedule_notification_expiry(self, attempt):
+        delay = max(
+            0,
+            attempt.get("expires_at", 0) - self.delivery_journal.clock(),
+        )
+        timer = threading.Timer(
+            delay,
+            self._expire_mobile_notification,
+            args=(attempt["job_id"], attempt["attempt_id"]),
+        )
+        timer.daemon = True
+        key = (attempt["job_id"], attempt["attempt_id"])
+        with self._lock:
+            previous = self._notification_expiry_timers.pop(key, None)
+            if previous:
+                previous.cancel()
+            self._notification_expiry_timers[key] = timer
+        try:
+            timer.start()
+        except RuntimeError as error:
+            with self._lock:
+                self._notification_expiry_timers.pop(key, None)
+            LOGGER.error(
+                "Incoming mobile notification expiry could not be scheduled "
+                "job_id=%s category=%s.",
+                attempt["job_id"],
+                type(error).__name__,
+            )
+            return False
+        return True
+
+    def _cancel_notification_expiry(self, job_id, attempt_id):
+        with self._lock:
+            timer = self._notification_expiry_timers.pop(
+                (job_id, attempt_id), None
+            )
+        if timer:
+            timer.cancel()
+
+    def _expire_mobile_notification(self, job_id, attempt_id):
+        try:
+            attempt = self.delivery_journal.expire_visual_delivery(
+                job_id, attempt_id
+            )
+        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Incoming mobile notification expiry failed job_id=%s "
+                "category=%s.",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        finally:
+            self._cancel_notification_expiry(job_id, attempt_id)
+        if attempt and attempt.get("status") == "expired":
+            self._clear_mobile_notification(attempt)
+
+    def open_incoming_notification(self, body):
+        with self._silent_test_lock:
+            return self._open_incoming_notification(body)
+
+    def _open_incoming_notification(self, body):
+        reference = body.get("reference") if isinstance(body, dict) else None
+        if (
+            not isinstance(reference, str)
+            or not MOBILE_NOTIFICATION_REFERENCE_PATTERN.fullmatch(reference)
+            or not self.delivery_journal
+        ):
+            raise MobileInterfaceError(
+                "invalid_notification_reference",
+                "This incoming-call notification reference is invalid.",
+                status=400,
+                next_action="Return to BooMyers and request a new incoming call.",
+            )
+        attempt, outcome = self.delivery_journal.consume_notification_reference(
+            hashlib.sha256(reference.encode("ascii")).hexdigest()
+        )
+        if attempt is None:
+            messages = {
+                "expired": "This incoming call expired. No adventure was started.",
+                "already_used": "This incoming call was already opened. No adventure was started.",
+                "not_pending": "This incoming call was cancelled or already accepted. No adventure was started.",
+            }
+            raise MobileInterfaceError(
+                "stale_notification_reference",
+                messages.get(
+                    outcome,
+                    "This incoming-call notification is no longer available. No adventure was started.",
+                ),
+                status=410,
+                next_action="Return to the adventure library and request a new call.",
+            )
+        if attempt.get("silent_test") is True and (
+            self.options.get("silent_test_mode") is not True
+            or self._silent_test_fixture() is None
+            or attempt.get("adventure_id") != SILENT_TEST_ADVENTURE_ID
+            or attempt.get("revision") != 1
+        ):
+            try:
+                cancelled, _ = self.delivery_journal.cancel_visual_delivery(
+                    attempt["job_id"], attempt["attempt_id"]
+                )
+                self._cancel_notification_expiry(
+                    attempt["job_id"], attempt["attempt_id"]
+                )
+                self._clear_mobile_notification(cancelled)
+            except (DeliveryConflict, OSError, RuntimeError, ValueError):
+                LOGGER.error(
+                    "Stale silent test delivery could not be cancelled "
+                    "job_id=%s.",
+                    attempt["job_id"],
+                )
+            raise MobileInterfaceError(
+                "silent_test_delivery_stale",
+                "This silent test call is no longer valid. No adventure was started.",
+                status=410,
+                next_action="Re-enable Silent Test Mode and request a new fixture call.",
+            )
+        self._clear_mobile_notification(attempt)
+        return {
+            "status": "incoming",
+            "delivery": self._safe_delivery(attempt),
+            "state": self.state(),
+        }
+
+    def set_silent_test_mode(self, body):
+        with self._silent_test_lock:
+            return self._set_silent_test_mode(body)
+
+    def _set_silent_test_mode(self, body):
+        if (
+            not isinstance(body, dict)
+            or type(body.get("enabled")) is not bool
+            or type(body.get("expected_enabled")) is not bool
+        ):
+            raise MobileInterfaceError(
+                "invalid_silent_test_setting",
+                "Choose whether Silent Test Mode should be enabled.",
+            )
+        current = self.options.get("silent_test_mode") is True
+        if current != body["expected_enabled"]:
+            raise MobileInterfaceError(
+                "stale_silent_test_setting",
+                "Silent Test Mode changed in another open session.",
+                status=409,
+                next_action="Refresh the Control Room and review the current mode.",
+            )
+        if current == body["enabled"]:
+            return {"status": "unchanged", "state": self.state()}
+        if body["enabled"]:
+            if self._silent_test_fixture() is None:
+                raise MobileInterfaceError(
+                    "silent_test_fixture_unavailable",
+                    "The deterministic, non-spoiler test adventure is not imported and ready.",
+                    status=409,
+                    next_action="Import the deterministic test fixture before enabling Silent Test Mode.",
+                )
+            if callable(self._silent_test_delivery_active):
+                try:
+                    delivery_active = self._silent_test_delivery_active()
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise MobileInterfaceError(
+                        "delivery_readiness_unknown",
+                        "Pending telephone work could not be checked safely.",
+                        status=503,
+                        next_action="Keep Silent Test Mode off and retry after pending delivery diagnostics are available.",
+                    ) from error
+                if delivery_active:
+                    raise MobileInterfaceError(
+                        "delivery_in_progress",
+                        "Silent Test Mode cannot start while telephone work is queued or processing.",
+                        status=409,
+                        next_action="Wait for telephone processing to finish, then enable Silent Test Mode.",
+                    )
+            active_state = self.engine.load_state()
+            if (
+                isinstance(active_state, dict)
+                and active_state.get("game_mode") == "prepared"
+                and active_state.get("terminal_outcome") not in {"success", "failure"}
+            ):
+                raise MobileInterfaceError(
+                    "active_adventure_protected",
+                    "Silent Test Mode cannot take over an active or paused adventure.",
+                    status=409,
+                    next_action="Keep the existing adventure unchanged and enable test mode only after it is complete or abandoned.",
+                )
+            christmas_loader = getattr(
+                self.engine, "load_christmas_status", None
+            )
+            if callable(christmas_loader):
+                christmas_state = christmas_loader()
+                if (
+                    christmas_state.get("call_attempt_active") is True
+                    or christmas_state.get("status") == "ringing"
+                    or christmas_state.get("rehearsal_status") == "ringing"
+                ):
+                    raise MobileInterfaceError(
+                        "christmas_delivery_in_progress",
+                        "Silent Test Mode cannot start while a Christmas telephone delivery is active.",
+                        status=409,
+                        next_action="Leave the existing event unchanged and wait until its telephone delivery is no longer active.",
+                    )
+            attempts = (
+                self.delivery_journal.all_attempts()
+                if self.delivery_journal
+                else []
+            )
+            pending_phone = [
+                attempt
+                for attempt in attempts
+                if attempt.get("status") not in TERMINAL_STATES
+                and (
+                    attempt.get("destination") in {"physical_telephone", "linphone"}
+                    or (
+                        attempt.get("destination") == "home_assistant"
+                        and attempt.get("silent_test") is not True
+                    )
+                )
+            ]
+            if pending_phone:
+                raise MobileInterfaceError(
+                    "delivery_in_progress",
+                    "Silent Test Mode cannot start while another delivery is still active.",
+                    status=409,
+                    next_action="Wait for or safely cancel the current delivery before enabling Silent Test Mode.",
+                )
+        else:
+            attempts = (
+                self.delivery_journal.all_attempts()
+                if self.delivery_journal
+                else []
+            )
+            pending_test_attempts = [
+                attempt
+                for attempt in attempts
+                if attempt.get("silent_test") is True
+                and attempt.get("status") in {"visual_pending", "answer_claimed"}
+            ]
+            if any(
+                attempt.get("status") == "answer_claimed"
+                for attempt in pending_test_attempts
+            ):
+                raise MobileInterfaceError(
+                    "silent_test_answer_in_progress",
+                    "A test call is currently being accepted and cannot be cancelled safely.",
+                    status=409,
+                    next_action="Wait for the current answer operation to finish, then leave Silent Test Mode.",
+                )
+            for attempt in pending_test_attempts:
+                try:
+                    self.delivery_journal.cancel_visual_delivery(
+                        attempt["job_id"], attempt["attempt_id"]
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    raise MobileInterfaceError(
+                        "silent_test_delivery_not_cancelled",
+                        "A pending silent test delivery could not be safely cancelled.",
+                        status=503,
+                        next_action="Keep Silent Test Mode enabled and cancel the pending incoming call before leaving the mode.",
+                    ) from error
+                self._clear_mobile_notification(attempt)
+        self.options["silent_test_mode"] = body["enabled"]
+        return {"status": "updated", "state": self.state()}
+
+    def _clear_mobile_notification(self, attempt):
+        if (
+            self.options.get("owner_mobile_incoming_calls_enabled") is not True
+            or not callable(self.mobile_notification_dispatcher)
+        ):
+            return
+        worker = threading.Thread(
+            target=self.mobile_notification_dispatcher,
+            args=(attempt, None, True),
+            name="boomyers-mobile-notification-clear",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            LOGGER.error(
+                "Incoming mobile notification could not be cleared "
+                "job_id=%s category=%s.",
+                attempt.get("job_id", "unknown"),
+                type(error).__name__,
+            )
 
     def _check_transport(self, state, allow_delivery_job_id=None):
         attempt = self._physical_attempt(state)
@@ -873,6 +1341,8 @@ class BooMyersApplication:
             )
 
     def _action_audio_url(self, action, state, output_path):
+        if self.options.get("silent_test_mode") is True:
+            return None
         path = self._state_audio_path(state)
         if action in {"replay", "recap"}:
             path = output_path if self.engine._validate_asterisk_wav(output_path) else path
@@ -912,6 +1382,42 @@ class BooMyersApplication:
                 "That gameplay action is not available.",
                 next_action="Choose a visible player control and try again.",
             )
+        if self.options.get("silent_test_mode") is True:
+            if action in {"start", "random"}:
+                attempt = (
+                    self.delivery_journal.get(allow_delivery_job_id)
+                    if allow_delivery_job_id and self.delivery_journal
+                    else None
+                )
+                if (
+                    action != "start"
+                    or not attempt
+                    or attempt.get("status") != "answer_claimed"
+                    or attempt.get("silent_test") is not True
+                    or attempt.get("adventure_id") != SILENT_TEST_ADVENTURE_ID
+                    or attempt.get("revision") != 1
+                ):
+                    raise MobileInterfaceError(
+                        "silent_test_delivery_required",
+                        "Silent Test Mode starts only through the verified incoming test call.",
+                        status=409,
+                        next_action="Use Deliver Non-Spoiler Test Call, then explicitly answer the themed screen.",
+                    )
+            else:
+                current_state = self.engine.load_state()
+                if (
+                    not isinstance(current_state, dict)
+                    or current_state.get("game_mode") != "prepared"
+                    or current_state.get("prepared_adventure_id")
+                    != SILENT_TEST_ADVENTURE_ID
+                    or current_state.get("prepared_revision") != 1
+                ):
+                    raise MobileInterfaceError(
+                        "silent_test_fixture_required",
+                        "Silent Test Mode gameplay is restricted to the approved fixture revision.",
+                        status=409,
+                        next_action="No other adventure was changed. Leave Silent Test Mode before normal play.",
+                    )
         output_path = os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
         with self._lock:
             state = self.engine.load_state()
@@ -1200,6 +1706,10 @@ class BooMyersApplication:
         return selection
 
     def reserve_visual_delivery(self, body):
+        with self._silent_test_lock:
+            return self._reserve_visual_delivery(body)
+
+    def _reserve_visual_delivery(self, body):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
@@ -1213,6 +1723,14 @@ class BooMyersApplication:
             raise MobileInterfaceError(
                 "unsupported_delivery_action",
                 "Choose a prepared adventure or resume the paused adventure.",
+            )
+        silent_test = self.options.get("silent_test_mode") is True
+        if silent_test and action == "random":
+            raise MobileInterfaceError(
+                "silent_test_fixture_required",
+                "Silent Test Mode can use only the deterministic test adventure.",
+                status=409,
+                next_action="Choose the Control Room's test-delivery action.",
             )
         with self._lock:
             state = self.engine.load_state()
@@ -1242,6 +1760,13 @@ class BooMyersApplication:
                     )
                 adventure_id = state.get("prepared_adventure_id")
                 revision = state.get("prepared_revision")
+                if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
+                    raise MobileInterfaceError(
+                        "silent_test_fixture_required",
+                        "Silent Test Mode cannot resume a non-test adventure.",
+                        status=409,
+                        next_action="Keep the existing adventure unchanged and leave Silent Test Mode before resuming it.",
+                    )
             else:
                 if isinstance(state, dict) and state.get(
                     "terminal_outcome"
@@ -1259,6 +1784,13 @@ class BooMyersApplication:
                     allow_replay = False
                 else:
                     adventure_id = body.get("adventure_id")
+                    if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
+                        raise MobileInterfaceError(
+                            "silent_test_fixture_required",
+                            "Silent Test Mode can use only the deterministic test adventure.",
+                            status=409,
+                            next_action="Choose the Control Room's test-delivery action.",
+                        )
                     adventure = self._store().public_adventure(adventure_id)
                     requested_revision = body.get("revision")
                     if (
@@ -1327,6 +1859,15 @@ class BooMyersApplication:
                         transaction_id=transaction_id,
                         expected_state_version=body["state_version"],
                         allow_replay=allow_replay,
+                        silent_test=silent_test,
+                        expires_in=(
+                            600
+                            if self.options.get(
+                                "owner_mobile_incoming_calls_enabled"
+                            ) is True
+                            and callable(self.mobile_notification_dispatcher)
+                            else 90
+                        ),
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     raise MobileInterfaceError(
@@ -1336,6 +1877,7 @@ class BooMyersApplication:
                         next_action="The adventure state is unchanged. Export a support report before retrying.",
                     ) from error
                 if created:
+                    self._schedule_mobile_notification(attempt)
                     return {
                         "status": "incoming",
                         "delivery": self._safe_delivery(attempt),
@@ -1349,6 +1891,10 @@ class BooMyersApplication:
             )
 
     def answer_visual_delivery(self, body):
+        with self._silent_test_lock:
+            return self._answer_visual_delivery(body)
+
+    def _answer_visual_delivery(self, body):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
@@ -1381,6 +1927,8 @@ class BooMyersApplication:
                     next_action="Return to the library and select the adventure again.",
                 )
             if attempt.get("status") == "answered":
+                self._cancel_notification_expiry(job_id, attempt_id)
+                self._clear_mobile_notification(attempt)
                 state = self.engine.load_state()
                 audio_url = self._action_audio_url(
                     "resume", state, os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
@@ -1486,6 +2034,8 @@ class BooMyersApplication:
                     status=503,
                     next_action="The saved adventure remains recoverable. Export a support report before retrying.",
                 ) from error
+            self._clear_mobile_notification(claimed)
+            self._cancel_notification_expiry(job_id, attempt_id)
             current_state = self.engine.load_state()
             output_path = os.path.join(
                 self.engine.BASE_DIR, "mobile-delivery.wav"
@@ -1505,6 +2055,10 @@ class BooMyersApplication:
             }
 
     def decline_visual_delivery(self, body):
+        with self._silent_test_lock:
+            return self._decline_visual_delivery(body)
+
+    def _decline_visual_delivery(self, body):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
@@ -1534,6 +2088,9 @@ class BooMyersApplication:
                 status=409,
                 next_action="Refresh the page; any active adventure remains saved.",
             ) from error
+        if changed:
+            self._cancel_notification_expiry(job_id, attempt_id)
+            self._clear_mobile_notification(attempt)
         return {
             "status": attempt["status"],
             "changed": changed,
@@ -1620,17 +2177,37 @@ class BooMyersApplication:
                 temporary.unlink()
 
     def initiate_telephone_delivery(self, body):
+        with self._silent_test_lock:
+            return self._initiate_telephone_delivery(body)
+
+    def _initiate_telephone_delivery(self, body):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
                 "Telephone delivery is not available.",
                 status=503,
             )
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_mode_active",
+                "Telephone delivery is disabled while Silent Test Mode is active.",
+                status=409,
+                next_action="Use the local Home Assistant test delivery or explicitly leave Silent Test Mode first.",
+            )
         destination = body.get("destination")
         if destination not in {"physical_telephone", "linphone"}:
             raise MobileInterfaceError(
                 "invalid_destination",
                 "Choose a configured telephone destination.",
+                details={
+                    "component": "dashboard delivery request",
+                    "rejection_reason": "destination_not_allowlisted",
+                    "allowed_destinations": [
+                        "physical_telephone",
+                        "linphone",
+                    ],
+                    "requested_value_redacted": True,
+                },
             )
         settings = self._destination_settings()[destination]
         if not settings["enabled"]:
@@ -1888,6 +2465,13 @@ class BooMyersApplication:
         }
 
     def direct_dial(self, body):
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_dial_blocked",
+                "Direct dial codes are disabled while Silent Test Mode is active.",
+                status=409,
+                next_action="Use only the non-spoiler visual fixture delivery.",
+            )
         if not isinstance(body, dict):
             raise MobileInterfaceError("invalid_request", "Enter a supported test dial code.")
         code = body.get("code")
@@ -2139,7 +2723,8 @@ class BooMyersApplication:
             "BooMyers Manor Mystery Phone Support Report",
             f"Application version: {APPLICATION_VERSION}",
             f"Operation identity: {operation_id}",
-            f"Generated: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+            f"Generated local: {datetime.now().astimezone().isoformat(timespec='seconds')}",
+            f"Generated UTC (technical): {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
             f"Local gameplay: {state_info.get('system_status', 'unknown')}",
             f"Prepared adventures ready: {state_info['library']['ready']}",
             f"Prepared adventures unplayed: {state_info['library']['unplayed']}",
@@ -2245,8 +2830,15 @@ class BooMyersApplication:
                         and event.get("event") in SAFE_DELIVERY_EVENTS
                         and isinstance(event.get("at"), (int, float))
                     ):
+                        try:
+                            local_event_time = datetime.fromtimestamp(
+                                event["at"]
+                            ).astimezone().isoformat(timespec="seconds")
+                        except (OverflowError, OSError, ValueError):
+                            local_event_time = "unavailable (invalid timestamp)"
                         lines.append(
-                            f"  Event: {event['event']} at {event['at']}"
+                            f"  Event: {event['event']} | local: "
+                            f"{local_event_time} | epoch: {event['at']}"
                         )
                 if safe_status in SAFE_DELIVERY_FAILURES:
                     lines.append(f"  Failed condition: {safe_status}")
@@ -2258,14 +2850,21 @@ class BooMyersApplication:
                     "  Recovery: choose the same or another destination explicitly; "
                     "no automatic call is started."
                 )
+                if safe_status == "ready_webhook_accepted":
+                    lines.append(
+                        "  Acknowledgement meaning: Home Assistant accepted the "
+                        "handoff; endpoint ringing and playback remain unconfirmed."
+                    )
         else:
             lines.append("Recent delivery attempts: delivery journal is not configured.")
         if self._last_delivery_failure:
             failure = self._last_delivery_failure
             lines.extend([
                 "Most recent delivery operation failure:",
+                f"  Component: {failure['component']}",
                 f"  Stage: {failure['stage']}",
                 f"  Condition: {failure['condition']}",
+                f"  Rejection reason: {failure['rejection_reason']}",
                 f"  Error type: {failure['error_type']}",
                 f"  Next action: {failure['next_action']}",
             ])
@@ -2311,6 +2910,8 @@ class BooMyersApplication:
     def record_report(self, failure=None):
         if failure is not None:
             code = getattr(failure, "code", "local_processing_failure")
+            details = getattr(failure, "details", None)
+            details = details if isinstance(details, dict) else {}
             next_action = getattr(
                 failure,
                 "next_action",
@@ -2323,6 +2924,17 @@ class BooMyersApplication:
                     if isinstance(code, str)
                     and re.fullmatch(r"[a-z0-9_]{1,64}", code)
                     else "unknown_failure"
+                ),
+                "component": (
+                    details["component"]
+                    if details.get("component") == "dashboard delivery request"
+                    else "dashboard delivery"
+                ),
+                "rejection_reason": (
+                    details["rejection_reason"]
+                    if details.get("rejection_reason")
+                    == "destination_not_allowlisted"
+                    else "not recorded"
                 ),
                 "error_type": type(failure).__name__,
                 "next_action": (

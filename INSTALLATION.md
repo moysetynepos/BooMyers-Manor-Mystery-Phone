@@ -267,3 +267,167 @@ visual gameplay.
 **Stage G — optional Android background behavior:** separately observe
 Linphone while backgrounded and screen-locked. Record actual results and
 limitations; make no reliability claim without this device test.
+
+## Assignment 25C — installed build status and owner checks
+
+The approved priority is Home Assistant visual gameplay on mobile, the
+existing Asterisk/Linksys telephone for traditional calls, optional Linphone,
+and optional Tailscale. Nabu Casa remains the owner's existing authenticated
+remote-access path; visual gameplay must not depend on the Linksys, Linphone,
+or a VPN.
+
+### Silent Test Mode (available; fixture-only)
+
+Use the deterministic, non-spoiler fixture only:
+
+1. Open the installed BooMyers panel and go to **Control Room**.
+2. Select **Enable Silent Test Mode** and confirm the explicit warning. Verify
+   the visible **SILENT TEST MODE IS ON** indicator.
+3. Keep the Linksys unplugged. Select the non-spoiler visual test delivery.
+   The custom incoming screen should open without audible browser ringing.
+   Answer to enter the fixture, or Decline to leave it unstarted.
+4. Select **Leave Silent Test Mode**. An unanswered test delivery is cancelled
+   and its tagged notification is cleared; verify the visible mode indicator
+   is gone. Add-on restart also resets this volatile mode to off.
+
+The mode is bound to the fixture's verified revision and content hash. It
+blocks telephone origination and local browser ringing, rejects activation
+while an adventure is active or paused, and cannot select or activate
+Christmas content. If owner-device notifications are enabled, it sends only
+to the configured mobile app target using the separate low-importance
+**BooMyers Silent Test** channel. Before the first test delivery, open Android
+notification settings for Home Assistant and set that channel to **Silent**,
+with sound and vibration off. The notification payload also requests no sound,
+but Android channel settings remain authoritative. Do not test before the
+channel is configured.
+
+For a silent acceptance sequence requiring no headphones, Linksys, PAP2, or
+audible playback: keep the physical telephone disconnected; import the
+deterministic fixture; configure and silence the test channel as described
+below; enable Silent Test Mode; send **Deliver Non-Spoiler Test Call**; verify
+the silent notification or visual incoming screen; tap it if delivered; verify
+the themed incoming screen appears without starting gameplay; then Decline and
+verify that the fixture remains unplayed with no active adventure. Finally,
+select **Leave Silent Test Mode** and confirm the visible mode indicator is
+gone. If you choose Answer to test playback controls, end that test adventure
+before enabling the mode again. This sequence tests visual routing, not Nabu
+Casa delivery or Android background reliability.
+
+### Companion App incoming-call notifications (implemented; owner setup required)
+
+The source implementation is opt-in and disabled by default. It targets only
+the configured `notify.mobile_app_*` service. The notification says only that
+an incoming BooMyers call is waiting; it contains no adventure or puzzle
+details. Its relative `/hassio/ingress/boomyers_mystery_phone/` link contains
+an expiring, random, single-use reference. The authenticated ingress page
+redeems it once and presents the existing themed screen; the owner must tap
+**Answer** to start or resume gameplay. Tapping after decline, expiry, or
+acceptance safely shows a stale-call message. Home Assistant webhook acceptance
+does not prove that the phone received or opened the notification.
+
+Before enabling it:
+
+1. In the Home Assistant Companion App on the one intended owner phone, grant
+   notification permission and confirm the app is connected to this Home
+   Assistant instance. In Home Assistant, identify that phone's exact
+   `notify.mobile_app_<device_id>` target; do not select a group or multiple
+   devices.
+2. In the BooMyers add-on options, set
+   `owner_mobile_notification_service` to that exact target and set
+   `owner_mobile_incoming_calls_enabled` to `true`. Keep
+   `owner_mobile_notifications_enabled` off unless persistent operational
+   failure alerts are separately wanted. Do not copy the Home Assistant
+   webhook ID into the service field.
+3. Install or merge `mystery_phone_automation.yaml` as the existing BooMyers
+   webhook automation. Replace its
+   `REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID` placeholder with the existing
+   `webhook_id` from the BooMyers add-on options, preserving the current
+   callback actions. Keep the webhook `local_only: true` and allow only POST.
+   If this automation already exists, merge the new incoming/cancel notification
+   branches into it rather than creating a second automation with the same
+   webhook ID. Never put either the webhook ID or request token in a support
+   report, public issue, screenshot, or command output.
+4. Save the add-on options and restart BooMyers. Do not enable telephone
+   origination or test with the physical telephone.
+5. Android 8+ creates each notification channel when its first notification
+   arrives. The normal channel is **BooMyers Telephone**. Open Android
+   Settings → Apps → Home Assistant → Notifications (the exact menu name varies
+   by Android vendor), select that channel, and choose a distinctive built-in
+   telephone-style sound, vibration, and importance. Android/Companion App
+   notification-sound import and channel controls are documented in the
+   [official Companion App notification sound guide](https://companion.home-assistant.io/docs/notifications/notification-sounds/).
+   A sound file in Home Assistant storage is not automatically installed as an
+   Android sound.
+6. Separately set **BooMyers Silent Test** to Silent with sound/vibration off
+   before performing the silent acceptance sequence. Android owns the channel
+   setting; BooMyers cannot override notification permission, sound controls,
+   Do Not Disturb, or battery/background policy.
+
+No Answer or Decline notification buttons are included; notification tapping
+opens the themed screen and requires an explicit in-app choice. No full-screen
+intent, Do Not Disturb bypass, or unsupported native-phone behavior is used.
+When Companion App notifications are enabled, the browser-generated ringtone
+is suppressed to avoid double ringing; the Companion App channel is the audible
+alert. This path remains unverified on the owner's Android device and through
+Nabu Casa until separately accepted.
+
+### Verify the installed download correction
+
+The root cause of the reported 502 was a package-relative fixture import used
+by the standalone preview, while the production add-on loads the fixture as a
+top-level module. The correction and production-image ingress smoke test are
+in the development branch. They do not prove the owner's installed add-on is
+fixed. After an explicitly approved update, retry **Download Deterministic
+Test Fixture** from Android Companion App, Android Chrome, and Windows Chrome
+against the installed add-on. Confirm the downloaded ZIP opens and passes the
+normal import validation. Record each result separately; if any download
+fails, export the support report and include the platform, local time, and
+visible HTTP error without sharing credentials. A successful Windows preview
+download is not a production acceptance result.
+
+### Asterisk integration compatibility (blocked across the add-on boundary)
+
+The [Asterisk add-on documentation](https://github.com/TECH7Fox/asterisk-hass-addons/blob/main/asterisk/DOCS.md)
+states that default files are copied to the add-on's own configuration area,
+custom files are linked only when directly inside its `custom` directory, and
+an add-on-owned `startup.sh` can run before Asterisk starts. BooMyers has no
+supported Supervisor API or permission to inspect, back up, validate, or
+modify that separate add-on's protected configuration. The owner's installed
+version and include support remain **unknown**; BooMyers updates do not update
+the Asterisk dialplan, and no file is changed here.
+
+The least disruptive supported direction is an owner-approved,
+Asterisk-side updater using the documented `startup.sh` hook and a
+versioned, root-level BooMyers include. It would need to preserve the existing
+`extensions.conf`, fingerprint and back up the include and insertion point,
+detect conflicts, validate before activation, support rollback, and avoid
+restarting Asterisk during active calls. This cannot be safely delivered or
+triggered from BooMyers under current add-on isolation. Do not replace or
+re-merge the complete file; retain the current configuration and backups until
+the owner approves an Asterisk-side integration and its installation workflow.
+
+### Complete backup, restore, and token rotation
+
+Before any upgrade, use a full Home Assistant backup and verify that it covers
+the BooMyers add-on's protected `/data`, the Supervisor add-on options,
+and separately mounted Asterisk media/configuration as appropriate. `/data`
+contains prepared adventure revisions and catalogue data, game/history state,
+delivery records, checkpoints, and application-managed audio; backing up only
+the shared audio library is incomplete. Never reset or recreate valid data
+during startup or migration.
+
+Do not rotate the live request token during development. For a separately
+approved coordinated rotation, first back up the BooMyers add-on options and
+the Asterisk custom dialplan without putting token values in notes, shell
+arguments, screenshots, or reports. Generate a replacement in a password
+manager, update both BooMyers and the Asterisk-side consumer during one
+maintenance window with telephone origination disabled, then verify the
+authenticated no-call health path and confirm logs contain no token. If
+coordination or verification fails, restore both matching backups; never leave
+the two sides on different values. Keep the old value protected until
+verification succeeds. The previously observed startup-log token exposure is in the separately
+managed Asterisk configuration and cannot be changed from BooMyers. No live
+token was rotated. The application does not log configured tokens, and its
+support-report and notification failure tests verify that request tokens,
+webhook IDs, API keys, and one-use notification references are redacted. A
+coordinated rotation remains owner-approved maintenance only.

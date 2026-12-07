@@ -1,6 +1,8 @@
 """Persistent, bounded coordination for ordinary telephone deliveries."""
 
 import copy
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -507,6 +509,7 @@ class DeliveryJournal:
         expires_in=90,
         expected_state_version=None,
         allow_replay=False,
+        silent_test=False,
     ):
         if action not in {"start", "random", "resume"}:
             raise ValueError("Invalid visual delivery action.")
@@ -523,6 +526,8 @@ class DeliveryJournal:
             raise ValueError("Invalid visual delivery state version.")
         if type(allow_replay) is not bool:
             raise ValueError("Invalid visual delivery replay choice.")
+        if type(silent_test) is not bool:
+            raise ValueError("Invalid silent test delivery flag.")
         attempt, created = self.create(
             job_id,
             attempt_id,
@@ -548,6 +553,7 @@ class DeliveryJournal:
             current["source_action"] = action
             current["expected_state_version"] = expected_state_version
             current["allow_replay"] = allow_replay
+            current["silent_test"] = silent_test
             current["status"] = "visual_pending"
             current["expires_at"] = self.clock() + expires_in
             current["acknowledgement_state"] = "awaiting_owner"
@@ -626,6 +632,9 @@ class DeliveryJournal:
                 attempt["status"] = "expired"
                 attempt["acknowledgement_state"] = "expired"
                 attempt["recovery_state"] = "not_started"
+                attempt["notification_reference_consumed"] = True
+                if attempt.get("mobile_notification_request_status") == "dispatching":
+                    attempt["mobile_notification_request_status"] = "expired"
                 self._append_event(attempt, "expired")
                 self._write()
                 raise DeliveryConflict("Visual delivery has expired.")
@@ -646,6 +655,7 @@ class DeliveryJournal:
                 raise DeliveryConflict("Visual delivery was not claimed for Answer.")
             attempt["status"] = "answered"
             attempt["acknowledgement_state"] = "answered"
+            attempt["notification_reference_consumed"] = True
             self._append_event(attempt, "answered")
             self._write()
             return copy.deepcopy(attempt), True
@@ -683,6 +693,9 @@ class DeliveryJournal:
             attempt["status"] = "expired"
             attempt["acknowledgement_state"] = "expired"
             attempt["recovery_state"] = "not_started"
+            attempt["notification_reference_consumed"] = True
+            if attempt.get("mobile_notification_request_status") == "dispatching":
+                attempt["mobile_notification_request_status"] = "expired"
             self._append_event(attempt, "expired")
             self._write()
             return copy.deepcopy(attempt)
@@ -701,9 +714,92 @@ class DeliveryJournal:
             attempt["status"] = "cancelled"
             attempt["acknowledgement_state"] = "declined"
             attempt["recovery_state"] = "not_started"
+            attempt["notification_reference_consumed"] = True
+            if attempt.get("mobile_notification_request_status") == "dispatching":
+                attempt["mobile_notification_request_status"] = "cancelled"
             self._append_event(attempt, "cancelled")
             self._write()
             return copy.deepcopy(attempt), True
+
+    def set_notification_reference(self, job_id, attempt_id, reference_hash):
+        if not isinstance(reference_hash, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", reference_hash
+        ):
+            raise ValueError("Invalid mobile notification reference digest.")
+        with self._lock:
+            attempt = self._data["attempts"].get(job_id)
+            if (
+                not attempt
+                or attempt.get("attempt_id") != attempt_id
+                or attempt.get("destination") != VISUAL_DESTINATION
+                or attempt.get("status") != "visual_pending"
+                or attempt.get("expires_at", 0) <= self.clock()
+                or attempt.get("notification_reference_hash")
+            ):
+                raise DeliveryConflict(
+                    "Mobile notification reference cannot be issued."
+                )
+            attempt["notification_reference_hash"] = reference_hash
+            attempt["notification_reference_consumed"] = False
+            attempt["mobile_notification_request_status"] = "dispatching"
+            self._write()
+            return copy.deepcopy(attempt)
+
+    def consume_notification_reference(self, reference_hash):
+        if not isinstance(reference_hash, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", reference_hash
+        ):
+            return None, "invalid"
+        with self._lock:
+            for attempt in self._data["attempts"].values():
+                stored_hash = attempt.get("notification_reference_hash")
+                if not isinstance(stored_hash, str) or not hmac.compare_digest(
+                    stored_hash, reference_hash
+                ):
+                    continue
+                if attempt.get("notification_reference_consumed") is True:
+                    return None, "already_used"
+                attempt["notification_reference_consumed"] = True
+                if attempt.get("status") != "visual_pending":
+                    self._write()
+                    return None, "not_pending"
+                if attempt.get("expires_at", 0) <= self.clock():
+                    attempt["status"] = "expired"
+                    attempt["acknowledgement_state"] = "expired"
+                    attempt["recovery_state"] = "not_started"
+                    self._append_event(attempt, "expired")
+                    self._write()
+                    return None, "expired"
+                self._append_event(attempt, "mobile_notification_opened")
+                self._write()
+                return copy.deepcopy(attempt), "opened"
+        return None, "unknown"
+
+    def record_mobile_notification_request(self, job_id, attempt_id, accepted):
+        if type(accepted) is not bool:
+            raise ValueError("Mobile notification outcome must be boolean.")
+        with self._lock:
+            attempt = self._data["attempts"].get(job_id)
+            if (
+                not attempt
+                or attempt.get("attempt_id") != attempt_id
+                or attempt.get("destination") != VISUAL_DESTINATION
+                or attempt.get("mobile_notification_request_status")
+                != "dispatching"
+            ):
+                return copy.deepcopy(attempt) if attempt else None
+            status = "home_assistant_webhook_accepted" if accepted else "failed"
+            attempt["mobile_notification_request_status"] = status
+            self._append_event(
+                attempt,
+                (
+                    "mobile_notification_webhook_accepted"
+                    if accepted
+                    else "mobile_notification_request_failed"
+                ),
+            )
+            self._write()
+            return copy.deepcopy(attempt)
 
     def caller_hung_up(self, job_id, origin_channel_id):
         attempt = self.caller_hung_up_by_origin(origin_channel_id, job_id)
@@ -763,6 +859,7 @@ class DeliveryJournal:
                 raise DeliveryConflict("Originating call expiry is stale.")
             if attempt.get("status") not in TERMINAL_STATES:
                 attempt["origin_expired"] = True
+                attempt["notification_reference_consumed"] = True
                 attempt["status"] = "expired"
                 self._append_event(attempt, "expired")
                 self._write()

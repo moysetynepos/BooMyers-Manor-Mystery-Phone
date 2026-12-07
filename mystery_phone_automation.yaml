@@ -14,8 +14,23 @@ condition:
       {% set job_id = trigger.json.job_id | default('') | string %}
       {% set destination = trigger.json.destination | default('physical_telephone') | string %}
       {% set destination_extension = trigger.json.destination_extension | default('') | string %}
+      {% set attempt_id = trigger.json.attempt_id | default('') | string %}
+      {% set mobile_service = trigger.json.mobile_notification_service | default('') | string %}
+      {% set notification_url = trigger.json.notification_url | default('') | string %}
       {% set valid_job = job_id | length == 12 and job_id.isdigit() %}
-      {% if trigger.json.christmas | default(false) or trigger.json.rehearsal | default(false) %}
+      {% if trigger.json.incoming_visual_call | default(false) or trigger.json.cancel_visual_notification | default(false) %}
+      {{ valid_job and attempt_id | length == 32
+         and mobile_service.startswith('notify.mobile_app_')
+         and mobile_service | length <= 98
+         and trigger.json.notification_tag | default('') == 'boomyers_delivery_' ~ job_id
+         and (
+           trigger.json.cancel_visual_notification | default(false)
+           or (
+             notification_url.startswith('/hassio/ingress/boomyers_mystery_phone/?notification_ref=')
+             and notification_url | length <= 180
+           )
+         ) }}
+      {% elif trigger.json.christmas | default(false) or trigger.json.rehearsal | default(false) %}
       {{ valid_job }}
       {% else %}
       {{ valid_job and destination in ['physical_telephone', 'linphone']
@@ -24,6 +39,41 @@ condition:
          and destination_extension.isdigit() }}
       {% endif %}
 action:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.json.incoming_visual_call | default(false) }}"
+        sequence:
+          - action: notify.send_message
+            continue_on_error: true
+            target:
+              entity_id: "{{ trigger.json.mobile_notification_service }}"
+            data:
+              title: BooMyers Mystery Phone
+              message: An incoming call is waiting.
+              data:
+                channel: >-
+                  {{ 'BooMyers Silent Test' if trigger.json.silent_test | default(false)
+                     else 'BooMyers Telephone' }}
+                importance: "{{ 'low' if trigger.json.silent_test | default(false) else 'high' }}"
+                tag: "{{ trigger.json.notification_tag }}"
+                url: "{{ trigger.json.notification_url }}"
+                clickAction: "{{ trigger.json.notification_url }}"
+                ttl: 600
+                push:
+                  sound: "{{ 'none' if trigger.json.silent_test | default(false) else 'default' }}"
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.json.cancel_visual_notification | default(false) }}"
+        sequence:
+          - action: notify.send_message
+            continue_on_error: true
+            target:
+              entity_id: "{{ trigger.json.mobile_notification_service }}"
+            data:
+              message: clear_notification
+              data:
+                tag: "{{ trigger.json.notification_tag }}"
   - if:
       - condition: template
         value_template: "{{ trigger.json.operational_failure | default(false) }}"
@@ -58,7 +108,8 @@ action:
   - if:
       - condition: template
         value_template: >-
-          {{ trigger.json.mobile_notification_service | default('') | string | length > 0 }}
+          {{ trigger.json.operational_failure | default(false)
+             and trigger.json.mobile_notification_service | default('') | string | length > 0 }}
     then:
       - choose:
           - conditions:

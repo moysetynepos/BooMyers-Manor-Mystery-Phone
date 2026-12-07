@@ -5016,6 +5016,12 @@ def record_case_history(state, status, completed_at=None):
         "started_at": state["started_at"],
         "completed_at": completed_at,
         "outcome": status,
+        "terminal_reason": (
+            state.get("terminal_reason")
+            if state.get("terminal_reason")
+            in {"success", "lives_exhausted", "abandoned"}
+            else None
+        ),
         "summary": summary.strip(),
     }
 

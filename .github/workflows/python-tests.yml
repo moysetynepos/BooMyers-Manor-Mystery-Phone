@@ -101,3 +101,18 @@ jobs:
           }
           git diff --check "$base...${{ github.sha }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  production-addon-downloads:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Build the Home Assistant add-on image
+        run: docker build --tag boomyers-addon-download-test ./mystery_phone
+      - name: Exercise authenticated ingress downloads in the production image
+        run: |
+          docker run --rm \
+            --entrypoint python3 \
+            --volume "$GITHUB_WORKSPACE/tests/production_container_download_smoke.py:/tmp/download-smoke.py:ro" \
+            boomyers-addon-download-test \
+            /tmp/download-smoke.py

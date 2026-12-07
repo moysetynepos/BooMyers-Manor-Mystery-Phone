@@ -51,6 +51,26 @@ class AddonStartupTests(unittest.TestCase):
         else:
             self.assertTrue(service_run.stat().st_mode & 0o111)
 
+    def test_prepared_fixture_supports_the_addon_top_level_import_layout(self):
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = str(ADDON_DIR)
+        result = subprocess.run(
+            [
+                __import__("sys").executable,
+                "-c",
+                "import prepared_fixture; "
+                "assert prepared_fixture.FIXTURE_ID == "
+                "'a24-lantern-room-rehearsal'",
+            ],
+            cwd=ROOT,
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
