@@ -1937,12 +1937,17 @@ class BatchProducer:
             self._write_report(job, descriptor)
         except Exception as error:
             job["in_flight"] = None
-            job.setdefault("failures", []).append({
+            failure = {
                 "code": "local_processing_failure",
                 "stage": job.get("stage", "local_processing"),
                 "error_type": type(error).__name__,
                 "retry_possible": False,
-            })
+            }
+            for attribute in ("errno", "winerror"):
+                value = getattr(error, attribute, None)
+                if type(value) is int:
+                    failure[attribute] = value
+            job.setdefault("failures", []).append(failure)
             job["status"] = "failed"
             job["outcome"] = "recoverable"
             job["next_action"] = "Preserve the report and correct the local processing or storage issue before retrying."
@@ -2213,8 +2218,10 @@ class BatchProducer:
                 ) from None
             master_name = f"masters/{_safe_event_filename(event_id)}.wav"
             master_hash = _sha256(master)
+            job["stage"] = f"master_cache:{event_id}"
             cache_content = self._cache_content(master)
             master = cache_content
+            job["stage"] = f"telephone_mastering:{event_id}"
             telephone, quality = self._telephone_derivative(master)
             if quality.get("status") != "valid":
                 quality = {
@@ -2856,6 +2863,16 @@ class BatchProducer:
                     + (
                         f" ({item['error_type']})"
                         if isinstance(item.get("error_type"), str)
+                        else ""
+                    )
+                    + (
+                        f" (errno={item['errno']})"
+                        if type(item.get("errno")) is int
+                        else ""
+                    )
+                    + (
+                        f" (WinError {item['winerror']})"
+                        if type(item.get("winerror")) is int
                         else ""
                     )
                     + (

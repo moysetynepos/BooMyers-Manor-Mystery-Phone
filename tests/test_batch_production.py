@@ -1042,7 +1042,14 @@ class BatchProducerTests(unittest.TestCase):
                 }:
                     break
                 time.sleep(0.05)
-            self.assertEqual(progress["status"], "completed")
+            failure_report = self.producer.get_report(job["job_id"])
+            self.assertEqual(
+                progress["status"],
+                "completed",
+                failure_report.decode("utf-8", "replace")
+                if failure_report
+                else "No job report was saved.",
+            )
             status, report = request(
                 f"api/batch-production/jobs/{job['job_id']}/report"
             )
