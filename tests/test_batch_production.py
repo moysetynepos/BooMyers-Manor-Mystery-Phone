@@ -19,6 +19,7 @@ from mystery_phone.batch_producer import (
     BatchProducer,
     BatchProductionError,
     SFX_ANCHORS,
+    _atomic_replace,
     _canonical_json,
     _sha256,
     _safe_asset_audio,
@@ -94,6 +95,45 @@ class BatchProducerTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_atomic_replace_retries_only_transient_windows_lock_errors(self):
+        error = PermissionError(13, "Access is denied.")
+        error.winerror = 32
+        attempts = 0
+
+        def replace_with_transient_lock(_source, _destination):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise error
+
+        with (
+            patch("mystery_phone.batch_producer.os.name", "nt"),
+            patch(
+                "mystery_phone.batch_producer.os.replace",
+                side_effect=replace_with_transient_lock,
+            ),
+            patch("mystery_phone.batch_producer.time.sleep") as sleep,
+        ):
+            _atomic_replace("temporary", "destination")
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+        denied = PermissionError(13, "Access is denied.")
+        denied.winerror = 5
+        with (
+            patch("mystery_phone.batch_producer.os.name", "nt"),
+            patch(
+                "mystery_phone.batch_producer.os.replace",
+                side_effect=denied,
+            ) as replace,
+            patch("mystery_phone.batch_producer.time.sleep") as sleep,
+        ):
+            with self.assertRaises(PermissionError):
+                _atomic_replace("temporary", "destination")
+        self.assertEqual(replace.call_count, 6)
+        self.assertEqual(sleep.call_count, 5)
 
     def _wait(self, job_id, timeout=60):
         deadline = time.monotonic() + timeout

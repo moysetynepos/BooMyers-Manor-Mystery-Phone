@@ -118,6 +118,25 @@ def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _atomic_replace(source, destination):
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    delay_seconds = 0.05
+    for attempt in range(6):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as error:
+            if (
+                getattr(error, "winerror", None) not in {5, 32, 33}
+                or attempt == 5
+            ):
+                raise
+            time.sleep(delay_seconds)
+            delay_seconds *= 2
+
+
 def _atomic_write(path, content, *, mode=0o600):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -133,7 +152,7 @@ def _atomic_write(path, content, *, mode=0o600):
             os.fsync(target.fileno())
         if os.name == "posix":
             os.chmod(temporary_name, mode)
-        os.replace(temporary_name, path)
+        _atomic_replace(temporary_name, path)
     except Exception:
         try:
             os.unlink(temporary_name)
