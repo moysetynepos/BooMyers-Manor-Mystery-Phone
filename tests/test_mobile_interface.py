@@ -1078,6 +1078,39 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(wrong["message"], "That answer was not accepted. 4 lives remain.")
         self.assertEqual(self.provider_calls, [])
 
+    def test_lost_gameplay_response_retry_does_not_consume_another_life(self):
+        before = self.application.state()
+        started = self.application.act({
+            "action": "start",
+            "action_id": "5" * 32,
+            "state_version": before["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        wrong_answer = {
+            "action": "answer",
+            "action_id": "4" * 32,
+            "state_version": started["state"]["state_version"],
+            "answer": "1111",
+        }
+
+        committed = self.application.act(wrong_answer)
+        committed_engine_state = self.application.engine.load_state()
+        retried = self.application.act(wrong_answer)
+
+        self.assertEqual(committed["state"]["active_adventure"]["lives_left"], 4)
+        self.assertEqual(retried["status"], "duplicate")
+        self.assertEqual(
+            retried["state"]["state_version"],
+            committed["state"]["state_version"],
+        )
+        self.assertEqual(
+            self.application.engine.load_state(),
+            committed_engine_state,
+        )
+        self.assertEqual(self.application.engine.load_state()["lives_left"], 4)
+        self.assertEqual(self.provider_calls, [])
+
     def test_theme_navigation_lists_all_active_themes_and_marks_empty_themes(self):
         catalog = self.application.catalog({"status": "all"})
         selectable = {
