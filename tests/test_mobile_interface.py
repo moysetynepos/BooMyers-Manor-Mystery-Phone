@@ -1,8 +1,11 @@
+import hashlib
 import json
 import os
 import tempfile
 import threading
+import time
 import unittest
+import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -289,6 +292,14 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
     def test_silent_test_mode_is_explicit_fixture_only_and_cancels_pending_test(self):
         journal, _ = self.configure_delivery()
+        self.application._silent_test_delivery_active = lambda: True
+        with self.assertRaises(MobileInterfaceError) as busy:
+            self.application.set_silent_test_mode({
+                "enabled": True,
+                "expected_enabled": False,
+            })
+        self.assertEqual(busy.exception.code, "delivery_in_progress")
+        self.application._silent_test_delivery_active = lambda: False
         enabled = self.application.set_silent_test_mode({
             "enabled": True,
             "expected_enabled": False,
@@ -341,6 +352,525 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         })
         self.assertFalse(disabled["state"]["silent_test_mode"])
         self.assertEqual(journal.get(delivery_id)["status"], "cancelled")
+        self.assertEqual(self.provider_calls, [])
+
+    def test_silent_test_mode_cannot_take_over_an_existing_test_fixture_session(self):
+        state = self.application.state()
+        started = self.application.act({
+            "action": "start",
+            "action_id": "0" * 32,
+            "state_version": state["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        paused = self.application.act({
+            "action": "pause",
+            "action_id": "1" * 32,
+            "state_version": started["state"]["state_version"],
+        })
+        case_id = engine.load_state()["case_id"]
+        christmas_status = self.root / "christmas-status.json"
+        with patch.object(engine, "CHRISTMAS_STATUS_FILE", str(christmas_status)):
+            engine.set_christmas_status(
+                "not_prepared",
+                scheduled_started=False,
+                call_attempt_active=False,
+            )
+            with self.assertRaises(MobileInterfaceError) as protected:
+                self.application.set_silent_test_mode({
+                    "enabled": True,
+                    "expected_enabled": False,
+                })
+            self.assertEqual(
+                protected.exception.code,
+                "active_adventure_protected",
+            )
+            self.assertEqual(
+                engine.load_christmas_status()["status"],
+                "not_prepared",
+            )
+
+        current = self.application.state()
+        self.assertFalse(current["silent_test_mode"])
+        self.assertEqual(current["active_adventure"]["status"], "paused")
+        self.assertEqual(current["active_adventure"]["adventure_id"], FIXTURE_ID)
+        self.assertEqual(engine.load_state()["case_id"], case_id)
+        self.assertEqual(paused["state"]["active_adventure"]["status"], "paused")
+        self.assertEqual(self.provider_calls, [])
+
+    def _configure_mobile_notifications(self, silent_test=False):
+        journal, _ = self.configure_delivery({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "silent_test_mode": silent_test,
+        })
+        calls = []
+        dispatched = threading.Event()
+
+        def dispatcher(attempt, reference, clear=False):
+            calls.append((attempt, reference, clear))
+            dispatched.set()
+            return True
+
+        self.application.mobile_notification_dispatcher = dispatcher
+        return journal, calls, dispatched
+
+    def _wait_for_mobile_notification(self, journal, job_id, status):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            current = journal.get(job_id)
+            if current.get("mobile_notification_request_status") == status:
+                return current
+            time.sleep(0.005)
+        self.fail(
+            "Mobile notification outcome did not reach "
+            f"{status!r}; got {journal.get(job_id)!r}."
+        )
+
+    def test_mobile_notification_reference_is_single_use_and_requires_answer(self):
+        journal, calls, dispatched = self._configure_mobile_notifications()
+        state = self.application.state()
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "2" * 32,
+            "state_version": state["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        delivery = incoming["delivery"]
+        self.assertTrue(dispatched.wait(2))
+        self._wait_for_mobile_notification(
+            journal,
+            delivery["delivery_id"],
+            "home_assistant_webhook_accepted",
+        )
+
+        reference = calls[0][1]
+        self.assertFalse(calls[0][2])
+        self.assertEqual(len(reference), 43)
+        self.assertNotIn(
+            reference,
+            Path(journal.path).read_text(encoding="utf-8"),
+        )
+        opened = self.application.open_incoming_notification({
+            "reference": reference,
+        })
+        self.assertEqual(opened["delivery"]["status"], "visual_pending")
+        self.assertIsNone(opened["state"]["active_adventure"])
+        self.assertFalse(next(
+            item
+            for item in self.application.catalog({"status": "all"})["adventures"]
+            if item["adventure_id"] == FIXTURE_ID
+        )["played"])
+
+        with self.assertRaises(MobileInterfaceError) as duplicate:
+            self.application.open_incoming_notification({"reference": reference})
+        self.assertEqual(duplicate.exception.code, "stale_notification_reference")
+        self.assertIsNone(self.application.state()["active_adventure"])
+
+        answered = self.application.answer_visual_delivery({
+            "delivery_id": delivery["delivery_id"],
+            "attempt_id": delivery["attempt_id"],
+        })
+        self.assertEqual(
+            answered["state"]["active_adventure"]["adventure_id"],
+            FIXTURE_ID,
+        )
+        self.assertEqual(answered["state"]["active_adventure"]["lives_left"], 5)
+        deadline = time.monotonic() + 2
+        while len(calls) < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call[2] for call in calls[1:]))
+        self.assertEqual(self.provider_calls, [])
+
+    def test_declined_mobile_notification_is_cleared_without_starting_gameplay(self):
+        journal, calls, dispatched = self._configure_mobile_notifications()
+        state = self.application.state()
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "3" * 32,
+            "state_version": state["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        delivery = incoming["delivery"]
+        self.assertTrue(dispatched.wait(2))
+        reference = calls[0][1]
+        self.application.open_incoming_notification({"reference": reference})
+
+        declined = self.application.decline_visual_delivery({
+            "delivery_id": delivery["delivery_id"],
+            "attempt_id": delivery["attempt_id"],
+        })
+        self.assertEqual(declined["status"], "cancelled")
+        self.assertIsNone(declined["state"]["active_adventure"])
+        self.assertFalse(next(
+            item
+            for item in self.application.catalog({"status": "all"})["adventures"]
+            if item["adventure_id"] == FIXTURE_ID
+        )["played"])
+        deadline = time.monotonic() + 2
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(calls[1][2])
+        with self.assertRaises(MobileInterfaceError):
+            self.application.open_incoming_notification({"reference": reference})
+        self.assertEqual(journal.get(delivery["delivery_id"])["status"], "cancelled")
+
+    def test_expired_mobile_notification_reference_fails_closed(self):
+        journal, calls, dispatched = self._configure_mobile_notifications()
+        now = [journal.clock()]
+        journal.clock = lambda: now[0]
+        state = self.application.state()
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "4" * 32,
+            "state_version": state["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        delivery = incoming["delivery"]
+        self.assertTrue(dispatched.wait(2))
+        reference = calls[0][1]
+        now[0] += 601
+
+        with self.assertRaises(MobileInterfaceError) as expired:
+            self.application.open_incoming_notification({"reference": reference})
+        self.assertEqual(expired.exception.code, "stale_notification_reference")
+        self.assertEqual(journal.get(delivery["delivery_id"])["status"], "expired")
+        self.assertIsNone(self.application.state()["active_adventure"])
+        self.application._cancel_notification_expiry(
+            delivery["delivery_id"], delivery["attempt_id"]
+        )
+
+    def test_silent_test_requires_the_verified_fixture_content_hash(self):
+        journal, _, _ = self._configure_mobile_notifications()
+        entry = self.store._read_registry()["adventures"][FIXTURE_ID]
+        entry["revisions"]["1"]["content_sha256"] = "0" * 64
+        registry = self.store._read_registry()
+        registry["adventures"][FIXTURE_ID] = entry
+        self.store._write_registry(registry)
+
+        with self.assertRaises(MobileInterfaceError) as invalid:
+            self.application.set_silent_test_mode({
+                "enabled": True,
+                "expected_enabled": False,
+            })
+        self.assertEqual(invalid.exception.code, "silent_test_fixture_unavailable")
+        self.assertFalse(self.application.options["silent_test_mode"])
+        self.assertEqual(journal.all_attempts(), [])
+
+    def test_support_report_redacts_configured_secrets_and_notification_references(self):
+        journal, calls, dispatched = self._configure_mobile_notifications()
+        self.application.options.update({
+            "request_token": "R" * 48,
+            "webhook_id": "W" * 48,
+            "gemini_api_key": "K" * 48,
+        })
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "b" * 32,
+            "state_version": self.application.state()["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        self.assertTrue(dispatched.wait(2))
+        reference = calls[0][1]
+        report_path, report = self.application.record_report()
+
+        self.assertTrue(Path(report_path).is_file())
+        self.assertIn("Generated local:", report)
+        self.assertIn("Generated UTC (technical):", report)
+        for secret in ("R" * 48, "W" * 48, "K" * 48, reference):
+            self.assertNotIn(secret, report)
+        self.assertEqual(
+            journal.get(incoming["delivery"]["delivery_id"])["status"],
+            "visual_pending",
+        )
+        self.application._cancel_notification_expiry(
+            incoming["delivery"]["delivery_id"],
+            incoming["delivery"]["attempt_id"],
+        )
+
+    def test_restart_cancels_an_outstanding_silent_notification(self):
+        journal, calls, dispatched = self._configure_mobile_notifications(
+            silent_test=True
+        )
+        state = self.application.state()
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "5" * 32,
+            "state_version": state["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+        })
+        delivery = incoming["delivery"]
+        self.assertTrue(dispatched.wait(2))
+        reference = calls[0][1]
+
+        restarted_journal = DeliveryJournal(journal.path)
+        recovered = restarted_journal.recover_after_restart()
+        self.assertEqual(recovered[0]["status"], "cancelled")
+        restarted = BooMyersApplication(
+            engine,
+            restarted_journal,
+            options={
+                "owner_mobile_incoming_calls_enabled": True,
+                "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+                "silent_test_mode": False,
+            },
+        )
+        with self.assertRaises(MobileInterfaceError) as stale:
+            restarted.open_incoming_notification({"reference": reference})
+        self.assertEqual(stale.exception.code, "stale_notification_reference")
+        self.assertIsNone(restarted.state()["active_adventure"])
+        self.assertEqual(
+            restarted_journal.get(delivery["delivery_id"])["status"],
+            "cancelled",
+        )
+        self.application._cancel_notification_expiry(
+            delivery["delivery_id"], delivery["attempt_id"]
+        )
+        self.assertEqual(self.provider_calls, [])
+
+    def test_reopened_stores_preserve_adventure_revisions_art_audio_and_paused_state(self):
+        journal, _ = self.configure_delivery()
+        budget = engine.GenerationRequestBudget(
+            "production",
+            maximum_requests=4,
+            report_id="c" * 32,
+        )
+        checkpoint = {
+            "schema_version": 1,
+            "binding_sha256": "d" * 64,
+            "accepted_stages": {"opening": {"validated": True}},
+            "last_validated_stage": "opening",
+            "remaining_mandatory_stages": ["finale"],
+        }
+        budget.record_checkpoint(checkpoint)
+        saved_budget = json.loads(
+            Path(budget.report_path).read_text(encoding="utf-8")
+        )
+        state = self.application.state()
+        first = self.application.act({
+            "action": "start",
+            "action_id": "6" * 32,
+            "state_version": state["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        abandoned = self.application.act({
+            "action": "end",
+            "action_id": "7" * 32,
+            "state_version": first["state"]["state_version"],
+        })
+        self.assertEqual(
+            abandoned["state"]["active_adventure"]["status"],
+            "abandoned",
+        )
+        self.application.set_played_status(FIXTURE_ID, {
+            "played": False,
+            "expected_played": True,
+        })
+        replay = self.application.act({
+            "action": "start",
+            "action_id": "8" * 32,
+            "state_version": abandoned["state"]["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        paused = self.application.act({
+            "action": "pause",
+            "action_id": "9" * 32,
+            "state_version": replay["state"]["state_version"],
+        })
+        pinned_case_id = engine.load_state()["case_id"]
+
+        cover_package = self.root / "cover-source.zip"
+        cover_archive = self.root / "cover-adventure.zip"
+        build_fixture_package(
+            cover_package,
+            adventure_id="persisted-test-adventure",
+        )
+        artwork = b"\x89PNG\r\n\x1a\nassignment-25c-persistent-cover"
+        with zipfile.ZipFile(cover_package) as source:
+            files = {
+                name: source.read(name)
+                for name in source.namelist()
+                if name != "manifest.json"
+            }
+        adventure = json.loads(files["adventure.json"])
+        adventure["cover_art"] = "artwork/cover.png"
+        files["adventure.json"] = json.dumps(
+            adventure,
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        ).encode("utf-8")
+        files["artwork/cover.png"] = artwork
+        manifest = {
+            "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
+            "files": {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in sorted(files.items())
+            },
+        }
+        with zipfile.ZipFile(
+            cover_archive, "w", compression=zipfile.ZIP_STORED
+        ) as output:
+            for name, content in sorted(files.items()):
+                output.writestr(name, content)
+            output.writestr(
+                "manifest.json",
+                json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8"),
+            )
+        self.assertEqual(
+            self.store.import_packages([cover_archive])[0][
+                "import_operation_status"
+            ],
+            "imported",
+        )
+
+        audio_library_path = self.root / "audio_library"
+        library = audio_library.AudioLibrary(
+            audio_library_path,
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        source_recording = self.store.resolve_event(FIXTURE_ID, 1, "opening")
+        shared_audio = source_recording.read_bytes()
+        library.add_recording(
+            "assignment25c.restart-audio",
+            shared_audio,
+            "restart-audio.wav",
+            {
+                "display_name": "Assignment 25C restart audio",
+                "category": "ambience",
+                "themes": [],
+                "characters": [],
+                "description": "A local persistence fixture.",
+                "intended_use": "Verify shared audio survives re-opening.",
+            },
+        )
+        journal_state = self.application.reserve_visual_delivery({
+            "action": "resume",
+            "action_id": "a" * 32,
+            "state_version": paused["state"]["state_version"],
+            "destination": "home_assistant",
+        })
+        delivery = journal_state["delivery"]
+
+        newer = build_fixture_package(
+            self.root / "fixture-v2.zip",
+            adventure_id=FIXTURE_ID,
+            revision=2,
+        )
+        self.assertEqual(
+            self.store.import_packages([newer])[0]["revision"],
+            2,
+        )
+        self.assertEqual(
+            self.application.state()["active_adventure"]["revision"],
+            1,
+        )
+
+        christmas_status = self.root / "christmas_status.json"
+        with patch.object(engine, "CHRISTMAS_STATUS_FILE", str(christmas_status)):
+            engine.set_christmas_status(
+                "not_prepared",
+                scheduled_started=False,
+                call_attempt_active=False,
+            )
+            settings_path = self.root / "protected_options.json"
+            settings = {
+                "request_token": "T" * 48,
+                "webhook_id": "W" * 48,
+                "physical_telephone_extension": "8000",
+            }
+            settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+            reopened_store = prepared_adventures.PreparedAdventureStore(
+                self.root / "prepared_adventures"
+            )
+            reopened_library = audio_library.AudioLibrary(
+                audio_library_path,
+                seed=False,
+                low_space_min_bytes=0,
+            )
+            reopened_journal = DeliveryJournal(journal.path)
+            recovered = reopened_journal.recover_after_restart()
+            with patch.object(
+                engine, "_prepared_store", return_value=reopened_store
+            ):
+                reopened_app = BooMyersApplication(
+                    engine,
+                    reopened_journal,
+                    options={"dashboard_telephone_delivery_enabled": True},
+                )
+                restored = reopened_app.state()["active_adventure"]
+                restored_history = engine.load_case_history()
+                restored_christmas = engine.load_christmas_status()
+
+            self.assertEqual(settings_path.read_text(encoding="utf-8"),
+                             json.dumps(settings))
+
+        self.assertEqual(restored["status"], "paused")
+        self.assertEqual(engine.load_state()["case_id"], pinned_case_id)
+        self.assertEqual(restored["adventure_id"], FIXTURE_ID)
+        self.assertEqual(restored["revision"], 1)
+        self.assertEqual(
+            set(
+                reopened_store._read_registry()["adventures"][FIXTURE_ID][
+                    "revisions"
+                ]
+            ),
+            {"1", "2"},
+        )
+        self.assertEqual(
+            reopened_store.read_public_cover(
+                "persisted-test-adventure", 1
+            )[0],
+            artwork,
+        )
+        self.assertEqual(
+            reopened_store.resolve_event(FIXTURE_ID, 1, "opening").read_bytes(),
+            source_recording.read_bytes(),
+        )
+        self.assertEqual(
+            reopened_library.read_audio(
+                "assignment25c.restart-audio", kind="master"
+            ),
+            shared_audio,
+        )
+        self.assertTrue(any(
+            item.get("terminal_reason") == "abandoned"
+            for item in restored_history
+        ))
+        self.assertEqual(restored_christmas["status"], "not_prepared")
+        self.assertFalse(restored_christmas["scheduled_started"])
+        self.assertEqual(
+            reopened_journal.get(delivery["delivery_id"])["status"],
+            "cancelled",
+        )
+        self.assertTrue(recovered)
+        resumed_budget = engine.GenerationRequestBudget(
+            "production",
+            maximum_requests=4,
+            resume_state=saved_budget,
+            additional_request_limit=0,
+        )
+        self.assertEqual(
+            resumed_budget.accepted_checkpoints,
+            checkpoint,
+        )
+        self.assertEqual(resumed_budget.request_count, 0)
+        self.assertEqual(resumed_budget.maximum_requests, 4)
         self.assertEqual(self.provider_calls, [])
 
     def test_paused_visual_adventure_hands_off_to_independent_linphone_destination(self):

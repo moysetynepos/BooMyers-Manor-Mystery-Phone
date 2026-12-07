@@ -467,27 +467,35 @@ depend on Linphone, the Linksys, a local IP, or a VPN. Keep every transport on
 the shared prepared-adventure engine, pinned immutable revisions, and local
 recordings. Do not introduce a native mobile app or public SIP exposure.
 
-The current incoming-call screen and user-gesture ringtone are foreground
-browser behavior only. This build does not send an incoming-call Companion App
-notification, create a notification reference, or provide notification Answer
-and Decline actions. Do not describe those capabilities as implemented.
-Companion App notification channels are device-side Android settings; Android
-8+ creates a channel when the first notification using it arrives, after which
-the owner can select the channel sound and behavior. Notification permissions
-and sound remain subject to Android and Companion App settings. A Home
-Assistant audio file does not automatically become an Android channel sound.
-Do not use full-screen-intent or Do Not Disturb workarounds. The ingress URL is
-session-specific: never hard-code an ingress token or local address into
-browser code or a notification link. A notification deep link must use an
-authenticated Home Assistant route and an expiring, one-use delivery reference
-before this capability can be enabled.
+The Assignment 25C-A source adds an opt-in incoming-call notification handoff
+through the owner's configured Companion App notify target and the supplied
+Home Assistant automation. The notification is spoiler-free and carries a
+random expiring, single-use reference whose digest alone is stored; tapping it
+opens the authenticated ingress presentation, and Answer remains an explicit
+in-app action. The service defaults off. A Home Assistant webhook response
+proves only that the automation handoff was accepted, not device delivery,
+opening, answering, or playback. Do not claim those later states without
+observable evidence. No notification Answer/Decline actions, full-screen
+intent, Do Not Disturb bypass, or native telephone behavior is implemented.
+Android notification channels are device-side: Android 8+ creates a channel
+when its first notification arrives, and the owner must set channel sound,
+importance, and permissions on the device. A Home Assistant audio file does
+not automatically become an Android notification sound. When this target is
+enabled, the browser ringtone is suppressed so the Companion App notification
+is the single audible alert; foreground/background behavior and actual device
+delivery still require owner acceptance.
 
 Silent Test Mode is volatile, starts disabled after every add-on startup, and
-is restricted to the deterministic non-spoiler fixture. It blocks telephone
-origination and local browser ringing; its visual test delivery sends no push
-notification and cannot select or activate Christmas content. Leaving the mode
-explicitly cancels an unanswered test delivery. This is not a substitute for
-testing Android channel silence or notification permissions.
+is restricted to the deterministic non-spoiler fixture at its verified
+revision/content hash. It blocks telephone origination and local browser
+ringing, sends optional owner-device test notifications through a separate
+low-importance channel, and cannot select or activate Christmas content. Set
+that Android channel to silent before sending a test notification; do not
+assume an add-on payload can override the device's channel settings. Enabling
+the mode is refused while any adventure is active or paused, queued telephone
+work exists, or Christmas telephone delivery is active. Leaving the mode
+explicitly cancels unanswered test deliveries and clears their notification.
+This is not a substitute for testing Android permissions or sound settings.
 
 The installed add-on's authenticated fixture download previously failed
 because the production top-level import layout differed from the package
@@ -497,16 +505,20 @@ development evidence only; owner Home Assistant downloads must be retested
 before declaring the cross-platform 502 resolved. Any new downloadable
 attachment must use the shared response handling and production-image test.
 
-The Asterisk integration is a separate add-on. BooMyers has no supported
-permission to inspect, back up, validate, or modify that sibling add-on's
-configuration, and no managed updater is implemented. Do not silently write
-to a Samba share, use privileged host access, or claim automatic compatibility
-management. Keep compatibility unknown until an approved Asterisk-side
-integration exists. The least intrusive future approach is a versioned
-BooMyers-specific include loaded by Asterisk's own supported custom-include
-mechanism, with backup, fingerprint/conflict detection, validation, rollback,
-and an Asterisk-side update action; confirm the installed add-on's include
-support before implementing it.
+The Asterisk integration is a separate add-on. Its published documentation
+describes copying default configuration into its own `custom` directory and
+linking only files directly under that directory; nested custom files are not
+linked. It also documents an add-on-owned `startup.sh` hook. BooMyers has no
+supported permission or API to inspect, back up, validate, or modify that
+sibling add-on's protected configuration, so the installed version and
+compatibility remain unknown and there is no safe BooMyers-side managed
+updater. Do not silently write to a Samba share, use privileged host access,
+or claim automatic compatibility management. A dedicated versioned
+BooMyers-owned include plus backup/fingerprint/conflict checks, validation,
+rollback, and an Asterisk-side update action is preferable to replacing or
+merging `extensions.conf`, but it requires owner approval and a verified
+Asterisk-side integration path before implementation. See the [Asterisk
+add-on configuration documentation](https://github.com/TECH7Fox/asterisk-hass-addons/blob/main/asterisk/DOCS.md).
 
 Back up the complete Home Assistant installation, not only the shared audio
 library: include add-on `/data` (prepared registry and immutable revisions,
@@ -557,7 +569,7 @@ does not prepare the special or activate automation.
 | --- | --- |
 | Assignment 24 | Package/registry foundation, prepared-only ordinary gameplay, provider isolation, diagnostics, fixture, and owner acceptance workflow. |
 | Assignment 25 | Authenticated responsive mobile player and seven-area dashboard foundation; owner Home Assistant and Android acceptance remain separate. |
-| Assignment 25C | Installed-container download reliability, dashboard synchronization, fixture-only Silent Test Mode, and operational documentation; Companion App incoming-call notifications, managed Asterisk updates, owner Home Assistant/Android acceptance remain incomplete until separately verified. |
+| Assignment 25C-A | Source support for opt-in Companion App notification handoff, one-use ingress references, fixture/hash-bound Silent Test Mode, production-container download regressions, persistent-state coverage, and secret-safe diagnostics; owner notification/device/ingress acceptance and safe Asterisk update management remain incomplete. |
 | Assignment 26 | Reviewed authored-script preparation and bounded audio production workflow. |
 | Later readiness | Proven end-to-end rehearsal, dedicated fail-closed Christmas state correction, independently reviewed special, then separately approved delivery readiness. |
 | Future enhancements | 56–80 adventure catalogue, seasons, archive/deletion UX, ratings/feedback analysis, automated artwork, and additional production conveniences. |
@@ -570,11 +582,14 @@ scheduling activation, or Home Assistant deployment. Do not claim Android,
 Supervisor-ingress, Windows, live-provider, or owner acceptance that has not
 actually been performed.
 
-Assignment 25C's local browser, production-container, and simulated tests do
-not constitute owner acceptance. In particular, incoming-call Companion App
-notifications, remote Nabu Casa gameplay, Asterisk-side managed updates,
-installed Home Assistant downloads, and real-device background behavior remain
-unverified until the owner separately exercises the installed build.
+Assignment 25C-A's local browser, production-container, and simulated tests do
+not constitute owner acceptance. The incoming-call notification path is
+disabled until configured and has not been exercised on the owner's device.
+Remote Nabu Casa gameplay, actual Home Assistant ingress, installed
+Home Assistant downloads, Android channel/permission behavior, and real-device
+background behavior remain unverified until separately exercised. Asterisk
+integration compatibility remains unknown; the repository cannot update the
+separate add-on under current Supervisor boundaries.
 
 ## 7. Owner installation preflight — read-only
 

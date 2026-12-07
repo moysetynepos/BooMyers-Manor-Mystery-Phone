@@ -63,21 +63,36 @@ the existing Asterisk/Linksys telephone for traditional calls, optional
 Linphone, and optional Tailscale. Remote gameplay must use authenticated Home
 Assistant Cloud/ingress access and remain independent of Linphone, Linksys, and
 VPN connectivity. Do not hard-code local addresses or ingress session tokens.
-The current incoming-call screen is foreground-only: do not claim Companion
-App notification delivery, deep links, notification actions, or locked-screen
-support until authenticated, expiring, one-use delivery references and the
-owner's actual Android acceptance are implemented.
+Assignment 25C-A source supports an opt-in Companion App notification handoff
+using the explicitly configured `notify.mobile_app_*` target and
+`mystery_phone_automation.yaml`. The spoiler-free tap link uses the fixed
+relative ingress path and a random, expiring, single-use reference; only its
+digest is persisted, and opening it never starts gameplay. Answer remains an
+explicit in-app action. The option defaults off. A webhook acknowledgement is
+not evidence of device delivery, opening, answering, or playback. Android
+channel sounds and notification permission are owner/device configuration; a
+Home Assistant audio file does not automatically become a notification sound.
+When Companion App notifications are enabled, suppress browser ringtone to
+avoid double ringing. Do not claim background or locked-screen reliability
+until actual owner-device acceptance.
 
 Silent Test Mode is volatile and resets off at startup. Restrict its delivery
-to the deterministic non-spoiler fixture, block all telephone origination and
-browser ringtone while enabled, and cancel unanswered test deliveries when it
-is explicitly disabled. It currently sends no mobile push notification; never
-use it to test or activate Christmas content.
+to the deterministic non-spoiler fixture at its verified revision/content
+hash, block all telephone origination and browser ringtone while enabled, and
+cancel unanswered test deliveries when it is explicitly disabled. Its optional
+owner-targeted notification uses a separate low-importance test channel; the
+owner must set that Android channel to silent before testing. Reject mode
+activation while any adventure is active or paused, telephone work is queued,
+or Christmas telephone delivery is active. Never use it to test or activate
+Christmas content.
 
 The Asterisk integration is isolated in a separate add-on. Do not bypass
 Supervisor boundaries, edit sibling add-on files, or claim managed updates
 without a supported Asterisk-side include and backup/conflict/validation/
-rollback workflow. Treat compatibility as unknown until verified. Production
+rollback workflow. The published add-on docs describe root-level-only custom
+file linking and an Asterisk-owned `startup.sh`; BooMyers currently has no
+supported cross-add-on API or write permission. Treat installed compatibility
+as unknown until verified. Production
 download regressions must run inside the built add-on image through an
 ingress-compatible request; Windows preview success is not evidence that
 installed Home Assistant downloads work.

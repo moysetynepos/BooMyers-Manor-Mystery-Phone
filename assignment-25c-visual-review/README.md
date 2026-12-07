@@ -1,8 +1,10 @@
 # Assignment 25C visual review
 
 These are rendered Chromium screenshots from the loopback-only Assignment 25
-preview, using the deterministic non-spoiler fixture. They are not screenshots
-from Home Assistant ingress, Android, Nabu Casa, or owner hardware.
+preview, using the deterministic non-spoiler fixture and the current source
+version. The preview has Companion App notifications disabled and sends no
+real notification. These are not screenshots from Home Assistant ingress,
+Android, Nabu Casa, or owner hardware.
 
 | File | View |
 | --- | --- |
@@ -19,4 +21,5 @@ from Home Assistant ingress, Android, Nabu Casa, or owner hardware.
 The screenshots show the state at capture time. Silent Test Mode was explicitly
 left off after interaction testing. The preview is simulated and cannot verify
 real notification delivery, Android channel sound, remote ingress, or telephone
-behavior.
+behavior. The visual test-call interaction was declined; it started no game,
+changed no played status, and made no telephone or provider request.

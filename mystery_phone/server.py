@@ -58,6 +58,7 @@ CALLBACK_FAILURE_EVENTS = {
     "playback_failed",
 }
 LOG = logging.getLogger("boomyers_mystery_phone")
+SILENT_TEST_LOCK = threading.RLock()
 
 
 def load_options(options_path=OPTIONS_PATH):
@@ -111,6 +112,7 @@ def load_options(options_path=OPTIONS_PATH):
         ("audio_library_management_enabled", True),
         ("owner_failure_notifications_enabled", False),
         ("owner_mobile_notifications_enabled", False),
+        ("owner_mobile_incoming_calls_enabled", False),
         ("dashboard_telephone_delivery_enabled", False),
     ):
         options.setdefault(name, default)
@@ -157,6 +159,11 @@ def load_options(options_path=OPTIONS_PATH):
         raise RuntimeError(
             "Enable persistent owner failure notifications and configure the "
             "Companion App notify.mobile_app_* service before enabling mobile notifications."
+        )
+    if options["owner_mobile_incoming_calls_enabled"] and not mobile_service:
+        raise RuntimeError(
+            "Configure the explicitly selected notify.mobile_app_* device service "
+            "before enabling incoming-call notifications."
         )
     for name, default, minimum, maximum in (
         ("audio_library_soft_limit_mb", 10240, 256, 102400),
@@ -210,6 +217,7 @@ def configure(options_path=OPTIONS_PATH):
     global HANDSET_SAFETY_DELAY_SECONDS
     global DELIVERY_JOURNAL, DELIVERY_COORDINATOR, engine
     OPTIONS, REQUEST_TOKEN = load_options(options_path)
+    OPTIONS["_silent_test_lock"] = SILENT_TEST_LOCK
     HA_URL = str(OPTIONS.get("home_assistant_url", "http://homeassistant:8123")).rstrip("/")
     HANDSET_SAFETY_DELAY_SECONDS = OPTIONS.get(
         "handset_safety_delay_seconds", DEFAULT_HANDSET_SAFETY_DELAY_SECONDS
@@ -280,6 +288,9 @@ def start_audio_services():
             max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
             delivery_journal=DELIVERY_JOURNAL,
             delivery_dispatcher=dispatch_ready_webhook,
+            mobile_notification_dispatcher=dispatch_mobile_incoming_notification,
+            silent_test_lock=SILENT_TEST_LOCK,
+            silent_test_delivery_active=has_pending_jobs,
         )
     except OSError as error:
         AUDIO_MANAGEMENT_SERVER = None
@@ -439,6 +450,93 @@ def send_ready_webhook(
     else:
         LOG.error("Could not notify Home Assistant that call audio is ready.")
     return False
+
+
+def dispatch_mobile_incoming_notification(
+    attempt,
+    reference,
+    clear=False,
+):
+    if OPTIONS.get("owner_mobile_incoming_calls_enabled") is not True:
+        return False
+    service = str(
+        OPTIONS.get("owner_mobile_notification_service", "")
+    ).strip()
+    if not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service):
+        LOG.error(
+            "Incoming mobile notification rejected stage=configuration "
+            "category=owner_device_service_unavailable."
+        )
+        return False
+    job_id = attempt.get("job_id") if isinstance(attempt, dict) else None
+    attempt_id = attempt.get("attempt_id") if isinstance(attempt, dict) else None
+    if (
+        not isinstance(job_id, str)
+        or not re.fullmatch(r"\d{12}", job_id)
+        or not isinstance(attempt_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", attempt_id)
+    ):
+        LOG.error(
+            "Incoming mobile notification rejected stage=payload_validation "
+            "category=delivery_identity_invalid."
+        )
+        return False
+    payload_data = {
+        "incoming_visual_call": not clear,
+        "cancel_visual_notification": clear,
+        "callback_requested": False,
+        "mobile_notification_service": service,
+        "notification_tag": f"boomyers_delivery_{job_id}",
+    }
+    if not clear:
+        if (
+            not isinstance(reference, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", reference)
+            or attempt.get("destination") != "home_assistant"
+            or attempt.get("status") != "visual_pending"
+        ):
+            LOG.error(
+                "Incoming mobile notification rejected stage=payload_validation "
+                "category=delivery_reference_invalid."
+            )
+            return False
+        notification_path = (
+            "/hassio/ingress/boomyers_mystery_phone/"
+            f"?notification_ref={urllib.parse.quote(reference, safe='')}"
+        )
+        payload_data.update(
+            {
+                "notification_url": notification_path,
+                "silent_test": attempt.get("silent_test") is True,
+            }
+        )
+    payload = json.dumps(payload_data).encode("utf-8")
+    target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
+    request = urllib.request.Request(
+        target,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            accepted = 200 <= response.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        LOG.error(
+            "Incoming mobile notification handoff failed job_id=%s "
+            "stage=home_assistant_webhook category=%s.",
+            job_id,
+            type(error).__name__,
+        )
+        return False
+    if not accepted:
+        LOG.error(
+            "Incoming mobile notification handoff rejected job_id=%s "
+            "stage=home_assistant_webhook status_code=%s.",
+            job_id,
+            response.status,
+        )
+    return accepted
 
 
 def _validated_operational_failure(value, job_id=None):
@@ -791,6 +889,11 @@ def allocate_job_id():
 def release_job_id(job_id):
     with job_ids_lock:
         pending_job_ids.discard(job_id)
+
+
+def has_pending_jobs():
+    with job_ids_lock:
+        return bool(pending_job_ids) or not work_queue.empty()
 
 
 def cleanup_old_job_audio():
@@ -1709,6 +1812,10 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         self.send_json(200, {"status": "ok"})
 
     def do_POST(self):
+        with SILENT_TEST_LOCK:
+            return self._do_post_locked()
+
+    def _do_post_locked(self):
         if self.path not in {
             "/dial",
             "/delivery/claim",
@@ -1737,6 +1844,34 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 raise ValueError("invalid request")
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             self.send_json(400, {"error": "invalid request"})
+            return
+
+        if OPTIONS.get("silent_test_mode") is True and self.path in {
+            "/dial",
+            "/delivery/claim",
+            "/christmas/prepare",
+            "/christmas/rehearse",
+            "/christmas/claim-call",
+        }:
+            self.send_json(
+                409,
+                {
+                    "error": (
+                        "Telephone delivery and Christmas operations are blocked "
+                        "while Silent Test Mode is active."
+                    )
+                },
+            )
+            return
+        if (
+            OPTIONS.get("silent_test_mode") is True
+            and self.path == "/christmas/status"
+            and body.get("event") in {"ringing", "rehearsal_ringing"}
+        ):
+            self.send_json(
+                409,
+                {"error": "Christmas call delivery is blocked in Silent Test Mode."},
+            )
             return
 
         if self.path == "/delivery/claim":

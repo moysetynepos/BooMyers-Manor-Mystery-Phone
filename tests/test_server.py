@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -11,7 +12,7 @@ import wave
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from mystery_phone import server
 
@@ -213,6 +214,122 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "notify.mobile_app_owner_phone",
         )
         self.assertEqual(options["owner_mobile_notification_target"], "owner_phone")
+
+    def test_mobile_incoming_notification_targets_only_owner_service_with_spoiler_free_link(self):
+        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
+        server.OPTIONS["owner_mobile_notification_service"] = (
+            "notify.mobile_app_owner_phone"
+        )
+        reference = "C" * 43
+        attempt = {
+            "job_id": "123456789012",
+            "attempt_id": "a" * 32,
+            "destination": "home_assistant",
+            "status": "visual_pending",
+            "silent_test": True,
+        }
+        response = MagicMock(status=200)
+        response.__enter__.return_value.status = 200
+
+        with patch.object(
+            server.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertTrue(
+                server.dispatch_mobile_incoming_notification(
+                    attempt, reference
+                )
+            )
+
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(
+            payload["mobile_notification_service"],
+            "notify.mobile_app_owner_phone",
+        )
+        self.assertEqual(payload["notification_url"].split("?", 1)[0],
+                         "/hassio/ingress/boomyers_mystery_phone/")
+        self.assertTrue(payload["notification_url"].endswith(reference))
+        self.assertTrue(payload["silent_test"])
+        self.assertFalse(payload["callback_requested"])
+        self.assertNotIn("adventure_id", payload)
+        self.assertNotIn("title", payload)
+        self.assertNotIn("story", payload)
+
+        with patch.object(
+            server.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertTrue(
+                server.dispatch_mobile_incoming_notification(
+                    attempt, None, clear=True
+                )
+            )
+        cleared = json.loads(urlopen.call_args.args[0].data)
+        self.assertTrue(cleared["cancel_visual_notification"])
+        self.assertNotIn("notification_url", cleared)
+        self.assertNotIn(reference, json.dumps(cleared))
+
+    def test_mobile_notification_failure_log_redacts_webhook_and_reference(self):
+        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
+        server.OPTIONS["owner_mobile_notification_service"] = (
+            "notify.mobile_app_owner_phone"
+        )
+        reference = "D" * 43
+        attempt = {
+            "job_id": "123456789012",
+            "attempt_id": "a" * 32,
+            "destination": "home_assistant",
+            "status": "visual_pending",
+            "silent_test": False,
+        }
+        with patch.object(
+            server.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.URLError(reference),
+        ):
+            with self.assertLogs(
+                "boomyers_mystery_phone", level="ERROR"
+            ) as captured:
+                self.assertFalse(
+                    server.dispatch_mobile_incoming_notification(
+                        attempt, reference
+                    )
+                )
+
+        diagnostic = "\n".join(captured.output)
+        self.assertNotIn(reference, diagnostic)
+        self.assertNotIn(self.webhook_id, diagnostic)
+        self.assertNotIn(self.token, diagnostic)
+
+    def test_mobile_notification_automation_only_sends_failure_alerts_for_failures(self):
+        automation = (ROOT / "mystery_phone_automation.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(
+            automation,
+            re.compile(
+                r"- if:\s+- condition: template\s+value_template: >-\s+"
+                r"\{\{ trigger\.json\.operational_failure \| default\(false\)"
+                r"\s+and trigger\.json\.mobile_notification_service",
+                re.DOTALL,
+            ),
+        )
+
+    def test_silent_test_blocks_telephone_and_christmas_http_origination(self):
+        server.OPTIONS["silent_test_mode"] = True
+
+        for path, payload in (
+            ("/dial", {"code": "0001"}),
+            ("/delivery/claim", {}),
+            ("/christmas/prepare", {}),
+            ("/christmas/rehearse", {}),
+            ("/christmas/claim-call", {}),
+        ):
+            with self.subTest(path=path):
+                response = self.post(payload, self.token, path)
+                self.assertEqual(response.status, 409)
+
+        self.assertTrue(server.work_queue.empty())
+        self.assertEqual(server.DELIVERY_JOURNAL.all_attempts(), [])
 
     def test_handset_safety_delay_defaults_to_five_and_rejects_shorter_values(self):
         configured_options = json.loads(

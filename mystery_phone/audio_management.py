@@ -326,6 +326,9 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         preparation_manager=None,
         delivery_journal=None,
         delivery_dispatcher=None,
+        mobile_notification_dispatcher=None,
+        silent_test_lock=None,
+        silent_test_delivery_active=None,
     ):
         super().__init__(address, handler_class)
         self.library = library
@@ -344,6 +347,9 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                 delivery_journal,
                 options=options,
                 delivery_dispatcher=delivery_dispatcher,
+                mobile_notification_dispatcher=mobile_notification_dispatcher,
+                silent_test_lock=silent_test_lock,
+                silent_test_delivery_active=silent_test_delivery_active,
             )
             if hasattr(engine, "BASE_DIR")
             and callable(getattr(engine, "_prepared_store", None))
@@ -1041,6 +1047,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._delivery_response(
                     application,
                     lambda: application.decline_visual_delivery(body),
+                )
+            if path == "/api/boomyers/notifications/open":
+                body = self._json_body()
+                return self._delivery_response(
+                    application,
+                    lambda: application.open_incoming_notification(body),
+                    persist_success=False,
                 )
             if path == "/api/boomyers/deliveries/status":
                 body = self._json_body()
@@ -1809,6 +1822,9 @@ def create_server(
     preparation_manager=None,
     delivery_journal=None,
     delivery_dispatcher=None,
+    mobile_notification_dispatcher=None,
+    silent_test_lock=None,
+    silent_test_delivery_active=None,
 ):
     return AudioLibraryManagementServer(
         address,
@@ -1821,6 +1837,9 @@ def create_server(
         preparation_manager=preparation_manager,
         delivery_journal=delivery_journal,
         delivery_dispatcher=delivery_dispatcher,
+        mobile_notification_dispatcher=mobile_notification_dispatcher,
+        silent_test_lock=silent_test_lock,
+        silent_test_delivery_active=silent_test_delivery_active,
     )
 
 

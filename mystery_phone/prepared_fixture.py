@@ -26,6 +26,9 @@ else:
 FIXTURE_ID = "a24-lantern-room-rehearsal"
 FIXTURE_THEME_ID = "village_that_vanished"
 FIXTURE_TITLE = "The Lantern Keeper's Note"
+FIXTURE_CONTENT_SHA256 = (
+    "c934dd4213d74336b5436ea75b174b504e9bb1f3a9d0f58916e483b2c67219e4"
+)
 
 
 def _tone(event_id, sample_rate=8000):

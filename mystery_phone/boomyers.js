@@ -131,6 +131,7 @@
   let deliveryAvailability = "unknown";
   let deliveryPollTimer = null;
   let deliveryPollCount = 0;
+  let incomingNotificationError = "";
   let ringtoneContext = null;
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
@@ -667,6 +668,11 @@
       ringtoneMessage = "Silent Test Mode is active; audible browser ringing is suppressed.";
       return;
     }
+    if (state?.mobile_incoming_notifications_enabled) {
+      stopRingtone();
+      ringtoneMessage = "The configured Companion App notification provides the alert; browser ringing is suppressed to prevent double ringing.";
+      return;
+    }
     prepareRingtone();
     stopRingtone(false);
     const showBlocked = () => {
@@ -840,6 +846,14 @@
   }
 
   function setAudioSource(url) {
+    if (state?.silent_test_mode) {
+      if (!audio.paused) audio.pause();
+      if (audio.src) audio.removeAttribute("src");
+      currentAudioUrl = "";
+      audio.load();
+      playbackMessage = "Silent Test Mode is active; prepared audio is suppressed.";
+      return;
+    }
     if (!url) {
       if (audio.src) audio.removeAttribute("src");
       currentAudioUrl = "";
@@ -875,6 +889,10 @@
   }
 
   audio.addEventListener("play", () => {
+    if (state?.silent_test_mode) {
+      audio.pause();
+      return;
+    }
     playbackMessage = "Starting playback";
     playbackErrorMessage = "";
     const status = document.getElementById("transmission-status");
@@ -1901,6 +1919,20 @@
 
   function renderIncoming() {
     if (pendingDelivery?.status !== "visual_pending") stopRingtone();
+    if (incomingNotificationError) {
+      app.append(sectionHeading("phone", "Incoming Call Unavailable", "This notification cannot start an adventure."));
+      const panel = node("section", "surface-card incoming-call-panel");
+      panel.append(
+        node("p", "delivery-warning", incomingNotificationError),
+        node("p", "body-copy", "No adventure was started. Return to the library to request a new call."),
+        button("Return to Adventure Library", "button-primary button-wide", () => {
+          incomingNotificationError = "";
+          goto("library");
+        }),
+      );
+      app.append(panel);
+      return;
+    }
     const answerRecoverable = ["visual_pending", "answer_claimed"].includes(
       pendingDelivery?.status,
     );
@@ -1909,7 +1941,7 @@
     const panel = node("section", "surface-card incoming-call-panel");
     const phoneMark = node("span", "incoming-call-mark");
     phoneMark.append(svgIcon("phone", 40));
-    panel.append(
+    const callDetails = [
       phoneMark,
       node("p", "eyebrow", resuming ? "Paused adventure" : "Prepared adventure"),
       node("h2", "incoming-call-title", resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
@@ -1925,12 +1957,23 @@
         pendingDelivery?.status,
         pendingDelivery?.destination,
       )),
-      node(
+    ];
+    if (pendingDelivery?.mobile_notification_request_status) {
+      callDetails.push(statusRow(
+        "Mobile notification request",
+        pendingDelivery.mobile_notification_request_status === "home_assistant_webhook_accepted"
+          ? "Home Assistant accepted the automation handoff; device receipt and opening are unconfirmed."
+          : pendingDelivery.mobile_notification_request_status === "failed"
+            ? "Home Assistant did not accept the notification request."
+            : "Requesting the configured owner's device.",
+      ));
+    }
+    callDetails.push(node(
         "p",
         "ringtone-status",
         ringtoneMessage || "Local ringtone is off. Use the on-screen controls.",
-      ),
-    );
+    ));
+    panel.append(...callDetails);
     const actions = node("div", "incoming-call-actions");
     const decline = button("DECLINE", "button-danger", declineIncomingDelivery, {
       disabled: busy || pendingDelivery?.status !== "visual_pending",
@@ -2086,7 +2129,7 @@
       icon: enabled ? "warning" : "check",
       title: enabled ? "Enable Silent Test Mode?" : "Leave Silent Test Mode?",
       message: enabled
-        ? "This blocks telephone origination and browser ringing. Only the deterministic non-spoiler fixture can be opened through the local visual player. No mobile push notification is sent."
+        ? "This blocks telephone origination and audible prepared playback. Only the verified deterministic non-spoiler fixture can be opened in the visual player. If owner-device notifications are configured, test alerts use the separate Silent Test channel, which must be silent in Android settings."
         : "Pending test calls will be cancelled. Normal delivery behavior will resume; Android notification sound remains controlled by Companion App and Android settings.",
       confirm: enabled ? "Enable Silent Test Mode" : "Leave Silent Test Mode",
       destructive: enabled,
@@ -2211,16 +2254,28 @@
     player.append(lives);
 
     const audioPanel = node("section", "surface-card audio-panel");
+    const silentAudio = state.silent_test_mode === true;
     const transmissionHeading = node("h3", "transmission-heading");
     transmissionHeading.append(svgIcon("radio", 20), document.createTextNode("Live Transmission"));
-    const audioStatus = node("p", "transmission-status", playbackMessage || state.current_audio_status || "Recording ready");
+    const audioStatus = node(
+      "p",
+      "transmission-status",
+      silentAudio
+        ? "Silent Test Mode is active. The local recording is suppressed; puzzle controls remain available."
+        : playbackMessage || state.current_audio_status || "Recording ready",
+    );
     audioStatus.id = "transmission-status";
     const playButton = node("button", "playback-button");
     playButton.type = "button";
     playButton.id = "playback-toggle";
     playButton.append(svgIcon(audio.paused ? "play" : "pause", 30));
-    playButton.setAttribute("aria-label", audio.paused ? "Play local recording" : "Pause local recording");
-    playButton.disabled = playerLocked || (!state.current_audio_url && !currentAudioUrl);
+    playButton.setAttribute(
+      "aria-label",
+      silentAudio
+        ? "Local recording suppressed in Silent Test Mode"
+        : audio.paused ? "Play local recording" : "Pause local recording",
+    );
+    playButton.disabled = silentAudio || playerLocked || (!state.current_audio_url && !currentAudioUrl);
     playButton.addEventListener("click", async () => {
       if (audio.paused) {
         try {
@@ -2890,16 +2945,22 @@
 
     const notification = card("Mobile notification configuration", null);
     notification.append(
-      statusRow("Companion App notification", "Not configured for incoming calls", "state-warning"),
+      statusRow(
+        "Companion App incoming call",
+        state.mobile_incoming_notifications_enabled
+          ? "Enabled for the configured owner device"
+          : "Not configured; no incoming notification will be sent",
+        state.mobile_incoming_notifications_enabled ? "state-positive" : "state-warning",
+      ),
       node(
         "p",
         "body-copy",
-        "No incoming-call notification is sent by this build. On Android 8+, the Companion App creates a channel when its first notification arrives; Android and Companion App settings control permission and sound. This build cannot test notification delivery.",
+        "Notifications contain no adventure details. Tapping opens the authenticated BooMyers ingress screen; Answer remains an explicit in-app action. Home Assistant acceptance does not confirm device receipt or opening.",
       ),
       node(
         "p",
         "muted-copy",
-        "Do not copy an audio file into Home Assistant and assume Android will use it as a notification sound. Android channel sound is selected on the device.",
+        "Android creates each channel on its first notification. Configure BooMyers Telephone's sound on-device; the Silent Test channel must be set to silent. An audio file in Home Assistant is not automatically an Android notification sound.",
       ),
     );
     app.append(notification);
@@ -2910,8 +2971,14 @@
       silent.append(
         node("span", "state-pill warning", "SILENT TEST MODE IS ON"),
         statusRow("Browser ringtone", "Suppressed"),
+        statusRow("Prepared audio", "Suppressed in the player"),
         statusRow("Telephone origination", "Blocked"),
-        statusRow("Mobile push notification", "Not sent"),
+        statusRow(
+          "Owner-device notification",
+          state.mobile_incoming_notifications_enabled
+            ? "Uses the separate low-importance Silent Test channel"
+            : "Not configured; delivery remains visual in the open interface",
+        ),
       );
     } else {
       silent.append(
@@ -2952,7 +3019,7 @@
         node(
           "p",
           "muted-copy",
-          "The test uses only the ordinary deterministic fixture. It never selects Christmas content, sends a push notification, or originates a telephone call. Leaving the mode cancels an unanswered test call.",
+          "The test uses only the verified deterministic fixture revision. It never selects Christmas content or originates a telephone call. Notification testing targets only the configured owner service and uses the Silent Test channel. Set that channel to silent on the phone before testing. Leaving the mode cancels unanswered test calls and clears their notifications.",
         ),
       );
     }
@@ -3079,10 +3146,19 @@
   async function refreshFromServer() {
     if (busy) return;
     try {
+      const wasSilentTestMode = state?.silent_test_mode === true;
       const oldVersion = state?.state_version;
       const oldLibrary = JSON.stringify(state?.library);
       const oldDelivery = JSON.stringify(state?.current_delivery);
       await loadState();
+      if (!wasSilentTestMode && state.silent_test_mode) {
+        stopRingtone();
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+        currentAudioUrl = "";
+        playbackMessage = "Silent Test Mode is active; prepared audio is suppressed.";
+      }
       if (
         oldVersion
         && (
@@ -3118,9 +3194,43 @@
       if (event.key === "boomyers-state-changed") void refreshFromServer();
     });
   }
-  currentPage = currentPageFromHash().page;
-  if (currentPage === "adventure") {
+
+  async function openNotificationReference(reference) {
+    currentPage = "incoming";
+    try {
+      const result = await api("api/boomyers/notifications/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reference }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      incomingNotificationError = "";
+      notify(
+        "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
+        "info",
+        true,
+      );
+    } catch (error) {
+      pendingDelivery = null;
+      incomingNotificationError = `${error.message} No adventure was started.`;
+      notify(incomingNotificationError, "warning", true);
+    }
     render();
+  }
+
+  currentPage = currentPageFromHash().page;
+  const notificationUrl = new URL(window.location.href);
+  const notificationReference = notificationUrl.searchParams.get("notification_ref");
+  if (notificationReference) {
+    window.history.replaceState(
+      { page: "incoming" },
+      "",
+      `${window.location.pathname}#incoming`,
+    );
+    currentPage = "incoming";
+    render();
+    void openNotificationReference(notificationReference);
   } else {
     render();
   }
