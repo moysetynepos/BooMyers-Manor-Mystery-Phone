@@ -689,7 +689,12 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(paused["status"], "paused")
         resumed = self.producer.resume_job(queued["job_id"])
         completed = self._wait(resumed["job_id"])
-        self.assertEqual(completed["status"], "completed")
+        report = self.producer.get_report(resumed["job_id"])
+        self.assertEqual(
+            completed["status"],
+            "completed",
+            report.decode("utf-8", "replace") if report else "No job report was saved.",
+        )
         self.assertEqual(provider.calls, plan["request_count"])
 
     def test_pause_and_cancel_are_checked_between_music_provider_items(self):
@@ -1079,7 +1084,14 @@ class BatchProducerTests(unittest.TestCase):
                 }:
                     break
                 time.sleep(0.05)
-            self.assertEqual(progress["status"], "completed")
+            failure_report = self.producer.get_report(simulated["job_id"])
+            self.assertEqual(
+                progress["status"],
+                "completed",
+                failure_report.decode("utf-8", "replace")
+                if failure_report
+                else "No job report was saved.",
+            )
             # The prior mock job populated the content-addressed cache for
             # this exact plan, so execute mode must reuse it without rebilling.
             self.assertEqual(progress["requests_started"], 0)
