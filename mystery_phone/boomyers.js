@@ -2798,7 +2798,7 @@
     app.append(importCard);
   }
 
-  function batchJsonPicker(title, accept, onChange) {
+  function batchJsonPicker(title, accept, selectedFile, onChange) {
     const label = node("label", "file-picker");
     label.append(node("span", "", title));
     const input = node("input");
@@ -2806,11 +2806,19 @@
     input.accept = accept;
     input.disabled = batchBusy;
     input.setAttribute("aria-label", title);
+    const filename = node(
+      "span",
+      "selected-file-name",
+      selectedFile
+        ? (selectedFile.name?.trim() || "Selected file (filename unavailable)")
+        : "No file selected",
+    );
+    filename.setAttribute("aria-live", "polite");
     input.addEventListener("change", () => {
       onChange(input.files?.[0] || null);
       renderProduction();
     });
-    label.append(input);
+    label.append(input, filename);
     return label;
   }
 
@@ -2825,17 +2833,20 @@
     panel.append(
       batchJsonPicker(
         "Choose reviewed adventure JSON",
-        ".json,application/json",
+        ".json,application/json,text/json,text/plain,application/octet-stream",
+        batchAdventureFile,
         (file) => { batchAdventureFile = file; },
       ),
       batchJsonPicker(
         "Optional production instructions JSON",
-        ".json,application/json",
+        ".json,application/json,text/json,text/plain,application/octet-stream",
+        batchProductionFile,
         (file) => { batchProductionFile = file; },
       ),
       batchJsonPicker(
         "Optional authored audio script JSON",
-        ".json,application/json",
+        ".json,application/json,text/json,text/plain,application/octet-stream",
+        batchAudioScriptFile,
         (file) => { batchAudioScriptFile = file; },
       ),
     );
@@ -3041,15 +3052,42 @@
 
   async function readBatchJson(file) {
     if (!file) return undefined;
-    try {
-      const value = JSON.parse(await file.text());
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        throw new Error("Choose a JSON object.");
-      }
-      return value;
-    } catch (error) {
-      throw new Error(error instanceof SyntaxError ? "A selected JSON file is invalid." : error.message);
+    if (file.size === 0) {
+      throw new Error("The selected JSON file is empty.");
     }
+    const content = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("The selected JSON file could not be read."));
+      reader.onload = () => {
+        if (typeof TextDecoder !== "function") {
+          reject(new Error("This browser cannot decode the selected JSON file as UTF-8."));
+          return;
+        }
+        try {
+          resolve(new TextDecoder("utf-8", { fatal: true }).decode(reader.result));
+        } catch (_error) {
+          reject(new Error("The selected JSON file is not valid UTF-8."));
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    });
+    const text = content.replace(/^\uFEFF/, "");
+    if (!text.trim()) {
+      throw new Error("The selected JSON file is empty.");
+    }
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new Error(`The selected JSON file contains invalid JSON: ${error.message}`);
+      }
+      throw error;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("The selected JSON file must contain a JSON object.");
+    }
+    return value;
   }
 
   async function createBatchPlan() {

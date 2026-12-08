@@ -166,13 +166,40 @@ def _no_christmas_material(value):
 def _read_source(value):
     if isinstance(value, dict):
         return copy.deepcopy(value)
+    if not isinstance(value, (str, os.PathLike)) or (
+        isinstance(value, str) and not value.strip()
+    ):
+        raise BatchProductionError(
+            "authored_source_empty",
+            "The authored adventure source is empty or missing.",
+        )
     path = Path(value)
     try:
-        result = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        content = path.read_bytes()
+    except OSError:
         raise BatchProductionError(
             "authored_source_unreadable",
-            "The authored adventure source could not be read as UTF-8 JSON.",
+            "The authored adventure source could not be read.",
+        ) from None
+    if not content.strip():
+        raise BatchProductionError(
+            "authored_source_empty",
+            "The authored adventure source is empty.",
+        )
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise BatchProductionError(
+            "authored_source_encoding_invalid",
+            "The authored adventure source is not valid UTF-8.",
+        ) from None
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise BatchProductionError(
+            "authored_source_json_invalid",
+            "The authored adventure source contains invalid JSON at "
+            f"line {error.lineno}, column {error.colno}.",
         ) from None
     if not isinstance(result, dict):
         raise BatchProductionError(
@@ -726,10 +753,18 @@ class BatchProducer:
         try:
             result = self._create_plan(adventure, production)
         except BatchProductionError as error:
-            self._write_preparation_failure(error.code, error.stage)
+            self._write_preparation_failure(
+                error.code,
+                error.stage,
+                str(error),
+            )
             raise
         except Exception:
-            self._write_preparation_failure("local_plan_failure", "plan")
+            self._write_preparation_failure(
+                "local_plan_failure",
+                "plan",
+                "The local batch plan could not be saved or validated.",
+            )
             raise BatchProductionError(
                 "local_plan_failure",
                 "The local batch plan could not be saved or validated.",
@@ -755,12 +790,12 @@ class BatchProducer:
             adventure_id, revision, _ = prepared_adventures._validate_metadata(source)
             case = prepared_adventures._validate_case(source, adventure_id, revision)
             prepared_adventures._validate_reviews(source, adventure_id, revision)
-        except prepared_adventures.PreparedAdventureError:
+        except prepared_adventures.PreparedAdventureError as error:
             raise BatchProductionError(
-                "editorial_or_puzzle_review_invalid",
-                "Approved editorial and puzzle reviews from distinct reviewers are required.",
-                stage="review",
-            ) from None
+                error.code,
+                str(error),
+                stage=error.stage,
+            ) from error
         if source.get("event_kind") not in {"ordinary", "special"}:
             raise BatchProductionError(
                 "event_kind_invalid",
@@ -2980,13 +3015,14 @@ class BatchProducer:
             "\n".join(lines).encode("utf-8"),
         )
 
-    def _write_preparation_failure(self, code, stage):
+    def _write_preparation_failure(self, code, stage, reason=None):
         lines = [
             "Outcome: PLAN FAILED",
             f"Stage: {stage}",
             f"Failure code: {code}",
+            *([f"Reason: {reason}"] if reason else []),
             "Puzzle answers and authored story text: excluded.",
-            "Next action: Correct the approved source or review input and create a new plan.",
+            "Next action: Correct the identified source or review field and create a new plan.",
             "",
         ]
         report_id = uuid.uuid4().hex
