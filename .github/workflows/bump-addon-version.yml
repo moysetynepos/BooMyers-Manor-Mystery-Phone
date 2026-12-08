@@ -1,0 +1,94 @@
+name: Bump Home Assistant add-on version
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: addon-version-bump-main
+  cancel-in-progress: false
+
+jobs:
+  bump-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pushed commit
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check pushed commits for a version change or release marker
+        id: check
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            commits="$PUSH_AFTER"
+          else
+            commits="$(git rev-list --reverse "${PUSH_BEFORE}..${PUSH_AFTER}")"
+          fi
+
+          for commit in $commits; do
+            subject="$(git log -1 --format=%s "$commit")"
+            if [[ "$subject" == *"[skip ci]"* || "$subject" == chore\(release\):* ]]; then
+              echo "should_bump=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping version bump for release/skip commit: $subject"
+              exit 0
+            fi
+
+            parent="$(git rev-parse "${commit}^1" 2>/dev/null || git hash-object -t tree /dev/null)"
+            if git diff --unified=0 "$parent" "$commit" -- mystery_phone/config.yaml \
+              | grep -Eq '^[+-][[:space:]]*version[[:space:]]*:'; then
+              echo "should_bump=false" >> "$GITHUB_OUTPUT"
+              echo "The pushed commits already changed the add-on version."
+              exit 0
+            fi
+          done
+
+          echo "should_bump=true" >> "$GITHUB_OUTPUT"
+
+      - name: Increment add-on patch version
+        if: steps.check.outputs.should_bump == 'true'
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          config = Path("mystery_phone/config.yaml")
+          text = config.read_text(encoding="utf-8")
+          version_pattern = re.compile(
+              r"^version:[ \t]*(?P<quote>[\"']?)(?P<major>0|[1-9]\d*)"
+              r"\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+              r"(?P=quote)[ \t]*$",
+              re.MULTILINE,
+          )
+          updated, replacements = version_pattern.subn(
+              lambda match: (
+                  f'version: {match.group("quote")}{match.group("major")}.'
+                  f'{match.group("minor")}.{int(match.group("patch")) + 1}'
+                  f'{match.group("quote")}'
+              ),
+              text,
+          )
+          if replacements != 1:
+              raise SystemExit(
+                  f"Expected exactly one semantic version in {config}, found {replacements}."
+              )
+          config.write_text(updated, encoding="utf-8")
+          PY
+
+          git diff --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mystery_phone/config.yaml
+          git commit -m "[skip ci] chore(release): bump Home Assistant add-on version"
+          git push origin HEAD:main

@@ -61,6 +61,11 @@ prepared-adventure engine, package validation, and local audio library. Keep
 the large adventure library, advanced archive/deletion workflows, and
 Christmas story content deferred.
 
+Whenever completing an assignment, ensure `mystery_phone/config.yaml` receives
+a patch version bump for its release. The main-branch add-on version workflow
+may perform the bump automatically; verify whether the assignment commit
+already changed the version before making a manual bump, and never double-bump.
+
 Ordinary gameplay in `mystery_phone/engine.py` remains 100% prepared-only and
 offline, with zero runtime AI/TTS or provider calls. Assignment 26 provider use
 is advance-production tooling only and requires explicit, bounded spend
