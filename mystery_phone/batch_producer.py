@@ -711,6 +711,7 @@ class BatchProducer:
         *,
         store=None,
         provider=None,
+        execute_provider_factory=None,
         disk_usage=shutil.disk_usage,
         ffmpeg_path=None,
     ):
@@ -744,6 +745,7 @@ class BatchProducer:
         self._migrate_legacy_checkpoints()
         self.store = store
         self.provider = provider
+        self.execute_provider_factory = execute_provider_factory
         self.disk_usage = disk_usage
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
         self._lock = threading.RLock()
@@ -1874,10 +1876,9 @@ class BatchProducer:
         try:
             job_provider = self.provider
             if job["mode"] == "execute":
-                if isinstance(job_provider, AudioProviderClient):
-                    job_provider = job_provider.provider
+                job_provider = self._resolve_execute_provider()
                 job_provider = AudioProviderClient(
-                    job_provider or GeminiAudioProvider(),
+                    job_provider,
                     max_requests=job.get("hard_request_limit", 0),
                     request_count=job.get(
                         "requests_counted",
@@ -1912,6 +1913,41 @@ class BatchProducer:
             )
             job["stage"] = "package_import"
             import_result = self._import_package(package_path)
+            failed_condition = import_result.get("failed_condition")
+            if (
+                isinstance(failed_condition, dict)
+                and failed_condition.get("code") == "revision_conflict"
+            ):
+                attempted_revision = import_result.get("revision")
+                next_revision = self._next_package_revision(
+                    import_result.get("adventure_id"),
+                    attempted_revision,
+                )
+                revised_descriptor = copy.deepcopy(descriptor)
+                revised_descriptor["adventure"]["revision"] = next_revision
+                job["package_revision_resolution"] = {
+                    "attempted_revision": attempted_revision,
+                    "assigned_revision": next_revision,
+                    "status": "retrying",
+                }
+                package_path = self._build_package(
+                    job,
+                    revised_descriptor,
+                    products,
+                )
+                job["paths"]["package"] = str(package_path)
+                self._save_job(job)
+                import_result = self._import_package(package_path)
+                resolution = job["package_revision_resolution"]
+                resolution["status"] = (
+                    "recovered"
+                    if import_result.get("validation_status") == "ready"
+                    else "failed"
+                )
+                if resolution["status"] == "failed":
+                    failed_condition = import_result.get("failed_condition")
+                    if isinstance(failed_condition, dict):
+                        resolution["failure_code"] = failed_condition.get("code")
             job["paths"]["import_status"] = import_result.get(
                 "playback_readiness", "unknown"
             )
@@ -2051,6 +2087,39 @@ class BatchProducer:
         finally:
             self._release_process_lock()
             _WORKER_GUARD.release()
+
+    def _resolve_execute_provider(self):
+        if self.execute_provider_factory is not None:
+            if not callable(self.execute_provider_factory):
+                raise BatchProductionError(
+                    "execute_provider_invalid",
+                    "The configured provider factory is unavailable.",
+                    stage="provider_setup",
+                )
+            try:
+                provider = self.execute_provider_factory()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                raise BatchProductionError(
+                    "execute_provider_unavailable",
+                    "The configured Gemini provider could not be initialized.",
+                    stage="provider_setup",
+                ) from None
+        else:
+            provider = self.provider
+            if isinstance(provider, AudioProviderClient):
+                provider = provider.provider
+            if provider is None:
+                provider = GeminiAudioProvider()
+
+        if isinstance(provider, AudioProviderClient):
+            provider = provider.provider
+        if type(provider) is not GeminiAudioProvider:
+            raise BatchProductionError(
+                "execute_provider_invalid",
+                "Paid provider production requires GeminiAudioProvider; mock and custom audio adapters are not allowed.",
+                stage="provider_setup",
+            )
+        return provider
 
     def _checkpoint_provider_start(self, job, request_count):
         job["requests_started"] = int(job.get("requests_started", 0)) + 1
@@ -2420,8 +2489,22 @@ class BatchProducer:
         direction="",
         duration=None,
     ):
-        provider_kind = "mock" if job["mode"] == "mock" else "provider"
-        signature = _sha256(_canonical_json({
+        provider_kind = "mock" if job["mode"] == "mock" else "gemini-v1"
+        provider_adapter = (
+            job_provider.provider
+            if isinstance(job_provider, AudioProviderClient)
+            else job_provider
+        )
+        if (
+            job["mode"] == "execute"
+            and type(provider_adapter) is not GeminiAudioProvider
+        ):
+            raise BatchProductionError(
+                "execute_provider_invalid",
+                "Paid provider production requires GeminiAudioProvider; mock and custom audio adapters are not allowed.",
+                stage="provider_setup",
+            )
+        signature_fields = {
             "plan_hash": job["plan_hash"],
             "provider_kind": provider_kind,
             "item_key": item_key,
@@ -2430,10 +2513,29 @@ class BatchProducer:
             "voice": voice,
             "direction": direction,
             "duration": duration,
-        }))
+        }
+        signature = _sha256(_canonical_json(signature_fields))
+        expected_mock_audio = (
+            self._mock_audio_for(model, text, voice, direction, duration)
+            if provider_kind != "mock"
+            else None
+        )
         cached = self._read_cache(signature)
         if cached is not None:
-            return cached
+            if cached != expected_mock_audio:
+                return cached
+            self._warn_mock_cache_rejected(job)
+        if provider_kind == "gemini-v1":
+            legacy_signature = _sha256(_canonical_json({
+                **signature_fields,
+                "provider_kind": "provider",
+            }))
+            legacy_cached = self._read_cache(legacy_signature)
+            if legacy_cached is not None:
+                if legacy_cached == expected_mock_audio:
+                    self._warn_mock_cache_rejected(job)
+                else:
+                    return legacy_cached
         if job["mode"] == "offline-assets":
             raise BatchProductionError(
                 "offline_asset_missing",
@@ -2483,7 +2585,7 @@ class BatchProducer:
                     direction=direction,
                     model=model,
                 )
-                if job["mode"] == "mock":
+                if job["mode"] == "mock" and not result.startswith(b"RIFF"):
                     result = _pcm_to_wav(result)
             elif model in LYRIA_MODELS:
                 result = provider.generate_music(text, model, duration)
@@ -2536,6 +2638,26 @@ class BatchProducer:
                 code="checkpoint_failed",
             ) from None
         return cache_key
+
+    @staticmethod
+    def _mock_audio_for(model, text, voice, direction, duration):
+        provider = MockAudioProvider()
+        if model in TTS_MODELS:
+            return provider.synthesize_speech(
+                text,
+                voice,
+                direction=direction,
+                model=model,
+            )
+        if model in LYRIA_MODELS:
+            return provider.generate_music(text, model, duration)
+        return None
+
+    @staticmethod
+    def _warn_mock_cache_rejected(job):
+        warning = "mock_audio_cache_rejected"
+        if warning not in job.setdefault("warning_codes", []):
+            job["warning_codes"].append(warning)
 
     def _read_cache(self, signature):
         index_path = self.cache_root / f"{signature}.json"
@@ -2959,6 +3081,37 @@ class BatchProducer:
                     )
         return result
 
+    def _next_package_revision(self, adventure_id, attempted_revision):
+        if (
+            self.store is None
+            or not isinstance(adventure_id, str)
+            or type(attempted_revision) is not int
+            or attempted_revision < 1
+        ):
+            raise BatchProductionError(
+                "package_revision_unavailable",
+                "The conflicting package revision could not be resolved safely.",
+                stage="package_import",
+            )
+        try:
+            record = self.store._read_registry()["adventures"].get(adventure_id)
+            revisions = record.get("revisions") if isinstance(record, dict) else None
+            if not isinstance(revisions, dict) or str(attempted_revision) not in revisions:
+                raise ValueError
+            known_revisions = [int(value) for value in revisions]
+            if any(
+                revision < 1 or str(revision) not in revisions
+                for revision in known_revisions
+            ):
+                raise ValueError
+        except (OSError, KeyError, TypeError, ValueError):
+            raise BatchProductionError(
+                "package_revision_unavailable",
+                "The existing adventure revisions could not be read safely after a package conflict.",
+                stage="package_import",
+            ) from None
+        return max(known_revisions) + 1
+
     def _write_report(self, job, descriptor):
         failures = job.get("failures", [])
         lines = [
@@ -3048,6 +3201,20 @@ class BatchProducer:
             f"Next action: {job.get('next_action') or 'Review the local result.'}",
             "",
         ]
+        revision_resolution = job.get("package_revision_resolution")
+        if isinstance(revision_resolution, dict):
+            lines.append(
+                "Package revision conflict resolution: "
+                f"source revision {revision_resolution.get('attempted_revision')} "
+                f"was preserved; production output used revision "
+                f"{revision_resolution.get('assigned_revision')} "
+                f"({revision_resolution.get('status')})."
+            )
+            if revision_resolution.get("failure_code"):
+                lines.append(
+                    "Package revision recovery failure code: "
+                    f"{revision_resolution['failure_code']}"
+                )
         _atomic_write(
             self.reports_root / f"{job['job_id']}.txt",
             "\n".join(lines).encode("utf-8"),

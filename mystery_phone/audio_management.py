@@ -40,6 +40,7 @@ if __package__:
     )
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
     from .batch_producer import BatchProducer, BatchProductionError
+    from .provider_audio import GeminiAudioProvider
 else:
     import creative_resources
     from mobile_interface import (
@@ -63,6 +64,7 @@ else:
     )
     from audio_preparation import AudioPreparationError, AudioPreparationManager
     from batch_producer import BatchProducer, BatchProductionError
+    from provider_audio import GeminiAudioProvider
 
 
 LOG = logging.getLogger("boomyers_audio_library")
@@ -356,6 +358,11 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                     if callable(getattr(engine, "_prepared_store", None))
                     else None
                 ),
+                execute_provider_factory=self._create_execute_provider,
+            )
+        elif isinstance(self.batch_producer, BatchProducer):
+            self.batch_producer.execute_provider_factory = (
+                self._create_execute_provider
             )
         self.mobile_application = (
             BooMyersApplication(
@@ -373,6 +380,11 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         )
         self._request_slots = threading.BoundedSemaphore(
             MAX_CONCURRENT_MANAGEMENT_REQUESTS
+        )
+
+    def _create_execute_provider(self):
+        return GeminiAudioProvider(
+            api_key_provider=lambda: self.options.get("gemini_api_key")
         )
 
     def verify_request(self, request, client_address):

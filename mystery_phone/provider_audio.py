@@ -148,10 +148,19 @@ class MockAudioProvider:
 class GeminiAudioProvider:
     """One HTTP request per item; uncertain outcomes are never retried."""
 
-    def __init__(self, provider_engine=None, opener=None, timeout_seconds=45):
+    def __init__(
+        self,
+        provider_engine=None,
+        opener=None,
+        timeout_seconds=45,
+        api_key_provider=None,
+    ):
+        if api_key_provider is not None and not callable(api_key_provider):
+            raise TypeError("The provider credential source must be callable.")
         self.engine = provider_engine or engine
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
         self.timeout_seconds = min(180.0, max(1.0, float(timeout_seconds)))
+        self.api_key_provider = api_key_provider
 
     def synthesize_speech(self, text, voice, direction="", model="gemini-3.8-flash-tts"):
         if model not in TTS_MODELS:
@@ -249,12 +258,18 @@ class GeminiAudioProvider:
 
     def _api_key(self):
         try:
-            value = self.engine.get_api_key()
-        except (OSError, RuntimeError, ValueError):
+            value = (
+                self.api_key_provider()
+                if self.api_key_provider is not None
+                else self.engine.get_api_key()
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
             raise ProviderAudioError(
                 "credential_unavailable",
                 "The local provider credential could not be read; no request was sent.",
             ) from None
+        if isinstance(value, str):
+            value = value.strip()
         if not isinstance(value, str) or not value.strip():
             raise ProviderAudioError(
                 "credential_unavailable",
