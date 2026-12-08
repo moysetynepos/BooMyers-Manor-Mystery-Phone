@@ -142,6 +142,8 @@
   let deliveryPollTimer = null;
   let deliveryPollCount = 0;
   let incomingNotificationError = "";
+  let christmasPackageChoice = null;
+  let christmasTransport = "home_assistant";
   let ringtoneContext = null;
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
@@ -3303,18 +3305,315 @@
     });
   }
 
+  async function chooseChristmasPackage(item) {
+    if (busy) return;
+    christmasPackageChoice = {
+      adventure_id: item.adventure_id,
+      revision: item.revision,
+    };
+    busy = true;
+    try {
+      const query = new URLSearchParams({
+        adventure_id: item.adventure_id,
+        revision: String(item.revision),
+      });
+      const result = await api(`api/boomyers/christmas/readiness?${query}`);
+      state.christmas_readiness = result.readiness;
+    } catch (error) {
+      notify(`Readiness could not be refreshed: ${error.message}`, "error", true);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function christmasPackageRequest(item, extra = {}) {
+    return {
+      adventure_id: item.adventure_id,
+      revision: item.revision,
+      ...extra,
+    };
+  }
+
+  function confirmPublishChristmas(item) {
+    confirmAction({
+      icon: "package",
+      title: "Publish this special package?",
+      message: "The validated special revision will become explicitly published and enabled. This does not start a game or change owner arming; scheduled delivery remains disabled in this release.",
+      confirm: "Publish Special Package",
+      onConfirm: async () => {
+        const result = await api("api/boomyers/christmas/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+        });
+        state = result.state;
+        christmasPackageChoice = {
+          adventure_id: item.adventure_id,
+          revision: item.revision,
+        };
+        notify("The special package is published and enabled; it remains disarmed.", "success", true);
+        render();
+      },
+    });
+  }
+
+  async function runPrivateChristmasRehearsal(item) {
+    if (busy) return;
+    busy = true;
+    try {
+      const result = await api("api/boomyers/christmas/rehearse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(christmasPackageRequest(item, {
+          transport: christmasTransport,
+          action_id: createActionId(),
+          state_version: state.state_version,
+        })),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery || state.current_delivery || null;
+      if (christmasTransport === "home_assistant") {
+        currentPage = "player";
+        window.history.pushState({ page: "player" }, "", "#player");
+      } else {
+        currentPage = "delivery";
+        window.history.pushState({ page: "delivery" }, "", "#delivery");
+        deliveryPollCount = 0;
+        scheduleDeliveryPoll();
+      }
+      notify(result.message || "Private rehearsal started from the pinned local package.", "success", true);
+    } catch (error) {
+      notify(
+        error.nextAction ? `${error.message} ${error.nextAction}` : error.message,
+        "error",
+        true,
+      );
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  function confirmArmChristmas(item) {
+    confirmAction({
+      icon: "warning",
+      title: "Arm Christmas Eve?",
+      message: "This records owner arming for the validated, rehearsed revision. Scheduled delivery is disabled in this release; no call or automatic gameplay will occur.",
+      confirm: "Arm Christmas Eve",
+      onConfirm: async () => {
+        const result = await api("api/boomyers/christmas/arm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+        });
+        state = result.state;
+        notify("Owner arming is saved. Scheduled delivery remains disabled in this release.", "success", true);
+        render();
+      },
+    });
+  }
+
+  function confirmDisarmChristmas() {
+    confirmAction({
+      icon: "warning",
+      title: "Disarm Christmas Eve?",
+      message: "Remove the saved owner-arming state for this special. Scheduled delivery is disabled in this release.",
+      confirm: "Disarm",
+      destructive: true,
+      onConfirm: async () => {
+        const result = await api("api/boomyers/christmas/disarm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: true }),
+        });
+        state = result.state;
+        notify("Christmas Eve is disarmed. Scheduled delivery remains disabled.", "success", true);
+        render();
+      },
+    });
+  }
+
   function renderChristmas() {
-    app.append(sectionHeading("gift", "Christmas Eve", "Protected special-event area."));
-    const readiness = card("Special-event readiness", null);
-    readiness.append(
-      node("span", "state-pill warning", "Not available for play"),
-      node("p", "body-copy", "The new prepared-architecture Christmas Eve adventure has not been produced or validated."),
-      node("p", "body-copy", "Special-event content is excluded from ordinary library selection. No start, schedule, rehearsal, or delivery action is enabled here."),
-      statusRow("Christmas delivery", "Inactive"),
-      statusRow("Activation blocker", "Fail-closed status-file recovery and separate readiness acceptance remain outstanding.", "state-warning"),
-      node("p", "muted-copy", "No Christmas story material is included in this interface or its support reports."),
+    app.append(sectionHeading(
+      "gift",
+      "Christmas Eve",
+      "Protected prepared-special publication, private rehearsal, and owner arming. Scheduled delivery is disabled in this release.",
+    ));
+    const readiness = state.christmas_readiness || {
+      checks: {},
+      packages: [],
+      ready: false,
+      armed: false,
+    };
+    const packages = Array.isArray(readiness.packages) ? readiness.packages : [];
+    const selected = packages.find((item) => (
+      item.adventure_id === christmasPackageChoice?.adventure_id
+      && item.revision === christmasPackageChoice?.revision
+    )) || packages.find((item) => (
+      item.adventure_id === readiness.adventure_id
+      && item.revision === readiness.revision
+    )) || (packages.length === 1 ? packages[0] : null);
+    if (selected && !christmasPackageChoice) {
+      christmasPackageChoice = {
+        adventure_id: selected.adventure_id,
+        revision: selected.revision,
+      };
+    }
+    const readinessMatchesSelection = Boolean(
+      selected
+      && readiness.adventure_id === selected.adventure_id
+      && readiness.revision === selected.revision
     );
-    app.append(readiness);
+    const checks = readinessMatchesSelection ? readiness.checks || {} : {};
+    const statusCard = card("Special-event readiness", null);
+    statusCard.append(
+      node(
+        "p",
+        "body-copy",
+        selected
+          ? `Selected package revision ${selected.revision}. Story content is never shown in readiness status.`
+          : "No Christmas special package is available to inspect.",
+      ),
+    );
+    if (packages.length > 1) {
+      const packageChoices = node("div", "christmas-package-choices");
+      for (const item of packages) {
+        const active = selected
+          && item.adventure_id === selected.adventure_id
+          && item.revision === selected.revision;
+        const choice = button(
+          `${item.adventure_id} · revision ${item.revision}`,
+          `button button-secondary christmas-package-choice${active ? " is-selected" : ""}`,
+          () => void chooseChristmasPackage(item),
+          { disabled: busy },
+        );
+        choice.setAttribute("aria-pressed", active ? "true" : "false");
+        packageChoices.append(choice);
+      }
+      statusCard.append(packageChoices);
+    }
+    const labels = {
+      package_present: "Valid special package is present",
+      integrity_valid: "Manifest hashes match every package file",
+      audio_ready: "Required local WAV recordings pass validation; no review is pending",
+      reviews_approved: "Editorial and puzzle reviews are approved by distinct reviewers",
+      published_enabled: "Special package is explicitly published and enabled",
+      transport_safety_ready: "Telephone safety and destination are ready; no game is active",
+      rehearsal_complete: "Attended rehearsal completed for this exact revision",
+    };
+    const checksList = node("div", "christmas-readiness-list");
+    for (const [checkId, label] of Object.entries(labels)) {
+      const ready = checks[checkId] === true;
+      const check = node(
+        "div",
+        `christmas-readiness-check ${ready ? "is-ready" : "is-blocked"}`,
+      );
+      check.append(
+        svgIcon(ready ? "check" : "warning", 20),
+        node("span", "", label),
+        node("strong", "", ready ? "Ready" : "Blocked"),
+      );
+      checksList.append(check);
+    }
+    statusCard.append(checksList);
+
+    const canPublish = Boolean(
+      selected
+      && readinessMatchesSelection
+      && ["package_present", "integrity_valid", "audio_ready", "reviews_approved"]
+        .every((checkId) => checks[checkId] === true)
+      && checks.published_enabled !== true,
+    );
+    const publish = button(
+      "Publish Special Package",
+      "button button-primary",
+      () => selected && confirmPublishChristmas(selected),
+      { disabled: busy || !canPublish },
+    );
+    statusCard.append(publish);
+
+    const activeStatus = state.active_adventure?.status;
+    const noActiveGame = !["active", "paused"].includes(activeStatus);
+    const canRehearse = Boolean(
+      selected
+      && readinessMatchesSelection
+      && checks.published_enabled === true
+      && noActiveGame,
+    );
+    const rehearsalCard = card("Run Private Rehearsal", null);
+    rehearsalCard.append(
+      node("p", "body-copy", "Choose a transport. The rehearsal uses only this published, pinned local revision."),
+    );
+    const transportSelector = node("div", "christmas-transport-selector");
+    const transportChoices = [
+      ["home_assistant", "Mobile Player"],
+      ["linphone", "Configured Linphone test extension"],
+      ["physical_telephone", "Physical Telephone"],
+    ];
+    for (const [transport, label] of transportChoices) {
+      const destination = state.delivery_destinations?.[transport];
+      const enabled = transport === "home_assistant"
+        ? destination?.enabled === true
+        : destination?.enabled === true;
+      const choice = button(
+        label,
+        `button button-secondary christmas-transport-choice${christmasTransport === transport ? " is-selected" : ""}`,
+        () => {
+          christmasTransport = transport;
+          render();
+        },
+        { disabled: !enabled || busy },
+      );
+      choice.setAttribute("aria-pressed", christmasTransport === transport ? "true" : "false");
+      transportSelector.append(choice);
+    }
+    rehearsalCard.append(transportSelector);
+    rehearsalCard.append(button(
+      "Run Private Rehearsal",
+      "button button-primary",
+      () => selected && void runPrivateChristmasRehearsal(selected),
+      { disabled: busy || !canRehearse },
+    ));
+
+    const armCard = card("Owner arming control", null);
+    armCard.append(
+      node(
+        "p",
+        "body-copy",
+        "Arming is saved only for this exact valid revision. Scheduled delivery is disabled in this release; arming does not place a call.",
+      ),
+    );
+    const armed = readiness.armed === true
+      || packages.some((item) => item.armed === true);
+    const anotherRevisionArmed = packages.some((item) => (
+      item.armed === true
+      && (
+        item.adventure_id !== selected?.adventure_id
+        || item.revision !== selected?.revision
+      )
+    ));
+    if (armed) {
+      armCard.append(button(
+        "Disarm",
+        "button button-danger",
+        confirmDisarmChristmas,
+        { disabled: busy },
+      ));
+    } else {
+      armCard.append(button(
+        "Arm Christmas Eve (24 Dec, 20:00)",
+        "button button-primary",
+        () => selected && confirmArmChristmas(selected),
+        {
+          disabled: busy
+            || !readinessMatchesSelection
+            || readiness.ready !== true
+            || anotherRevisionArmed,
+        },
+      ));
+    }
+    app.append(statusCard, rehearsalCard, armCard);
   }
 
   function renderControlRoom() {

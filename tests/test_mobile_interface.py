@@ -1352,6 +1352,46 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             before = json.loads(response.read())
         self.assertEqual(before["library"]["ready"], 1)
 
+        with urlopen(
+            Request(
+                f"{base_url}/api/boomyers/christmas/readiness",
+                headers=headers,
+            ),
+            timeout=5,
+        ) as response:
+            readiness = json.loads(response.read())["readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertTrue(all(value is False for value in readiness["checks"].values()))
+
+        with self.assertRaises(HTTPError) as unauthorised_owner_action:
+            urlopen(
+                Request(
+                    f"{base_url}/api/boomyers/christmas/disarm",
+                    data=json.dumps({"confirm": True}).encode(),
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="POST",
+                ),
+                timeout=5,
+            )
+        self.assertEqual(unauthorised_owner_action.exception.code, 403)
+
+        with urlopen(
+            Request(
+                f"{base_url}/api/boomyers/christmas/disarm",
+                data=json.dumps({"confirm": True}).encode(),
+                headers={
+                    **headers,
+                    "X-BooMyers-Request": "same-origin",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            ),
+            timeout=5,
+        ) as response:
+            disarmed = json.loads(response.read())
+        self.assertEqual(disarmed["status"], "disarmed")
+        self.assertFalse(disarmed["readiness"]["armed"])
+
         cross_site_headers = {
             **headers,
             "Sec-Fetch-Site": "cross-site",

@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.10"
+APPLICATION_VERSION = "0.1.13"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -564,6 +564,72 @@ class BooMyersApplication:
             "call_may_still_ring": attempt.get("call_may_still_ring") is True,
         }
 
+    @staticmethod
+    def _safe_christmas_readiness(readiness):
+        if not isinstance(readiness, dict):
+            readiness = {}
+        checks = readiness.get("checks")
+        safe_checks = {
+            check_id: (
+                checks.get(check_id) is True
+                if isinstance(checks, dict)
+                else False
+            )
+            for check_id in prepared_adventures.CHRISTMAS_CHECK_IDS
+        }
+        packages = []
+        for item in readiness.get("packages", []):
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("adventure_id"), str)
+                or not ADVENTURE_ID_PATTERN.fullmatch(item["adventure_id"])
+                or type(item.get("revision")) is not int
+                or item["revision"] < 1
+            ):
+                continue
+            packages.append({
+                "adventure_id": item["adventure_id"],
+                "revision": item["revision"],
+                "publication_status": (
+                    item.get("publication_status")
+                    if item.get("publication_status")
+                    in {"published", "awaiting_explicit_publication"}
+                    else "unknown"
+                ),
+                "enabled": item.get("enabled") is True,
+                "armed": item.get("armed") is True,
+            })
+        return {
+            "adventure_id": (
+                readiness.get("adventure_id")
+                if isinstance(readiness.get("adventure_id"), str)
+                and ADVENTURE_ID_PATTERN.fullmatch(readiness["adventure_id"])
+                else None
+            ),
+            "revision": (
+                readiness.get("revision")
+                if type(readiness.get("revision")) is int
+                and readiness["revision"] > 0
+                else None
+            ),
+            "checks": safe_checks,
+            "ready": all(safe_checks.values()),
+            "armed": readiness.get("armed") is True,
+            "event_count": (
+                readiness.get("event_count")
+                if type(readiness.get("event_count")) is int
+                and readiness["event_count"] >= 0
+                else 0
+            ),
+            "needs_review_count": (
+                readiness.get("needs_review_count")
+                if type(readiness.get("needs_review_count")) is int
+                and readiness["needs_review_count"] >= 0
+                else 0
+            ),
+            "packages": packages,
+        }
+
     def _state_version(self, state):
         if not isinstance(state, dict):
             material = {"state": "empty"}
@@ -763,6 +829,12 @@ class BooMyersApplication:
         state = self.engine.load_state()
         destinations = self._destination_settings()
         fixture = self._silent_test_fixture()
+        christmas_readiness = self._safe_christmas_readiness(
+            self.engine.inspect_christmas_readiness(
+                options=self.options,
+                gameplay_state=state,
+            )
+        )
         result = {
             "application_version": APPLICATION_VERSION,
             "system_status": "local gameplay available",
@@ -780,6 +852,7 @@ class BooMyersApplication:
             "current_audio_url": None,
             "current_audio_status": "unavailable",
             "transport": "mobile",
+            "christmas_readiness": christmas_readiness,
             "silent_test_mode": self.options.get("silent_test_mode") is True,
             "silent_test_fixture_available": fixture is not None,
             "mobile_incoming_notifications_enabled": (
@@ -841,6 +914,7 @@ class BooMyersApplication:
             "can_pause": game_status == "active",
             "can_end": game_status in {"active", "paused"},
             "pending_action": isinstance(state.get("pending_transition"), dict),
+            "private_rehearsal": state.get("private_rehearsal") is True,
         }
         attempt = self._physical_attempt(state)
         if attempt:
@@ -1661,6 +1735,13 @@ class BooMyersApplication:
             updated_state = self.engine.load_state()
             safe_state = self.state()
             audio_url = self._action_audio_url(action, updated_state, output_path)
+            if (
+                isinstance(updated_state, dict)
+                and updated_state.get("private_rehearsal") is True
+                and updated_state.get("terminal_outcome") in {"success", "failure"}
+                and updated_state.get("terminal_reason") != "abandoned"
+            ):
+                self._record_christmas_operation()
             return {
                 "status": "completed",
                 "duplicate": False,
@@ -2204,11 +2285,216 @@ class BooMyersApplication:
             if temporary and temporary.exists():
                 temporary.unlink()
 
+    def _christmas_package_identity(self, body):
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("adventure_id"), str)
+            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
+            or type(body.get("revision")) is not int
+            or body["revision"] < 1
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_identity",
+                "Select a valid prepared special revision.",
+                next_action="Refresh Christmas readiness and select an available package revision.",
+            )
+        return body["adventure_id"], body["revision"]
+
+    def _record_christmas_operation(self, failure=None):
+        try:
+            self.record_report(failure=failure)
+        except (OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Christmas owner-operation report could not be saved "
+                "error_type=%s; readiness and gameplay state were preserved.",
+                type(error).__name__,
+            )
+
+    def christmas_readiness(self, adventure_id=None, revision=None):
+        readiness = self.engine.inspect_christmas_readiness(
+            adventure_id,
+            revision,
+            options=self.options,
+            gameplay_state=self.engine.load_state(),
+        )
+        return self._safe_christmas_readiness(readiness)
+
+    def publish_christmas_special(self, body):
+        adventure_id, revision = self._christmas_package_identity(body)
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            raise MobileInterfaceError(
+                "explicit_publication_required",
+                "Confirm publication of the validated special package.",
+                status=409,
+                next_action="Use the themed confirmation dialog to publish explicitly.",
+            )
+        try:
+            readiness = self._store().publish_christmas_special(
+                adventure_id,
+                revision,
+                confirm=True,
+                options=self.options,
+                gameplay_state=self.engine.load_state(),
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            self._record_christmas_operation(error)
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            self._record_christmas_operation(error)
+            raise MobileInterfaceError(
+                "special_publication_failed",
+                "The special package could not be published safely.",
+                status=503,
+                next_action="Keep it disarmed, export a support report, and retry after resolving local storage or validation errors.",
+            ) from error
+        self._record_christmas_operation()
+        return {
+            "status": "published",
+            "readiness": self._safe_christmas_readiness(readiness),
+            "state": self.state(),
+        }
+
+    def arm_christmas(self, body):
+        adventure_id, revision = self._christmas_package_identity(body)
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            raise MobileInterfaceError(
+                "explicit_arming_required",
+                "Confirm arming the Christmas Eve special.",
+                status=409,
+                next_action="Use the themed confirmation dialog to arm explicitly.",
+            )
+        try:
+            readiness = self._store().arm_christmas(
+                adventure_id,
+                revision,
+                confirm=True,
+                options=self.options,
+                gameplay_state=self.engine.load_state(),
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            self._record_christmas_operation(error)
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            self._record_christmas_operation(error)
+            raise MobileInterfaceError(
+                "special_arming_failed",
+                "The special could not be armed safely.",
+                status=503,
+                next_action="Keep it disarmed, export a support report, and retry after resolving the local readiness-state error.",
+            ) from error
+        self._record_christmas_operation()
+        return {
+            "status": "armed",
+            "readiness": self._safe_christmas_readiness(readiness),
+            "state": self.state(),
+        }
+
+    def disarm_christmas(self, body):
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            raise MobileInterfaceError(
+                "explicit_disarm_required",
+                "Confirm disarming the Christmas Eve special.",
+                status=409,
+                next_action="Use the themed confirmation dialog to disarm explicitly.",
+            )
+        try:
+            result = self._store().disarm_christmas()
+        except (OSError, RuntimeError, ValueError) as error:
+            self._record_christmas_operation(error)
+            raise MobileInterfaceError(
+                "special_disarm_failed",
+                "The disarm state could not be saved.",
+                status=503,
+                next_action="Do not assume the special is disarmed. Keep scheduled delivery disabled and export a support report.",
+            ) from error
+        self._record_christmas_operation()
+        return {"status": "disarmed", "readiness": result, "state": self.state()}
+
+    def start_private_christmas_rehearsal(self, body):
+        adventure_id, revision = self._christmas_package_identity(body)
+        if not isinstance(body, dict):
+            raise MobileInterfaceError(
+                "invalid_rehearsal_request",
+                "The rehearsal request is invalid.",
+            )
+        transport = body.get("transport")
+        if transport not in {"home_assistant", "linphone", "physical_telephone"}:
+            raise MobileInterfaceError(
+                "invalid_rehearsal_transport",
+                "Choose one configured rehearsal transport.",
+                next_action="Select the Home Assistant player, configured Linphone extension, or enabled physical telephone.",
+            )
+        action_id = body.get("action_id")
+        if not isinstance(action_id, str) or not ACTION_ID_PATTERN.fullmatch(action_id):
+            raise MobileInterfaceError(
+                "invalid_action_id",
+                "The rehearsal action identity is invalid.",
+                next_action="Refresh the interface and start the rehearsal once.",
+            )
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_mode_active",
+                "Special-event rehearsal is unavailable while Silent Test Mode is active.",
+                status=409,
+                next_action="Leave Silent Test Mode before starting a private rehearsal.",
+            )
+        if transport != "home_assistant":
+            try:
+                result = self._initiate_telephone_delivery(
+                    {
+                        **body,
+                        "action": "start",
+                        "destination": transport,
+                    },
+                    private_rehearsal=True,
+                )
+            except (
+                MobileInterfaceError,
+                prepared_adventures.PreparedAdventureError,
+            ) as error:
+                self._record_christmas_operation(error)
+                raise
+            self._record_christmas_operation()
+            return result
+
+        with self._silent_test_lock, self._lock:
+            state = self.engine.load_state()
+            self._require_state_version(state, body.get("state_version"))
+            self._check_transport(state)
+            output_path = os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
+            try:
+                self.engine.start_private_christmas_rehearsal(
+                    adventure_id,
+                    revision,
+                    output_wav=output_path,
+                    action_id=action_id,
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                self._record_christmas_operation(error)
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                self._record_christmas_operation(error)
+                raise MobileInterfaceError(
+                    "private_rehearsal_failed",
+                    "The local private rehearsal could not be started safely.",
+                    status=503,
+                    next_action="No provider fallback was attempted. Preserve the package and export a support report.",
+                ) from error
+            updated_state = self.engine.load_state()
+            audio_url = self._action_audio_url("start", updated_state, output_path)
+            self._record_christmas_operation()
+            return {
+                "status": "started",
+                "state": self.state(),
+                "audio_url": audio_url,
+                "message": "Private rehearsal started from the pinned local package.",
+            }
+
     def initiate_telephone_delivery(self, body):
         with self._silent_test_lock:
             return self._initiate_telephone_delivery(body)
 
-    def _initiate_telephone_delivery(self, body):
+    def _initiate_telephone_delivery(self, body, *, private_rehearsal=False):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
@@ -2297,7 +2583,22 @@ class BooMyersApplication:
                             status=409,
                             next_action="The adventure remains paused and recoverable in the existing player.",
                         ) from error
-            result = self.act(action_body)
+            if private_rehearsal:
+                self._require_state_version(
+                    before_state, body.get("state_version")
+                )
+                self._check_transport(before_state)
+                self.engine.start_private_christmas_rehearsal(
+                    body.get("adventure_id"),
+                    body.get("revision"),
+                    output_wav=os.path.join(
+                        self.engine.BASE_DIR, "mobile-delivery.wav"
+                    ),
+                    action_id=action_id,
+                )
+                result = {"status": "started"}
+            else:
+                result = self.act(action_body)
             state = self.engine.load_state()
             if not isinstance(state, dict) or state.get("game_mode") != "prepared":
                 raise MobileInterfaceError(
@@ -2759,6 +3060,17 @@ class BooMyersApplication:
             f"Local playback readiness: {state_info.get('local_playback', 'unknown')}",
             f"Transport state: {state_info.get('transport', 'unknown')}",
         ]
+        christmas_readiness = state_info.get("christmas_readiness", {})
+        christmas_checks = christmas_readiness.get("checks", {})
+        lines.append("Christmas Eve readiness booleans:")
+        for check_id in prepared_adventures.CHRISTMAS_CHECK_IDS:
+            lines.append(
+                f"  {check_id}: "
+                f"{christmas_checks.get(check_id) is True if isinstance(christmas_checks, dict) else False}"
+            )
+        lines.append(
+            f"  armed: {christmas_readiness.get('armed') is True}"
+        )
         for destination_name, destination in state_info[
             "delivery_destinations"
         ].items():

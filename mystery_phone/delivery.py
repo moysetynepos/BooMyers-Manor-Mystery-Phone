@@ -238,6 +238,8 @@ class DeliveryJournal:
             raise ValueError("Invalid delivery attempt identifier.")
         if initiation_type not in INITIATION_TYPES:
             raise ValueError("Invalid delivery initiation type.")
+        if initiation_type == "scheduled_authorized":
+            raise DeliveryConflict("Scheduled delivery is disabled.")
         if destination not in PHONE_DESTINATIONS | {VISUAL_DESTINATION}:
             raise ValueError("Invalid delivery destination.")
         if (
@@ -898,10 +900,7 @@ class DeliveryJournal:
                     or attempt.get("origin_expired")
                 ):
                     raise DeliveryConflict("Originating call safeguards are incomplete.")
-            elif initiation_type in {
-                "dashboard_originated",
-                "scheduled_authorized",
-            }:
+            elif initiation_type == "dashboard_originated":
                 if (
                     attempt.get("origin_channel_id") is not None
                     or attempt.get("destination") not in PHONE_DESTINATIONS
@@ -949,10 +948,7 @@ class DeliveryJournal:
                     or attempt.get("origin_expired")
                 ):
                     raise DeliveryConflict("Originating call safeguards are incomplete.")
-            elif initiation_type in {
-                "dashboard_originated",
-                "scheduled_authorized",
-            }:
+            elif initiation_type == "dashboard_originated":
                 if (
                     attempt.get("origin_channel_id") is not None
                     or attempt.get("destination") not in PHONE_DESTINATIONS

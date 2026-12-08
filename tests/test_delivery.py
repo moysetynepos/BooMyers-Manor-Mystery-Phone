@@ -57,6 +57,17 @@ class DeliveryJournalTests(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
+    def test_scheduled_authorized_delivery_is_rejected(self):
+        with self.assertRaisesRegex(DeliveryConflict, "Scheduled delivery is disabled"):
+            self.journal.create(
+                "123456789012",
+                "a" * 32,
+                initiation_type="scheduled_authorized",
+                destination="physical_telephone",
+                destination_extension="8000",
+            )
+        self.assertEqual(self.journal.all_attempts(), [])
+
     def create_attempt(
         self,
         job_id="123456789012",
