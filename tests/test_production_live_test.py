@@ -290,6 +290,7 @@ class ProductionLiveTestControls(unittest.TestCase):
                 "generation_recovery_archive_reference"
             )
             if recovery_reference is not None:
+                recovery_reference = recovery_reference.replace("\\", "/")
                 self.assertRegex(
                     recovery_reference,
                     r"\Ageneration-recovery/[0-9a-f]{32}\.json\Z",
