@@ -161,6 +161,77 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.application.delivery_dispatcher = dispatcher
         return journal, dispatched
 
+    def test_mobile_player_rehearsal_works_when_telephone_delivery_is_disabled(self):
+        source = build_fixture_package(
+            self.root / "synthetic-special-source.zip",
+            adventure_id="synthetic-special",
+            event_kind="special",
+        )
+        with zipfile.ZipFile(source, "r") as archive:
+            files = {
+                entry.filename: archive.read(entry)
+                for entry in archive.infolist()
+                if not entry.is_dir()
+            }
+        adventure = json.loads(files["adventure.json"])
+        adventure["season"] = "synthetic Christmas test"
+        files["adventure.json"] = json.dumps(
+            adventure, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        manifest = json.loads(files["manifest.json"])
+        manifest["files"] = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in sorted(files.items())
+            if name != "manifest.json"
+        }
+        files["manifest.json"] = json.dumps(
+            manifest, sort_keys=True, indent=2
+        ).encode("utf-8")
+        package = self.root / "synthetic-special.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name, content in sorted(files.items()):
+                archive.writestr(name, content)
+
+        imported = self.store.import_packages([package])[0]
+        self.store.publish_christmas_special(
+            "synthetic-special",
+            imported["revision"],
+            confirm=True,
+        )
+        self.application.options = {
+            "dashboard_telephone_delivery_enabled": False,
+            "physical_telephone_extension": "8000",
+        }
+        with patch.object(
+            engine,
+            "CHRISTMAS_READINESS_OPTIONS",
+            self.application.options,
+        ):
+            before = self.application.state()
+            self.assertTrue(
+                before["delivery_destinations"]["home_assistant"]["available"]
+            )
+            self.assertTrue(
+                before["delivery_destinations"]["home_assistant"]["enabled"]
+            )
+            result = self.application.start_private_christmas_rehearsal({
+                "adventure_id": "synthetic-special",
+                "revision": imported["revision"],
+                "transport": "home_assistant",
+                "action_id": "a" * 32,
+                "state_version": before["state_version"],
+            })
+
+        self.assertEqual(result["status"], "started")
+        rehearsal_state = engine.load_state()
+        self.assertTrue(rehearsal_state["private_rehearsal"])
+        self.assertEqual(
+            rehearsal_state["prepared_adventure_id"],
+            "synthetic-special",
+        )
+        self.assertEqual(rehearsal_state["prepared_revision"], imported["revision"])
+        self.assertEqual(self.provider_calls, [])
+
     def test_dashboard_delivery_selects_configured_endpoint_without_external_call(self):
         journal, dispatched = self.configure_delivery()
         before = self.application.state()

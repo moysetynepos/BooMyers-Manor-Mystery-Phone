@@ -3299,7 +3299,17 @@ class PreparedAdventureStore:
                     options,
                     gameplay_state,
                 )
-                if not all(armed_checks.values()):
+                persistent_prerequisites = (
+                    "package_present",
+                    "integrity_valid",
+                    "audio_ready",
+                    "reviews_approved",
+                    "published_enabled",
+                    "rehearsal_complete",
+                )
+                if not all(
+                    armed_checks[name] for name in persistent_prerequisites
+                ):
                     control_state["armed_adventure_id"] = None
                     control_state["armed_revision"] = None
                     self._write_christmas_state(control_state)

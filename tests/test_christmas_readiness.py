@@ -313,6 +313,34 @@ class ChristmasReadinessTests(unittest.TestCase):
                 gameplay_state=completed,
             )["armed"]
         )
+        for game_status in ("active", "paused"):
+            ordinary_game = {
+                **completed,
+                "terminal_outcome": None,
+                "active": game_status == "active",
+                "paused": game_status == "paused",
+                "private_rehearsal": False,
+            }
+            temporarily_blocked = self.store.inspect_christmas_readiness(
+                "synthetic-special",
+                1,
+                options=self.options,
+                gameplay_state=ordinary_game,
+            )
+            self.assertFalse(temporarily_blocked["ready"])
+            self.assertFalse(
+                temporarily_blocked["checks"]["transport_safety_ready"]
+            )
+            self.assertTrue(temporarily_blocked["packages"][0]["armed"])
+
+        restored = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options=self.options,
+            gameplay_state=completed,
+        )
+        self.assertTrue(restored["ready"])
+        self.assertTrue(restored["armed"])
         london = ZoneInfo("Europe/London")
         self.assertTrue(engine.christmas_schedule_authorized(
             datetime(2026, 12, 24, 20, 59, tzinfo=london),

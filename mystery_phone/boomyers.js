@@ -3592,7 +3592,7 @@
     for (const [transport, label] of transportChoices) {
       const destination = state.delivery_destinations?.[transport];
       const enabled = transport === "home_assistant"
-        ? destination?.enabled === true
+        ? destination?.available === true
         : destination?.enabled === true;
       const choice = button(
         label,
