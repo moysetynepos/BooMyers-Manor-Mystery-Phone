@@ -229,6 +229,10 @@ class DeliveryJournal:
         revision=None,
         gameplay_session_id=None,
         transaction_id=None,
+        purpose="gameplay",
+        soundcheck_content_sha256=None,
+        notification_target=None,
+        screen_owner_id=None,
     ):
         if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
             raise ValueError("Invalid delivery job identifier.")
@@ -242,6 +246,32 @@ class DeliveryJournal:
             raise DeliveryConflict("Scheduled delivery is disabled.")
         if destination not in PHONE_DESTINATIONS | {VISUAL_DESTINATION}:
             raise ValueError("Invalid delivery destination.")
+        if purpose not in {"gameplay", "christmas_soundcheck"}:
+            raise ValueError("Invalid delivery purpose.")
+        if purpose == "christmas_soundcheck":
+            if (
+                initiation_type != "dashboard_originated"
+                or not isinstance(adventure_id, str)
+                or not isinstance(revision, int)
+                or isinstance(revision, bool)
+                or revision < 1
+                or not isinstance(soundcheck_content_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", soundcheck_content_sha256)
+            ):
+                raise ValueError("Invalid Christmas soundcheck identity.")
+        elif soundcheck_content_sha256 is not None:
+            raise ValueError("Unexpected soundcheck revision identity.")
+        if notification_target is not None and notification_target not in {
+            "this_screen",
+            "owner",
+            "partner",
+        }:
+            raise ValueError("Invalid mobile notification target.")
+        if screen_owner_id is not None and (
+            not isinstance(screen_owner_id, str)
+            or not IDENTIFIER_PATTERN.fullmatch(screen_owner_id)
+        ):
+            raise ValueError("Invalid screen owner identifier.")
         if (
             destination_extension is None
             and initiation_type == "telephone_originated"
@@ -323,6 +353,10 @@ class DeliveryJournal:
                 "request_id": request_id,
                 "initiation_type": initiation_type,
                 "destination": destination,
+                "purpose": purpose,
+                "soundcheck_content_sha256": soundcheck_content_sha256,
+                "notification_target": notification_target,
+                "screen_owner_id": screen_owner_id,
                 "destination_extension": destination_extension,
                 "transition_id": None,
                 "transaction_id": transaction_id,
@@ -512,6 +546,8 @@ class DeliveryJournal:
         expected_state_version=None,
         allow_replay=False,
         silent_test=False,
+        notification_target="this_screen",
+        screen_owner_id=None,
     ):
         if action not in {"start", "random", "resume"}:
             raise ValueError("Invalid visual delivery action.")
@@ -530,6 +566,13 @@ class DeliveryJournal:
             raise ValueError("Invalid visual delivery replay choice.")
         if type(silent_test) is not bool:
             raise ValueError("Invalid silent test delivery flag.")
+        if notification_target not in {"this_screen", "owner", "partner"}:
+            raise ValueError("Invalid mobile notification target.")
+        if screen_owner_id is not None and (
+            not isinstance(screen_owner_id, str)
+            or not IDENTIFIER_PATTERN.fullmatch(screen_owner_id)
+        ):
+            raise ValueError("Invalid screen owner identifier.")
         attempt, created = self.create(
             job_id,
             attempt_id,
@@ -541,6 +584,8 @@ class DeliveryJournal:
             revision=revision,
             gameplay_session_id=gameplay_session_id,
             transaction_id=transaction_id,
+            notification_target=notification_target,
+            screen_owner_id=screen_owner_id,
         )
         if not created:
             return attempt, False
@@ -722,6 +767,42 @@ class DeliveryJournal:
             self._append_event(attempt, "cancelled")
             self._write()
             return copy.deepcopy(attempt), True
+
+    def begin_soundcheck_playback(self, job_id, attempt_id):
+        with self._lock:
+            attempt = self._data["attempts"].get(job_id)
+            if (
+                not attempt
+                or attempt.get("attempt_id") != attempt_id
+                or attempt.get("purpose") != "christmas_soundcheck"
+                or attempt.get("destination") != VISUAL_DESTINATION
+                or attempt.get("status") != "audio_prepared"
+            ):
+                raise DeliveryConflict("Soundcheck is not available for playback.")
+            attempt["status"] = "answered"
+            attempt["acknowledgement_state"] = "answered"
+            attempt["expires_at"] = self.clock() + 300
+            self._append_event(attempt, "answered")
+            self._write()
+            return copy.deepcopy(attempt)
+
+    def expire_soundcheck(self, job_id, attempt_id):
+        with self._lock:
+            attempt = self._data["attempts"].get(job_id)
+            if (
+                not attempt
+                or attempt.get("attempt_id") != attempt_id
+                or attempt.get("purpose") != "christmas_soundcheck"
+                or attempt.get("status") not in {"answered", "playback_started"}
+                or attempt.get("expires_at", 0) > self.clock()
+            ):
+                return copy.deepcopy(attempt) if attempt else None
+            attempt["status"] = "expired"
+            attempt["acknowledgement_state"] = "expired"
+            attempt["recovery_state"] = "available"
+            self._append_event(attempt, "expired")
+            self._write()
+            return copy.deepcopy(attempt)
 
     def set_notification_reference(self, job_id, attempt_id, reference_hash):
         if not isinstance(reference_hash, str) or not re.fullmatch(

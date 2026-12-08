@@ -487,6 +487,7 @@ def run_acceptance(results_root=None):
                         "destination": "home_assistant",
                         "adventure_id": FIXTURE_ID,
                         "revision": store.public_adventure(FIXTURE_ID)["revision"],
+                        "screen_owner_id": uuid.uuid4().hex,
                     })
                     answered = delivery_application.answer_visual_delivery({
                         "delivery_id": incoming["delivery"]["delivery_id"],

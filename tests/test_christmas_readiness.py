@@ -9,8 +9,12 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from mystery_phone import engine, prepared_adventures
-from mystery_phone.mobile_interface import BooMyersApplication
-from mystery_phone.prepared_fixture import build_fixture_package
+from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
+from mystery_phone.delivery import DeliveryJournal
+from mystery_phone.prepared_fixture import (
+    build_fixture_package,
+    operator_soundcheck_wav,
+)
 
 
 def _read_package(path):
@@ -404,9 +408,153 @@ class ChristmasReadinessTests(unittest.TestCase):
             )["armed"]
         )
 
+    def test_spoiler_free_soundcheck_completes_readiness_without_reading_package_files(self):
+        self.import_and_publish()
+        journal = DeliveryJournal(self.root / "delivery_attempts.json")
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options=self.options,
+        )
+        state = engine.load_state()
+        revision_directory = self.store._revision_directory(
+            "synthetic-special", 1
+        )
+        request = {
+            "action_id": "a" * 32,
+            "state_version": application._state_version(state),
+            "adventure_id": "synthetic-special",
+            "revision": 1,
+            "transport": "home_assistant",
+        }
+        application.options["silent_test_mode"] = True
+        with self.assertRaises(MobileInterfaceError) as suppressed:
+            application.start_christmas_soundcheck(request)
+        self.assertEqual(suppressed.exception.code, "silent_test_mode_active")
+        self.assertEqual(journal.all_attempts(), [])
+        application.options["silent_test_mode"] = False
+
+        original_read_bytes = Path.read_bytes
+        original_read_text = Path.read_text
+        original_open = Path.open
+
+        def guard_package_access(method):
+            def guarded(path, *args, **kwargs):
+                if path == revision_directory or revision_directory in path.parents:
+                    raise AssertionError(
+                        f"Soundcheck accessed a Christmas package file: {path}"
+                    )
+                return method(path, *args, **kwargs)
+            return guarded
+
+        with (
+            patch.object(Path, "read_bytes", guard_package_access(original_read_bytes)),
+            patch.object(Path, "read_text", guard_package_access(original_read_text)),
+            patch.object(Path, "open", guard_package_access(original_open)),
+        ):
+            started = application.start_christmas_soundcheck(request)
+            audio_token = started["audio_url"].rsplit("/", 1)[-1]
+            audio_path = Path(application._audio_tokens[audio_token]["path"])
+            self.assertEqual(audio_path.read_bytes(), operator_soundcheck_wav(8000))
+            attempt = journal.get(started["soundcheck_id"])
+            journal.record_event(
+                attempt["job_id"],
+                attempt["attempt_id"],
+                attempt["transition_id"],
+                "playback_started",
+            )
+            completed, changed = journal.record_event(
+                attempt["job_id"],
+                attempt["attempt_id"],
+                attempt["transition_id"],
+                "playback_completed",
+            )
+            self.assertTrue(changed)
+            application.record_christmas_soundcheck_delivery_outcome(completed)
+
+        readiness = self.store.inspect_christmas_readiness(
+            "synthetic-special", 1, options=self.options
+        )
+        self.assertTrue(readiness["checks"]["rehearsal_complete"])
+        self.assertFalse(readiness["armed"])
+        armed = self.store.arm_christmas(
+            "synthetic-special",
+            1,
+            confirm=True,
+            options=self.options,
+        )
+        self.assertTrue(armed["armed"])
+        self.assertEqual(self.provider_calls, [])
+        report = (self.root / "christmas-soundcheck-report.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Status: completed", report)
+        self.assertIn(
+            "Christmas package story text/audio accessed by this operation: no",
+            report,
+        )
+        self.assertNotIn("synthetic Christmas test", report)
+        self.assertNotIn("case.stages", report)
+
+    def test_uncertain_telephone_soundcheck_handoff_is_not_rewritten_as_preparation_failure(self):
+        self.import_and_publish()
+        journal = DeliveryJournal(self.root / "telephone-delivery.json")
+        dispatched = []
+
+        def uncertain_handoff(attempt):
+            dispatched.append(attempt)
+            raise TimeoutError("simulated handoff timeout")
+
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options=self.options,
+            delivery_dispatcher=uncertain_handoff,
+        )
+        state = engine.load_state()
+        with self.assertRaises(MobileInterfaceError) as uncertain:
+            application.start_christmas_soundcheck({
+                "action_id": "b" * 32,
+                "state_version": application._state_version(state),
+                "adventure_id": "synthetic-special",
+                "revision": 1,
+                "transport": "physical_telephone",
+            })
+
+        self.assertEqual(uncertain.exception.code, "soundcheck_dispatch_uncertain")
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0]["destination_extension"], "8000")
+        self.assertTrue(dispatched[0]["audio_prepared"])
+        attempt = journal.get(dispatched[0]["job_id"])
+        self.assertEqual(attempt["status"], "ready_webhook_dispatching")
+        self.assertNotEqual(attempt["status"], "audio_preparation_failed")
+        status = application.delivery_status({
+            "delivery_id": attempt["job_id"],
+            "attempt_id": attempt["attempt_id"],
+        })
+        self.assertTrue(status["soundcheck"])
+        self.assertEqual(
+            status["delivery"]["status"],
+            "ready_webhook_dispatching",
+        )
+        self.assertEqual(
+            journal.get(attempt["job_id"])["status"],
+            "ready_webhook_dispatching",
+        )
+        report = (self.root / "christmas-soundcheck-report.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Status: uncertain", report)
+        self.assertEqual(self.provider_calls, [])
+
     def test_arming_is_automatically_revoked_after_revision_change_or_hash_failure(self):
         self.import_and_publish()
-        self.store.mark_christmas_rehearsed("synthetic-special", 1)
+        identity = self.store.christmas_soundcheck_identity(
+            "synthetic-special", 1
+        )
+        self.store.mark_christmas_soundcheck_complete(
+            "synthetic-special", 1, identity["content_sha256"]
+        )
         armed = self.store.arm_christmas(
             "synthetic-special",
             1,
@@ -427,7 +575,12 @@ class ChristmasReadinessTests(unittest.TestCase):
             confirm=True,
             options=self.options,
         )
-        self.store.mark_christmas_rehearsed("synthetic-special", 2)
+        identity = self.store.christmas_soundcheck_identity(
+            "synthetic-special", 2
+        )
+        self.store.mark_christmas_soundcheck_complete(
+            "synthetic-special", 2, identity["content_sha256"]
+        )
         self.store.arm_christmas(
             "synthetic-special",
             2,
@@ -463,6 +616,7 @@ class ChristmasReadinessTests(unittest.TestCase):
             options=self.options
         )
         self.assertFalse(integrity_failure["checks"]["integrity_valid"])
+        self.assertFalse(integrity_failure["checks"]["rehearsal_complete"])
         self.assertFalse(integrity_failure["armed"])
 
     def test_same_reviewer_and_active_game_cannot_satisfy_readiness(self):

@@ -44,6 +44,17 @@ context; [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md) labels their scope.
 The local Sound Archive and audio production tools are likewise not required
 for gameplay.
 
+## Owner controls in 0.1.18
+
+Christmas readiness can be rehearsed with generic local switchboard test audio;
+the soundcheck does not open or play the selected special package. The Control
+Room also offers an offline twin-bell browser ringtone and a per-browser
+**Ring on** preference. Optional partner notifications use the
+`partner_mobile_notification_service` add-on option with a validated
+`notify.mobile_app_*` service name; the option defaults to blank. The Adventure
+Library supports themed confirmation before deletion, blocks removal of active,
+paused, or armed adventures, and preserves shared Audio Library assets.
+
 ## Provider-free owner acceptance
 
 On Windows, run `Run-Assignment24-PreparedAcceptance.bat` for the prepared

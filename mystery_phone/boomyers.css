@@ -715,6 +715,23 @@ a { color: var(--brass-highlight); }
 .destination-state.state-warning { color: var(--warning); }
 .destination-grid-compact { grid-template-columns: minmax(0, 1fr); max-height: 38vh; overflow-y: auto; }
 .destination-grid-compact .destination-card { min-height: 90px; }
+.library-pagination {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  max-width: 520px;
+  margin: 20px auto 4px;
+}
+.library-pagination .button:first-child { justify-self: start; }
+.library-pagination .button:last-child { justify-self: end; }
+.library-page-number {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+  white-space: nowrap;
+}
 .incoming-call-panel { display: grid; width: min(100%, 560px); gap: 10px; margin-inline: auto; text-align: center; }
 .incoming-call-mark { display: grid; width: 76px; height: 76px; place-items: center; margin-inline: auto; border: 1px solid var(--brass); border-radius: 50%; background: #332719; color: var(--brass-highlight); }
 .incoming-call-title { margin: 0; font: 700 25px/1.2 Georgia, "Times New Roman", serif; }

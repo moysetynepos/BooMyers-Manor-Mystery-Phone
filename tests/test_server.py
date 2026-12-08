@@ -238,6 +238,36 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         self.assertEqual(options["owner_mobile_notification_target"], "owner_phone")
 
+    def test_partner_notification_service_is_optional_and_validated(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["partner_mobile_notification_service"], "")
+
+        configured_options["partner_mobile_notification_service"] = (
+            "notify.invalid_partner"
+        )
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "partner Companion App service"
+        ):
+            server.load_options(str(self.options_path))
+
+        configured_options["partner_mobile_notification_service"] = (
+            "notify.mobile_app_partner_phone"
+        )
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(
+            options["partner_mobile_notification_service"],
+            "notify.mobile_app_partner_phone",
+        )
+
     def test_mobile_incoming_notification_targets_only_owner_service_with_spoiler_free_link(self):
         server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
         server.OPTIONS["owner_mobile_notification_service"] = (
@@ -290,6 +320,50 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertTrue(cleared["cancel_visual_notification"])
         self.assertNotIn("notification_url", cleared)
         self.assertNotIn(reference, json.dumps(cleared))
+
+    def test_mobile_notification_routes_partner_only_and_suppresses_this_screen(self):
+        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
+        server.OPTIONS["owner_mobile_notification_service"] = (
+            "notify.mobile_app_owner_phone"
+        )
+        server.OPTIONS["partner_mobile_notification_service"] = (
+            "notify.mobile_app_partner_phone"
+        )
+        response = MagicMock(status=200)
+        response.__enter__.return_value.status = 200
+        attempt = {
+            "job_id": "123456789012",
+            "attempt_id": "a" * 32,
+            "destination": "home_assistant",
+            "status": "visual_pending",
+            "notification_target": "partner",
+            "silent_test": False,
+        }
+
+        with patch.object(
+            server.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertTrue(
+                server.dispatch_mobile_incoming_notification(
+                    attempt, "E" * 43
+                )
+            )
+        partner_payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(
+            partner_payload["mobile_notification_service"],
+            "notify.mobile_app_partner_phone",
+        )
+
+        attempt["notification_target"] = "this_screen"
+        with patch.object(
+            server.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            self.assertFalse(
+                server.dispatch_mobile_incoming_notification(
+                    attempt, "E" * 43
+                )
+            )
+        urlopen.assert_not_called()
 
     def test_mobile_notification_failure_log_redacts_webhook_and_reference(self):
         server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
