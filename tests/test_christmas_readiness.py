@@ -129,6 +129,21 @@ class ChristmasReadinessTests(unittest.TestCase):
             options=self.options,
         )
 
+    def test_missing_store_inspection_fails_closed_without_creating_data(self):
+        store = prepared_adventures.PreparedAdventureStore(
+            self.root / "not-created"
+        )
+        readiness = store.inspect_christmas_readiness(options=self.options)
+
+        self.assertFalse(readiness["ready"])
+        self.assertFalse(readiness["armed"])
+        self.assertTrue(all(value is False for value in readiness["checks"].values()))
+        self.assertEqual(
+            readiness["diagnostic_code"],
+            "prepared_adventure_store_missing",
+        )
+        self.assertFalse(store.root.exists())
+
     def test_missing_package_and_invalid_safety_fail_closed(self):
         empty = self.store.inspect_christmas_readiness(options=self.options)
         self.assertFalse(empty["ready"])

@@ -3251,6 +3251,18 @@ class PreparedAdventureStore:
         options=None,
         gameplay_state=None,
     ):
+        if not self.root.is_dir():
+            return {
+                "adventure_id": None,
+                "revision": None,
+                "checks": {name: False for name in CHRISTMAS_CHECK_IDS},
+                "ready": False,
+                "armed": False,
+                "event_count": 0,
+                "needs_review_count": 0,
+                "packages": [],
+                "diagnostic_code": "prepared_adventure_store_missing",
+            }
         with self._locked():
             try:
                 registry = self._read_registry()
