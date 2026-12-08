@@ -21,6 +21,7 @@ from mystery_phone.batch_producer import (
     SFX_ANCHORS,
     _atomic_replace,
     _canonical_json,
+    _pcm_to_wav,
     _sha256,
     _safe_asset_audio,
 )
@@ -34,7 +35,10 @@ from mystery_phone.provider_audio import (
     ProviderAudioError,
     TTS_MODELS,
 )
-from mystery_phone.audio_management import create_server
+from mystery_phone.audio_management import (
+    create_server,
+    provider_execution_enabled,
+)
 from produce_adventure_audio import _parser as _audio_cli_parser
 
 
@@ -59,6 +63,32 @@ def _test_wav(amplitude=2400):
         target.setframerate(24000)
         target.writeframes(struct.pack(f"<{frames}h", *samples))
     return stream.getvalue()
+
+
+def _test_speech_pcm(duration_seconds=1.2):
+    import math
+    import struct
+
+    sample_rate = 24000
+    frames = round(sample_rate * duration_seconds)
+    samples = bytearray(frames * 2)
+    phase = 0.0
+    for index in range(frames):
+        elapsed = index / sample_rate
+        frequency = 125 + 35 * math.sin(2 * math.pi * 2.3 * elapsed)
+        phase += 2 * math.pi * frequency / sample_rate
+        envelope = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(
+            2 * math.pi * 3.1 * elapsed
+        ))
+        sample = int(
+            6000 * envelope * (
+                0.65 * math.sin(phase)
+                + 0.24 * math.sin(2 * phase)
+                + 0.11 * math.sin(3 * phase)
+            )
+        )
+        struct.pack_into("<h", samples, index * 2, sample)
+    return bytes(samples)
 
 
 class BatchProducerTests(unittest.TestCase):
@@ -725,27 +755,34 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(approved["audio"], b"approved-test-audio")
 
     def test_provider_uncertainty_is_not_retryable_and_orphans_quarantine(self):
-        class UncertainProvider:
-            def __init__(self):
-                self.calls = 0
+        provider = GeminiAudioProvider()
+        calls = 0
 
-            def synthesize_speech(self, *args, **kwargs):
-                self.calls += 1
-                raise ProviderAudioError(
-                    "timeout",
-                    "provider uncertain",
-                    billing_uncertain=True,
-                )
+        def uncertain(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise ProviderAudioError(
+                "timeout",
+                "provider uncertain",
+                billing_uncertain=True,
+            )
 
-        provider = UncertainProvider()
         self.producer.provider = provider
         plan = self.producer.create_plan(self.adventure)
-        queued = self.producer.start_job(plan["plan_hash"], mode="execute",
-            confirm_spend=True, approved_plan_hash=plan["plan_hash"],
-            hard_request_limit=plan["request_count"])
-        job = self._wait(queued["job_id"])
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=uncertain),
+            patch.object(provider, "generate_music", side_effect=uncertain),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            job = self._wait(queued["job_id"])
         self.assertEqual(job["status"], "billing_uncertain")
-        self.assertEqual(provider.calls, 1)
+        self.assertEqual(calls, 1)
         recovery_path = (
             self.root
             / "batch"
@@ -826,65 +863,69 @@ class BatchProducerTests(unittest.TestCase):
     def test_execute_pause_resume_reuses_verified_audio_cache_without_rebilling(self):
         entered = threading.Event()
         release = threading.Event()
+        calls = 0
 
-        class PausableMockProvider(MockAudioProvider):
-            def __init__(self):
-                self.calls = 0
+        def synthesize(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("test release timeout")
+            return _test_speech_pcm()
 
-            def synthesize_speech(self, *args, **kwargs):
-                self.calls += 1
-                if self.calls == 1:
-                    entered.set()
-                    if not release.wait(5):
-                        raise RuntimeError("test release timeout")
-                return super().synthesize_speech(*args, **kwargs)
-
-        provider = PausableMockProvider()
+        provider = GeminiAudioProvider()
         self.producer.provider = provider
         plan = self.producer.create_plan(self.adventure)
-        queued = self.producer.start_job(
-            plan["plan_hash"],
-            mode="execute",
-            confirm_spend=True,
-            approved_plan_hash=plan["plan_hash"],
-            hard_request_limit=plan["request_count"],
-        )
-        self.assertTrue(entered.wait(5))
-        self.producer.pause_job(queued["job_id"])
-        release.set()
-        paused = self._wait(queued["job_id"])
-        self.assertEqual(paused["status"], "paused")
-        resumed = self.producer.resume_job(
-            queued["job_id"],
-            confirm_spend=True,
-            approved_plan_hash=plan["plan_hash"],
-            hard_request_limit=plan["request_count"],
-        )
-        completed = self._wait(resumed["job_id"])
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            self.assertTrue(entered.wait(5))
+            self.producer.pause_job(queued["job_id"])
+            release.set()
+            paused = self._wait(queued["job_id"])
+            self.assertEqual(paused["status"], "paused")
+            resumed = self.producer.resume_job(
+                queued["job_id"],
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            completed = self._wait(resumed["job_id"])
+        self.producer.provider = provider
         report = self.producer.get_report(resumed["job_id"])
         self.assertEqual(
             completed["status"],
             "completed",
             report.decode("utf-8", "replace") if report else "No job report was saved.",
         )
-        self.assertEqual(provider.calls, plan["request_count"])
+        self.assertEqual(calls, plan["request_count"])
 
     def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
-        class CountingProvider(GeminiAudioProvider):
-            def __init__(self):
-                self.speech_calls = 0
-                self.music_calls = 0
-
-            def synthesize_speech(self, *args, **kwargs):
-                self.speech_calls += 1
-                return b"test speech audio"
-
-            def generate_music(self, *args, **kwargs):
-                self.music_calls += 1
-                return b"test music audio"
-
         plan = self.producer.create_plan(self.adventure)
-        provider = CountingProvider()
+        provider = GeminiAudioProvider()
+        speech_calls = 0
+        music_calls = 0
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal speech_calls
+            speech_calls += 1
+            return _test_speech_pcm()
+
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
+
         job = {
             "job_id": "b" * 32,
             "plan_hash": plan["plan_hash"],
@@ -911,12 +952,17 @@ class BatchProducerTests(unittest.TestCase):
             slept.append(interval)
             clock[0] += interval
 
-        with patch(
-            "mystery_phone.batch_producer.time.sleep",
-            side_effect=fake_sleep,
-        ), patch(
-            "mystery_phone.batch_producer.time.time",
-            side_effect=lambda: clock[0],
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+            patch(
+                "mystery_phone.batch_producer.time.sleep",
+                side_effect=fake_sleep,
+            ),
+            patch(
+                "mystery_phone.batch_producer.time.time",
+                side_effect=lambda: clock[0],
+            ),
         ):
             for index in range(2):
                 self.producer._get_or_create_audio(
@@ -939,8 +985,8 @@ class BatchProducerTests(unittest.TestCase):
                 job_provider=client,
             )
         self.assertAlmostEqual(sum(slept), 6.5, places=2)
-        self.assertEqual(provider.speech_calls, 2)
-        self.assertEqual(provider.music_calls, 1)
+        self.assertEqual(speech_calls, 2)
+        self.assertEqual(music_calls, 1)
 
         class OfflineExecuteProvider:
             @staticmethod
@@ -963,7 +1009,10 @@ class BatchProducerTests(unittest.TestCase):
                 count,
             ),
         )
-        with patch("mystery_phone.batch_producer.time.sleep") as sleep:
+        with (
+            patch("mystery_phone.batch_producer.time.sleep") as sleep,
+            self.assertRaises(BatchProductionError) as raised,
+        ):
             self.producer._get_or_create_audio(
                 fake_job,
                 {},
@@ -973,6 +1022,7 @@ class BatchProducerTests(unittest.TestCase):
                 "Kore",
                 job_provider=fake_client,
             )
+        self.assertEqual(raised.exception.code, "execute_provider_invalid")
         sleep.assert_not_called()
 
         mock_job = {
@@ -1013,32 +1063,28 @@ class BatchProducerTests(unittest.TestCase):
         self.assertTrue(self.producer.get_report(job["job_id"]))
 
     def test_http_429_pauses_and_resumes_without_repeating_cached_audio(self):
-        class RateLimitedOnceProvider(GeminiAudioProvider):
-            def __init__(self):
-                self.mock = MockAudioProvider()
-                self.speech_calls = 0
-                self.music_calls = 0
-                self.calls = 0
-                self.rate_limit_raised = False
+        provider = GeminiAudioProvider()
+        speech_calls = 0
+        music_calls = 0
+        rate_limit_raised = False
 
-            def synthesize_speech(self, *args, **kwargs):
-                self.speech_calls += 1
-                self.calls += 1
-                if self.speech_calls == 11 and not self.rate_limit_raised:
-                    self.rate_limit_raised = True
-                    raise ProviderAudioError(
-                        "rate_limited",
-                        "The provider rejected the request due to rate limiting.",
-                        status_code=429,
-                    )
-                return self.mock.synthesize_speech(*args, **kwargs)
+        def synthesize(*_args, **_kwargs):
+            nonlocal speech_calls, rate_limit_raised
+            speech_calls += 1
+            if speech_calls == 11 and not rate_limit_raised:
+                rate_limit_raised = True
+                raise ProviderAudioError(
+                    "rate_limited",
+                    "The provider rejected the request due to rate limiting.",
+                    status_code=429,
+                )
+            return _test_speech_pcm()
 
-            def generate_music(self, *args, **kwargs):
-                self.music_calls += 1
-                self.calls += 1
-                return self.mock.generate_music(*args, **kwargs)
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
 
-        provider = RateLimitedOnceProvider()
         self.producer.provider = provider
         plan = self.producer.create_plan(self.adventure)
         real_sleep = time.sleep
@@ -1048,9 +1094,13 @@ class BatchProducerTests(unittest.TestCase):
                 return
             real_sleep(interval)
 
-        with patch(
-            "mystery_phone.batch_producer.time.sleep",
-            side_effect=fast_worker_sleep,
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+            patch(
+                "mystery_phone.batch_producer.time.sleep",
+                side_effect=fast_worker_sleep,
+            ),
         ):
             queued = self.producer.start_job(
                 plan["plan_hash"],
@@ -1068,7 +1118,7 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(paused["requests_counted"], 10, paused)
             self.assertEqual(paused["requests_started"], 11)
             self.assertEqual(paused["completed_items"], 10)
-            self.assertEqual(provider.calls, 11)
+            self.assertEqual(speech_calls + music_calls, 11)
             self.assertIn("HTTP 429", paused["next_action"])
             self.assertFalse(
                 (
@@ -1101,7 +1151,10 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(completed["requests_started"], plan["request_count"] + 1)
         self.assertEqual(completed["rate_limit_rejections"], 1)
         self.assertEqual(completed["completed_items"], completed["total_items"])
-        self.assertEqual(provider.calls, plan["request_count"] + 1)
+        self.assertEqual(
+            speech_calls + music_calls,
+            plan["request_count"] + 1,
+        )
 
     def test_pause_and_cancel_are_checked_between_music_provider_items(self):
         entered = threading.Event()
@@ -1241,37 +1294,239 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(revision["validation_status"], "needs_review")
         self.assertFalse(revision["enabled"])
 
-    def test_mock_cache_isolated_from_execute_and_provider_is_job_local(self):
-        class CountingProvider:
-            def __init__(self):
-                self.mock = MockAudioProvider()
-                self.calls = 0
+    def test_execute_uses_current_server_key_and_rejects_mock_provider(self):
+        self.producer.provider = MockAudioProvider()
+        options = {
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": True,
+            "gemini_api_key": "initial-test-key",
+        }
+        self.assertTrue(provider_execution_enabled(options))
+        server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            SimpleNamespace(),
+            options,
+            batch_producer=self.producer,
+        )
+        try:
+            provider = self.producer._resolve_execute_provider()
+            self.assertIs(type(provider), GeminiAudioProvider)
+            self.assertEqual(provider._api_key(), "initial-test-key")
+            options["gemini_api_key"] = "updated-test-key"
+            self.assertEqual(provider._api_key(), "updated-test-key")
+        finally:
+            server.server_close()
 
-            def synthesize_speech(self, *args, **kwargs):
-                self.calls += 1
-                return self.mock.synthesize_speech(*args, **kwargs)
-
-            def generate_music(self, *args, **kwargs):
-                self.calls += 1
-                return self.mock.generate_music(*args, **kwargs)
-
-        provider = CountingProvider()
-        self.producer.provider = provider
+        self.producer.execute_provider_factory = None
         plan = self.producer.create_plan(self.adventure)
-        mocked = self.producer.start_job(plan["plan_hash"], mode="mock")
-        mock_result = self._wait(mocked["job_id"])
-        self.assertEqual(mock_result["status"], "completed")
-        self.assertIs(self.producer.provider, provider)
-        self.assertEqual(provider.calls, 0)
-
-        executed = self.producer.start_job(
+        queued = self.producer.start_job(
             plan["plan_hash"],
             mode="execute",
             confirm_spend=True,
             approved_plan_hash=plan["plan_hash"],
             hard_request_limit=plan["request_count"],
         )
-        execute_result = self._wait(executed["job_id"])
+        result = self._wait(queued["job_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["stage"], "provider_setup")
+        self.assertEqual(result["requests_started"], 0)
+        self.assertFalse(result["package_available"])
+        report = self.producer.get_report(queued["job_id"])
+        self.assertIn(b"GeminiAudioProvider", report)
+        self.assertNotIn(b"updated-test-key", report)
+
+    def test_one_stage_valid_speech_without_optional_cues_completes(self):
+        adventure = json.loads(
+            (
+                Path(__file__).parent
+                / "fixtures"
+                / "fogpoint-night-watch-test.json"
+            ).read_text(encoding="utf-8")
+        )
+        adventure["metadata"]["theme_id"] = self.adventure["metadata"]["theme_id"]
+        plan = self.producer.create_plan(
+            adventure,
+            {"sfx_anchors": {}, "music_cues": []},
+        )
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(len(descriptor["adventure"]["case"]["stages"]), 1)
+        self.assertEqual(descriptor["music"], [])
+        self.assertTrue(all(
+            not cue.get("asset_id") and cue.get("essential") is not True
+            for cue in descriptor["production"]["sfx_anchors"].values()
+        ))
+
+        provider = GeminiAudioProvider()
+        calls = 0
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return _test_speech_pcm()
+
+        self.producer.provider = provider
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            result = self._wait(queued["job_id"])
+
+        report = self.producer.get_report(queued["job_id"])
+        self.assertEqual(
+            result["status"],
+            "completed",
+            report.decode("utf-8", "replace") if report else "No job report.",
+        )
+        self.assertEqual(calls, plan["request_count"])
+        self.assertEqual(
+            self.producer._load_job(queued["job_id"])["paths"]["import_status"],
+            "ready",
+        )
+        with zipfile.ZipFile(
+            io.BytesIO(self.producer.get_package(queued["job_id"]))
+        ) as archive:
+            review = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+            self.assertEqual(review["outcome"], "ready_for_import")
+            self.assertTrue(review["quality_measurements"])
+            self.assertTrue(all(
+                item["status"] == "valid"
+                for item in review["quality_measurements"].values()
+            ))
+            wav_names = [
+                name
+                for name in archive.namelist()
+                if name.startswith("audio/") and name.endswith(".wav")
+            ]
+            self.assertTrue(wav_names)
+            for name in wav_names:
+                with wave.open(io.BytesIO(archive.read(name)), "rb") as wav:
+                    self.assertEqual(wav.getframerate(), 8000)
+                    self.assertEqual(wav.getnchannels(), 1)
+                    self.assertEqual(wav.getsampwidth(), 2)
+
+    def test_mock_cache_isolated_from_execute_and_provider_is_job_local(self):
+        mock_provider = MockAudioProvider()
+        self.producer.provider = mock_provider
+        adventure = json.loads(
+            (
+                Path(__file__).parent
+                / "fixtures"
+                / "fogpoint-night-watch-test.json"
+            ).read_text(encoding="utf-8")
+        )
+        adventure["metadata"]["theme_id"] = self.adventure["metadata"]["theme_id"]
+        plan = self.producer.create_plan(
+            adventure,
+            {"sfx_anchors": {}, "music_cues": []},
+        )
+        mocked = self.producer.start_job(plan["plan_hash"], mode="mock")
+        mock_result = self._wait(mocked["job_id"])
+        self.assertEqual(
+            mock_result["status"],
+            "completed",
+            (
+                f"Failures: {mock_result.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(mocked['job_id']) or b'').decode('utf-8')}"
+            ),
+        )
+        self.assertIs(self.producer.provider, mock_provider)
+
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        event_id = descriptor["events"][0]
+        turn = descriptor["script"][event_id][0]
+        model = descriptor["production"].get(
+            "tts_model",
+            "gemini-3.8-flash-tts",
+        )
+        speech_pcm = _test_speech_pcm()
+
+        def cache_signature(event_id, turn_index, turn, provider_kind):
+            return _sha256(_canonical_json({
+                "plan_hash": plan["plan_hash"],
+                "provider_kind": provider_kind,
+                "item_key": f"speech:{event_id}:{turn_index}",
+                "model": model,
+                "text": turn["text"],
+                "voice": turn["voice_id"],
+                "direction": turn["performance_direction"],
+                "duration": None,
+            }))
+
+        def seed_cache(signature, content):
+            stored = self.producer._cache_content(content)
+            (self.producer.cache_root / f"{signature}.json").write_bytes(
+                _canonical_json({
+                    "content_sha256": _sha256(stored),
+                    "filename": _sha256(stored) + ".audio",
+                })
+            )
+
+        mock_audio = mock_provider.synthesize_speech(
+            turn["text"],
+            turn["voice_id"],
+            direction=turn["performance_direction"],
+            model=model,
+        )
+        legacy_signature = cache_signature(event_id, 0, turn, "provider")
+        seed_cache(legacy_signature, mock_audio)
+
+        reused_event_id = descriptor["events"][1]
+        reused_turn = descriptor["script"][reused_event_id][0]
+        reused_legacy_signature = cache_signature(
+            reused_event_id,
+            0,
+            reused_turn,
+            "provider",
+        )
+        seed_cache(reused_legacy_signature, speech_pcm)
+
+        provider = GeminiAudioProvider()
+        speech_calls = 0
+        music_calls = 0
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal speech_calls
+            speech_calls += 1
+            return speech_pcm
+
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
+
+        self.producer.execute_provider_factory = lambda: provider
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+        ):
+            executed = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            execute_result = self._wait(executed["job_id"])
         self.assertEqual(
             execute_result["status"],
             "completed",
@@ -1280,9 +1535,63 @@ class BatchProducerTests(unittest.TestCase):
                 f"Report: {(self.producer.get_report(executed['job_id']) or b'').decode('utf-8')}"
             ),
         )
-        self.assertEqual(provider.calls, plan["request_count"])
-        self.assertEqual(execute_result["requests_started"], plan["request_count"])
-        self.assertIs(self.producer.provider, provider)
+        self.assertEqual(
+            speech_calls + music_calls,
+            plan["request_count"] - 1,
+        )
+        self.assertEqual(
+            execute_result["requests_started"],
+            plan["request_count"] - 1,
+        )
+        self.assertEqual(
+            execute_result["completed_items"],
+            execute_result["total_items"],
+        )
+        self.assertIs(self.producer.provider, mock_provider)
+        self.assertEqual(
+            self.producer._read_cache(
+                cache_signature(event_id, 0, turn, "gemini-v1")
+            ),
+            speech_pcm,
+        )
+        self.assertEqual(
+            self.producer._read_cache(legacy_signature),
+            mock_audio,
+        )
+        self.assertEqual(
+            self.producer._read_cache(
+                cache_signature(event_id, 0, turn, "mock")
+            ),
+            _pcm_to_wav(mock_audio),
+        )
+        self.assertEqual(
+            self.producer._read_cache(reused_legacy_signature),
+            speech_pcm,
+        )
+        completed_job = self.producer._load_job(executed["job_id"])
+        self.assertEqual(
+            completed_job["package_revision_resolution"],
+            {
+                "attempted_revision": 1,
+                "assigned_revision": 2,
+                "status": "recovered",
+            },
+        )
+        self.assertEqual(completed_job["paths"]["import_status"], "ready")
+        self.assertIn(
+            "mock_audio_cache_rejected",
+            completed_job["warning_codes"],
+        )
+        self.assertIn(
+            b"source revision 1 was preserved; production output used revision 2",
+            self.producer.get_report(executed["job_id"]),
+        )
+        record = self.store._read_registry()["adventures"][
+            "fogpoint-night-watch-test"
+        ]
+        self.assertEqual(record["active_revision"], 2)
+        self.assertEqual(record["revisions"]["1"]["validation_status"], "ready")
+        self.assertEqual(record["revisions"]["2"]["validation_status"], "ready")
 
     def test_actual_final_telephone_wav_is_revalidated_even_when_poor(self):
         measured_gains = []
@@ -1623,7 +1932,7 @@ class BatchProducerTests(unittest.TestCase):
                 }:
                     break
                 time.sleep(0.05)
-            failure_report = self.producer.get_report(job["job_id"])
+            failure_report = producer.get_report(job["job_id"])
             self.assertEqual(
                 progress["status"],
                 "completed",
@@ -1649,51 +1958,71 @@ class BatchProducerTests(unittest.TestCase):
                 json.loads(review_report)["outcome"],
                 "ready_for_import",
             )
-            status, body = request(
-                "api/batch-production/jobs", "POST", paid_request
-            )
-            self.assertEqual(status, 202)
-            simulated = json.loads(body)
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
+            provider = GeminiAudioProvider()
+            with (
+                patch.object(
+                    provider,
+                    "synthesize_speech",
+                    return_value=_test_speech_pcm(),
+                ),
+                patch.object(provider, "generate_music", return_value=_test_wav()),
+                patch(
+                    "mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS",
+                    0,
+                ),
+            ):
+                producer.execute_provider_factory = lambda: provider
                 status, body = request(
-                    f"api/batch-production/jobs/{simulated['job_id']}/progress"
+                    "api/batch-production/jobs", "POST", paid_request
                 )
-                progress = json.loads(body)
-                if progress["status"] in {
-                    "completed", "needs_review", "failed", "billing_uncertain"
-                }:
-                    break
-                time.sleep(0.05)
-            failure_report = self.producer.get_report(simulated["job_id"])
-            self.assertEqual(
-                progress["status"],
-                "completed",
-                failure_report.decode("utf-8", "replace")
-                if failure_report
-                else "No job report was saved.",
-            )
-            self.assertEqual(progress["requests_started"], plan["request_count"])
-            self.assertEqual(progress["completed_items"], progress["total_items"])
-            stored = producer._load_job(simulated["job_id"])
-            stored["status"] = "paused"
-            stored["stage"] = "paused"
-            producer._save_job(stored)
-            server.options["batch_audio_execution_enabled"] = False
-            status, body = request(
-                f"api/batch-production/jobs/{simulated['job_id']}/resume",
-                "POST",
-                json.dumps({
-                    "plan_hash": plan["plan_hash"],
-                    "approve_paid_spend": True,
-                    "max_provider_requests": plan["request_count"],
-                }).encode("utf-8"),
-            )
-            self.assertEqual(status, 409)
-            self.assertEqual(
-                json.loads(body)["code"],
-                "provider_execution_disabled",
-            )
+                self.assertEqual(status, 202)
+                simulated = json.loads(body)
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    status, body = request(
+                        f"api/batch-production/jobs/{simulated['job_id']}/progress"
+                    )
+                    progress = json.loads(body)
+                    if progress["status"] in {
+                        "completed", "needs_review", "failed", "billing_uncertain"
+                    }:
+                        break
+                    time.sleep(0.05)
+                failure_report = producer.get_report(simulated["job_id"])
+                self.assertEqual(
+                    progress["status"],
+                    "completed",
+                    failure_report.decode("utf-8", "replace")
+                    if failure_report
+                    else "No job report was saved.",
+                )
+                self.assertEqual(
+                    progress["requests_started"],
+                    plan["request_count"],
+                )
+                self.assertEqual(
+                    progress["completed_items"],
+                    progress["total_items"],
+                )
+                stored = producer._load_job(simulated["job_id"])
+                stored["status"] = "paused"
+                stored["stage"] = "paused"
+                producer._save_job(stored)
+                server.options["batch_audio_execution_enabled"] = False
+                status, body = request(
+                    f"api/batch-production/jobs/{simulated['job_id']}/resume",
+                    "POST",
+                    json.dumps({
+                        "plan_hash": plan["plan_hash"],
+                        "approve_paid_spend": True,
+                        "max_provider_requests": plan["request_count"],
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(
+                    json.loads(body)["code"],
+                    "provider_execution_disabled",
+                )
         finally:
             server.shutdown()
             thread.join()
