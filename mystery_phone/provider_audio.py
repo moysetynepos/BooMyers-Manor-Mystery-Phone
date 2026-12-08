@@ -297,7 +297,13 @@ class GeminiAudioProvider:
                     )
                 if response.getcode() < 200 or response.getcode() >= 300:
                     status_code = response.getcode()
-                    if status_code in {408, 429, 504} or status_code >= 500:
+                    if status_code == 429:
+                        raise ProviderAudioError(
+                            "rate_limited",
+                            "The provider rejected the request due to rate limiting.",
+                            status_code=status_code,
+                        )
+                    if status_code == 408 or status_code >= 500:
                         raise BillingUncertainTimeoutError(
                             f"The provider returned HTTP {status_code}; do not retry.",
                             status_code=status_code,
@@ -310,7 +316,13 @@ class GeminiAudioProvider:
                     )
                 content = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
-            if error.code in {408, 429, 504} or error.code >= 500:
+            if error.code == 429:
+                raise ProviderAudioError(
+                    "rate_limited",
+                    "The provider rejected the request due to rate limiting.",
+                    status_code=error.code,
+                ) from None
+            if error.code == 408 or error.code >= 500:
                 raise BillingUncertainTimeoutError(
                     f"The provider returned HTTP {error.code}; do not retry.",
                     status_code=error.code,
