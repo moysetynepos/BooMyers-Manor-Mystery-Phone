@@ -313,6 +313,7 @@ class ChristmasReadinessTests(unittest.TestCase):
                 gameplay_state=completed,
             )["armed"]
         )
+        london = ZoneInfo("Europe/London")
         for game_status in ("active", "paused"):
             ordinary_game = {
                 **completed,
@@ -331,7 +332,33 @@ class ChristmasReadinessTests(unittest.TestCase):
             self.assertFalse(
                 temporarily_blocked["checks"]["transport_safety_ready"]
             )
-            self.assertTrue(temporarily_blocked["packages"][0]["armed"])
+            self.assertTrue(
+                temporarily_blocked["packages"][0]["armed"],
+                temporarily_blocked,
+            )
+            with self.assertRaisesRegex(
+                prepared_adventures.PreparedAdventureError,
+                "not ready to arm",
+            ):
+                self.store.arm_christmas(
+                    "synthetic-special",
+                    1,
+                    confirm=True,
+                    options=self.options,
+                    gameplay_state=ordinary_game,
+                )
+            with patch.object(engine, "load_state", return_value=ordinary_game):
+                self.assertFalse(engine.christmas_schedule_authorized(
+                    datetime(2026, 12, 24, 20, 30, tzinfo=london),
+                    options=self.options,
+                ))
+            after_blocked_attempts = self.store.inspect_christmas_readiness(
+                "synthetic-special",
+                1,
+                options=self.options,
+                gameplay_state=ordinary_game,
+            )
+            self.assertTrue(after_blocked_attempts["packages"][0]["armed"])
 
         restored = self.store.inspect_christmas_readiness(
             "synthetic-special",
@@ -341,7 +368,6 @@ class ChristmasReadinessTests(unittest.TestCase):
         )
         self.assertTrue(restored["ready"])
         self.assertTrue(restored["armed"])
-        london = ZoneInfo("Europe/London")
         self.assertTrue(engine.christmas_schedule_authorized(
             datetime(2026, 12, 24, 20, 59, tzinfo=london),
             options=self.options,

@@ -68,6 +68,14 @@ CHRISTMAS_CHECK_IDS = (
     "transport_safety_ready",
     "rehearsal_complete",
 )
+CHRISTMAS_PERSISTENT_CHECK_IDS = (
+    "package_present",
+    "integrity_valid",
+    "audio_ready",
+    "reviews_approved",
+    "published_enabled",
+    "rehearsal_complete",
+)
 
 
 class PreparedAdventureError(ValueError):
@@ -3299,16 +3307,8 @@ class PreparedAdventureStore:
                     options,
                     gameplay_state,
                 )
-                persistent_prerequisites = (
-                    "package_present",
-                    "integrity_valid",
-                    "audio_ready",
-                    "reviews_approved",
-                    "published_enabled",
-                    "rehearsal_complete",
-                )
                 if not all(
-                    armed_checks[name] for name in persistent_prerequisites
+                    armed_checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
                 ):
                     control_state["armed_adventure_id"] = None
                     control_state["armed_revision"] = None
@@ -3491,6 +3491,9 @@ class PreparedAdventureStore:
                 if (
                     state.get("armed_adventure_id") == adventure_id
                     and state.get("armed_revision") == revision
+                    and not all(
+                        checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
+                    )
                 ):
                     state["armed_adventure_id"] = None
                     state["armed_revision"] = None
