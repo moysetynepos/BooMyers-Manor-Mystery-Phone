@@ -39,6 +39,16 @@ def _write_package(path, files, extra_entries=()):
     return Path(path)
 
 
+def _read_wav(path):
+    with wave.open(str(path), "rb") as audio:
+        channels = audio.getnchannels()
+        sample_width = audio.getsampwidth()
+        sample_rate = audio.getframerate()
+        frame_count = audio.getnframes()
+        pcm = audio.readframes(frame_count)
+    return channels, sample_width, sample_rate, frame_count, pcm
+
+
 def _rewrite_adventure(source, destination, change):
     files = _read_package_files(source)
     adventure = json.loads(files["adventure.json"])
@@ -613,6 +623,59 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         self.assertIsNone(engine.select_prepared_adventure(random_surprise=True))
         self.assertEqual(self.provider_calls, 0)
 
+    def test_prepared_opening_includes_stage_one_and_replay_scene_ignores_hint_audio(self):
+        package = build_fixture_package(self.root / "opening.zip")
+        self.store.import_packages([package])
+        for provider_patch in self._provider_boundaries():
+            provider_patch.start()
+            self.addCleanup(provider_patch.stop)
+
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        opening = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "opening")
+        )
+        stage_one = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "stage:1")
+        )
+        expected_pcm = opening[4] + (b"\0" * (5600 * 2)) + stage_one[4]
+        initial = _read_wav(self.output)
+        self.assertEqual(initial[:3], (1, 2, 8000))
+        self.assertEqual(initial[3], opening[3] + 5600 + stage_one[3])
+        self.assertEqual(initial[4], expected_pcm)
+
+        state = engine.load_state()
+        self.assertEqual(state["current_stage"], 0)
+        self.assertEqual(state["lives_left"], 5)
+        self.assertEqual(state["hints_used_on_stage"], 0)
+        self.assertTrue(engine.handle_dial("0101", str(self.output)))
+        after_hint = engine.load_state()
+        self.assertEqual(after_hint["hint_index"], 1)
+        self.assertEqual(after_hint["hints_used_on_stage"], 1)
+        hint_recording = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "hint:1:1")
+        )
+        self.assertNotEqual(hint_recording[4], expected_pcm)
+
+        self.assertTrue(engine.handle_dial("0202", str(self.output)))
+        replayed_scene = _read_wav(self.output)
+        state_after_replay = engine.load_state()
+        self.assertEqual(replayed_scene, initial)
+        self.assertEqual(state_after_replay["current_stage"], 0)
+        self.assertEqual(state_after_replay["hint_index"], 1)
+        self.assertEqual(state_after_replay["hints_used_on_stage"], 1)
+        self.assertEqual(state_after_replay["lives_left"], 5)
+
+        self.assertTrue(engine.handle_dial("1111", str(self.output)))
+        after_wrong_answer = engine.load_state()
+        self.assertEqual(after_wrong_answer["lives_left"], 4)
+        self.assertTrue(engine.handle_dial("0202", str(self.output)))
+        self.assertEqual(_read_wav(self.output), initial)
+        after_wrong_replay = engine.load_state()
+        self.assertEqual(after_wrong_replay["lives_left"], 4)
+        self.assertEqual(after_wrong_replay["hint_index"], 1)
+        self.assertEqual(after_wrong_replay["current_stage"], 0)
+        self.assertEqual(self.provider_calls, 0)
+
     def test_saved_prepared_transition_recovers_locally_after_restart(self):
         package = build_fixture_package(self.root / "restart.zip")
         self.store.import_packages([package])
@@ -624,6 +687,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         state = engine.load_state()
         transition_id = "a" * 32
         pending = dict(state)
+        pending.pop("hints_used_on_stage", None)
         pending["pending_transition"] = {
             "transition_id": transition_id,
             "action": "correct_answer",

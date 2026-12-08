@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.18"
+APPLICATION_VERSION = "0.1.19"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -709,6 +709,9 @@ class BooMyersApplication:
                 "current_stage": state.get("current_stage"),
                 "lives_left": state.get("lives_left"),
                 "hint_index": state.get("hint_index"),
+                "hints_used_on_stage": (
+                    self.engine.prepared_hints_used_on_stage(state)
+                ),
                 "active": state.get("active"),
                 "terminal_outcome": state.get("terminal_outcome"),
                 "terminal_reason": state.get("terminal_reason"),
@@ -1073,6 +1076,9 @@ class BooMyersApplication:
             "status": game_status,
             "lives_left": state.get("lives_left"),
             "maximum_lives": state.get("max_lives"),
+            "hints_used_on_stage": (
+                self.engine.prepared_hints_used_on_stage(state)
+            ),
             "can_resume": game_status == "paused",
             "can_pause": game_status == "active",
             "can_end": game_status in {"active", "paused"},
@@ -1761,7 +1767,7 @@ class BooMyersApplication:
         if self.options.get("silent_test_mode") is True:
             return None
         path = self._state_audio_path(state)
-        if action in {"replay", "recap"}:
+        if action in {"replay", "replay_hint", "recap"}:
             path = output_path if self.engine._validate_asterisk_wav(output_path) else path
         if not path:
             return None
@@ -1789,6 +1795,7 @@ class BooMyersApplication:
             "answer",
             "hint",
             "replay",
+            "replay_hint",
             "recap",
             "pause",
             "resume",
@@ -1838,8 +1845,10 @@ class BooMyersApplication:
         output_path = os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
         with self._lock:
             state = self.engine.load_state()
-            was_committed = self.engine._mobile_action_was_committed(
-                state, action_id
+            was_committed = (
+                False
+                if action == "replay_hint"
+                else self.engine._mobile_action_was_committed(state, action_id)
             )
             if was_committed == "pending":
                 pending = state.get("pending_transition")
@@ -1998,7 +2007,13 @@ class BooMyersApplication:
                         )
                     code = answer
                 else:
-                    required_active = action in {"hint", "replay", "recap", "pause"}
+                    required_active = action in {
+                        "hint",
+                        "replay",
+                        "replay_hint",
+                        "recap",
+                        "pause",
+                    }
                     if required_active and not active:
                         raise MobileInterfaceError(
                             "adventure_paused",
@@ -2006,6 +2021,57 @@ class BooMyersApplication:
                             status=409,
                             next_action="Resume the adventure before using this control.",
                         )
+                    if action == "replay_hint":
+                        hint_number = body.get("hint_number")
+                        if hint_number != "all" and (
+                            type(hint_number) is not int or hint_number < 1
+                        ):
+                            raise MobileInterfaceError(
+                                "invalid_hint_number",
+                                "Choose a valid hint to replay.",
+                                status=400,
+                                next_action="Choose one of the unlocked hints.",
+                            )
+                        hints_used = self.engine.prepared_hints_used_on_stage(state)
+                        if hints_used == 0 or (
+                            hint_number != "all" and hint_number > hints_used
+                        ):
+                            raise MobileInterfaceError(
+                                "hint_not_unlocked",
+                                "That hint has not been unlocked on this stage.",
+                                status=409,
+                                next_action="Request the hint on the current stage before replaying it.",
+                            )
+                        try:
+                            self.engine.replay_prepared_hints(
+                                hint_number,
+                                output_wav=output_path,
+                                expected_case_id=state.get("case_id"),
+                                expected_stage=state.get("current_stage"),
+                                expected_hints_used=hints_used,
+                            )
+                        except prepared_adventures.PreparedAdventureError as error:
+                            raise MobileInterfaceError(
+                                error.code,
+                                str(error),
+                                status=(
+                                    409
+                                    if error.code
+                                    in {"hint_not_unlocked", "stale_action", "no_active_adventure"}
+                                    else 503
+                                ),
+                                next_action=error.next_action,
+                            ) from error
+                        code = None
+                    else:
+                        code = {
+                            "hint": "0101",
+                            "replay": "0202",
+                            "recap": "0303",
+                            "pause": "0404",
+                            "resume": "0505",
+                            "end": "9999",
+                        }.get(action)
                     if action == "resume" and active:
                         return {
                             "status": "unchanged",
@@ -2013,15 +2079,7 @@ class BooMyersApplication:
                             "state": self.state(),
                             "audio_url": None,
                         }
-                    code = {
-                        "hint": "0101",
-                        "replay": "0202",
-                        "recap": "0303",
-                        "pause": "0404",
-                        "resume": "0505",
-                        "end": "9999",
-                    }.get(action)
-                    if code is None:
+                    if action != "replay_hint" and code is None:
                         raise MobileInterfaceError(
                             "unsupported_action",
                             "That action is not available in the current state.",
@@ -2034,19 +2092,20 @@ class BooMyersApplication:
                             status=409,
                             next_action="Preserve the state and export a support report.",
                         )
-                result = self.engine.handle_mobile_action(
-                    code, action_id, output_wav=output_path
-                )
-                if not result["success"]:
-                    raise MobileInterfaceError(
-                        "local_gameplay_action_failed",
-                        "The local gameplay action did not complete.",
-                        status=503,
-                        next_action=(
-                            "The adventure state was preserved. Export the support "
-                            "report and repair the named local recording before retrying."
-                        ),
+                if action != "replay_hint":
+                    result = self.engine.handle_mobile_action(
+                        code, action_id, output_wav=output_path
                     )
+                    if not result["success"]:
+                        raise MobileInterfaceError(
+                            "local_gameplay_action_failed",
+                            "The local gameplay action did not complete.",
+                            status=503,
+                            next_action=(
+                                "The adventure state was preserved. Export the support "
+                                "report and repair the named local recording before retrying."
+                            ),
+                        )
             updated_state = self.engine.load_state()
             safe_state = self.state()
             audio_url = self._action_audio_url(action, updated_state, output_path)
@@ -2085,6 +2144,7 @@ class BooMyersApplication:
             "random": "A ready unplayed adventure was selected locally.",
             "hint": "The next local hint transmission is ready.",
             "replay": "The current local recording is ready to replay.",
+            "replay_hint": "The unlocked local hint recording is ready to replay.",
             "recap": "The current local recap is ready.",
             "pause": "The adventure is paused safely.",
             "resume": "The adventure has resumed.",

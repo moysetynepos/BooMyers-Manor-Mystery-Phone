@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
@@ -21,6 +22,16 @@ from mystery_phone import (
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
 from mystery_phone.delivery import DeliveryJournal
+
+
+def _read_wav(path):
+    with wave.open(str(path), "rb") as audio:
+        channels = audio.getnchannels()
+        sample_width = audio.getsampwidth()
+        sample_rate = audio.getframerate()
+        frame_count = audio.getnframes()
+        pcm = audio.readframes(frame_count)
+    return channels, sample_width, sample_rate, frame_count, pcm
 
 
 class MobilePublicAccessTests(unittest.TestCase):
@@ -1212,6 +1223,183 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertFalse(self.application.adventure(FIXTURE_ID)["played"])
 
+    def test_mobile_start_scene_and_stage_scoped_hint_replay_controls(self):
+        started = self.application.act({
+            "action": "start",
+            "action_id": "1" * 32,
+            "state_version": self.application.state()["state_version"],
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        self.assertEqual(
+            started["state"]["active_adventure"]["hints_used_on_stage"], 0
+        )
+        opening = _read_wav(self.store.resolve_event(FIXTURE_ID, 1, "opening"))
+        stage_one = _read_wav(self.store.resolve_event(FIXTURE_ID, 1, "stage:1"))
+        expected_opening_pcm = opening[4] + (b"\0" * (5600 * 2)) + stage_one[4]
+        start_audio = self.application.audio_for_token(
+            started["audio_url"].rsplit("/", 1)[-1]
+        )
+        self.assertIsNotNone(start_audio)
+        self.assertEqual(_read_wav(start_audio)[4], expected_opening_pcm)
+
+        before_locked_replay = self.application.engine.load_state()
+        with self.assertRaises(MobileInterfaceError) as locked:
+            self.application.act({
+                "action": "replay_hint",
+                "hint_number": 1,
+                "action_id": "1" * 32,
+                "state_version": started["state"]["state_version"],
+            })
+        self.assertEqual(locked.exception.status, 409)
+        self.assertEqual(locked.exception.code, "hint_not_unlocked")
+        self.assertEqual(
+            self.application.engine.load_state(), before_locked_replay
+        )
+
+        hint_one = self.application.act({
+            "action": "hint",
+            "action_id": "3" * 32,
+            "state_version": started["state"]["state_version"],
+        })
+        self.assertEqual(
+            hint_one["state"]["active_adventure"]["hints_used_on_stage"], 1
+        )
+        after_hint_one = self.application.engine.load_state()
+        self.assertEqual(after_hint_one["hint_index"], 1)
+        self.assertEqual(after_hint_one["lives_left"], 5)
+        with self.assertRaises(MobileInterfaceError) as locked_second_hint:
+            self.application.act({
+                "action": "replay_hint",
+                "hint_number": 2,
+                "action_id": "3" * 32,
+                "state_version": hint_one["state"]["state_version"],
+            })
+        self.assertEqual(locked_second_hint.exception.status, 409)
+        self.assertEqual(
+            locked_second_hint.exception.code, "hint_not_unlocked"
+        )
+        self.assertEqual(self.application.engine.load_state(), after_hint_one)
+
+        replay_one = self.application.act({
+            "action": "replay_hint",
+            "hint_number": 1,
+            "action_id": "5" * 32,
+            "state_version": hint_one["state"]["state_version"],
+        })
+        replay_one_audio = self.application.audio_for_token(
+            replay_one["audio_url"].rsplit("/", 1)[-1]
+        )
+        hint_one_audio = self.store.resolve_event(FIXTURE_ID, 1, "hint:1:1")
+        self.assertEqual(_read_wav(replay_one_audio)[4], _read_wav(hint_one_audio)[4])
+        self.assertEqual(self.application.engine.load_state(), after_hint_one)
+
+        hint_two = self.application.act({
+            "action": "hint",
+            "action_id": "6" * 32,
+            "state_version": hint_one["state"]["state_version"],
+        })
+        self.assertEqual(
+            hint_two["state"]["active_adventure"]["hints_used_on_stage"], 2
+        )
+        after_hint_two = self.application.engine.load_state()
+        replay_two = self.application.act({
+            "action": "replay_hint",
+            "hint_number": 2,
+            "action_id": "7" * 32,
+            "state_version": hint_two["state"]["state_version"],
+        })
+        replay_two_audio = self.application.audio_for_token(
+            replay_two["audio_url"].rsplit("/", 1)[-1]
+        )
+        hint_two_audio = self.store.resolve_event(FIXTURE_ID, 1, "hint:1:2")
+        self.assertEqual(_read_wav(replay_two_audio)[4], _read_wav(hint_two_audio)[4])
+        self.assertEqual(self.application.engine.load_state(), after_hint_two)
+
+        replay_all = self.application.act({
+            "action": "replay_hint",
+            "hint_number": "all",
+            "action_id": "8" * 32,
+            "state_version": hint_two["state"]["state_version"],
+        })
+        replay_all_audio = self.application.audio_for_token(
+            replay_all["audio_url"].rsplit("/", 1)[-1]
+        )
+        expected_all_pcm = (
+            _read_wav(hint_one_audio)[4]
+            + (b"\0" * (5600 * 2))
+            + _read_wav(hint_two_audio)[4]
+        )
+        all_audio = _read_wav(replay_all_audio)
+        self.assertEqual(all_audio[:3], (1, 2, 8000))
+        self.assertEqual(all_audio[4], expected_all_pcm)
+        self.assertEqual(self.application.engine.load_state(), after_hint_two)
+        self.assertEqual(
+            replay_all["state"]["state_version"],
+            hint_two["state"]["state_version"],
+        )
+
+        hint_three = self.application.act({
+            "action": "hint",
+            "action_id": "a" * 32,
+            "state_version": replay_all["state"]["state_version"],
+        })
+        self.assertEqual(
+            hint_three["state"]["active_adventure"]["hints_used_on_stage"], 3
+        )
+        after_hint_three = self.application.engine.load_state()
+        self.assertEqual(after_hint_three["hint_index"], 2)
+        replay_three = self.application.act({
+            "action": "replay_hint",
+            "hint_number": 3,
+            "action_id": "b" * 32,
+            "state_version": hint_three["state"]["state_version"],
+        })
+        replay_three_audio = self.application.audio_for_token(
+            replay_three["audio_url"].rsplit("/", 1)[-1]
+        )
+        hint_three_audio = self.store.resolve_event(FIXTURE_ID, 1, "hint:1:3")
+        self.assertEqual(
+            _read_wav(replay_three_audio)[4], _read_wav(hint_three_audio)[4]
+        )
+        self.assertEqual(self.application.engine.load_state(), after_hint_three)
+        replay_all_three = self.application.act({
+            "action": "replay_hint",
+            "hint_number": "all",
+            "action_id": "c" * 32,
+            "state_version": hint_three["state"]["state_version"],
+        })
+        replay_all_three_audio = self.application.audio_for_token(
+            replay_all_three["audio_url"].rsplit("/", 1)[-1]
+        )
+        expected_all_three_pcm = (
+            _read_wav(hint_one_audio)[4]
+            + (b"\0" * (5600 * 2))
+            + _read_wav(hint_two_audio)[4]
+            + (b"\0" * (5600 * 2))
+            + _read_wav(hint_three_audio)[4]
+        )
+        self.assertEqual(
+            _read_wav(replay_all_three_audio)[4], expected_all_three_pcm
+        )
+        self.assertEqual(self.application.engine.load_state(), after_hint_three)
+
+        advanced = self.application.act({
+            "action": "answer",
+            "answer": "2846",
+            "action_id": "d" * 32,
+            "state_version": replay_all_three["state"]["state_version"],
+        })
+        self.assertEqual(
+            advanced["state"]["active_adventure"]["hints_used_on_stage"], 0
+        )
+        advanced_state = self.application.engine.load_state()
+        self.assertEqual(advanced_state["current_stage"], 1)
+        self.assertEqual(advanced_state["hint_index"], 0)
+        self.assertEqual(advanced_state["hints_used_on_stage"], 0)
+        self.assertEqual(advanced_state["lives_left"], 5)
+        self.assertEqual(self.provider_calls, [])
+
     def test_reserved_keypad_codes_cannot_dispatch_controls_and_wrong_answers_cost_a_life(self):
         before = self.application.state()
         started = self.application.act({
@@ -1623,6 +1811,26 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             timeout=10,
         ) as response:
             started = json.loads(response.read())
+        with self.assertRaises(HTTPError) as locked_hint:
+            urlopen(
+                Request(
+                    f"{base_url}/api/boomyers/actions",
+                    data=json.dumps({
+                        "action": "replay_hint",
+                        "hint_number": 1,
+                        "action_id": "b" * 32,
+                        "state_version": started["state"]["state_version"],
+                    }).encode(),
+                    headers=action_headers,
+                    method="POST",
+                ),
+                timeout=5,
+            )
+        self.assertEqual(locked_hint.exception.code, 409)
+        self.assertEqual(
+            json.loads(locked_hint.exception.read())["code"],
+            "hint_not_unlocked",
+        )
         with self.assertRaises(HTTPError) as active_delete:
             urlopen(
                 Request(
