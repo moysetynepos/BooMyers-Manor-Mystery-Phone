@@ -46,6 +46,8 @@ else:
 
 MIN_FREE_DISK_BYTES = 2 * 1024**3
 MAX_PROVIDER_REQUESTS = 10000
+MIN_TTS_REQUEST_INTERVAL_SECONDS = 6.5
+TTS_PACING_CHECK_INTERVAL_SECONDS = 0.25
 TTS_PRICE_PER_MILLION_TEXT_TOKENS = 0.50
 TTS_PRICE_PER_MILLION_AUDIO_TOKENS = 9.00
 TTS_PRICING_SOURCE = "https://cloud.google.com/text-to-speech/pricing"
@@ -679,6 +681,8 @@ def _safe_job(job):
         "event_count",
         "request_count",
         "requests_started",
+        "requests_counted",
+        "rate_limit_rejections",
         "reused_count",
         "warnings",
         "started_at",
@@ -1459,6 +1463,8 @@ class BatchProducer:
                     "event_count": len(descriptor["events"]),
                     "request_count": request_count,
                     "requests_started": 0,
+                    "requests_counted": 0,
+                    "rate_limit_rejections": 0,
                     "hard_request_limit": (
                         hard_request_limit if mode == "execute" else 0
                     ),
@@ -1873,7 +1879,10 @@ class BatchProducer:
                 job_provider = AudioProviderClient(
                     job_provider or GeminiAudioProvider(),
                     max_requests=job.get("hard_request_limit", 0),
-                    request_count=job.get("requests_started", 0),
+                    request_count=job.get(
+                        "requests_counted",
+                        job.get("requests_started", 0),
+                    ),
                     on_request_start=lambda count: self._checkpoint_provider_start(
                         job,
                         count,
@@ -1936,6 +1945,10 @@ class BatchProducer:
             self._save_job(job)
             self._write_report(job, descriptor)
         except ProviderAudioError as error:
+            rate_limited = (
+                error.code == "rate_limited"
+                and error.status_code == 429
+            )
             if error.billing_uncertain:
                 try:
                     self._persist_generation_recovery(
@@ -1951,15 +1964,37 @@ class BatchProducer:
                         "error_type": "OSError",
                         "retry_possible": False,
                     })
+            if rate_limited:
+                job["requests_counted"] = max(
+                    0,
+                    int(job.get(
+                        "requests_counted",
+                        job.get("requests_started", 0),
+                    )) - 1,
+                )
+                job["rate_limit_rejections"] = (
+                    int(job.get("rate_limit_rejections", 0)) + 1
+                )
             job["in_flight"] = None
             job.setdefault("failures", []).append({
                 "code": error.code,
                 "stage": "provider_request",
                 "message": str(error)[:240],
                 "provider_http_status": error.status_code,
-                "retry_possible": False,
+                "retry_possible": rate_limited,
             })
-            if error.billing_uncertain:
+            if rate_limited:
+                job["status"] = "paused"
+                job["stage"] = "rate_limited"
+                job["outcome"] = "rate_limited"
+                job["next_action"] = (
+                    "The provider rejected this request with HTTP 429. "
+                    "Wait for the rate-limit window to clear, then resume with "
+                    "fresh approval for this plan; completed audio is cached "
+                    "and the rejected request does not count against the "
+                    "approved request ceiling."
+                )
+            elif error.billing_uncertain:
                 job["status"] = "billing_uncertain"
                 job["stage"] = "billing_uncertain"
                 job["outcome"] = "permanent_failure"
@@ -2018,7 +2053,8 @@ class BatchProducer:
             _WORKER_GUARD.release()
 
     def _checkpoint_provider_start(self, job, request_count):
-        job["requests_started"] = request_count
+        job["requests_started"] = int(job.get("requests_started", 0)) + 1
+        job["requests_counted"] = request_count
         self._save_job(job)
 
     def cancel_job(self, job_id):
@@ -2164,6 +2200,11 @@ class BatchProducer:
                     duration=cue.get("duration_seconds"),
                     job_provider=job_provider,
                 )
+                if (
+                    job.get("status") in TERMINAL_STATES
+                    or job.get("status") == "paused"
+                ):
+                    return products
             if not audio:
                 if cue.get("essential") is True:
                     raise BatchProductionError(
@@ -2231,6 +2272,11 @@ class BatchProducer:
                         direction=turn["performance_direction"],
                         job_provider=job_provider,
                     )
+                    if (
+                        job.get("status") in TERMINAL_STATES
+                        or job.get("status") == "paused"
+                    ):
+                        return products
                     products["turn_assets"][f"{event_id}:{turn_index}"] = {
                         "reuse": False,
                     }
@@ -2342,6 +2388,25 @@ class BatchProducer:
             return True
         return False
 
+    def _wait_for_tts_slot(self, job):
+        if self._pause_or_cancel(job):
+            return False
+        last_request_at = job.get("last_tts_request_at")
+        if (
+            type(last_request_at) not in {int, float}
+            or not math.isfinite(last_request_at)
+        ):
+            return True
+        elapsed = max(0.0, time.time() - last_request_at)
+        remaining = max(0.0, MIN_TTS_REQUEST_INTERVAL_SECONDS - elapsed)
+        while remaining > 0:
+            if self._pause_or_cancel(job):
+                return False
+            interval = min(remaining, TTS_PACING_CHECK_INTERVAL_SECONDS)
+            time.sleep(interval)
+            remaining -= interval
+        return not self._pause_or_cancel(job)
+
     def _get_or_create_audio(
         self,
         job,
@@ -2382,6 +2447,19 @@ class BatchProducer:
                 "No provider adapter is configured.",
                 stage="provider_request",
             )
+        provider_adapter = (
+            provider.provider
+            if isinstance(provider, AudioProviderClient)
+            else provider
+        )
+        if (
+            model in TTS_MODELS
+            and job["mode"] == "execute"
+            and not isinstance(provider_adapter, MockAudioProvider)
+        ):
+            if not self._wait_for_tts_slot(job):
+                return None
+            job["last_tts_request_at"] = time.time()
         job["in_flight"] = {
             "item_key_sha256": _sha256(item_key.encode("utf-8")),
             "model": model,
@@ -2892,6 +2970,11 @@ class BatchProducer:
             f"Playback events: {job.get('event_count', 0)}",
             f"Provider requests planned: {job.get('request_count', 0)}",
             f"Provider request attempts started: {job.get('requests_started', 0)}",
+            (
+                "Provider requests counted against approved limit: "
+                f"{job.get('requests_counted', job.get('requests_started', 0))}"
+            ),
+            f"HTTP 429 rate-limit rejections: {job.get('rate_limit_rejections', 0)}",
             f"Provider mode: {job.get('mode')}",
             "Provider calls: " + (
                 "0 (offline mode)"

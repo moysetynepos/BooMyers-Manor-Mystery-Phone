@@ -29,8 +29,10 @@ from mystery_phone.provider_audio import (
     AudioProviderClient,
     BillingUncertainTimeoutError,
     GeminiAudioProvider,
+    LYRIA_MODELS,
     MockAudioProvider,
     ProviderAudioError,
+    TTS_MODELS,
 )
 from mystery_phone.audio_management import create_server
 from produce_adventure_audio import _parser as _audio_cli_parser
@@ -867,6 +869,206 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertEqual(provider.calls, plan["request_count"])
 
+    def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
+        class CountingProvider:
+            def __init__(self):
+                self.speech_calls = 0
+                self.music_calls = 0
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.speech_calls += 1
+                return b"test speech audio"
+
+            def generate_music(self, *args, **kwargs):
+                self.music_calls += 1
+                return b"test music audio"
+
+        plan = self.producer.create_plan(self.adventure)
+        provider = CountingProvider()
+        job = {
+            "job_id": "b" * 32,
+            "plan_hash": plan["plan_hash"],
+            "mode": "execute",
+            "approved_plan_hash": plan["plan_hash"],
+            "hard_request_limit": 3,
+            "requests_started": 0,
+            "requests_counted": 0,
+            "items": {},
+            "failures": [],
+        }
+        client = AudioProviderClient(
+            provider,
+            max_requests=3,
+            on_request_start=lambda count: self.producer._checkpoint_provider_start(
+                job,
+                count,
+            ),
+        )
+        slept = []
+        clock = [1000.0]
+
+        def fake_sleep(interval):
+            slept.append(interval)
+            clock[0] += interval
+
+        with patch(
+            "mystery_phone.batch_producer.time.sleep",
+            side_effect=fake_sleep,
+        ), patch(
+            "mystery_phone.batch_producer.time.time",
+            side_effect=lambda: clock[0],
+        ):
+            for index in range(2):
+                self.producer._get_or_create_audio(
+                    job,
+                    {},
+                    f"speech:{index}",
+                    next(iter(TTS_MODELS)),
+                    f"Line {index}",
+                    "Kore",
+                    job_provider=client,
+                )
+            self.producer._get_or_create_audio(
+                job,
+                {},
+                "music:0",
+                next(iter(LYRIA_MODELS)),
+                "A restrained cue.",
+                None,
+                duration=3,
+                job_provider=client,
+            )
+        self.assertAlmostEqual(sum(slept), 6.5, places=2)
+        self.assertEqual(provider.speech_calls, 2)
+        self.assertEqual(provider.music_calls, 1)
+
+        mock_job = {
+            **job,
+            "job_id": "c" * 32,
+            "mode": "mock",
+            "items": {},
+            "requests_started": 0,
+            "requests_counted": 0,
+        }
+        with patch("mystery_phone.batch_producer.time.sleep") as sleep:
+            self.producer._get_or_create_audio(
+                mock_job,
+                {},
+                "speech:mock",
+                next(iter(TTS_MODELS)),
+                "Offline rehearsal.",
+                "Kore",
+                job_provider=MockAudioProvider(),
+            )
+        sleep.assert_not_called()
+
+    def test_tts_pacing_stops_promptly_when_job_is_paused(self):
+        plan = self.producer.create_plan(self.adventure)
+        job = {
+            "job_id": "d" * 32,
+            "plan_hash": plan["plan_hash"],
+            "status": "running",
+            "mode": "execute",
+            "last_tts_request_at": time.time(),
+            "failures": [],
+        }
+        self.producer._pause_requested.set()
+        with patch("mystery_phone.batch_producer.time.sleep") as sleep:
+            self.assertFalse(self.producer._wait_for_tts_slot(job))
+        sleep.assert_not_called()
+        self.assertEqual(job["status"], "paused")
+        self.assertTrue(self.producer.get_report(job["job_id"]))
+
+    def test_http_429_pauses_and_resumes_without_repeating_cached_audio(self):
+        class RateLimitedOnceProvider(MockAudioProvider):
+            def __init__(self):
+                self.speech_calls = 0
+                self.music_calls = 0
+                self.calls = 0
+                self.rate_limit_raised = False
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.speech_calls += 1
+                self.calls += 1
+                if self.speech_calls == 11 and not self.rate_limit_raised:
+                    self.rate_limit_raised = True
+                    raise ProviderAudioError(
+                        "rate_limited",
+                        "The provider rejected the request due to rate limiting.",
+                        status_code=429,
+                    )
+                return super().synthesize_speech(*args, **kwargs)
+
+            def generate_music(self, *args, **kwargs):
+                self.music_calls += 1
+                self.calls += 1
+                return super().generate_music(*args, **kwargs)
+
+        provider = RateLimitedOnceProvider()
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure)
+        real_sleep = time.sleep
+
+        def fast_worker_sleep(interval):
+            if threading.current_thread() is self.producer._worker:
+                return
+            real_sleep(interval)
+
+        with patch(
+            "mystery_phone.batch_producer.time.sleep",
+            side_effect=fast_worker_sleep,
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            paused = self._wait(queued["job_id"])
+            self.assertEqual(paused["status"], "paused")
+            self.assertEqual(paused["stage"], "rate_limited")
+            self.assertEqual(paused["outcome"], "rate_limited")
+            self.assertFalse(paused["billing_uncertain"])
+            self.assertEqual(paused["rate_limit_rejections"], 1)
+            self.assertEqual(paused["requests_counted"], 10, paused)
+            self.assertEqual(paused["requests_started"], 11)
+            self.assertEqual(paused["completed_items"], 10)
+            self.assertEqual(provider.calls, 11)
+            self.assertIn("HTTP 429", paused["next_action"])
+            self.assertFalse(
+                (
+                    self.root
+                    / "batch"
+                    / "generation-recovery"
+                    / f"{queued['job_id']}.json"
+                ).exists()
+            )
+
+            resumed = self.producer.resume_job(
+                queued["job_id"],
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            completed = self._wait(resumed["job_id"])
+        report = self.producer.get_report(resumed["job_id"])
+        self.assertIn(
+            completed["status"],
+            {"completed", "needs_review"},
+            (completed, report.decode("utf-8", "replace") if report else None),
+        )
+        self.assertTrue(completed["package_available"])
+        self.assertEqual(completed["requests_counted"], plan["request_count"])
+        self.assertLessEqual(
+            completed["requests_counted"],
+            completed["max_provider_requests"],
+        )
+        self.assertEqual(completed["requests_started"], plan["request_count"] + 1)
+        self.assertEqual(completed["rate_limit_rejections"], 1)
+        self.assertEqual(completed["completed_items"], completed["total_items"])
+        self.assertEqual(provider.calls, plan["request_count"] + 1)
+
     def test_pause_and_cancel_are_checked_between_music_provider_items(self):
         entered = threading.Event()
         release = threading.Event()
@@ -1142,6 +1344,60 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 504)
         self.assertEqual(opener.calls, 1)
         self.assertNotIn("sensitive-test-token", str(raised.exception))
+
+    def test_provider_http_429_is_rate_limited_not_billing_uncertain(self):
+        class RateLimitOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    429,
+                    "rate limited",
+                    {},
+                    io.BytesIO(),
+                )
+
+        opener = RateLimitOpener()
+        provider = GeminiAudioProvider(
+            provider_engine=SimpleNamespace(get_api_key=lambda: "test-key"),
+            opener=opener,
+        )
+        with self.assertRaises(ProviderAudioError) as raised:
+            provider.synthesize_speech(
+                "A safe test phrase.",
+                "Kore",
+                model="gemini-3.8-flash-tts",
+            )
+        self.assertEqual(raised.exception.code, "rate_limited")
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertFalse(raised.exception.billing_uncertain)
+        self.assertEqual(opener.calls, 1)
+
+    def test_provider_timeout_exception_is_billing_uncertain_without_retry(self):
+        class TimeoutOpener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, *args, **kwargs):
+                self.calls += 1
+                raise TimeoutError("private timeout detail")
+
+        opener = TimeoutOpener()
+        provider = GeminiAudioProvider(
+            provider_engine=SimpleNamespace(get_api_key=lambda: "test-key"),
+            opener=opener,
+        )
+        with self.assertRaises(BillingUncertainTimeoutError) as raised:
+            provider.synthesize_speech(
+                "A safe test phrase.",
+                "Kore",
+                model="gemini-3.8-flash-tts",
+            )
+        self.assertTrue(raised.exception.billing_uncertain)
+        self.assertEqual(opener.calls, 1)
 
     def test_audio_provider_client_enforces_hard_ceiling_before_dispatch(self):
         class CountingProvider:
@@ -1430,6 +1686,11 @@ class BatchProducerTests(unittest.TestCase):
             self.assertIn(endpoint, frontend)
         self.assertIn("function pauseBatchJob", frontend)
         self.assertIn("function resumeBatchJob", frontend)
+        self.assertIn("Requests counted against approved limit", frontend)
+        self.assertIn(
+            "The provider rejected the last request with HTTP 429.",
+            frontend,
+        )
         self.assertIn("approve_paid_spend", frontend)
         self.assertIn("max_requests", frontend)
         self.assertIn("max_provider_requests", frontend)

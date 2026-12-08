@@ -2991,6 +2991,10 @@
           "Provider requests started",
           String(batchJob.requests_started || 0),
         ),
+        statusRow(
+          "Requests counted against approved limit",
+          String(batchJob.requests_counted ?? batchJob.requests_started ?? 0),
+        ),
         node("p", "muted-copy", batchJob.next_action || ""),
       );
       if (["queued", "running", "pause_requested"].includes(batchJob.status)) {
@@ -3008,6 +3012,13 @@
         ));
       }
       if (batchJob.status === "paused") {
+        if (batchJob.stage === "rate_limited") {
+          panel.append(node(
+            "p",
+            "availability-note",
+            "The provider rejected the last request with HTTP 429. No automatic retry was made. Wait for the rate-limit window to clear, then resume; completed audio remains cached and the rejected request does not count against the approved request ceiling.",
+          ));
+        }
         panel.append(node(
           "p",
           "availability-note",
