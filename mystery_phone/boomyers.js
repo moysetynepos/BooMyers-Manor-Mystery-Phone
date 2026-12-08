@@ -115,6 +115,16 @@
   let directDialRecoveryRequired = false;
   let selectedPackages = [];
   let importReportAvailable = false;
+  let batchAdventureFile = null;
+  let batchProductionFile = null;
+  let batchAudioScriptFile = null;
+  let batchPlan = null;
+  let batchJob = null;
+  let batchMode = "mock";
+  let batchError = "";
+  let batchBusy = false;
+  let batchJobsLoaded = false;
+  let batchPollingTimer = null;
   let busy = false;
   let currentPage = "dashboard";
   let lastNotificationTimer = null;
@@ -2692,7 +2702,12 @@
     app.append(node(
       "p",
       "availability-note",
-      "Separate voice, music, effects and atmosphere collections are not available here. No audio production or regeneration was started.",
+      "Authored-script batch planning and production controls are available in the Production Office. Normal gameplay remains prepared-only and offline.",
+    ));
+    app.append(button(
+      "Open Production Office",
+      "button-secondary button-wide",
+      () => goto("production"),
     ));
   }
 
@@ -2714,7 +2729,8 @@
 
   function renderProduction() {
     app.replaceChildren();
-    app.append(sectionHeading("package", "The Production Office", "Import complete, validated prepared adventures."));
+    app.append(sectionHeading("package", "The Production Office", "Produce reviewed authored-script audio or import complete prepared adventures."));
+    renderBatchProduction();
     const registry = card("Prepared library", null);
     registry.append(
       statusRow("Ready adventures", String(state.library.ready)),
@@ -2780,6 +2796,406 @@
       importCard.append(reportButton);
     }
     app.append(importCard);
+  }
+
+  function batchJsonPicker(title, accept, onChange) {
+    const label = node("label", "file-picker");
+    label.append(node("span", "", title));
+    const input = node("input");
+    input.type = "file";
+    input.accept = accept;
+    input.disabled = batchBusy;
+    input.setAttribute("aria-label", title);
+    input.addEventListener("change", () => {
+      onChange(input.files?.[0] || null);
+      renderProduction();
+    });
+    label.append(input);
+    return label;
+  }
+
+  function renderBatchProduction() {
+    const info = state?.production_office || {};
+    const panel = card("Authored-Script Audio Production", null);
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Planning is network-free. Mock and approved local-asset runs make no provider requests. Paid advance production is disabled unless this installation explicitly enables it; gameplay never calls a provider.",
+    ));
+    panel.append(
+      batchJsonPicker(
+        "Choose reviewed adventure JSON",
+        ".json,application/json",
+        (file) => { batchAdventureFile = file; },
+      ),
+      batchJsonPicker(
+        "Optional production instructions JSON",
+        ".json,application/json",
+        (file) => { batchProductionFile = file; },
+      ),
+      batchJsonPicker(
+        "Optional authored audio script JSON",
+        ".json,application/json",
+        (file) => { batchAudioScriptFile = file; },
+      ),
+    );
+    const planButton = button(
+      batchBusy ? "Planning…" : "Create Network-Free Plan",
+      "button-primary button-wide",
+      createBatchPlan,
+      { disabled: batchBusy || !batchAdventureFile },
+    );
+    panel.append(planButton);
+    if (batchError) {
+      panel.append(node("p", "error-message", batchError));
+    }
+    if (batchPlan) {
+      panel.append(
+        node("h3", "section-heading", "Reviewed plan"),
+        statusRow("Playback events", String(batchPlan.event_count)),
+        statusRow("Planned provider requests", String(batchPlan.request_count)),
+        statusRow(
+          "Known Lyria estimate",
+          `$${Number(batchPlan.estimated_cost_usd?.known_lyria_usd || 0).toFixed(2)}`,
+        ),
+        node("p", "muted-copy", `Plan hash: ${batchPlan.plan_hash}`),
+      );
+      if (batchPlan.special_event) {
+        panel.append(node(
+          "p",
+          "availability-note",
+          "Special-event packages remain inactive and await separate explicit publication.",
+        ));
+      }
+      panel.append(button(
+        "Download Plan Report",
+        "button-secondary button-wide",
+        () => downloadFile(
+          `api/batch-production/plans/${batchPlan.plan_hash}/report`,
+          `audio-production-plan-${batchPlan.plan_hash.slice(0, 12)}.txt`,
+        ),
+      ));
+    }
+    const canStart = batchPlan || batchJob?.status === "paused";
+    if (canStart && (
+      !batchJob?.job_id
+      || batchJob.status === "paused"
+      || ["completed", "needs_review", "failed", "billing_uncertain", "cancelled"].includes(batchJob.status)
+    )) {
+      const modeLabel = node("div", "field-label", "Production mode");
+      const pausedMode = batchJob?.status === "paused";
+      const selectedMode = pausedMode ? (batchJob.mode || "mock") : batchMode;
+      const mode = node("div", "segmented-control");
+      mode.setAttribute("role", "group");
+      mode.setAttribute("aria-label", "Production mode");
+      for (const [value, label] of [
+        ["mock", "Offline mock rehearsal"],
+        ["offline-assets", "Approved local assets only"],
+        ["execute", "Paid provider production"],
+      ]) {
+        const option = button(label, "segment-button", () => {
+          if (pausedMode) return;
+          batchMode = value;
+          renderProduction();
+        }, {
+          disabled: (pausedMode && value !== selectedMode)
+            || (value === "execute" && info.provider_execution_enabled !== true),
+        });
+        option.setAttribute("aria-pressed", String(value === selectedMode));
+        mode.append(option);
+      }
+      modeLabel.append(mode);
+      const maxRequests = node("input", "form-input");
+      maxRequests.type = "number";
+      maxRequests.min = "0";
+      maxRequests.max = "10000";
+      maxRequests.step = "1";
+      maxRequests.value = String(
+        batchJob?.max_provider_requests ?? batchJob?.max_requests ?? batchPlan?.request_count ?? 0,
+      );
+      maxRequests.id = "batch-max-requests";
+      maxRequests.setAttribute("aria-label", "Maximum provider requests");
+      const maxLabel = node("label", "field-label", "Maximum provider requests");
+      maxLabel.append(maxRequests);
+      const approvalLabel = node("label", "checkbox-row");
+      const approval = node("input");
+      approval.type = "checkbox";
+      approval.id = "batch-paid-approval";
+      approvalLabel.append(
+        approval,
+        node("span", "", "I explicitly approve paid provider spend for this exact plan."),
+      );
+      panel.append(modeLabel, maxLabel, approvalLabel);
+      const actionButton = button(
+        batchJob?.status === "paused" ? "Resume Production" : "Start Production",
+        "button-primary button-wide",
+        batchJob?.status === "paused" ? resumeBatchJob : startBatchJob,
+        {
+          disabled: batchBusy || (
+            selectedMode === "execute"
+            && (
+              info.provider_execution_enabled !== true
+              || !approval.checked
+              || !Number.isInteger(Number(maxRequests.value))
+              || Number(maxRequests.value) < (
+                pausedMode
+                  ? (batchJob.max_provider_requests ?? batchJob.max_requests)
+                  : batchPlan.request_count
+              )
+            )
+          ),
+        },
+      );
+      const refreshActionState = () => {
+        const execute = selectedBatchMode() === "execute";
+        const required = pausedMode
+          ? (batchJob.max_provider_requests ?? batchJob.max_requests)
+          : batchPlan?.request_count;
+        actionButton.disabled = batchBusy || (
+          execute
+          && (
+            info.provider_execution_enabled !== true
+            || !approval.checked
+            || !Number.isInteger(Number(maxRequests.value))
+            || Number(maxRequests.value) < required
+          )
+        );
+      };
+      maxRequests.addEventListener("input", refreshActionState);
+      approval.addEventListener("change", refreshActionState);
+      panel.append(actionButton);
+    }
+    if (batchJob?.job_id) {
+      panel.append(
+        node("h3", "section-heading", "Production progress"),
+        statusRow("Status", String(batchJob.status || "unknown")),
+        statusRow("Stage", String(batchJob.stage || "queued")),
+        statusRow(
+          "Completed items",
+          `${batchJob.completed_items || 0} / ${batchJob.total_items || 0}`,
+        ),
+        statusRow(
+          "Provider requests started",
+          String(batchJob.requests_started || 0),
+        ),
+        node("p", "muted-copy", batchJob.next_action || ""),
+      );
+      if (["queued", "running", "pause_requested"].includes(batchJob.status)) {
+        panel.append(button(
+          "Pause Safely",
+          "button-secondary button-wide",
+          pauseBatchJob,
+          { disabled: batchBusy },
+        ));
+        panel.append(button(
+          "Cancel Safely",
+          "button-quiet button-wide",
+          cancelBatchJob,
+          { disabled: batchBusy },
+        ));
+      }
+      if (batchJob.status === "paused") {
+        panel.append(node(
+          "p",
+          "availability-note",
+          "The batch is safely paused. Resume requires fresh explicit approval if paid production was selected.",
+        ));
+      }
+      if (batchJob.report_available) {
+        panel.append(button(
+          "Download Spoiler-Free Report",
+          "button-secondary button-wide",
+          () => downloadFile(
+            `api/batch-production/jobs/${batchJob.job_id}/report`,
+            `audio-production-${batchJob.job_id}-report.txt`,
+          ),
+        ));
+      }
+      if (batchJob.package_available) {
+        panel.append(button(
+          "Download Production Review Report",
+          "button-secondary button-wide",
+          () => downloadFile(
+            `api/batch-production/jobs/${batchJob.job_id}/production-review-report`,
+            `production-review-report-${batchJob.job_id}.json`,
+          ),
+        ));
+      }
+      if (batchJob.package_available) {
+        panel.append(button(
+          "Download Prepared Package",
+          "button-secondary button-wide",
+          () => downloadFile(
+            `api/batch-production/jobs/${batchJob.job_id}/package`,
+            `prepared-adventure-${batchJob.job_id}.zip`,
+          ),
+        ));
+      }
+    }
+    app.append(panel);
+    if (!batchJobsLoaded && !batchJob) loadRecentBatchJobs();
+    if (batchJob && ["queued", "running", "pause_requested"].includes(batchJob.status)) {
+      scheduleBatchProgress();
+    }
+  }
+
+  async function readBatchJson(file) {
+    if (!file) return undefined;
+    try {
+      const value = JSON.parse(await file.text());
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error("Choose a JSON object.");
+      }
+      return value;
+    } catch (error) {
+      throw new Error(error instanceof SyntaxError ? "A selected JSON file is invalid." : error.message);
+    }
+  }
+
+  async function createBatchPlan() {
+    if (batchBusy || !batchAdventureFile) return;
+    batchBusy = true;
+    batchError = "";
+    renderProduction();
+    try {
+      const adventure = await readBatchJson(batchAdventureFile);
+      const production = await readBatchJson(batchProductionFile) || {};
+      if (batchAudioScriptFile) {
+        if (production.audio_script) {
+          throw new Error("Provide the authored audio script in one file only.");
+        }
+        production.audio_script = await readBatchJson(batchAudioScriptFile);
+      }
+      batchPlan = await api("api/batch-production/plan", {
+        method: "POST",
+        body: JSON.stringify({ adventure, production }),
+      });
+      batchJob = null;
+    } catch (error) {
+      batchError = error.message || "The network-free plan could not be created.";
+    } finally {
+      batchBusy = false;
+      renderProduction();
+    }
+  }
+
+  function selectedBatchMode() {
+    return batchJob?.status === "paused" ? (batchJob.mode || "mock") : batchMode;
+  }
+
+  async function startBatchJob() {
+    if (batchBusy || !batchPlan) return;
+    const mode = selectedBatchMode();
+    const approve = document.getElementById("batch-paid-approval")?.checked === true;
+    const maxRequests = Number(document.getElementById("batch-max-requests")?.value);
+    if (mode === "execute" && (!approve || !Number.isInteger(maxRequests) || maxRequests < batchPlan.request_count)) {
+      batchError = "Paid production needs the explicit approval checkbox and a sufficient hard request ceiling.";
+      renderProduction();
+      return;
+    }
+    batchBusy = true;
+    batchError = "";
+    renderProduction();
+    try {
+      batchJob = await api("api/batch-production/jobs", {
+        method: "POST",
+        body: JSON.stringify({
+          plan_hash: batchPlan.plan_hash,
+          mode,
+          approve_paid_spend: mode === "execute" && approve,
+          max_provider_requests: Number.isInteger(maxRequests) ? maxRequests : 0,
+        }),
+      });
+      scheduleBatchProgress();
+    } catch (error) {
+      batchError = error.message || "The batch could not be started.";
+    } finally {
+      batchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function resumeBatchJob() {
+    if (batchBusy || !batchJob?.job_id) return;
+    const mode = batchJob.mode || "mock";
+    const approve = document.getElementById("batch-paid-approval")?.checked === true;
+    const maxRequests = Number(document.getElementById("batch-max-requests")?.value);
+    if (mode === "execute" && (!approve || maxRequests !== (batchJob.max_provider_requests ?? batchJob.max_requests))) {
+      batchError = "Resume requires renewed explicit approval for the same plan and request ceiling.";
+      renderProduction();
+      return;
+    }
+    batchBusy = true;
+    batchError = "";
+    renderProduction();
+    try {
+      batchJob = await api(`api/batch-production/jobs/${batchJob.job_id}/resume`, {
+        method: "POST",
+        body: JSON.stringify({
+          plan_hash: batchJob.plan_hash,
+          approve_paid_spend: mode === "execute" && approve,
+          max_provider_requests: maxRequests,
+        }),
+      });
+      scheduleBatchProgress();
+    } catch (error) {
+      batchError = error.message || "The paused batch could not be resumed.";
+    } finally {
+      batchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function batchAction(action) {
+    if (batchBusy || !batchJob?.job_id) return;
+    batchBusy = true;
+    batchError = "";
+    try {
+      batchJob = await api(
+        `api/batch-production/jobs/${batchJob.job_id}/${action}`,
+        { method: "POST" },
+      );
+    } catch (error) {
+      batchError = error.message || `The batch could not be ${action}ed.`;
+    } finally {
+      batchBusy = false;
+      renderProduction();
+    }
+  }
+
+  function pauseBatchJob() { return batchAction("pause"); }
+  function cancelBatchJob() { return batchAction("cancel"); }
+
+  async function loadRecentBatchJobs() {
+    batchJobsLoaded = true;
+    try {
+      const jobs = await api("api/batch-production/jobs");
+      if (currentPage !== "production" || !Array.isArray(jobs)) return;
+      batchJob = [...jobs].reverse().find((job) =>
+        ["queued", "running", "pause_requested", "paused"].includes(job.status),
+      ) || null;
+      renderProduction();
+    } catch (_error) {
+      // The Production Office remains usable for planning if progress is unavailable.
+    }
+  }
+
+  function scheduleBatchProgress() {
+    if (!batchJob?.job_id || currentPage !== "production") return;
+    clearTimeout(batchPollingTimer);
+    batchPollingTimer = setTimeout(async () => {
+      const jobId = batchJob?.job_id;
+      if (!jobId || currentPage !== "production") return;
+      try {
+        const progress = await api(`api/batch-production/jobs/${jobId}/progress`);
+        if (batchJob?.job_id !== jobId) return;
+        batchJob = progress;
+        if (currentPage === "production") renderProduction();
+      } catch (error) {
+        batchError = error.message || "Batch progress is temporarily unavailable.";
+        if (currentPage === "production") renderProduction();
+      }
+    }, 1000);
   }
 
   function formatBytes(value) {

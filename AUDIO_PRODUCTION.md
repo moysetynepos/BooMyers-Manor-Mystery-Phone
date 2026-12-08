@@ -4,9 +4,60 @@
 > library capabilities. Its historical generated-dialogue examples do not
 > describe normal gameplay. Ordinary play uses complete local prepared
 > adventures and makes no provider request or external sound acquisition.
-> Assignment 24 does not implement the complete authored-script workflow;
-> future adaptation is scoped to Assignment 26. See
-> [`DEVELOPMENT_BASELINE.md`](DEVELOPMENT_BASELINE.md).
+
+## Assignment 26 authored-script batch production
+
+The batch tool is advance-production-only. It reuses the prepared-adventure
+engine, package validator, and local audio library; ordinary gameplay remains
+prepared-only, offline, and provider-free.
+
+Create a network-free plan:
+
+```console
+python produce_adventure_audio.py reviewed-adventure.json --mode plan
+```
+
+Run a deterministic rehearsal or use only approved local recordings with
+`--mode mock` or `--mode offline-assets`. An optional authored event-script
+JSON can be supplied with `--audio-script script.json`; it is validated and
+preserved inside the package as `sources/audio_script.json`, but is never
+copied into spoiler-free reports.
+
+Paid production is disabled unless both the installation and the invocation
+explicitly enable it. After reviewing the exact plan hash and request count,
+the required arguments are:
+
+```console
+python produce_adventure_audio.py reviewed-adventure.json --mode execute \
+  --enable-provider-execution --approve-paid-spend \
+  --plan-hash <exact-plan-sha256> --max-requests <approved-request-ceiling>
+```
+
+`--enable-provider-execution` is an additional local installation gate; the
+three approval arguments are still required. Compatibility aliases are
+`--confirm-spend`, `--approved-plan-hash`, and `--hard-request-limit`.
+Requests are individually checkpointed, capped by the client, and never
+automatically retried after a billing-uncertain outcome. The authenticated
+Home Assistant ingress Production Office exposes the same planning, approval,
+progress, pause/resume, package, human-readable report, and packaged
+`sources/production-review-report.json` download using relative API paths.
+
+With `--data-root` pointing at the installation data directory (normally
+`/data` in the add-on), active job checkpoints are stored at
+`<data-root>/preparation-progress/<job_id>.json` and uncertain-generation
+records at `<data-root>/generation-recovery/<job_id>.json`. Existing checkpoints
+in the prior `batch_production/jobs` and `batch_production/generation-recovery`
+locations are migrated when possible; plans, cache entries, packages, and
+human-readable reports remain under `<data-root>/batch_production`.
+
+Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
+`transition`/`motif`/`sting` (1–4 seconds), `success_closing` (5–12 seconds),
+or `failure_closing` (3–10 seconds). The seven SFX anchors are
+`scene_opening`, `before_dialogue`, `between_segments`, `character_arrival`,
+`after_dialogue`, `scene_ending`, and `dramatic_interruption`. Dialogue pauses
+default to 300 ms and are configurable; looped ambience uses an equal-power
+150 ms crossfade and supports either ducked under-dialogue playback or
+between-dialogue-only playback in gaps longer than 600 ms.
 
 ## What this feature does
 

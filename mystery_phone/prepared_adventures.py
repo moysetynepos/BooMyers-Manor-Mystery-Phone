@@ -1622,7 +1622,11 @@ class PreparedAdventureStore:
                     or not SHA256_PATTERN.fullmatch(info["content_sha256"])
                     or not isinstance(info.get("file_hashes"), dict)
                     or not info["file_hashes"]
-                    or info.get("validation_status") != "ready"
+                    or info.get("validation_status") not in {"ready", "needs_review"}
+                    or (
+                        info.get("validation_status") == "needs_review"
+                        and info.get("enabled") is not False
+                    )
                     or not isinstance(info.get("publication_status"), str)
                     or info["publication_status"] not in {
                         "published", "awaiting_explicit_publication",
@@ -1650,6 +1654,12 @@ class PreparedAdventureStore:
                 or (
                     record["active_revision"] is not None
                     and str(record["active_revision"]) not in revision_keys
+                )
+                or (
+                    record["active_revision"] is not None
+                    and record["revisions"][str(record["active_revision"])][
+                        "validation_status"
+                    ] != "ready"
                 )
             ):
                 raise PreparedAdventureError(
@@ -1806,6 +1816,41 @@ class PreparedAdventureStore:
                 "retry_possible": True,
                 "next_action": "Complete the authored-script preparation pipeline and export a new package.",
             }
+        readiness_status = "ready"
+        review_document = files.get("sources/production-review-report.json")
+        if review_document is not None:
+            review_report = _strict_json(
+                review_document,
+                field="sources/production-review-report.json",
+            )
+            if (
+                not isinstance(review_report, dict)
+                or type(review_report.get("schema_version")) is not int
+                or review_report.get("schema_version") != 1
+                or not isinstance(review_report.get("outcome"), str)
+                or review_report.get("outcome")
+                not in {"ready_for_import", "needs_review"}
+                or type(review_report.get("activation_blocked")) is not bool
+                or (
+                    review_report.get("outcome") == "needs_review"
+                    and review_report.get("activation_blocked") is not True
+                )
+                or (
+                    review_report.get("outcome") == "ready_for_import"
+                    and review_report.get("activation_blocked") is not False
+                )
+            ):
+                raise PreparedAdventureError(
+                    "production_review_report_invalid",
+                    "The production review report has an invalid or contradictory readiness state.",
+                    affected_file="sources/production-review-report.json",
+                    expected="schema version 1 with matching outcome and activation guard",
+                    actual="invalid readiness metadata",
+                    stage="review",
+                    next_action="Preserve the package and regenerate its production review report.",
+                )
+            if review_report["outcome"] == "needs_review":
+                readiness_status = "needs_review"
 
         self.root.mkdir(parents=True, exist_ok=True)
         with self._locked():
@@ -1850,11 +1895,15 @@ class PreparedAdventureStore:
                             "adventure_id": adventure_id,
                             "revision": revision,
                             "import_operation_status": "already_available",
-                            "validation_status": "ready",
+                            "validation_status": old_revision.get(
+                                "validation_status", "ready"
+                            ),
                             "publication_status": old_revision.get(
                                 "publication_status", "not_published"
                             ),
-                            "playback_readiness": "ready",
+                            "playback_readiness": old_revision.get(
+                                "validation_status", "ready"
+                            ),
                             "failed_condition": None,
                             "existing_content_preserved": True,
                             "retry_possible": False,
@@ -1926,20 +1975,27 @@ class PreparedAdventureStore:
                 revisions[str(revision)] = {
                     "content_sha256": fingerprint,
                     "file_hashes": file_hashes,
-                    "validation_status": "ready",
+                    "validation_status": readiness_status,
                     "publication_status": publication_status,
                     "imported_at": _now_utc(),
                     "required_event_count": len(
                         required_playback_events(adventure["case"])
                     ),
-                    "enabled": adventure["event_kind"] == "ordinary",
+                    "enabled": (
+                        adventure["event_kind"] == "ordinary"
+                        and readiness_status == "ready"
+                    ),
                 }
                 active_revision = (
                     existing.get("active_revision") if existing else None
                 )
-                if adventure["event_kind"] == "ordinary" and (
-                    active_revision is None
-                    or revision > highest_existing_revision
+                if (
+                    adventure["event_kind"] == "ordinary"
+                    and readiness_status == "ready"
+                    and (
+                        active_revision is None
+                        or revision > highest_existing_revision
+                    )
                 ):
                     active_revision = revision
                 registry["adventures"][adventure_id] = {
@@ -1948,7 +2004,13 @@ class PreparedAdventureStore:
                     "difficulty": metadata["difficulty"],
                     "title": metadata["title"],
                     "description": metadata["description"],
-                    "enabled": adventure["event_kind"] == "ordinary",
+                    "enabled": (
+                        adventure["event_kind"] == "ordinary"
+                        and (
+                            readiness_status == "ready"
+                            or bool(existing and existing.get("enabled"))
+                        )
+                    ),
                     "active_revision": active_revision,
                     "played_at": existing.get("played_at") if existing else None,
                     "played_revisions": (
@@ -1967,14 +2029,16 @@ class PreparedAdventureStore:
             "adventure_id": adventure_id,
             "revision": revision,
             "import_operation_status": "imported",
-            "validation_status": "ready",
+            "validation_status": readiness_status,
             "publication_status": publication_status,
-            "playback_readiness": "ready",
+            "playback_readiness": readiness_status,
             "failed_condition": None,
             "existing_content_preserved": True,
             "retry_possible": False,
             "next_action": (
-                "No action is required."
+                "The production report requires a local quality review; this revision was stored inactive."
+                if readiness_status == "needs_review"
+                else "No action is required."
                 if publication_status == "published"
                 else "An administrator must explicitly publish and separately activate this special event."
             ),

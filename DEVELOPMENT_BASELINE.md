@@ -1,10 +1,11 @@
 # BooMyers Manor Mystery Phone — current architecture
 
-**Status:** Authoritative project specification, Assignments 25–25B
+**Status:** Authoritative project specification, Assignments 25–26
 **Verified Assignment 24 merge:** `3867b55956e531e6e125adbabb66039ca469991f` (PR #45)
 **Assignment 24 development commit:** `ab66810d60b1fb39e03d276b790569f669b0a56d`
-**Current implementation:** Assignment 25B source branch; not an owner installation
-**Last specification update:** 6 December 2026
+**Accepted Assignment 25C baseline:** PR #47, HEAD `d7c57e6`
+**Current assignment:** Assignment 26 source implementation; not an owner installation
+**Last specification update:** 7 December 2026
 
 This document supersedes earlier requirements that ordinary gameplay generate
 stories, puzzles, or speech live. Historical experiment and production notes
@@ -37,8 +38,9 @@ generation.
 ## 2. Verified baseline and implementation status
 
 Assignment 25 starts from the integrated Assignment 24 merge shown above, not
-from its development commit. The following distinctions apply to the current
-source branch:
+from its development commit. Assignment 25C (PR #47, HEAD `d7c57e6`) is the
+accepted source baseline for Assignment 26; repository work does not constitute
+an owner installation. The following distinctions apply to that baseline:
 
 | Area | Current status |
 | --- | --- |

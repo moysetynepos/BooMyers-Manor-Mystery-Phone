@@ -1004,7 +1004,9 @@ class AudioLibrary:
                     tail = [previous] * (output_count - output_index)
                     output_file.writeframes(struct.pack(f"<{len(tail)}h", *tail))
 
-    def _convert_telephone(self, source, destination, gain_db=0.0):
+    def _convert_telephone(
+        self, source, destination, gain_db=0.0, *, resource_bounded=False
+    ):
         if (
             isinstance(gain_db, bool)
             or not isinstance(gain_db, (int, float))
@@ -1018,10 +1020,12 @@ class AudioLibrary:
                 "-v", "error",
                 "-nostdin",
                 "-y",
+                *(["-threads", "1"] if resource_bounded else []),
                 "-i", os.fspath(source),
                 "-t", str(self.max_duration_seconds),
                 "-map", "0:a:0",
                 "-vn",
+                *(["-threads", "1"] if resource_bounded else []),
                 "-ac", "1",
                 "-ar", str(TELEPHONE_FORMAT["sample_rate_hz"]),
                 "-af",
@@ -1108,7 +1112,14 @@ class AudioLibrary:
             "measurement": "Telephone derivative peak, RMS, digital silence, and full-scale sample ratio.",
         }
 
-    def validate_audio_candidate(self, content, filename, telephone_gain_db=0.0):
+    def validate_audio_candidate(
+        self,
+        content,
+        filename,
+        telephone_gain_db=0.0,
+        *,
+        resource_bounded=False,
+    ):
         """Decode and inspect a candidate without registering it in the catalogue."""
         if not isinstance(content, bytes) or not content:
             raise AudioLibraryError("An audio file is required.")
@@ -1124,7 +1135,12 @@ class AudioLibrary:
             telephone = Path(directory) / "telephone.wav"
             source.write_bytes(content)
             technical = self._probe_audio(source, len(content))
-            self._convert_telephone(source, telephone, telephone_gain_db)
+            self._convert_telephone(
+                source,
+                telephone,
+                telephone_gain_db,
+                resource_bounded=resource_bounded,
+            )
             quality = self._inspect_telephone(telephone)
             technical["telephone_file_size_bytes"] = telephone.stat().st_size
             technical["quality"] = quality

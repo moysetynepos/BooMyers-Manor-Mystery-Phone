@@ -790,6 +790,7 @@ class BooMyersApplication:
                     ).strip()
                 )
             ),
+            "production_office": self.production_office(),
         }
         if fixture is not None:
             result["silent_test_fixture"] = {
@@ -804,6 +805,7 @@ class BooMyersApplication:
                 "ready" if catalog["summary"]["ready"] else "no ready adventures"
             )
             return result
+
         if state.get("game_mode") != "prepared":
             result["active_adventure"] = {
                 "status": "protected session unavailable",
@@ -889,6 +891,32 @@ class BooMyersApplication:
                 "was preserved; use Replay Scene after the recording is repaired."
             )
         return result
+
+    def production_office(self):
+        """Return spoiler-free links and safeguards for authenticated batch tools."""
+        return {
+            "plan_endpoint": "api/batch-production/plan",
+            "jobs_endpoint": "api/batch-production/jobs",
+            "plan_report_endpoint": "api/batch-production/plans/{plan_hash}/report",
+            "job_report_endpoint": "api/batch-production/jobs/{job_id}/report",
+            "package_endpoint": "api/batch-production/jobs/{job_id}/package",
+            "production_review_report_endpoint": (
+                "api/batch-production/jobs/{job_id}/production-review-report"
+            ),
+            "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
+            "provider_execution_enabled": (
+                self.options.get("batch_audio_execution_enabled") is True
+            ),
+            "provider_execution_requires_approval": True,
+            "approve_paid_spend_required": True,
+            "plan_hash_required": True,
+            "max_requests_required": True,
+            "max_provider_requests_required": True,
+            "pause_resume_supported": True,
+            "spoiler_free_reports": True,
+            "ordinary_gameplay_provider_access": False,
+            "special_events_automatically_activated": False,
+        }
 
     def _silent_test_fixture(self):
         fixture = self._store().public_adventure(SILENT_TEST_ADVENTURE_ID)

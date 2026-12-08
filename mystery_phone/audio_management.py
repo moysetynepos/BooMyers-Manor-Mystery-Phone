@@ -38,6 +38,7 @@ if __package__:
         reusable_speech_text_sha256,
     )
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
+    from .batch_producer import BatchProducer, BatchProductionError
 else:
     import creative_resources
     from mobile_interface import (
@@ -59,6 +60,7 @@ else:
         reusable_speech_text_sha256,
     )
     from audio_preparation import AudioPreparationError, AudioPreparationManager
+    from batch_producer import BatchProducer, BatchProductionError
 
 
 LOG = logging.getLogger("boomyers_audio_library")
@@ -329,6 +331,7 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         mobile_notification_dispatcher=None,
         silent_test_lock=None,
         silent_test_delivery_active=None,
+        batch_producer=None,
     ):
         super().__init__(address, handler_class)
         self.library = library
@@ -341,6 +344,17 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.preparation = preparation_manager or AudioPreparationManager(
             library, engine
         )
+        self.batch_producer = batch_producer
+        if self.batch_producer is None and hasattr(engine, "BASE_DIR"):
+            self.batch_producer = BatchProducer(
+                library,
+                Path(engine.BASE_DIR),
+                store=(
+                    engine._prepared_store()
+                    if callable(getattr(engine, "_prepared_store", None))
+                    else None
+                ),
+            )
         self.mobile_application = (
             BooMyersApplication(
                 engine,
@@ -460,12 +474,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def _path(self):
         return self._ingress_request_path() or "/"
 
-    def _json_body(self):
+    def _json_body(self, maximum=MAX_JSON_BYTES):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("Request size is invalid.") from None
-        if length <= 0 or length > MAX_JSON_BYTES:
+        if length <= 0 or length > maximum:
             raise ValueError("Request body is empty or too large.")
         try:
             raw = self.rfile.read(length)
@@ -1185,6 +1199,74 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._send_json(200, self._options())
+        batch_plan_report = re.fullmatch(
+            r"/api/batch-production/plans/([a-f0-9]{64})/report",
+            path,
+        )
+        if batch_plan_report:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = self.server.batch_producer.get_plan_report(
+                batch_plan_report.group(1)
+            )
+            if report is None:
+                return self._send_error(404, "No spoiler-free plan report is available.")
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"audio-production-plan-{batch_plan_report.group(1)[:12]}.txt",
+            )
+        batch_job_match = re.fullmatch(
+            r"/api/batch-production/jobs/([a-f0-9]{32})(?:/(report|package|progress|production-review-report))?",
+            path,
+        )
+        if batch_job_match:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job_id, resource = batch_job_match.groups()
+            if resource == "report":
+                report = self.server.batch_producer.get_report(job_id)
+                if report is None:
+                    return self._send_error(404, "No spoiler-free batch report is available.")
+                return self._send_download(
+                    report,
+                    "text/plain; charset=utf-8",
+                    f"audio-production-{job_id}-report.txt",
+                )
+            if resource == "package":
+                package = self.server.batch_producer.get_package(job_id)
+                if package is None:
+                    return self._send_error(404, "No reviewed batch package is available.")
+                return self._send_download(
+                    package,
+                    "application/zip",
+                    f"prepared-adventure-{job_id}.zip",
+                )
+            if resource == "production-review-report":
+                report = self.server.batch_producer.get_production_review_report(
+                    job_id
+                )
+                if report is None:
+                    return self._send_error(
+                        404,
+                        "No packaged spoiler-free production review report is available.",
+                    )
+                return self._send_download(
+                    report,
+                    "application/json; charset=utf-8",
+                    f"production-review-report-{job_id}.json",
+                )
+            progress = self.server.batch_producer.get_job(job_id)
+            if progress is None:
+                return self._send_error(404, "Batch production job not found.")
+            return self._send_json(200, progress)
+        if path == "/api/batch-production/jobs":
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            return self._send_json(
+                200,
+                self.server.batch_producer.list_jobs(),
+            )
         if path == "/api/diagnostics":
             return self._send_json(200, self.server.library.storage_usage())
         if path == "/api/attributions.csv":
@@ -1321,6 +1403,159 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         path = self._path()
         if self._serve_boomyers_post(path) is not False:
             return
+        if path == "/api/batch-production/plan":
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(
+                    maximum=prepared_adventures.MAX_JSON_BYTES
+                )
+                if set(body) - {"adventure", "production"}:
+                    raise BatchProductionError(
+                        "request_fields_invalid",
+                        "The batch plan request contains unsupported fields.",
+                    )
+                if not isinstance(body.get("adventure"), dict):
+                    raise BatchProductionError(
+                        "authored_source_invalid",
+                        "An authored adventure object is required.",
+                    )
+                plan = self.server.batch_producer.create_plan(
+                    body["adventure"],
+                    body.get("production"),
+                )
+            except BatchProductionError as error:
+                return self._send_json(400, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                })
+            except (OSError, ValueError):
+                return self._send_error(400, "The batch plan could not be validated.")
+            return self._send_json(200, plan)
+        if path == "/api/batch-production/jobs":
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body()
+                if set(body) - {
+                    "plan_hash",
+                    "mode",
+                    "confirm_spend",
+                    "approved_plan_hash",
+                    "hard_request_limit",
+                    "approve_paid_spend",
+                    "max_requests",
+                    "max_provider_requests",
+                }:
+                    raise BatchProductionError(
+                        "request_fields_invalid",
+                        "The batch job request contains unsupported fields.",
+                    )
+                if (
+                    body.get("mode") == "execute"
+                    and self.server.options.get("batch_audio_execution_enabled") is not True
+                ):
+                    raise BatchProductionError(
+                        "provider_execution_disabled",
+                        "Live provider execution is disabled in this installation.",
+                    )
+                job = self.server.batch_producer.start_job(
+                    body.get("plan_hash"),
+                    mode=body.get("mode", "plan"),
+                    confirm_spend=(
+                        body.get("approve_paid_spend") is True
+                        or body.get("confirm_spend") is True
+                    ),
+                    approved_plan_hash=(
+                        body.get("approved_plan_hash")
+                        or body.get("plan_hash")
+                    ),
+                    hard_request_limit=body.get(
+                        "max_provider_requests",
+                        body.get(
+                            "max_requests",
+                            body.get("hard_request_limit"),
+                        ),
+                    ),
+                )
+            except BatchProductionError as error:
+                status = 409 if error.code in {"worker_busy", "spend_approval_required"} else 400
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                })
+            except (OSError, ValueError):
+                return self._send_error(400, "The batch job could not be started.")
+            return self._send_json(202, job)
+        batch_action_match = re.fullmatch(
+            r"/api/batch-production/jobs/([a-f0-9]{32})/(pause|resume|cancel)",
+            path,
+        )
+        if batch_action_match:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job_id, action = batch_action_match.groups()
+            try:
+                if action == "pause":
+                    result = self.server.batch_producer.pause_job(job_id)
+                elif action == "cancel":
+                    result = self.server.batch_producer.cancel_job(job_id)
+                else:
+                    job = self.server.batch_producer.get_job(job_id)
+                    if (
+                        job
+                        and job.get("mode") == "execute"
+                        and self.server.options.get(
+                            "batch_audio_execution_enabled"
+                        ) is not True
+                    ):
+                        raise BatchProductionError(
+                            "provider_execution_disabled",
+                            "Live provider execution is disabled in this installation.",
+                        )
+                    body = self._json_body()
+                    if set(body) - {
+                        "confirm_spend",
+                        "approved_plan_hash",
+                        "hard_request_limit",
+                        "approve_paid_spend",
+                        "plan_hash",
+                        "max_requests",
+                        "max_provider_requests",
+                    }:
+                        raise BatchProductionError(
+                            "request_fields_invalid",
+                            "The resume request contains unsupported fields.",
+                        )
+                    result = self.server.batch_producer.resume_job(
+                        job_id,
+                        confirm_spend=(
+                            body.get("approve_paid_spend") is True
+                            or body.get("confirm_spend") is True
+                        ),
+                        approved_plan_hash=(
+                            body.get("plan_hash")
+                            or body.get("approved_plan_hash")
+                        ),
+                        hard_request_limit=body.get(
+                            "max_provider_requests",
+                            body.get(
+                                "max_requests",
+                                body.get("hard_request_limit"),
+                            ),
+                        ),
+                    )
+            except BatchProductionError as error:
+                return self._send_json(409, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                })
+            except (OSError, ValueError):
+                return self._send_error(503, "The batch action could not be completed safely.")
+            return self._send_json(202, result)
         if path == "/api/library/import":
             content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if content_type not in {
@@ -1825,6 +2060,7 @@ def create_server(
     mobile_notification_dispatcher=None,
     silent_test_lock=None,
     silent_test_delivery_active=None,
+    batch_producer=None,
 ):
     return AudioLibraryManagementServer(
         address,
@@ -1840,6 +2076,7 @@ def create_server(
         mobile_notification_dispatcher=mobile_notification_dispatcher,
         silent_test_lock=silent_test_lock,
         silent_test_delivery_active=silent_test_delivery_active,
+        batch_producer=batch_producer,
     )
 
 
