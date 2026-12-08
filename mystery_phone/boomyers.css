@@ -889,6 +889,7 @@ a { color: var(--brass-highlight); }
 .upload-panel { display: grid; gap: 12px; }
 .file-picker {
   display: grid;
+  gap: 8px;
   min-height: 104px;
   place-items: center;
   padding: 14px;
@@ -899,6 +900,7 @@ a { color: var(--brass-highlight); }
   text-align: center;
 }
 .file-picker input { width: 100%; max-width: 100%; color: var(--text-secondary); }
+.file-picker .selected-file-name { display: block; max-width: 100%; text-align: center; }
 .file-picker input::file-selector-button {
   min-height: 42px;
   margin-right: 9px;

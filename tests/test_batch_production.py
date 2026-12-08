@@ -170,6 +170,88 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("plan_hash", plan)
         self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
 
+    def test_one_stage_fogpoint_adventure_plans_complete_17_event_set(self):
+        source = json.loads(
+            (
+                Path(__file__).parent
+                / "fixtures"
+                / "fogpoint-night-watch-test.json"
+            ).read_text(encoding="utf-8")
+        )
+        source["metadata"]["theme_id"] = self.adventure["metadata"]["theme_id"]
+        for puzzle_style in ("witness_contradiction", "logical_elimination"):
+            adventure = json.loads(json.dumps(source))
+            adventure["case"]["stages"][0]["puzzle_style"] = puzzle_style
+            adventure_source = adventure
+            if puzzle_style == "witness_contradiction":
+                adventure_path = self.root / "fogpoint-utf8.json"
+                adventure_path.write_text(
+                    json.dumps(adventure, ensure_ascii=False),
+                    encoding="utf-8-sig",
+                )
+                adventure_source = adventure_path
+            with self.subTest(puzzle_style=puzzle_style), patch(
+                "urllib.request.urlopen",
+                side_effect=AssertionError("network call"),
+            ):
+                plan = self.producer.create_plan(adventure_source)
+            self.assertEqual(plan["event_count"], 17)
+            self.assertTrue(plan["network_free"])
+            self.assertEqual(plan["provider_calls"], 0)
+
+    def test_planner_reports_precise_source_validation_errors(self):
+        source = json.loads(
+            (
+                Path(__file__).parent
+                / "fixtures"
+                / "fogpoint-night-watch-test.json"
+            ).read_text(encoding="utf-8")
+        )
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(source)
+        self.assertEqual(raised.exception.code, "theme_not_selectable")
+        self.assertEqual(
+            str(raised.exception),
+            "The package references an unknown or retired canonical theme.",
+        )
+        failure_reports = sorted(
+            self.producer.reports_root.glob("plan-failure-*.txt")
+        )
+        self.assertIn(
+            "Reason: The package references an unknown or retired canonical theme.",
+            failure_reports[-1].read_text(encoding="utf-8"),
+        )
+
+        invalid_schema = json.loads(json.dumps(source))
+        invalid_schema["unexpected_field"] = True
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(invalid_schema)
+        self.assertEqual(raised.exception.code, "adventure_fields_invalid")
+        self.assertEqual(
+            str(raised.exception),
+            "The adventure source is missing required fields or has unknown top-level fields.",
+        )
+
+        empty_source = self.root / "empty-adventure.json"
+        empty_source.write_bytes(b"")
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(empty_source)
+        self.assertEqual(raised.exception.code, "authored_source_empty")
+        self.assertEqual(
+            str(raised.exception),
+            "The authored adventure source is empty.",
+        )
+
+        invalid_json = self.root / "invalid-adventure.json"
+        invalid_json.write_text("{", encoding="utf-8")
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(invalid_json)
+        self.assertEqual(raised.exception.code, "authored_source_json_invalid")
+        self.assertEqual(
+            str(raised.exception),
+            "The authored adventure source contains invalid JSON at line 1, column 2.",
+        )
+
     def test_legacy_batch_checkpoints_migrate_into_data_root_locations(self):
         data_root = self.root / "data"
         legacy_job_root = data_root / "batch_production" / "jobs"
@@ -221,7 +303,11 @@ class BatchProducerTests(unittest.TestCase):
         )
         with self.assertRaises(BatchProductionError) as raised:
             self.producer.create_plan(adventure)
-        self.assertEqual(raised.exception.code, "editorial_or_puzzle_review_invalid")
+        self.assertEqual(raised.exception.code, "reviews_not_independent")
+        self.assertEqual(
+            str(raised.exception),
+            "Editorial and puzzle review records must identify different reviewers.",
+        )
 
         adventure = json.loads(json.dumps(self.adventure))
         adventure["metadata"]["description"] = "Christmas Eve 2026."
@@ -1330,6 +1416,17 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn('node("div", "segmented-control")', frontend)
         self.assertIn('setAttribute("aria-pressed"', frontend)
         self.assertIn("Open Production Office", frontend)
+        self.assertIn(
+            "function batchJsonPicker(title, accept, selectedFile, onChange)",
+            frontend,
+        )
+        self.assertIn("Selected file (filename unavailable)", frontend)
+        self.assertIn('new TextDecoder("utf-8", { fatal: true })', frontend)
+        self.assertIn("The selected JSON file is empty.", frontend)
+        self.assertIn(
+            ".json,application/json,text/json,text/plain,application/octet-stream",
+            frontend,
+        )
 
 
 if __name__ == "__main__":

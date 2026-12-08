@@ -1,0 +1,101 @@
+{
+  "adventure_id": "fogpoint-night-watch-test",
+  "case": {
+    "bad_ending_villain": "The wireless carrier hum fades into coastal static before the relay box can be opened.",
+    "case_summary": "Wireless watchman Arthur Penrose needs the four-digit combination to a locked brass relay box at Fogpoint Listening Post.",
+    "case_title": "The Fogpoint Night Watch",
+    "failure_endings": [
+      "The line to Fogpoint drops into thick static, leaving Arthur to wait until the relief boat arrives at dawn.",
+      "Too many wrong turns jam the brass lock for the night, though Arthur manages to raise the harbour by signal lamp.",
+      "The coastal wireless loses power in the gale, preserving the cylinder recording for another attempt."
+    ],
+    "operator_intro": "Good evening. Connecting a priority trunk line from Fogpoint Coastal Wireless Station. Please hold the line.",
+    "stages": [
+      {
+        "answer": "9741",
+        "caller_speech": "Thank heavens someone answered! I am Arthur Penrose on night watch at Fogpoint Wireless Post. Captain Bellamy stepped out into the sea fog an hour ago and locked the reserve flare key inside the brass relay box. Before he left, he recorded five lines from tonight's harbour log onto a wax cylinder, with a note saying: 'Set the four dials from largest digit on the left to smallest digit on the right, using only the active reports—leave out the buoy that failed to answer.' Here are the five lines word for word. Line one: Watch began at four o'clock. Line two: Cutter Seven cleared the headland. Line three: Fog bank measured at nine miles out. Line four: Buoy Two failed to answer the bell. Line five: Beacon One lit on the south pier. What four-digit code opens the box?",
+        "hints": [
+          "Bellamy's note tells you to ignore one of the five harbour log lines before choosing your four digits.",
+          "Drop the digit from Line four, where Buoy Two failed to answer, leaving four single digits from the remaining lines.",
+          "Take the four active digits—four, seven, nine, and one—and arrange them from highest to lowest."
+        ],
+        "puzzle_style": "witness_contradiction",
+        "recap": "Captain Bellamy's wax cylinder lists five harbour log lines: four o'clock, Cutter Seven, nine miles out, Buoy Two failing to answer, and Beacon One. Leave out the silent buoy, then put the four active digits in order from largest to smallest.",
+        "solvability_proof": "The five log entries give digits 4, 7, 9, 2, and 1. Excluding Buoy Two leaves active digits 4, 7, 9, and 1. Arranged from largest digit on the left to smallest digit on the right gives 9741.",
+        "stage": 1,
+        "success_transition": [],
+        "wrong_reactions": [
+          "The brass dials click, but the latch stays fast. Four tries left before the mechanism locks.",
+          "No luck—the relay box refuses to budge. Check which line Bellamy told us to leave out.",
+          "Still locked tight, and the sea fog is thickening outside the window. Two tries left.",
+          "Careful—one more wrong code and the brass tumblers will jam until morning."
+        ]
+      }
+    ],
+    "supporting_characters": [
+      "Arthur Penrose"
+    ],
+    "victory_caller": "Got it! The brass latch just clicked open and I have the flare key in hand. Thank you—you have saved the watch tonight.",
+    "victory_operator": "Line confirmed. Fogpoint Station reports the relay box is open and the coastguard signal has been answered."
+  },
+  "characters": [
+    {
+      "id": "switchboard_operator",
+      "name": "The Operator",
+      "performance_direction": "Composed, crisp 1940s British GPO switchboard operator.",
+      "role": "operator",
+      "voice_id": "Kore"
+    },
+    {
+      "id": "arthur_penrose",
+      "name": "Arthur Penrose",
+      "performance_direction": "Earnest, slightly breathless 1940s North East coastal wireless watchman speaking over a crackly line.",
+      "role": "character",
+      "voice_id": "Charon"
+    }
+  ],
+  "event_kind": "ordinary",
+  "metadata": {
+    "description": "A late-night call arrives from a foggy 1940s coastal wireless post after the previous watchman disappears.",
+    "difficulty": 1,
+    "estimated_duration_minutes": 5,
+    "length_category": "short",
+    "theme_id": "1940s_wartime_coastal_wireless",
+    "title": "The Fogpoint Night Watch"
+  },
+  "playback_events": {
+    "directory": { "content_refs": [], "file": "audio/directory.wav" },
+    "ending:failure:1": { "content_refs": [], "file": "audio/ending-failure-1.wav" },
+    "ending:success": { "content_refs": [], "file": "audio/ending-success.wav" },
+    "give_up:1": { "content_refs": [], "file": "audio/give_up-1.wav" },
+    "hint:1:1": { "content_refs": [], "file": "audio/hint-1-1.wav" },
+    "hint:1:2": { "content_refs": [], "file": "audio/hint-1-2.wav" },
+    "hint:1:3": { "content_refs": [], "file": "audio/hint-1-3.wav" },
+    "opening": { "content_refs": [], "file": "audio/opening.wav" },
+    "pause": { "content_refs": [], "file": "audio/pause.wav" },
+    "recap:1": { "content_refs": [], "file": "audio/recap-1.wav" },
+    "replay:1": { "content_refs": [], "file": "audio/replay-1.wav" },
+    "resume:1": { "content_refs": [], "file": "audio/resume-1.wav" },
+    "stage:1": { "content_refs": [], "file": "audio/stage-1.wav" },
+    "wrong:1": { "content_refs": [], "file": "audio/wrong-1.wav" },
+    "wrong:2": { "content_refs": [], "file": "audio/wrong-2.wav" },
+    "wrong:3": { "content_refs": [], "file": "audio/wrong-3.wav" },
+    "wrong:4": { "content_refs": [], "file": "audio/wrong-4.wav" }
+  },
+  "reviews": {
+    "editorial": {
+      "reviewed_at": "2026-12-08T11:00:00Z",
+      "reviewer_id": "editorial-reviewer-1",
+      "scope": "Editorial and 1940s coastal wireless audio-layer test review.",
+      "status": "approved"
+    },
+    "puzzle": {
+      "reviewed_at": "2026-12-08T11:05:00Z",
+      "reviewer_id": "puzzle-reviewer-1",
+      "scope": "Independent answer-blind uniqueness and 8 kHz mono intelligibility audit.",
+      "status": "approved"
+    }
+  },
+  "revision": 1,
+  "shared_assets": []
+}
