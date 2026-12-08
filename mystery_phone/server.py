@@ -106,6 +106,7 @@ def load_options(options_path=OPTIONS_PATH):
         )
     for name, default in (
         ("audio_production_enabled", True),
+        ("batch_audio_execution_enabled", False),
         ("audio_music_enabled", True),
         ("audio_ambience_enabled", True),
         ("audio_sound_effects_enabled", True),

@@ -24,7 +24,10 @@ preserved inside the package as `sources/audio_script.json`, but is never
 copied into spoiler-free reports.
 
 Paid production is disabled unless both the installation and the invocation
-explicitly enable it. After reviewing the exact plan hash and request count,
+explicitly enable it. In the add-on options, `batch_audio_execution_enabled`
+is the explicit paid-production opt-in (default `false`); production also
+requires `audio_production_enabled`, a non-empty `gemini_api_key`, and Silent
+Test Mode to be off. After reviewing the exact plan hash and request count,
 the required arguments are:
 
 ```console
@@ -33,8 +36,8 @@ python produce_adventure_audio.py reviewed-adventure.json --mode execute \
   --plan-hash <exact-plan-sha256> --max-requests <approved-request-ceiling>
 ```
 
-`--enable-provider-execution` is an additional local installation gate; the
-three approval arguments are still required. Compatibility aliases are
+`--enable-provider-execution` is an additional local installation gate for the
+CLI; the three approval arguments are still required. Compatibility aliases are
 `--confirm-spend`, `--approved-plan-hash`, and `--hard-request-limit`.
 Requests are individually checkpointed, capped by the client, and never
 automatically retried after a billing-uncertain outcome. The authenticated
