@@ -102,6 +102,29 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 ):
                     server.load_options(str(self.options_path))
 
+    def test_paid_provider_execution_opt_in_defaults_off_and_is_boolean(self):
+        options, _ = server.load_options(str(self.options_path))
+        self.assertFalse(options["batch_audio_execution_enabled"])
+
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options["batch_audio_execution_enabled"] = True
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertTrue(options["batch_audio_execution_enabled"])
+
+        configured_options["batch_audio_execution_enabled"] = "true"
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "batch_audio_execution_enabled must be enabled or disabled"
+        ):
+            server.load_options(str(self.options_path))
+
     def test_generation_pipeline_option_defaults_to_production_and_is_validated(self):
         configured_options = json.loads(
             self.options_path.read_text(encoding="utf-8")

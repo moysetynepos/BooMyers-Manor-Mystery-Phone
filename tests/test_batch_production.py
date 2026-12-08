@@ -1232,7 +1232,9 @@ class BatchProducerTests(unittest.TestCase):
             type("EngineStub", (), {})(),
             {
                 "audio_library_management_enabled": True,
+                "audio_production_enabled": True,
                 "batch_audio_execution_enabled": True,
+                "gemini_api_key": "test-provider-key",
             },
             trusted_proxy_ip="127.0.0.1",
             batch_producer=producer,
@@ -1274,6 +1276,32 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             plan = json.loads(body)
             self.assertEqual(plan["event_count"], 27)
+            paid_request = json.dumps({
+                "plan_hash": plan["plan_hash"],
+                "mode": "execute",
+                "approve_paid_spend": True,
+                "max_provider_requests": plan["request_count"],
+            }).encode("utf-8")
+            for name, value in (
+                ("batch_audio_execution_enabled", False),
+                ("audio_production_enabled", False),
+                ("gemini_api_key", " "),
+                ("silent_test_mode", True),
+            ):
+                with self.subTest(prerequisite=name):
+                    previous = server.options.get(name)
+                    server.options[name] = value
+                    status, body = request(
+                        "api/batch-production/jobs",
+                        "POST",
+                        paid_request,
+                    )
+                    self.assertEqual(status, 400)
+                    self.assertEqual(
+                        json.loads(body)["code"],
+                        "provider_execution_disabled",
+                    )
+                    server.options[name] = previous
             status, body = request(
                 "api/batch-production/plans/"
                 + plan["plan_hash"]
@@ -1332,14 +1360,7 @@ class BatchProducerTests(unittest.TestCase):
                 "ready_for_import",
             )
             status, body = request(
-                "api/batch-production/jobs",
-                "POST",
-                json.dumps({
-                    "plan_hash": plan["plan_hash"],
-                    "mode": "execute",
-                    "approve_paid_spend": True,
-                    "max_provider_requests": plan["request_count"],
-                }).encode("utf-8"),
+                "api/batch-production/jobs", "POST", paid_request
             )
             self.assertEqual(status, 202)
             simulated = json.loads(body)

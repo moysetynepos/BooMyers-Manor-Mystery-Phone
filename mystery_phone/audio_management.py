@@ -23,6 +23,7 @@ if __package__:
         APPLICATION_VERSION,
         BooMyersApplication,
         MobileInterfaceError,
+        provider_execution_enabled,
     )
     from . import prepared_adventures
     from .audio_collections import OPERATOR_SPEECH_MESSAGES
@@ -45,6 +46,7 @@ else:
         APPLICATION_VERSION,
         BooMyersApplication,
         MobileInterfaceError,
+        provider_execution_enabled,
     )
     import prepared_adventures
     from audio_collections import OPERATOR_SPEECH_MESSAGES
@@ -1511,7 +1513,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     )
                 if (
                     body.get("mode") == "execute"
-                    and self.server.options.get("batch_audio_execution_enabled") is not True
+                    and not provider_execution_enabled(self.server.options)
                 ):
                     raise BatchProductionError(
                         "provider_execution_disabled",
@@ -1564,9 +1566,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     if (
                         job
                         and job.get("mode") == "execute"
-                        and self.server.options.get(
-                            "batch_audio_execution_enabled"
-                        ) is not True
+                        and not provider_execution_enabled(self.server.options)
                     ):
                         raise BatchProductionError(
                             "provider_execution_disabled",

@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.14"
+APPLICATION_VERSION = "0.1.15"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -33,6 +33,19 @@ MAX_MOBILE_AUDIO_TOKENS = 32
 MOBILE_AUDIO_TOKEN_SECONDS = 4 * 60 * 60
 ACTION_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
 ADVENTURE_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
+
+
+def provider_execution_enabled(options):
+    api_key = options.get("gemini_api_key")
+    return (
+        options.get("batch_audio_execution_enabled") is True
+        and options.get("audio_production_enabled") is True
+        and isinstance(api_key, str)
+        and bool(api_key.strip())
+        and options.get("silent_test_mode") is not True
+    )
+
+
 SAFE_DELIVERY_EVENTS = {
     "queued",
     "caller_disconnected",
@@ -978,9 +991,7 @@ class BooMyersApplication:
                 "api/batch-production/jobs/{job_id}/production-review-report"
             ),
             "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
-            "provider_execution_enabled": (
-                self.options.get("batch_audio_execution_enabled") is True
-            ),
+            "provider_execution_enabled": provider_execution_enabled(self.options),
             "provider_execution_requires_approval": True,
             "approve_paid_spend_required": True,
             "plan_hash_required": True,

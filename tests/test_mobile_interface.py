@@ -138,6 +138,49 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.revision = imported[0]["revision"]
         self.application = BooMyersApplication(engine)
 
+    def test_paid_provider_production_requires_all_explicit_prerequisites(self):
+        self.application.options.update({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": False,
+            "gemini_api_key": "",
+        })
+        office = self.application.state()["production_office"]
+        self.assertFalse(office["provider_execution_enabled"])
+
+        self.application.options.update({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": False,
+            "gemini_api_key": "test-provider-key",
+        })
+        self.assertFalse(
+            self.application.state()["production_office"][
+                "provider_execution_enabled"
+            ]
+        )
+
+        self.application.options["batch_audio_execution_enabled"] = True
+        self.assertTrue(
+            self.application.state()["production_office"][
+                "provider_execution_enabled"
+            ]
+        )
+
+        for name, value in (
+            ("audio_production_enabled", False),
+            ("batch_audio_execution_enabled", False),
+            ("gemini_api_key", "  "),
+            ("silent_test_mode", True),
+        ):
+            with self.subTest(name=name):
+                original = self.application.options.get(name)
+                self.application.options[name] = value
+                self.assertFalse(
+                    self.application.state()["production_office"][
+                        "provider_execution_enabled"
+                    ]
+                )
+                self.application.options[name] = original
+
     def configure_delivery(self, options=None):
         journal = DeliveryJournal(self.root / "delivery_attempts.json")
         dispatched = []
