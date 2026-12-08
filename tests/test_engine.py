@@ -4096,6 +4096,7 @@ class MysteryEngineTests(unittest.TestCase):
     def test_case_history_is_separate_non_spoiler_and_hint_independent(self):
         with tempfile.TemporaryDirectory() as directory:
             state = active_state(valid_case())
+            state["case_id"] = "case-history-non-spoiler-test"
             state["case"]["case_title"] = f"A {state['villain_name']} Enigma"
             state["case"]["case_summary"] = (
                 f"An intercepted message names {state['villain_name']} and "
