@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.17"
+version: "0.1.18"
 slug: boomyers_mystery_phone
 description: Queued mystery game engine and audio return service for the BooMyers Manor telephone
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -49,6 +49,7 @@ options:
   owner_mobile_incoming_calls_enabled: false
   owner_mobile_notification_service: ""
   owner_mobile_notification_target: ""
+  partner_mobile_notification_service: ""
 schema:
   gemini_api_key: password
   gemini_request_timeout_seconds: int(30,300)
@@ -78,3 +79,4 @@ schema:
   owner_mobile_incoming_calls_enabled: bool
   owner_mobile_notification_service: str
   owner_mobile_notification_target: str
+  partner_mobile_notification_service: str

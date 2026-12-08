@@ -9901,6 +9901,20 @@ def inspect_christmas_readiness(
     )
 
 
+def christmas_soundcheck_identity(adventure_id, revision):
+    return _prepared_store().christmas_soundcheck_identity(
+        adventure_id, revision
+    )
+
+
+def mark_christmas_soundcheck_complete(
+    adventure_id, revision, expected_content_sha256
+):
+    return _prepared_store().mark_christmas_soundcheck_complete(
+        adventure_id, revision, expected_content_sha256
+    )
+
+
 def christmas_schedule_window(now=None):
     """Return whether the requested instant is within the 2026 UK call window."""
     try:

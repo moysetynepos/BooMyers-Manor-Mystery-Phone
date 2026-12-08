@@ -405,6 +405,59 @@ class PreparedAdventurePackageTests(unittest.TestCase):
                 os.environ["MYSTERY_EXPERIMENTAL_GENERATION_ENABLED"], "false"
             )
 
+    def test_delete_adventure_blocks_active_paused_and_armed_and_preserves_shared_assets(self):
+        self.store.import_packages([self.package()])
+        adventure_directory = self.store.root / FIXTURE_ID
+        state_path = self.store.root.parent / "case_state.json"
+        shared_asset = self.root / "audio_library" / "shared.wav"
+        shared_asset.parent.mkdir()
+        shared_asset.write_bytes(b"shared recording")
+
+        with self.assertRaisesRegex(
+            prepared_adventures.PreparedAdventureError,
+            "explicit confirmation",
+        ):
+            self.store.delete_adventure(FIXTURE_ID)
+
+        for active in (True, False):
+            with self.subTest(active=active):
+                state_path.write_text(json.dumps({
+                    "prepared_adventure_id": FIXTURE_ID,
+                    "active": active,
+                    "terminal_outcome": None,
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(
+                    prepared_adventures.PreparedAdventureError,
+                    "active or paused",
+                ) as blocked:
+                    self.store.delete_adventure(FIXTURE_ID, confirm=True)
+                self.assertEqual(blocked.exception.code, "adventure_in_use")
+                self.assertTrue(adventure_directory.is_dir())
+
+        state_path.unlink()
+        readiness = self.store._read_christmas_state()
+        readiness["armed_adventure_id"] = FIXTURE_ID
+        readiness["armed_revision"] = 1
+        self.store._write_christmas_state(readiness)
+        with self.assertRaisesRegex(
+            prepared_adventures.PreparedAdventureError,
+            "currently armed",
+        ) as armed:
+            self.store.delete_adventure(FIXTURE_ID, confirm=True)
+        self.assertEqual(
+            armed.exception.code, "armed_adventure_cannot_be_deleted"
+        )
+        self.assertTrue(adventure_directory.is_dir())
+
+        self.store._write_christmas_state(
+            self.store._empty_christmas_state()
+        )
+        deleted = self.store.delete_adventure(FIXTURE_ID, confirm=True)
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertFalse(adventure_directory.exists())
+        self.assertNotIn(FIXTURE_ID, self.store._read_registry()["adventures"])
+        self.assertEqual(shared_asset.read_bytes(), b"shared recording")
+
 
 class PreparedGameplayIntegrationTests(unittest.TestCase):
     def setUp(self):

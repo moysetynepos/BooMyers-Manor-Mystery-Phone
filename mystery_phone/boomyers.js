@@ -132,6 +132,7 @@
   let currentAudioUrl = "";
   let libraryRequestId = 0;
   let librarySearchTimer = null;
+  let libraryPage = 1;
   let randomCatalog = null;
   let randomCatalogRequestId = 0;
   let playbackMessage = "";
@@ -144,6 +145,29 @@
   let incomingNotificationError = "";
   let christmasPackageChoice = null;
   let christmasTransport = "home_assistant";
+  let christmasSoundcheck = null;
+  let soundcheckAudioToken = "";
+  let ringTarget = (() => {
+    try {
+      const saved = window.localStorage.getItem("boomyers.ringTarget");
+      return ["this_screen", "owner", "partner", "telephone"].includes(saved)
+        ? saved
+        : "this_screen";
+    } catch {
+      return "this_screen";
+    }
+  })();
+  let screenOwnerId = (() => {
+    try {
+      const saved = window.sessionStorage.getItem("boomyers.screenOwnerId");
+      if (/^[0-9a-f]{32}$/.test(saved || "")) return saved;
+      const generated = createActionId();
+      window.sessionStorage.setItem("boomyers.screenOwnerId", generated);
+      return generated;
+    } catch {
+      return createActionId();
+    }
+  })();
   let ringtoneContext = null;
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
@@ -418,7 +442,11 @@
               if (dialog.open) dialog.close();
             } catch (error) {
               if (event?.currentTarget) event.currentTarget.disabled = false;
-              showDialogError(error.message);
+              showDialogError(
+                error.nextAction
+                  ? `${error.message} ${error.nextAction}`
+                  : error.message,
+              );
             }
           },
         },
@@ -589,9 +617,11 @@
     ].filter(Boolean);
     const grid = node("div", `destination-grid${compact ? " destination-grid-compact" : ""}`);
     for (const destination of choices) {
-      const usable = destination.destination === "home_assistant"
-        ? destination.enabled === true
-        : destination.enabled === true;
+      const selectedRingTarget = state?.silent_test_mode ? "this_screen" : ringTarget;
+      const matchesRingTarget = selectedRingTarget === "telephone"
+        ? destination.destination !== "home_assistant"
+        : destination.destination === "home_assistant";
+      const usable = destination.enabled === true && matchesRingTarget;
       const control = button(
         "",
         `destination-card${selected === destination.destination ? " destination-selected" : ""}`,
@@ -644,45 +674,63 @@
     }
   }
 
-  function playRingtonePulse() {
-    if (!ringtoneContext || ringtoneContext.state !== "running") {
-      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-      return;
-    }
-    const startTone = (when, frequency) => {
+  function playRingtoneBell(when) {
+    for (const [frequency, level] of [
+      [392, 0.024],
+      [440, 0.024],
+      [784, 0.009],
+      [880, 0.009],
+    ]) {
       const oscillator = ringtoneContext.createOscillator();
       const gain = ringtoneContext.createGain();
       oscillator.type = "sine";
       oscillator.frequency.value = frequency;
       gain.gain.setValueAtTime(0.0001, when);
-      gain.gain.exponentialRampToValueAtTime(0.035, when + 0.04);
-      gain.gain.setValueAtTime(0.035, when + 0.38);
-      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.45);
+      gain.gain.exponentialRampToValueAtTime(level, when + 0.018);
+      gain.gain.setValueAtTime(level, when + 0.34);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.4);
       oscillator.connect(gain);
       gain.connect(ringtoneContext.destination);
       oscillator.start(when);
-      oscillator.stop(when + 0.46);
+      oscillator.stop(when + 0.405);
       ringtoneOscillators.push(oscillator);
       oscillator.addEventListener("ended", () => {
         ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
         oscillator.disconnect();
         gain.disconnect();
       }, { once: true });
-    };
+    }
+  }
+
+  function playRingtoneCycle() {
+    if (!ringtoneContext || ringtoneContext.state !== "running") {
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      return;
+    }
     const now = ringtoneContext.currentTime;
-    startTone(now, 440);
-    startTone(now + 0.5, 480);
+    playRingtoneBell(now);
+    playRingtoneBell(now + 0.6);
   }
 
   function startRingtone() {
-    if (state?.silent_test_mode) {
+    const delivery = pendingDelivery || state?.current_delivery;
+    if (state?.silent_test_mode || delivery?.silent_test === true) {
       stopRingtone();
       ringtoneMessage = "Silent Test Mode is active; audible browser ringing is suppressed.";
       return;
     }
-    if (state?.mobile_incoming_notifications_enabled) {
+    if (
+      !delivery
+      || delivery.destination !== "home_assistant"
+      || delivery.notification_target !== "this_screen"
+      || delivery.screen_owner_id !== screenOwnerId
+    ) {
       stopRingtone();
-      ringtoneMessage = "The configured Companion App notification provides the alert; browser ringing is suppressed to prevent double ringing.";
+      ringtoneMessage = delivery?.notification_target === "owner"
+        ? "Andy's phone is selected; browser ringing is suppressed to prevent double ringing."
+        : delivery?.notification_target === "partner"
+          ? "Vicky's phone is selected; browser ringing is suppressed to prevent double ringing."
+          : "This screen does not own the incoming call; use the on-screen controls.";
       return;
     }
     prepareRingtone();
@@ -695,13 +743,88 @@
       ringtoneContext.resume().then(() => {
         if (currentPage !== "incoming") return;
         ringtoneMessage = "Local ringtone is playing on this device.";
-        playRingtonePulse();
+        playRingtoneCycle();
         render();
       }).catch(showBlocked);
     } else {
       showBlocked();
     }
-    ringtoneTimer = window.setInterval(playRingtonePulse, 3000);
+    ringtoneTimer = window.setInterval(playRingtoneCycle, 3000);
+  }
+
+  async function testRingtone() {
+    try {
+      state = await api("api/boomyers/state");
+    } catch (error) {
+      notify(
+        `Silent Test Mode could not be verified; no ringtone was played. ${error.message}`,
+        "error",
+        true,
+      );
+      return;
+    }
+    if (state?.silent_test_mode === true) {
+      ringtoneMessage = "Silent Test Mode is active; audible ringing is suppressed.";
+      notify(ringtoneMessage, "warning", true);
+      return;
+    }
+    stopRingtone(false);
+    prepareRingtone();
+    if (!ringtoneContext?.resume) {
+      notify(ringtoneMessage || "Local ringtone is unavailable.", "error", true);
+      return;
+    }
+    ringtoneContext.resume().then(() => {
+      ringtoneMessage = "Playing one local twin-bell test cadence on this device.";
+      playRingtoneCycle();
+      notify(ringtoneMessage, "success");
+    }).catch(() => {
+      ringtoneMessage = "Browser audio is blocked. Allow audio for this screen and try again.";
+      notify(ringtoneMessage, "error", true);
+    });
+  }
+
+  function ringTargetLabel(value = ringTarget) {
+    return {
+      this_screen: "This screen only",
+      owner: "Andy's phone",
+      partner: "Vicky's phone",
+      telephone: "Physical / SIP Telephone",
+    }[value] || "This screen only";
+  }
+
+  function chooseRingTarget(value) {
+    if (
+      value === "owner"
+      && state?.mobile_notification_targets?.owner !== true
+    ) {
+      notify("Andy's phone is not configured for incoming BooMyers notifications.", "warning", true);
+      return;
+    }
+    if (
+      value === "partner"
+      && state?.mobile_notification_targets?.partner !== true
+    ) {
+      notify("Vicky's phone is not configured for incoming BooMyers notifications.", "warning", true);
+      return;
+    }
+    if (
+      value === "telephone"
+      && !["linphone", "physical_telephone"].some(
+        (destination) => state?.delivery_destinations?.[destination]?.enabled === true,
+      )
+    ) {
+      notify("No dashboard telephone destination is enabled; use This screen only or configure an endpoint.", "warning", true);
+      return;
+    }
+    ringTarget = value;
+    try {
+      window.localStorage.setItem("boomyers.ringTarget", value);
+      notify(`Ring preference saved on this device: ${ringTargetLabel(value)}.`, "success");
+    } catch {
+      notify("The ring preference applies to this screen but could not be saved on this device.", "warning", true);
+    }
+    render();
   }
 
   function stopRingtone(clearMessage = true) {
@@ -761,9 +884,23 @@
             attempt_id: pendingDelivery.attempt_id,
           }),
         });
+        const previousStatus = pendingDelivery?.status;
         pendingDelivery = result.delivery;
         deliveryAvailability = result.availability || "unknown";
-        state = result.state;
+        if (result.state) state = result.state;
+        if (
+          result.soundcheck
+          && pendingDelivery?.status === "playback_completed"
+          && previousStatus !== "playback_completed"
+        ) {
+          christmasSoundcheck = {
+            ...christmasSoundcheck,
+            status: "completed",
+            message: "Generic operator audio completed; readiness is recorded for the selected revision.",
+          };
+          applyLocalSoundcheckReadiness();
+          notify(christmasSoundcheck.message, "success", true);
+        }
         render();
       } catch (error) {
         notify(`Delivery status could not be refreshed: ${error.message}`, "error", true);
@@ -788,6 +925,14 @@
           action_id: createActionId(),
           state_version: state.state_version,
           destination,
+          notification_target: (
+            destination === "home_assistant"
+              ? ringTarget === "owner" || ringTarget === "partner"
+                ? ringTarget
+                : "this_screen"
+              : "this_screen"
+          ),
+          screen_owner_id: screenOwnerId,
           ...extra,
         }),
       });
@@ -895,8 +1040,35 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token, event: eventName }),
       });
-    } catch {
-      // Transport lifecycle reporting is best-effort; gameplay state is independent.
+      if (token === soundcheckAudioToken && eventName === "completed") {
+        christmasSoundcheck = {
+          ...christmasSoundcheck,
+          status: "completed",
+          message: "Generic operator audio completed; readiness is recorded for the selected revision.",
+        };
+        applyLocalSoundcheckReadiness();
+        render();
+      } else if (
+        token === soundcheckAudioToken
+        && ["interrupted", "failed"].includes(eventName)
+      ) {
+        christmasSoundcheck = {
+          ...christmasSoundcheck,
+          status: "incomplete",
+          message: "Generic soundcheck playback did not complete; readiness was not changed. Start a new soundcheck explicitly.",
+        };
+        render();
+      }
+    } catch (error) {
+      if (token === soundcheckAudioToken) {
+        christmasSoundcheck = {
+          ...christmasSoundcheck,
+          status: "failed",
+          message: `Soundcheck status could not be saved: ${error.message}`,
+        };
+        notify(`${christmasSoundcheck.message} Readiness remains unchanged.`, "error", true);
+        render();
+      }
     }
   }
 
@@ -1205,6 +1377,7 @@
     ]) {
       const option = button(label, "segment-button", () => {
         filters.status = value;
+        libraryPage = 1;
         renderLibrary();
       });
       option.setAttribute("aria-pressed", String(filters.status === value));
@@ -1242,7 +1415,7 @@
           meta: `${item.ready_count} ready adventures`,
         }))],
         filters.theme,
-        (value) => { filters.theme = value; renderLibrary(); },
+        (value) => { filters.theme = value; libraryPage = 1; renderLibrary(); },
         "library",
       ),
     ));
@@ -1257,7 +1430,7 @@
           meta: "Fixed adventure difficulty",
         }))],
         filters.difficulty,
-        (value) => { filters.difficulty = value; renderLibrary(); },
+        (value) => { filters.difficulty = value; libraryPage = 1; renderLibrary(); },
         "settings",
       ),
     ));
@@ -1274,7 +1447,7 @@
           { value: "feature_special", label: "Feature special" },
         ],
         filters.length,
-        (value) => { filters.length = value; renderLibrary(); },
+        (value) => { filters.length = value; libraryPage = 1; renderLibrary(); },
         "clock",
       ),
     ));
@@ -1288,6 +1461,7 @@
     search.setAttribute("aria-label", "Search adventure titles");
     search.addEventListener("input", () => {
       filters.q = search.value;
+      libraryPage = 1;
       const requestId = ++libraryRequestId;
       const selection = { start: search.selectionStart, end: search.selectionEnd };
       window.clearTimeout(librarySearchTimer);
@@ -1319,6 +1493,7 @@
         filters.difficulty = "";
         filters.length = "";
         filters.q = "";
+        libraryPage = 1;
         renderLibrary();
       }),
     );
@@ -1342,6 +1517,7 @@
           filters.difficulty = "";
           filters.length = "";
           filters.q = "";
+          libraryPage = 1;
           renderLibrary();
         }));
       }
@@ -1350,10 +1526,39 @@
       fragment.append(empty);
     } else {
       const results = node("div", "adventure-list");
-      for (const adventure of data.adventures) {
+      const pageCount = Math.max(1, Math.ceil(data.adventures.length / 12));
+      libraryPage = Math.min(Math.max(libraryPage, 1), pageCount);
+      const pageStart = (libraryPage - 1) * 12;
+      for (const adventure of data.adventures.slice(pageStart, pageStart + 12)) {
         results.append(adventureCard(adventure));
       }
       fragment.append(results);
+      if (pageCount > 1) {
+        const pagination = node("nav", "library-pagination");
+        pagination.setAttribute("aria-label", "Adventure library pages");
+        pagination.append(
+          button(
+            "Previous",
+            "button-secondary",
+            () => {
+              libraryPage = Math.max(1, libraryPage - 1);
+              drawLibrary(data);
+            },
+            { disabled: libraryPage <= 1 },
+          ),
+          node("span", "library-page-number", `Page ${libraryPage} of ${pageCount}`),
+          button(
+            "Next",
+            "button-secondary",
+            () => {
+              libraryPage = Math.min(pageCount, libraryPage + 1);
+              drawLibrary(data);
+            },
+            { disabled: libraryPage >= pageCount },
+          ),
+        );
+        fragment.append(pagination);
+      }
     }
     app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), fragment);
     if (searchFocus) {
@@ -1537,8 +1742,41 @@
       prependIcon(replay, "replay", 20);
       detail.querySelector(".detail-actions").append(replay);
     }
-    detail.append(destinations, node("hr"), statusButton);
+    const deleteButton = button(
+      "Delete Adventure",
+      "button-danger button-wide",
+      () => confirmDeleteAdventure(adventure),
+    );
+    detail.append(destinations, node("hr"), statusButton, node("hr"), deleteButton);
     app.replaceChildren(sectionHeading("library", "Adventure Information", "Prepared, local and spoiler-free."), detail);
+  }
+
+  function confirmDeleteAdventure(adventure) {
+    confirmAction({
+      icon: "warning",
+      title: "Delete this prepared adventure?",
+      message: "This permanently removes the selected adventure package and its registry entry from BooMyers. It cannot be deleted while active, paused, or armed. Shared files in the local Audio Library are not removed.",
+      confirm: "Delete Adventure",
+      destructive: true,
+      onConfirm: async () => {
+        const result = await api("api/boomyers/library/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            adventure_id: adventure.adventure_id,
+            confirm: true,
+          }),
+        });
+        if (result.status !== "deleted") {
+          throw new Error("The server did not confirm adventure deletion.");
+        }
+        selectedAdventure = null;
+        randomCatalog = null;
+        libraryPage = 1;
+        notify("Adventure deleted. Shared Audio Library assets were preserved.", "success", true);
+        goto("library");
+      },
+    });
   }
 
   function confirmPlayedOverride(adventure) {
@@ -2165,9 +2403,18 @@
 
   function renderDelivery() {
     const destination = state?.delivery_destinations?.[pendingDelivery?.destination];
-    const title = destination?.title || "Telephone delivery";
-    app.append(sectionHeading("phone", title, "Delivery status and explicit recovery controls."));
-    const panel = card("Current delivery", null);
+    const soundcheck = pendingDelivery?.purpose === "christmas_soundcheck";
+    const title = soundcheck
+      ? "Spoiler-Free Operator Soundcheck"
+      : destination?.title || "Telephone delivery";
+    app.append(sectionHeading(
+      "phone",
+      title,
+      soundcheck
+        ? "Generic local test audio only; no Christmas package content is sent."
+        : "Delivery status and explicit recovery controls.",
+    ));
+    const panel = card(soundcheck ? "Soundcheck delivery" : "Current delivery", null);
     if (state?.delivery_simulation === true) {
       panel.append(node(
         "p",
@@ -2198,7 +2445,15 @@
     if (pendingDelivery?.failure_condition) {
       panel.append(node("p", "delivery-warning", `Failure: ${pendingDelivery.failure_condition}`));
     }
-    if (pendingDelivery?.status === "playback_completed") {
+    if (soundcheck) {
+      panel.append(node(
+        "p",
+        "muted-copy",
+        pendingDelivery?.status === "playback_completed"
+          ? "The endpoint reported completed playback. The exact selected revision is marked rehearsed; no adventure was started."
+          : "Readiness remains unchanged until the endpoint reports playback_completed. Uncertain attempts are never redialed automatically.",
+      ));
+    } else if (pendingDelivery?.status === "playback_completed") {
       panel.append(node("p", "muted-copy", "No Home Assistant call was played automatically; the shared gameplay state is preserved."));
     }
     const activeStatus = pendingDelivery?.status;
@@ -3407,11 +3662,52 @@
     });
   }
 
-  async function runPrivateChristmasRehearsal(item) {
+  function applyLocalSoundcheckReadiness() {
+    const readiness = state?.christmas_readiness;
+    if (
+      !readiness
+      || readiness.adventure_id !== christmasSoundcheck?.adventure_id
+      || readiness.revision !== christmasSoundcheck?.revision
+      || !readiness.checks
+    ) return;
+    readiness.checks.rehearsal_complete = true;
+    readiness.ready = Object.values(readiness.checks).every((check) => check === true);
+  }
+
+  async function playChristmasSoundcheckAudio() {
+    if (
+      state?.silent_test_mode
+      || !christmasSoundcheck?.audio_url
+      || !["ready", "audio_blocked"].includes(christmasSoundcheck.status)
+    ) {
+      return;
+    }
+    setAudioSource(christmasSoundcheck.audio_url);
+    soundcheckAudioToken = audioToken();
+    try {
+      await audio.play();
+      christmasSoundcheck = {
+        ...christmasSoundcheck,
+        status: "playing",
+        message: "Playing generic operator audio only; the Christmas package is not streamed.",
+      };
+      render();
+    } catch {
+      christmasSoundcheck = {
+        ...christmasSoundcheck,
+        status: "audio_blocked",
+        message: "Browser audio was blocked. Use Play Generic Soundcheck Audio to try once from this screen.",
+      };
+      render();
+    }
+  }
+
+  async function runChristmasSoundcheck(item) {
     if (busy) return;
     busy = true;
+    let startLocalPlayback = false;
     try {
-      const result = await api("api/boomyers/christmas/rehearse", {
+      const result = await api("api/boomyers/christmas/soundcheck", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(christmasPackageRequest(item, {
@@ -3420,18 +3716,36 @@
           state_version: state.state_version,
         })),
       });
-      state = result.state;
-      pendingDelivery = result.delivery || state.current_delivery || null;
       if (christmasTransport === "home_assistant") {
-        currentPage = "player";
-        window.history.pushState({ page: "player" }, "", "#player");
+        christmasSoundcheck = {
+          adventure_id: item.adventure_id,
+          revision: item.revision,
+          transport: christmasTransport,
+          status: "ready",
+          audio_url: result.audio_url,
+          message: result.message,
+        };
+        soundcheckAudioToken = result.audio_url.split("/").pop() || "";
+        startLocalPlayback = true;
       } else {
+        pendingDelivery = result.delivery || null;
+        christmasSoundcheck = {
+          adventure_id: item.adventure_id,
+          revision: item.revision,
+          transport: christmasTransport,
+          status: "requested",
+          message: "Telephone handoff requested. Readiness is recorded only after a playback-completed callback.",
+        };
+        deliveryPollCount = 0;
         currentPage = "delivery";
         window.history.pushState({ page: "delivery" }, "", "#delivery");
-        deliveryPollCount = 0;
         scheduleDeliveryPoll();
       }
-      notify(result.message || "Private rehearsal started from the pinned local package.", "success", true);
+      notify(
+        result.message || "The generic operator soundcheck was requested.",
+        "success",
+        true,
+      );
     } catch (error) {
       notify(
         error.nextAction ? `${error.message} ${error.nextAction}` : error.message,
@@ -3441,6 +3755,9 @@
     } finally {
       busy = false;
       render();
+    }
+    if (startLocalPlayback && christmasSoundcheck?.audio_url) {
+      void playChristmasSoundcheckAudio();
     }
   }
 
@@ -3487,7 +3804,7 @@
     app.append(sectionHeading(
       "gift",
       "Christmas Eve",
-      "Protected prepared-special publication, private rehearsal, and owner arming. Scheduled delivery is disabled in this release.",
+      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Scheduled delivery is disabled in this release.",
     ));
     const readiness = state.christmas_readiness || {
       checks: {},
@@ -3549,7 +3866,7 @@
       reviews_approved: "Editorial and puzzle reviews are approved by distinct reviewers",
       published_enabled: "Special package is explicitly published and enabled",
       transport_safety_ready: "Telephone safety and destination are ready; no game is active",
-      rehearsal_complete: "Attended rehearsal completed for this exact revision",
+      rehearsal_complete: "Spoiler-free operator soundcheck completed for this exact revision",
     };
     const checksList = node("div", "christmas-readiness-list");
     for (const [checkId, label] of Object.entries(labels)) {
@@ -3584,15 +3901,16 @@
 
     const activeStatus = state.active_adventure?.status;
     const noActiveGame = !["active", "paused"].includes(activeStatus);
-    const canRehearse = Boolean(
+    const canSoundcheck = Boolean(
       selected
       && readinessMatchesSelection
       && checks.published_enabled === true
-      && noActiveGame,
+      && noActiveGame
+      && !state.current_delivery,
     );
-    const rehearsalCard = card("Run Private Rehearsal", null);
+    const rehearsalCard = card("Spoiler-free soundcheck", null);
     rehearsalCard.append(
-      node("p", "body-copy", "Choose a transport. The rehearsal uses only this published, pinned local revision."),
+      node("p", "body-copy", "Choose a transport. This plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
     );
     const transportSelector = node("div", "christmas-transport-selector");
     const transportChoices = [
@@ -3618,11 +3936,39 @@
       transportSelector.append(choice);
     }
     rehearsalCard.append(transportSelector);
+    if (christmasSoundcheck) {
+      const soundcheckMatchesSelection = (
+        christmasSoundcheck.adventure_id === selected?.adventure_id
+        && christmasSoundcheck.revision === selected?.revision
+      );
+      if (soundcheckMatchesSelection) {
+        rehearsalCard.append(
+          statusRow(
+            "Soundcheck",
+            christmasSoundcheck.message || christmasSoundcheck.status,
+            christmasSoundcheck.status === "completed"
+              ? "state-positive"
+              : "state-warning",
+          ),
+        );
+        if (
+          christmasSoundcheck.transport === "home_assistant"
+          && ["ready", "audio_blocked"].includes(christmasSoundcheck.status)
+        ) {
+          rehearsalCard.append(button(
+            "Play Generic Soundcheck Audio",
+            "button-secondary button-wide",
+            () => void playChristmasSoundcheckAudio(),
+            { disabled: busy || state.silent_test_mode === true },
+          ));
+        }
+      }
+    }
     rehearsalCard.append(button(
-      "Run Private Rehearsal",
+      "Run Spoiler-Free Soundcheck",
       "button button-primary",
-      () => selected && void runPrivateChristmasRehearsal(selected),
-      { disabled: busy || !canRehearse },
+      () => selected && void runChristmasSoundcheck(selected),
+      { disabled: busy || !canSoundcheck || state.silent_test_mode === true },
     ));
 
     const armCard = card("Owner arming control", null);
@@ -3709,17 +4055,59 @@
 
     const notification = card("Mobile notification configuration", null);
     notification.append(
+      themedSelector(
+        "Ring on",
+        ringTargetLabel(),
+        () => chooseOne(
+          "Choose where this device rings",
+          [
+            {
+              value: "this_screen",
+              label: "This screen only",
+              meta: "Only the browser session that starts the call rings.",
+            },
+            {
+              value: "owner",
+              label: "Andy's phone",
+              meta: state.mobile_notification_targets?.owner
+                ? "Notify only the configured owner phone."
+                : "Owner incoming-call notification is not configured.",
+            },
+            {
+              value: "partner",
+              label: "Vicky's phone",
+              meta: state.mobile_notification_targets?.partner
+                ? "Notify only the configured partner phone."
+                : "Partner incoming-call notification is not configured.",
+            },
+            {
+              value: "telephone",
+              label: "Physical / SIP Telephone",
+              meta: "Use an explicitly selected configured telephone endpoint; mobile browsers stay silent.",
+            },
+          ],
+          ringTarget,
+          chooseRingTarget,
+          "phone",
+        ),
+      ),
+      button(
+        "Test Ringtone",
+        "button-secondary button-wide",
+        testRingtone,
+        { disabled: state.silent_test_mode === true },
+      ),
       statusRow(
         "Companion App incoming call",
         state.mobile_incoming_notifications_enabled
-          ? "Enabled for the configured owner device"
+          ? "Enabled for explicitly selected owner or partner devices"
           : "Not configured; no incoming notification will be sent",
         state.mobile_incoming_notifications_enabled ? "state-positive" : "state-warning",
       ),
       node(
         "p",
         "body-copy",
-        "Notifications contain no adventure details. Tapping opens the authenticated BooMyers ingress screen; Answer remains an explicit in-app action. Home Assistant acceptance does not confirm device receipt or opening.",
+        "Notifications contain no adventure details. The device selected in Ring on is the only phone notified. Tapping opens the authenticated BooMyers ingress screen; Answer remains an explicit in-app action. Home Assistant acceptance does not confirm device receipt or opening.",
       ),
       node(
         "p",

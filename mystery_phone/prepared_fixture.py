@@ -56,6 +56,13 @@ def _wav(event_id, sample_rate=8000, corrupt=False):
     return stream.getvalue()
 
 
+def operator_soundcheck_wav(sample_rate=8000):
+    """Create generic local switchboard test audio without reading an adventure."""
+    if type(sample_rate) is not int or sample_rate not in {8000, 16000, 24000}:
+        raise ValueError("Soundcheck audio must use a supported sample rate.")
+    return _wav("operator_soundcheck", sample_rate)
+
+
 def _fixture_case(*, reserved_answer=False):
     answers = ("2101", "7319") if reserved_answer else ("2846", "7319")
     style = engine.PUZZLE_STYLES[0]

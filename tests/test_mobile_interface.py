@@ -383,6 +383,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "screen_owner_id": "0" * 32,
         })
         delivery = incoming["delivery"]
         self.assertEqual(delivery["status"], "visual_pending")
@@ -404,6 +405,27 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(journal.get(delivery["delivery_id"])["status"], "answered")
         self.assertEqual(self.provider_calls, [])
 
+    def test_mobile_delivery_persists_the_selected_partner_target(self):
+        journal, _ = self.configure_delivery({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "partner_mobile_notification_service": "notify.mobile_app_partner_phone",
+        })
+        before = self.application.state()
+        incoming = self.application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "c" * 32,
+            "state_version": before["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+            "notification_target": "partner",
+        })
+
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        self.assertEqual(attempt["notification_target"], "partner")
+        self.assertIsNone(attempt["screen_owner_id"])
+
     def test_silent_test_mode_is_explicit_fixture_only_and_cancels_pending_test(self):
         journal, _ = self.configure_delivery()
         self.application._silent_test_delivery_active = lambda: True
@@ -421,12 +443,32 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertTrue(enabled["state"]["silent_test_mode"])
         self.assertTrue(enabled["state"]["silent_test_fixture_available"])
 
+        self.application.options.update({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "partner_mobile_notification_service": "notify.mobile_app_partner_phone",
+        })
+        with self.assertRaises(MobileInterfaceError) as partner:
+            self.application.reserve_visual_delivery({
+                "action": "start",
+                "action_id": "9" * 32,
+                "state_version": enabled["state"]["state_version"],
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "notification_target": "partner",
+            })
+        self.assertEqual(
+            partner.exception.code,
+            "silent_test_partner_notification_blocked",
+        )
+
         with self.assertRaises(MobileInterfaceError) as non_fixture:
             self.application.reserve_visual_delivery({
                 "action": "start",
                 "action_id": "e" * 32,
                 "state_version": enabled["state"]["state_version"],
                 "adventure_id": "not-the-test-fixture",
+                "screen_owner_id": "0" * 32,
             })
         self.assertEqual(
             non_fixture.exception.code,
@@ -454,6 +496,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "screen_owner_id": "0" * 32,
         })
         delivery_id = incoming["delivery"]["delivery_id"]
         attempt = journal.get(delivery_id)
@@ -551,6 +594,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "notification_target": "owner",
         })
         delivery = incoming["delivery"]
         self.assertTrue(dispatched.wait(2))
@@ -609,6 +653,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "notification_target": "owner",
         })
         delivery = incoming["delivery"]
         self.assertTrue(dispatched.wait(2))
@@ -646,6 +691,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "notification_target": "owner",
         })
         delivery = incoming["delivery"]
         self.assertTrue(dispatched.wait(2))
@@ -692,6 +738,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "notification_target": "owner",
         })
         self.assertTrue(dispatched.wait(2))
         reference = calls[0][1]
@@ -723,6 +770,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "notification_target": "owner",
         })
         delivery = incoming["delivery"]
         self.assertTrue(dispatched.wait(2))
@@ -877,6 +925,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "action_id": "a" * 32,
             "state_version": paused["state"]["state_version"],
             "destination": "home_assistant",
+            "screen_owner_id": "0" * 32,
         })
         delivery = journal_state["delivery"]
 
@@ -997,6 +1046,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "screen_owner_id": "0" * 32,
         })
         answered = self.application.answer_visual_delivery({
             "delivery_id": incoming["delivery"]["delivery_id"],
@@ -1043,6 +1093,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "screen_owner_id": "0" * 32,
         })
         delivery = incoming["delivery"]
         now[0] += 91
@@ -1067,6 +1118,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
+            "screen_owner_id": "0" * 32,
         })
         declined = self.application.decline_visual_delivery({
             "delivery_id": second["delivery"]["delivery_id"],
@@ -1269,6 +1321,23 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(state["delivery_destinations"]["home_assistant"]["available"])
 
+    def test_mobile_state_exposes_notification_availability_without_service_names(self):
+        self.application.options.update({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_secret",
+            "partner_mobile_notification_service": "notify.mobile_app_partner_secret",
+        })
+
+        state = self.application.state()
+        serialized = json.dumps(state)
+
+        self.assertEqual(
+            state["mobile_notification_targets"],
+            {"owner": True, "partner": True},
+        )
+        self.assertNotIn("notify.mobile_app_owner_secret", serialized)
+        self.assertNotIn("notify.mobile_app_partner_secret", serialized)
+
     def test_preview_endpoint_states_are_independent_of_home_assistant(self):
         cases = (
             ({"physical_telephone": "unavailable", "linphone": "available"},
@@ -1377,6 +1446,9 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 if job_id != "123456789012":
                     raise AssertionError("Unexpected physical delivery identity.")
                 return {"job_id": job_id, "status": "queued"}
+
+            def all_attempts(self):
+                return [{"job_id": "123456789012", "status": "queued"}]
 
         self.application.delivery_journal = InFlightJournal()
         with patch.object(
@@ -1551,6 +1623,24 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             timeout=10,
         ) as response:
             started = json.loads(response.read())
+        with self.assertRaises(HTTPError) as active_delete:
+            urlopen(
+                Request(
+                    f"{base_url}/api/boomyers/library/delete",
+                    data=json.dumps({
+                        "adventure_id": FIXTURE_ID,
+                        "confirm": True,
+                    }).encode(),
+                    headers=action_headers,
+                    method="POST",
+                ),
+                timeout=5,
+            )
+        self.assertEqual(active_delete.exception.code, 409)
+        self.assertEqual(
+            json.loads(active_delete.exception.read())["code"],
+            "adventure_in_use",
+        )
         audio_url = f"{base_url}/{started['audio_url']}"
         with urlopen(
             Request(audio_url, headers={**headers, "Range": "bytes=0-63"}),

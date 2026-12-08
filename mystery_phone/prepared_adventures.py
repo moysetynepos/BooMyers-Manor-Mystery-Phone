@@ -2930,12 +2930,28 @@ class PreparedAdventureStore:
         for item in value["rehearsed"]:
             if (
                 not isinstance(item, dict)
-                or set(item) != {"adventure_id", "revision", "completed_at"}
+                or set(item)
+                not in (
+                    {"adventure_id", "revision", "completed_at"},
+                    {
+                        "adventure_id",
+                        "revision",
+                        "completed_at",
+                        "content_sha256",
+                    },
+                )
                 or not isinstance(item.get("adventure_id"), str)
                 or not ID_PATTERN.fullmatch(item["adventure_id"])
                 or type(item.get("revision")) is not int
                 or item["revision"] < 1
                 or not isinstance(item.get("completed_at"), str)
+                or (
+                    "content_sha256" in item
+                    and (
+                        not isinstance(item["content_sha256"], str)
+                        or not SHA256_PATTERN.fullmatch(item["content_sha256"])
+                    )
+                )
             ):
                 raise PreparedAdventureError(
                     "christmas_state_corrupt",
@@ -3195,7 +3211,16 @@ class PreparedAdventureStore:
         checks["rehearsal_complete"] = any(
             item.get("adventure_id") == adventure_id
             and item.get("revision") == revision
+            and item.get("content_sha256")
+            == revision_info.get("content_sha256")
             for item in control_state.get("rehearsed", [])
+        ) and all(
+            checks[name]
+            for name in (
+                "package_present",
+                "integrity_valid",
+                "published_enabled",
+            )
         )
         return checks, event_count, needs_review_count
 
@@ -3398,9 +3423,25 @@ class PreparedAdventureStore:
             state = self._read_christmas_state()
             registry = self._read_registry()
             record = registry["adventures"].get(adventure_id)
+            revision_info = (
+                record.get("revisions", {}).get(str(revision))
+                if isinstance(record, dict)
+                else None
+            )
+            if not isinstance(revision_info, dict):
+                raise PreparedAdventureError(
+                    "special_rehearsal_record_unavailable",
+                    "The completed rehearsal no longer matches an enabled, validated special revision.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="special_rehearsal",
+                    next_action="Preserve the completed game state, restore or republish the exact revision, and rehearse it again.",
+                )
+            content_sha256 = revision_info.get("content_sha256")
             already_rehearsed = any(
                 item["adventure_id"] == adventure_id
                 and item["revision"] == revision
+                and item.get("content_sha256") == content_sha256
                 for item in state["rehearsed"]
             )
             if not already_rehearsed:
@@ -3434,14 +3475,367 @@ class PreparedAdventureStore:
                         stage="special_rehearsal",
                         next_action="Preserve the completed game state, restore or republish the exact revision, and rehearse it again.",
                     )
-            identity = (adventure_id, revision)
             if not already_rehearsed:
+                state["rehearsed"] = [
+                    item
+                    for item in state["rehearsed"]
+                    if not (
+                        item["adventure_id"] == adventure_id
+                        and item["revision"] == revision
+                    )
+                ]
                 state["rehearsed"].append({
                     "adventure_id": adventure_id,
                     "revision": revision,
                     "completed_at": _now_utc(),
+                    "content_sha256": content_sha256,
                 })
                 self._write_christmas_state(state)
+
+    def christmas_soundcheck_identity(self, adventure_id, revision):
+        """Return the published special identity without opening package files."""
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+        ):
+            raise PreparedAdventureError(
+                "invalid_special_identity",
+                "Select a valid prepared special revision.",
+                adventure_id=adventure_id if isinstance(adventure_id, str) else None,
+                revision=revision if type(revision) is int else None,
+                stage="special_soundcheck",
+                retry_possible=False,
+                next_action="Refresh Christmas readiness and select an available revision.",
+            )
+        if not self.root.is_dir():
+            raise PreparedAdventureError(
+                "special_soundcheck_unavailable",
+                "The selected special package is not present in the local prepared store.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_soundcheck",
+                retry_possible=False,
+                next_action="Restore or import the exact published revision before soundchecking.",
+            )
+        with self._locked():
+            identity = self._christmas_soundcheck_identity_unlocked(
+                self._read_registry(), adventure_id, revision
+            )
+            revision_directory = self._revision_directory(
+                adventure_id, revision
+            )
+            if (
+                _is_link_or_reparse_point(revision_directory)
+                or not revision_directory.is_dir()
+            ):
+                raise PreparedAdventureError(
+                    "special_soundcheck_unavailable",
+                    "The selected special package directory is not safely available.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="special_soundcheck",
+                    retry_possible=False,
+                    next_action="Restore the exact published package directory before soundchecking.",
+                )
+            return identity
+
+    @staticmethod
+    def _christmas_soundcheck_identity_unlocked(
+        registry, adventure_id, revision
+    ):
+        record = registry["adventures"].get(adventure_id)
+        revision_info = (
+            record.get("revisions", {}).get(str(revision))
+            if isinstance(record, dict)
+            else None
+        )
+        content_sha256 = (
+            revision_info.get("content_sha256")
+            if isinstance(revision_info, dict)
+            else None
+        )
+        if (
+            not isinstance(record, dict)
+            or record.get("event_kind") != "special"
+            or record.get("active_revision") != revision
+            or record.get("enabled") is not True
+            or not isinstance(revision_info, dict)
+            or revision_info.get("validation_status") != "ready"
+            or revision_info.get("publication_status") != "published"
+            or revision_info.get("enabled") is not True
+            or not isinstance(content_sha256, str)
+            or not SHA256_PATTERN.fullmatch(content_sha256)
+        ):
+            raise PreparedAdventureError(
+                "special_soundcheck_unavailable",
+                "The selected special is not the currently published, enabled revision.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_soundcheck",
+                retry_possible=False,
+                next_action="Refresh readiness and publish the exact validated revision before soundchecking.",
+            )
+        return {
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "content_sha256": content_sha256,
+        }
+
+    def mark_christmas_soundcheck_complete(
+        self, adventure_id, revision, expected_content_sha256
+    ):
+        """Record a completed generic soundcheck without reading special content."""
+        if (
+            not isinstance(expected_content_sha256, str)
+            or not SHA256_PATTERN.fullmatch(expected_content_sha256)
+        ):
+            raise PreparedAdventureError(
+                "special_soundcheck_identity_invalid",
+                "The soundcheck did not retain a valid revision identity.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_soundcheck",
+                retry_possible=False,
+                next_action="Refresh Christmas readiness and start one new soundcheck.",
+            )
+        with self._locked():
+            registry = self._read_registry()
+            identity = self._christmas_soundcheck_identity_unlocked(
+                registry, adventure_id, revision
+            )
+            if not hmac.compare_digest(
+                identity["content_sha256"], expected_content_sha256
+            ):
+                raise PreparedAdventureError(
+                    "special_soundcheck_revision_changed",
+                    "The selected special revision changed during soundcheck.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="special_soundcheck",
+                    retry_possible=False,
+                    next_action="Refresh readiness and soundcheck the currently published revision.",
+                )
+            state = self._read_christmas_state()
+            state["rehearsed"] = [
+                item
+                for item in state["rehearsed"]
+                if not (
+                    item["adventure_id"] == adventure_id
+                    and item["revision"] == revision
+                )
+            ]
+            state["rehearsed"].append({
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "completed_at": _now_utc(),
+                "content_sha256": identity["content_sha256"],
+            })
+            self._write_christmas_state(state)
+        return {"status": "recorded", **identity}
+
+    def delete_adventure(self, adventure_id, *, confirm=False):
+        if confirm is not True:
+            raise PreparedAdventureError(
+                "explicit_delete_confirmation_required",
+                "Deleting a prepared adventure requires explicit confirmation.",
+                adventure_id=adventure_id if isinstance(adventure_id, str) else None,
+                stage="adventure_delete",
+                retry_possible=False,
+                next_action="Confirm deletion in the protected BooMyers interface.",
+            )
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+        ):
+            raise PreparedAdventureError(
+                "invalid_adventure_identity",
+                "The adventure identity is invalid.",
+                stage="adventure_delete",
+                retry_possible=False,
+                next_action="Refresh the library and select a valid adventure.",
+            )
+        with self._locked():
+            registry = self._read_registry()
+            if adventure_id not in registry["adventures"]:
+                raise PreparedAdventureError(
+                    "adventure_not_found",
+                    "The prepared adventure is not in the local registry.",
+                    adventure_id=adventure_id,
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Refresh the library; no files were removed.",
+                )
+
+            state_path = self.root.parent / "case_state.json"
+            try:
+                state_bytes = state_path.read_bytes()
+            except FileNotFoundError:
+                gameplay_state = None
+            except OSError as error:
+                raise PreparedAdventureError(
+                    "gameplay_state_unreadable",
+                    "The current adventure state could not be checked safely.",
+                    adventure_id=adventure_id,
+                    affected_file="case_state.json",
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Keep the adventure and restore readable gameplay state before deleting.",
+                ) from error
+            else:
+                try:
+                    gameplay_state = _strict_json(
+                        state_bytes, field="case_state.json"
+                    )
+                except PreparedAdventureError as error:
+                    raise PreparedAdventureError(
+                        "gameplay_state_corrupt",
+                        "The current adventure state could not be checked safely.",
+                        adventure_id=adventure_id,
+                        affected_file="case_state.json",
+                        stage="adventure_delete",
+                        retry_possible=False,
+                        next_action="Keep the adventure and restore valid gameplay state before deleting.",
+                    ) from error
+                if not isinstance(gameplay_state, dict):
+                    raise PreparedAdventureError(
+                        "gameplay_state_corrupt",
+                        "The current adventure state could not be checked safely.",
+                        adventure_id=adventure_id,
+                        affected_file="case_state.json",
+                        stage="adventure_delete",
+                        retry_possible=False,
+                        next_action="Keep the adventure and restore valid gameplay state before deleting.",
+                    )
+
+            if (
+                isinstance(gameplay_state, dict)
+                and gameplay_state.get("prepared_adventure_id") == adventure_id
+                and (
+                    gameplay_state.get("active") is True
+                    or gameplay_state.get("terminal_outcome")
+                    not in {"success", "failure"}
+                )
+            ):
+                raise PreparedAdventureError(
+                    "adventure_in_use",
+                    "This adventure is active or paused and cannot be deleted.",
+                    adventure_id=adventure_id,
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Finish or explicitly end the active adventure, then retry deletion.",
+                )
+
+            control_state = self._read_christmas_state()
+            if control_state.get("armed_adventure_id") == adventure_id:
+                raise PreparedAdventureError(
+                    "armed_adventure_cannot_be_deleted",
+                    "This adventure is currently armed for a special event.",
+                    adventure_id=adventure_id,
+                    revision=control_state.get("armed_revision"),
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Disarm the exact special revision before deleting it.",
+                )
+
+            adventure_directory = self.root / adventure_id
+            try:
+                if (
+                    _is_link_or_reparse_point(adventure_directory)
+                    or not adventure_directory.is_dir()
+                ):
+                    raise ValueError("adventure directory is missing or unsafe")
+                resolved_root = self.root.resolve(strict=True)
+                resolved_directory = adventure_directory.resolve(strict=True)
+                resolved_directory.relative_to(resolved_root)
+                for path in adventure_directory.rglob("*"):
+                    if _is_link_or_reparse_point(path):
+                        raise ValueError("adventure directory contains a link")
+            except (OSError, ValueError) as error:
+                raise PreparedAdventureError(
+                    "adventure_directory_unsafe",
+                    "The adventure directory is missing or unsafe to remove.",
+                    adventure_id=adventure_id,
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Preserve the directory and registry; review the protected store before retrying.",
+                ) from error
+
+            quarantine = self.root / (
+                f".delete-{adventure_id}-{os.urandom(8).hex()}"
+            )
+            previous_registry = self.registry_path.read_bytes()
+            readiness_path = self._christmas_state_path()
+            try:
+                previous_readiness = readiness_path.read_bytes()
+            except FileNotFoundError:
+                previous_readiness = None
+            revised_registry = json.loads(previous_registry.decode("utf-8"))
+            revised_registry["adventures"].pop(adventure_id)
+            revised_readiness = dict(control_state)
+            revised_readiness["rehearsed"] = [
+                item
+                for item in control_state["rehearsed"]
+                if item["adventure_id"] != adventure_id
+            ]
+            readiness_changed = (
+                revised_readiness["rehearsed"] != control_state["rehearsed"]
+            )
+
+            try:
+                os.replace(adventure_directory, quarantine)
+                self._write_registry(revised_registry)
+                if readiness_changed:
+                    self._write_christmas_state(revised_readiness)
+            except (OSError, RuntimeError, ValueError) as error:
+                rollback_error = None
+                try:
+                    _write_atomic(self.registry_path, previous_registry)
+                    if readiness_changed:
+                        if previous_readiness is None:
+                            readiness_path.unlink(missing_ok=True)
+                        else:
+                            _write_atomic(readiness_path, previous_readiness)
+                    if quarantine.exists() and not adventure_directory.exists():
+                        os.replace(quarantine, adventure_directory)
+                except OSError as rollback_failure:
+                    rollback_error = rollback_failure
+                raise PreparedAdventureError(
+                    (
+                        "adventure_delete_rollback_failed"
+                        if rollback_error
+                        else "adventure_delete_failed"
+                    ),
+                    "The adventure could not be removed atomically; the registry was restored where possible.",
+                    adventure_id=adventure_id,
+                    stage="adventure_delete",
+                    retry_possible=rollback_error is None,
+                    next_action=(
+                        "Preserve the protected store and export a support report before attempting recovery."
+                        if rollback_error
+                        else "No adventure was removed; resolve the local storage error and retry."
+                    ),
+                ) from (rollback_error or error)
+
+            try:
+                shutil.rmtree(quarantine)
+            except OSError as error:
+                LOGGER.error(
+                    "Prepared adventure quarantine cleanup failed adventure_id=%s error_type=%s.",
+                    adventure_id,
+                    type(error).__name__,
+                )
+                raise PreparedAdventureError(
+                    "adventure_delete_cleanup_failed",
+                    "The adventure was removed from the registry, but its quarantined files could not be fully cleaned up.",
+                    adventure_id=adventure_id,
+                    stage="adventure_delete",
+                    retry_possible=False,
+                    next_action="Keep the adventure out of use and export a support report for safe cleanup.",
+                ) from error
+
+        return {"status": "deleted", "adventure_id": adventure_id}
 
     def arm_christmas(
         self,

@@ -123,6 +123,7 @@ def load_options(options_path=OPTIONS_PATH):
     for name in (
         "owner_mobile_notification_service",
         "owner_mobile_notification_target",
+        "partner_mobile_notification_service",
     ):
         options.setdefault(name, "")
         if not isinstance(options[name], str):
@@ -143,6 +144,9 @@ def load_options(options_path=OPTIONS_PATH):
     if linphone_extension and linphone_extension == physical_extension:
         raise RuntimeError("Linphone must use an extension distinct from the physical telephone.")
     mobile_service = options["owner_mobile_notification_service"].strip()
+    partner_mobile_service = options[
+        "partner_mobile_notification_service"
+    ].strip()
     mobile_target = options["owner_mobile_notification_target"].strip()
     if mobile_service and not re.fullmatch(
         r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", mobile_service
@@ -154,6 +158,13 @@ def load_options(options_path=OPTIONS_PATH):
         r"[A-Za-z0-9_.@:-]{1,200}", mobile_target
     ):
         raise RuntimeError("The Companion App notification target is invalid.")
+    if partner_mobile_service and not re.fullmatch(
+        r"notify\.mobile_app_[A-Za-z0-9_]{1,80}",
+        partner_mobile_service,
+    ):
+        raise RuntimeError(
+            "Set the partner Companion App service to a notify.mobile_app_* service."
+        )
     if options["owner_mobile_notifications_enabled"] and (
         not options["owner_failure_notifications_enabled"] or not mobile_service
     ):
@@ -161,10 +172,13 @@ def load_options(options_path=OPTIONS_PATH):
             "Enable persistent owner failure notifications and configure the "
             "Companion App notify.mobile_app_* service before enabling mobile notifications."
         )
-    if options["owner_mobile_incoming_calls_enabled"] and not mobile_service:
+    if (
+        options["owner_mobile_incoming_calls_enabled"]
+        and not (mobile_service or partner_mobile_service)
+    ):
         raise RuntimeError(
-            "Configure the explicitly selected notify.mobile_app_* device service "
-            "before enabling incoming-call notifications."
+            "Configure an explicitly selected owner or partner notify.mobile_app_* "
+            "service before enabling incoming-call notifications."
         )
     for name, default, minimum, maximum in (
         ("audio_library_soft_limit_mb", 10240, 256, 102400),
@@ -242,7 +256,7 @@ def configure(options_path=OPTIONS_PATH):
         DELIVERY_JOURNAL,
         HANDSET_SAFETY_DELAY_SECONDS,
         on_eligible=dispatch_ready_webhook,
-        is_current=engine.gameplay_delivery_is_current,
+        is_current=_attempt_is_current,
     )
     engine.reconcile_prepared_played_history()
     readiness = engine.configure_christmas_readiness(OPTIONS)
@@ -465,13 +479,32 @@ def dispatch_mobile_incoming_notification(
 ):
     if OPTIONS.get("owner_mobile_incoming_calls_enabled") is not True:
         return False
+    target = (
+        attempt.get("notification_target")
+        if isinstance(attempt, dict)
+        else None
+    )
+    if target is None:
+        target = "owner"
+    if target not in {"owner", "partner"}:
+        LOG.info(
+            "Incoming mobile notification suppressed stage=target_selection "
+            "category=screen_only."
+        )
+        return False
+    service_key = (
+        "owner_mobile_notification_service"
+        if target == "owner"
+        else "partner_mobile_notification_service"
+    )
     service = str(
-        OPTIONS.get("owner_mobile_notification_service", "")
+        OPTIONS.get(service_key, "")
     ).strip()
     if not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service):
         LOG.error(
             "Incoming mobile notification rejected stage=configuration "
-            "category=owner_device_service_unavailable."
+            "category=%s_device_service_unavailable.",
+            target,
         )
         return False
     job_id = attempt.get("job_id") if isinstance(attempt, dict) else None
@@ -663,6 +696,28 @@ def _recording_type_for(code, context, used_fallback):
 
 
 def _attempt_is_current(attempt):
+    if (
+        isinstance(attempt, dict)
+        and attempt.get("purpose") == "christmas_soundcheck"
+    ):
+        if OPTIONS.get("silent_test_mode") is True:
+            return False
+        state = engine.load_state()
+        if (
+            isinstance(state, dict)
+            and state.get("terminal_outcome") not in {"success", "failure"}
+        ):
+            return False
+        try:
+            identity = engine.christmas_soundcheck_identity(
+                attempt.get("adventure_id"), attempt.get("revision")
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return secrets.compare_digest(
+            identity["content_sha256"],
+            attempt.get("soundcheck_content_sha256", ""),
+        )
     if not engine.gameplay_delivery_is_current(attempt):
         return False
     transition_id = attempt.get("transition_id")
@@ -672,11 +727,39 @@ def _attempt_is_current(attempt):
 
 
 def _record_engine_delivery_status(attempt, event):
+    if (
+        isinstance(attempt, dict)
+        and attempt.get("purpose") == "christmas_soundcheck"
+    ):
+        return True
     transition_id = attempt.get("transition_id")
     if transition_id:
         return engine.record_gameplay_delivery(
             attempt["job_id"], transition_id, event
         )
+    return True
+
+
+def _record_soundcheck_delivery_outcome(attempt):
+    management_server = AUDIO_MANAGEMENT_SERVER
+    application = getattr(management_server, "mobile_application", None)
+    if application is None:
+        LOG.error(
+            "Soundcheck outcome could not be recorded job_id=%s "
+            "stage=readiness_persistence category=interface_unavailable.",
+            attempt.get("job_id", "unknown"),
+        )
+        return False
+    try:
+        application.record_christmas_soundcheck_delivery_outcome(attempt)
+    except (OSError, RuntimeError, ValueError) as error:
+        LOG.error(
+            "Soundcheck outcome could not be recorded job_id=%s "
+            "stage=readiness_persistence category=%s.",
+            attempt.get("job_id", "unknown"),
+            type(error).__name__,
+        )
+        return False
     return True
 
 
@@ -736,11 +819,15 @@ def dispatch_ready_webhook(attempt):
                 attempt["job_id"],
                 event,
             )
-        engine.record_gameplay_notification(
-            attempt["job_id"],
-            "webhook_accepted" if accepted else "webhook_failed",
-            used_fallback=attempt.get("fallback", False),
-        )
+        if attempt.get("purpose") == "christmas_soundcheck":
+            if not accepted:
+                _record_soundcheck_delivery_outcome(updated)
+        else:
+            engine.record_gameplay_notification(
+                attempt["job_id"],
+                "webhook_accepted" if accepted else "webhook_failed",
+                used_fallback=attempt.get("fallback", False),
+            )
     LOG.info(
         "Regular ready notification job_id=%s initiation_type=%s destination=%s "
         "outcome=%s caller_disconnect_observed=%s handset_state=unconfirmed",
@@ -1629,6 +1716,16 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                     )
             self.send_json(409, {"error": "stale gameplay delivery event"})
             return
+        if updated.get("purpose") == "christmas_soundcheck":
+            if event == "playback_completed":
+                if not _record_soundcheck_delivery_outcome(updated):
+                    self.send_json(
+                        503,
+                        {"error": "soundcheck readiness could not be saved"},
+                    )
+                    return
+            elif event in CALLBACK_FAILURE_EVENTS:
+                _record_soundcheck_delivery_outcome(updated)
         if not applied and (
             event == "origination_requested"
             and updated.get("status") != "origination_requested"

@@ -1109,6 +1109,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     200,
                     application.start_private_christmas_rehearsal(body),
                 )
+            if path == "/api/boomyers/christmas/soundcheck":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.start_christmas_soundcheck(body),
+                )
             if path == "/api/boomyers/christmas/arm":
                 body = self._json_body()
                 return self._send_json(
@@ -1159,6 +1165,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if path == "/api/boomyers/import":
                 uploads = self._read_prepared_uploads()
                 return self._send_json(200, application.import_packages(uploads))
+            if path == "/api/boomyers/library/delete":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.delete_adventure(body),
+                )
             if path == "/api/boomyers/playback-event":
                 body = self._json_body()
                 result = application.record_playback_event(
