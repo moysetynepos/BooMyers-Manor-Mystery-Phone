@@ -863,6 +863,39 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     503,
                     "Prepared adventure state could not be read safely.",
                 )
+        if path == "/api/boomyers/christmas/readiness":
+            application = self._mobile_application()
+            if application is None:
+                return
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(self.path).query, keep_blank_values=True
+            )
+            adventure_id = query.get("adventure_id", [""])[0] or None
+            revision_text = query.get("revision", [""])[0]
+            revision = None
+            if revision_text:
+                if not re.fullmatch(r"[1-9]\d{0,5}", revision_text):
+                    return self._send_error(400, "The special revision is invalid.")
+                revision = int(revision_text)
+            try:
+                return self._send_json(
+                    200,
+                    {
+                        "readiness": application.christmas_readiness(
+                            adventure_id, revision
+                        )
+                    },
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Christmas readiness read failed stage=revision_integrity "
+                    "error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Christmas readiness could not be verified safely.",
+                )
         if path == "/api/boomyers/library":
             application = self._mobile_application()
             if application is None:
@@ -1049,6 +1082,30 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     200,
                     application.set_silent_test_mode(body),
+                )
+            if path == "/api/boomyers/christmas/publish":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.publish_christmas_special(body),
+                )
+            if path == "/api/boomyers/christmas/rehearse":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.start_private_christmas_rehearsal(body),
+                )
+            if path == "/api/boomyers/christmas/arm":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.arm_christmas(body),
+                )
+            if path == "/api/boomyers/christmas/disarm":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.disarm_christmas(body),
                 )
             if path == "/api/boomyers/deliveries/answer":
                 body = self._json_body()

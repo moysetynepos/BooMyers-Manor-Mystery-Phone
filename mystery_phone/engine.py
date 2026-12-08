@@ -89,6 +89,7 @@ LOGGER = logging.getLogger(__name__)
 CHRISTMAS_STATUS_LOCK = threading.Lock()
 GAMEPLAY_STATE_LOCK = threading.RLock()
 MOBILE_ACTION_CONTEXT = threading.local()
+CHRISTMAS_READINESS_OPTIONS = {}
 GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
 MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
@@ -5873,6 +5874,23 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         committed["current_stage_recording_file"] = pending["recording_file"]
     save_state(committed)
     _cleanup_gameplay_transition_audio(committed)
+    if (
+        committed.get("private_rehearsal") is True
+        and committed.get("terminal_outcome") in {"success", "failure"}
+        and committed.get("terminal_reason") != "abandoned"
+    ):
+        try:
+            _prepared_store().mark_christmas_rehearsed(
+                committed.get("prepared_adventure_id"),
+                committed.get("prepared_revision"),
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            LOGGER.error(
+                "Completed private rehearsal could not be recorded "
+                "category=%s; gameplay state was preserved.",
+                error.code,
+            )
+            _write_prepared_failure_report(error, committed)
     LOGGER.info(
         "Gameplay transition committed transition_id=%s action=%s case_id=%s "
         "stage=%s recording=retained notification=pending",
@@ -9854,6 +9872,165 @@ def _prepared_store():
     )
 
 
+def configure_christmas_readiness(options):
+    """Set only the local transport settings used by the fail-closed gate."""
+    global CHRISTMAS_READINESS_OPTIONS
+    CHRISTMAS_READINESS_OPTIONS = {
+        key: options.get(key)
+        for key in (
+            "handset_safety_delay_seconds",
+            "physical_telephone_extension",
+            "dashboard_telephone_delivery_enabled",
+        )
+    } if isinstance(options, dict) else {}
+    return inspect_christmas_readiness()
+
+
+def inspect_christmas_readiness(
+    adventure_id=None, revision=None, *, options=None, gameplay_state=None
+):
+    if gameplay_state is None:
+        gameplay_state = load_state()
+    return _prepared_store().inspect_christmas_readiness(
+        adventure_id,
+        revision,
+        options=(
+            options if isinstance(options, dict) else CHRISTMAS_READINESS_OPTIONS
+        ),
+        gameplay_state=gameplay_state,
+    )
+
+
+def christmas_schedule_window(now=None):
+    """Return whether the requested instant is within the 2026 UK call window."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        london = ZoneInfo("Europe/London")
+    except (ImportError, KeyError, OSError):
+        return False
+    if now is None:
+        local_now = datetime.now(london)
+    elif not isinstance(now, datetime):
+        return False
+    elif now.tzinfo is None:
+        local_now = now.replace(tzinfo=timezone.utc).astimezone(london)
+    else:
+        local_now = now.astimezone(london)
+    return (
+        local_now.year == 2026
+        and local_now.month == 12
+        and local_now.day == 24
+        and local_now.hour == 20
+    )
+
+
+def christmas_schedule_authorized(now=None, *, options=None):
+    if not christmas_schedule_window(now):
+        return False
+    try:
+        readiness = inspect_christmas_readiness(options=options)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return readiness.get("ready") is True and readiness.get("armed") is True
+
+
+def start_private_christmas_rehearsal(
+    adventure_id, revision, *, output_wav=None, action_id=None
+):
+    """Start an explicitly selected published special through the shared engine."""
+    output_wav = output_wav or OUTPUT_WAV
+    if action_id is not None and (
+        not isinstance(action_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
+    ):
+        raise ValueError("A valid rehearsal action identity is required.")
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if action_id is not None and _mobile_action_was_committed(state, action_id):
+            return True
+        if isinstance(state, dict) and state.get("terminal_outcome") not in {
+            "success",
+            "failure",
+        }:
+            raise prepared_adventures.PreparedAdventureError(
+                "active_adventure_conflict",
+                "Another adventure is active or paused.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_rehearsal",
+                next_action="Complete or explicitly end the current adventure before starting a private rehearsal.",
+            )
+        readiness = inspect_christmas_readiness(adventure_id, revision)
+        if not all(
+            readiness["checks"][name]
+            for name in (
+                "package_present",
+                "integrity_valid",
+                "audio_ready",
+                "reviews_approved",
+                "published_enabled",
+            )
+        ):
+            raise prepared_adventures.PreparedAdventureError(
+                "special_rehearsal_unavailable",
+                "The selected special is not published and technically ready for rehearsal.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_rehearsal",
+                next_action="Publish the exact validated special revision before starting rehearsal.",
+            )
+        selection = _prepared_store().select(
+            adventure_id=adventure_id,
+            allow_played=True,
+            allow_special=True,
+        )
+        if not isinstance(selection, dict) or selection.get("revision") != revision:
+            raise prepared_adventures.PreparedAdventureError(
+                "special_revision_not_active",
+                "The selected special revision is no longer the enabled published revision.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_rehearsal",
+                next_action="Refresh readiness and select the currently published revision.",
+            )
+        private_state = _prepared_state(selection)
+        private_state["private_rehearsal"] = True
+        previous_action_id = getattr(MOBILE_ACTION_CONTEXT, "action_id", None)
+        if action_id is not None:
+            MOBILE_ACTION_CONTEXT.action_id = action_id
+        try:
+            _begin_gameplay_transition(
+                private_state,
+                "case_opening",
+                "PRIVATE_REHEARSAL",
+                {"active": True},
+                {"kind": "prepared", "event_id": "opening"},
+                output_wav,
+            )
+        finally:
+            if action_id is not None:
+                if previous_action_id is None:
+                    try:
+                        del MOBILE_ACTION_CONTEXT.action_id
+                    except AttributeError:
+                        pass
+                else:
+                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
+        return True
+
+
+def start_scheduled_christmas(output_wav=None, *, now=None, options=None):
+    """Keep scheduled delivery unavailable until a separate phase authorizes it."""
+    raise prepared_adventures.PreparedAdventureError(
+        "scheduled_delivery_disabled",
+        "Scheduled special delivery is disabled in this release.",
+        stage="scheduled_delivery",
+        retry_possible=False,
+        next_action="No call or gameplay state was changed. Use the private owner rehearsal workflow.",
+    )
+
+
 def _prepared_failure_result(error, state=None):
     result = error.as_result(1)
     if isinstance(state, dict):
@@ -10194,6 +10371,22 @@ def reconcile_prepared_played_history():
                 error.code,
             )
             _write_prepared_failure_report(error, state)
+        if (
+            state.get("private_rehearsal") is True
+            and state.get("terminal_reason") != "abandoned"
+        ):
+            try:
+                _prepared_store().mark_christmas_rehearsed(
+                    state.get("prepared_adventure_id"),
+                    state.get("prepared_revision"),
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                LOGGER.error(
+                    "Could not reconcile completed private rehearsal "
+                    "category=%s; saved game state was preserved.",
+                    error.code,
+                )
+                _write_prepared_failure_report(error, state)
 
 
 def _prepared_selection_for_dial(theme_code, difficulty):
@@ -10251,34 +10444,7 @@ def _handle_prepared_dial(raw_code, output_wav):
 
     state = load_state()
     if code == "SURPRISE_CHRISTMAS":
-        if (
-            isinstance(state, dict)
-            and state.get("game_mode") != "christmas"
-            and state.get("terminal_outcome") not in {"success", "failure"}
-        ):
-            return _prepared_unavailable(
-                output_wav,
-                code="active_adventure_conflict",
-                next_action=(
-                    "Resume the saved adventure with 0505 or explicitly end it "
-                    "with 9999 before starting a special event."
-                ),
-                field="gameplay_state",
-                expected="no active or paused adventure",
-                actual="an adventure is already in progress",
-                state=state,
-            )
-        return _prepared_unavailable(
-            output_wav,
-            code="special_event_not_ready",
-            field="special_event",
-            expected="separately reviewed and explicitly activated prepared event",
-            actual="Christmas Eve is not enabled for normal gameplay",
-            next_action=(
-                "Do not activate Christmas delivery until its prepared package "
-                "and fail-closed status recovery have passed the dedicated readiness review."
-            ),
-        )
+        return start_scheduled_christmas(output_wav)
     if isinstance(state, dict) and state.get("game_mode") == "christmas":
         return _prepared_unavailable(
             output_wav,

@@ -285,7 +285,19 @@ class ProductionLiveTestControls(unittest.TestCase):
             )
             saved_report = report_path.read_text(encoding="utf-8")
             self.assertNotIn("The Test Case", saved_report)
-            self.assertNotIn("3000", saved_report)
+            report_data = json.loads(saved_report)
+            recovery_reference = report_data.pop(
+                "generation_recovery_archive_reference"
+            )
+            if recovery_reference is not None:
+                recovery_reference = recovery_reference.replace("\\", "/")
+                self.assertRegex(
+                    recovery_reference,
+                    r"\Ageneration-recovery/[0-9a-f]{32}\.json\Z",
+                )
+            spoiler_scan = json.dumps(report_data, sort_keys=True)
+            for stage in case["stages"]:
+                self.assertNotIn(stage["answer"], spoiler_scan)
             self.assertNotIn("private-test-key", saved_report)
             self.assertNotIn(str(directory), saved_report)
 

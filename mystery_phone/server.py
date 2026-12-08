@@ -244,6 +244,11 @@ def configure(options_path=OPTIONS_PATH):
         is_current=engine.gameplay_delivery_is_current,
     )
     engine.reconcile_prepared_played_history()
+    readiness = engine.configure_christmas_readiness(OPTIONS)
+    LOG.info(
+        "Christmas special readiness checked armed=%s; provider-free prepared packages only.",
+        readiness.get("armed") is True,
+    )
     LOG.info(
         "Experimental story-generation configuration model=%s thinking_level=%s "
         "request_timeout_seconds=%s; normal gameplay uses prepared local adventures.",
@@ -1016,6 +1021,21 @@ def process_queue():
         audio_path = (
             os.path.join(engine.MEDIA_DIR, f"{job_id}.wav") if job_id else None
         )
+        if code in {
+            "CHRISTMAS_PREPARE",
+            "CHRISTMAS_PREPARE_FORCE",
+            "CHRISTMAS_REHEARSAL",
+            "SURPRISE_CHRISTMAS",
+        }:
+            LOG.warning(
+                "Legacy Christmas worker request rejected code=%s; no provider, "
+                "playback, or telephone delivery was started.",
+                code,
+            )
+            if job_id:
+                release_job_id(job_id)
+            work_queue.task_done()
+            continue
         used_fallback = False
         failure_context = None
         christmas = code == "SURPRISE_CHRISTMAS"
@@ -1046,6 +1066,19 @@ def process_queue():
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue
+            if christmas and not engine.christmas_schedule_authorized(
+                options=OPTIONS
+            ):
+                engine.set_christmas_status(
+                    "failed", diagnostic="scheduled_readiness_not_authorized"
+                )
+                LOG.warning(
+                    "Scheduled special failed its trigger-time readiness check; "
+                    "no playback or callback was started."
+                )
+                release_job_id(job_id)
+                work_queue.task_done()
+                continue
             cleanup_old_job_audio()
             def progress_callback(snapshot):
                 LOG.info(
@@ -1065,7 +1098,18 @@ def process_queue():
                 OPTIONS.get("preparation_deadline_seconds", 1800),
                 progress_callback=progress_callback,
             ):
-                engine.handle_dial(code, audio_path)
+                playback_ready = engine.handle_dial(code, audio_path)
+                if christmas and not playback_ready:
+                    engine.set_christmas_status(
+                        "failed", diagnostic="prepared_special_unavailable"
+                    )
+                    LOG.warning(
+                        "Scheduled special did not prepare a validated local opening; "
+                        "no callback was started."
+                    )
+                    release_job_id(job_id)
+                    work_queue.task_done()
+                    continue
                 engine.emit_preparation_progress(
                     "callback_audio_ready", status="completed"
                 )
@@ -1283,51 +1327,14 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         self.wfile.write(response_body)
 
     def queue_scheduled_christmas_call(self):
-        with christmas_call_lock:
-            # The UK is on GMT on 24 December, so UTC is the local event time.
-            now = datetime.now(timezone.utc)
-            status = engine.load_christmas_status()
-            if (
-                now.year != 2026
-                or now.month != 12
-                or now.day != 24
-                or now.hour != 20
-            ):
-                self.send_json(403, {"error": "Christmas call is outside its window"})
-                return
-            if status.get("status") != "ready" or status.get(
-                "scheduled_started", False
-            ):
-                self.send_json(409, {"error": "Christmas preparation is not ready"})
-                return
-            try:
-                engine.load_christmas_prepared()
-            except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
-                engine.set_christmas_status(
-                    "failed", diagnostic="prepared_audio_unavailable"
+        self.send_json(
+            410,
+            {
+                "error": (
+                    "Scheduled Christmas delivery is disabled in this release."
                 )
-                self.send_json(409, {"error": "Christmas preparation is not ready"})
-                return
-
-            job_id = allocate_job_id()
-            engine.set_christmas_status(
-                "preparing",
-                job_id=job_id,
-                scheduled_started=True,
-                call_attempt_active=False,
-                call_attempt_job_id="",
-                call_attempt_rehearsal=False,
-            )
-            try:
-                work_queue.put_nowait((job_id, "SURPRISE_CHRISTMAS"))
-            except queue.Full:
-                release_job_id(job_id)
-                engine.set_christmas_status(
-                    "failed", diagnostic="worker_queue_full"
-                )
-                self.send_json(503, {"error": "telephone queue is full"})
-                return
-        self.send_json(202, {"job_id": job_id, "status": "queued"})
+            },
+        )
 
     def do_GET(self):
         if self.path == "/health":
@@ -1422,6 +1429,12 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             ):
                 self.send_json(409, {"error": "handset safety interval has not elapsed"})
                 return
+        elif initiation_type == "scheduled_authorized":
+            self.send_json(
+                403,
+                {"error": "scheduled delivery is disabled in this release"},
+            )
+            return
         else:
             self.send_json(403, {"error": "delivery initiation type is disabled"})
             return
@@ -1846,6 +1859,25 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "invalid request"})
             return
 
+        if self.path in {
+            "/christmas/prepare",
+            "/christmas/rehearse",
+            "/christmas/status",
+            "/christmas/claim-call",
+            "/christmas/answered",
+            "/christmas/cancel",
+        }:
+            self.send_json(
+                410,
+                {
+                    "error": (
+                        "Legacy Christmas operations are disabled. Use the "
+                        "authenticated prepared-special workflow."
+                    )
+                },
+            )
+            return
+
         if OPTIONS.get("silent_test_mode") is True and self.path in {
             "/dial",
             "/delivery/claim",
@@ -1983,10 +2015,9 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 else:
                     now = datetime.now(timezone.utc)
                     allowed = (
-                        now.year == 2026
-                        and now.month == 12
-                        and now.day == 24
-                        and now.hour == 20
+                        engine.christmas_schedule_authorized(
+                            now, options=OPTIONS
+                        )
                         and status.get("status") == "ringing"
                         and status.get("scheduled_started")
                         and status.get("job_id") == job_id

@@ -403,6 +403,47 @@ a { color: var(--brass-highlight); }
 .state-pill.warning { border-color: #8c643e; color: var(--warning); }
 .state-pill.danger { border-color: #87504a; background: var(--danger-bg); color: var(--danger); }
 
+.christmas-readiness-list {
+  display: grid;
+  gap: 8px;
+  margin-block: 14px;
+}
+.christmas-readiness-check {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 58px;
+  padding: 11px 13px;
+  border: 1px solid #e9dfc944;
+  border-radius: 18px;
+  color: #fffaf0;
+}
+.christmas-readiness-check.is-ready { background: #648b76; }
+.christmas-readiness-check.is-blocked { background: #873d3d; }
+.christmas-readiness-check strong { font-size: 12px; text-transform: uppercase; }
+.christmas-package-choices,
+.christmas-transport-selector {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 10px;
+}
+.christmas-package-choice,
+.christmas-transport-choice {
+  min-height: 48px;
+  border-radius: 18px;
+  overflow-wrap: anywhere;
+}
+.christmas-package-choice.is-selected,
+.christmas-transport-choice.is-selected {
+  border-color: var(--brass-highlight);
+  background: var(--card-highlight);
+  box-shadow: inset 0 0 0 1px #c8a56a33;
+}
+.christmas-package-choices + .christmas-readiness-list { margin-top: 12px; }
+
 .summary-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
