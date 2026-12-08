@@ -870,7 +870,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(provider.calls, plan["request_count"])
 
     def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
-        class CountingProvider:
+        class CountingProvider(GeminiAudioProvider):
             def __init__(self):
                 self.speech_calls = 0
                 self.music_calls = 0
@@ -942,6 +942,39 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(provider.speech_calls, 2)
         self.assertEqual(provider.music_calls, 1)
 
+        class OfflineExecuteProvider:
+            @staticmethod
+            def synthesize_speech(*args, **kwargs):
+                return b"offline test audio"
+
+        fake_job = {
+            **job,
+            "job_id": "e" * 32,
+            "requests_started": 0,
+            "requests_counted": 0,
+            "items": {},
+            "last_tts_request_at": time.time(),
+        }
+        fake_client = AudioProviderClient(
+            OfflineExecuteProvider(),
+            max_requests=1,
+            on_request_start=lambda count: self.producer._checkpoint_provider_start(
+                fake_job,
+                count,
+            ),
+        )
+        with patch("mystery_phone.batch_producer.time.sleep") as sleep:
+            self.producer._get_or_create_audio(
+                fake_job,
+                {},
+                "speech:fake-execute",
+                next(iter(TTS_MODELS)),
+                "Offline execute adapter.",
+                "Kore",
+                job_provider=fake_client,
+            )
+        sleep.assert_not_called()
+
         mock_job = {
             **job,
             "job_id": "c" * 32,
@@ -980,8 +1013,9 @@ class BatchProducerTests(unittest.TestCase):
         self.assertTrue(self.producer.get_report(job["job_id"]))
 
     def test_http_429_pauses_and_resumes_without_repeating_cached_audio(self):
-        class RateLimitedOnceProvider(MockAudioProvider):
+        class RateLimitedOnceProvider(GeminiAudioProvider):
             def __init__(self):
+                self.mock = MockAudioProvider()
                 self.speech_calls = 0
                 self.music_calls = 0
                 self.calls = 0
@@ -997,12 +1031,12 @@ class BatchProducerTests(unittest.TestCase):
                         "The provider rejected the request due to rate limiting.",
                         status_code=429,
                     )
-                return super().synthesize_speech(*args, **kwargs)
+                return self.mock.synthesize_speech(*args, **kwargs)
 
             def generate_music(self, *args, **kwargs):
                 self.music_calls += 1
                 self.calls += 1
-                return super().generate_music(*args, **kwargs)
+                return self.mock.generate_music(*args, **kwargs)
 
         provider = RateLimitedOnceProvider()
         self.producer.provider = provider

@@ -2455,7 +2455,7 @@ class BatchProducer:
         if (
             model in TTS_MODELS
             and job["mode"] == "execute"
-            and not isinstance(provider_adapter, MockAudioProvider)
+            and isinstance(provider_adapter, GeminiAudioProvider)
         ):
             if not self._wait_for_tts_slot(job):
                 return None
