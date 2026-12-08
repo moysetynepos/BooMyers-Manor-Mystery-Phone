@@ -942,9 +942,50 @@ a { color: var(--brass-highlight); }
 .import-result p { margin: 5px 0 0; color: var(--text-secondary); font-size: 13px; }
 .processing-message { display: flex; align-items: center; gap: 9px; color: var(--warning); }
 
-.telephone-keypad { width: min(100%, 390px); margin-inline: auto; }
-.telephone-code-display { min-height: 70px; margin-bottom: 12px; font-size: 30px; }
-.telephone-grid .keypad-key { min-height: 56px; }
+.telephone-keypad {
+  width: min(100%, 390px);
+  padding: 16px;
+  margin-inline: auto;
+  border: 2px solid #a87d3d;
+  border-radius: 22px;
+  background:
+    linear-gradient(145deg, #42301e, #24190f 72%),
+    #24190f;
+  box-shadow: inset 0 0 0 1px #f4d18a30, 0 14px 28px #0008;
+}
+.telephone-keypad .eyebrow { color: #e4c487; }
+.telephone-code-display {
+  min-height: 70px;
+  margin-bottom: 12px;
+  border-color: #b58b4d;
+  box-shadow: inset 0 2px 9px #000a, 0 1px #f8e3bd30;
+  font-size: 30px;
+}
+.telephone-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid #9a743b;
+  border-radius: 17px;
+  background: linear-gradient(145deg, #332515, #1d150d);
+  box-shadow: inset 0 1px #f5d49322;
+}
+.telephone-grid .keypad-key {
+  min-height: 58px;
+  border: 1px solid #ad8346;
+  border-radius: 18px;
+  background:
+    linear-gradient(145deg, #563a22, #26180e 78%);
+  box-shadow: inset 0 1px #f8dda44a, inset 0 -3px #0008, 0 3px 4px #0008;
+  color: #f3e5c7;
+  font-size: 26px;
+}
+.telephone-grid .keypad-key:active:not(:disabled) {
+  transform: translateY(1px);
+  border-color: var(--brass-highlight);
+  background: linear-gradient(145deg, #76532d, #382413 78%);
+}
 
 .notification {
   position: fixed;

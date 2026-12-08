@@ -5512,6 +5512,12 @@ def _validate_prepared_pending_transition(state, pending):
                 "hint_index": 0,
                 "hints_used_on_stage": 0,
             }
+        if (
+            isinstance(expected_updates, dict)
+            and "hints_used_on_stage" not in state
+            and "hints_used_on_stage" not in updates
+        ):
+            expected_updates.pop("hints_used_on_stage", None)
     elif action == "incorrect_answer":
         answer = stages[stage_index].get("answer")
         remaining = state.get("lives_left")
@@ -5560,13 +5566,6 @@ def _validate_prepared_pending_transition(state, pending):
                     len(hints),
                     3,
                 )
-
-    if action == "correct_answer" and isinstance(expected_updates, dict):
-        if (
-            "hints_used_on_stage" not in state
-            and "hints_used_on_stage" not in updates
-        ):
-            expected_updates.pop("hints_used_on_stage", None)
     elif action == "pause":
         expected_event = "pause"
         expected_updates = {"active": False}
@@ -5633,6 +5632,28 @@ def _render_pending_gameplay_audio(state, pending, output_path):
                 ("opening", "stage:1"),
                 os.fspath(output_path),
             )
+        elif pending.get("action") == "correct_answer":
+            source_stage = pending.get("source_stage")
+            stages = state.get("case", {}).get("stages", [])
+            if (
+                type(source_stage) is int
+                and isinstance(stages, list)
+                and source_stage + 1 < len(stages)
+            ):
+                _render_prepared_event_sequence(
+                    state,
+                    (audio.get("event_id"), f"stage:{source_stage + 2}"),
+                    os.fspath(output_path),
+                )
+                return
+            recording_path = _prepared_store().resolve_event(
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+                audio.get("event_id"),
+            )
+            copy_audio(os.fspath(recording_path), os.fspath(output_path))
+            if not _validate_asterisk_wav(output_path):
+                raise RuntimeError("Prepared adventure recording failed WAV validation.")
         else:
             recording_path = _prepared_store().resolve_event(
                 state.get("prepared_adventure_id"),
