@@ -423,6 +423,7 @@ a { color: var(--brass-highlight); }
 .segmented-control {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  min-width: 0;
   gap: 4px;
   padding: 4px;
   border: 1px solid var(--border);
@@ -430,8 +431,10 @@ a { color: var(--brass-highlight); }
   background: #120f0c;
 }
 .segment-button {
+  width: 100%;
   min-width: 0;
   min-height: 44px;
+  height: auto;
   padding: 7px 5px;
   border: 1px solid transparent;
   border-radius: 10px;
@@ -440,6 +443,9 @@ a { color: var(--brass-highlight); }
   cursor: pointer;
   font-size: 13px;
   font-weight: 700;
+  line-height: 1.35;
+  white-space: normal;
+  overflow: visible;
   overflow-wrap: anywhere;
 }
 .segment-button[aria-pressed="true"] {
@@ -447,6 +453,13 @@ a { color: var(--brass-highlight); }
   background: var(--card-highlight);
   color: var(--ivory);
   box-shadow: inset 0 0 0 1px #c8a56a20;
+}
+.segment-button:disabled:not([aria-pressed="true"]) {
+  border-color: #62513b;
+  background: #17130f;
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: .76;
 }
 
 .theme-browse-panel { margin-top: 15px; }
@@ -1111,6 +1124,17 @@ a { color: var(--brass-highlight); }
     justify-content: space-between;
   }
   .archive-navigation-actions .nav-trigger { white-space: nowrap; }
+}
+
+@media (max-width: 540px) {
+  .segmented-control {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .segment-button {
+    min-height: 44px;
+    padding: 11px 12px;
+    text-align: left;
+  }
 }
 
 @media (min-width: 600px) {
