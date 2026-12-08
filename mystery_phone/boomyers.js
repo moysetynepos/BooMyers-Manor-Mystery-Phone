@@ -120,6 +120,7 @@
   let batchAudioScriptFile = null;
   let batchPlan = null;
   let batchJob = null;
+  let batchMode = "mock";
   let batchError = "";
   let batchBusy = false;
   let batchJobsLoaded = false;
@@ -2881,23 +2882,28 @@
       || batchJob.status === "paused"
       || ["completed", "needs_review", "failed", "billing_uncertain", "cancelled"].includes(batchJob.status)
     )) {
-      const modeLabel = node("label", "field-label", "Production mode");
-      const mode = node("select", "form-select");
+      const modeLabel = node("div", "field-label", "Production mode");
+      const pausedMode = batchJob?.status === "paused";
+      const selectedMode = pausedMode ? (batchJob.mode || "mock") : batchMode;
+      const mode = node("div", "segmented-control");
+      mode.setAttribute("role", "group");
+      mode.setAttribute("aria-label", "Production mode");
       for (const [value, label] of [
         ["mock", "Offline mock rehearsal"],
         ["offline-assets", "Approved local assets only"],
         ["execute", "Paid provider production"],
       ]) {
-        const option = node("option", "", label);
-        option.value = value;
-        if (value === "execute" && info.provider_execution_enabled !== true) {
-          option.disabled = true;
-        }
+        const option = button(label, "segment-button", () => {
+          if (pausedMode) return;
+          batchMode = value;
+          renderProduction();
+        }, {
+          disabled: (pausedMode && value !== selectedMode)
+            || (value === "execute" && info.provider_execution_enabled !== true),
+        });
+        option.setAttribute("aria-pressed", String(value === selectedMode));
         mode.append(option);
       }
-      mode.value = "mock";
-      if (batchJob?.status === "paused") mode.value = batchJob.mode || "mock";
-      mode.id = "batch-production-mode";
       modeLabel.append(mode);
       const maxRequests = node("input", "form-input");
       maxRequests.type = "number";
@@ -2920,15 +2926,44 @@
         node("span", "", "I explicitly approve paid provider spend for this exact plan."),
       );
       panel.append(modeLabel, maxLabel, approvalLabel);
-      panel.append(button(
+      const actionButton = button(
         batchJob?.status === "paused" ? "Resume Production" : "Start Production",
         "button-primary button-wide",
         batchJob?.status === "paused" ? resumeBatchJob : startBatchJob,
         {
-          disabled: batchBusy
-            || (mode.value === "execute" && info.provider_execution_enabled !== true),
+          disabled: batchBusy || (
+            selectedMode === "execute"
+            && (
+              info.provider_execution_enabled !== true
+              || !approval.checked
+              || !Number.isInteger(Number(maxRequests.value))
+              || Number(maxRequests.value) < (
+                pausedMode
+                  ? (batchJob.max_provider_requests ?? batchJob.max_requests)
+                  : batchPlan.request_count
+              )
+            )
+          ),
         },
-      ));
+      );
+      const refreshActionState = () => {
+        const execute = selectedBatchMode() === "execute";
+        const required = pausedMode
+          ? (batchJob.max_provider_requests ?? batchJob.max_requests)
+          : batchPlan?.request_count;
+        actionButton.disabled = batchBusy || (
+          execute
+          && (
+            info.provider_execution_enabled !== true
+            || !approval.checked
+            || !Number.isInteger(Number(maxRequests.value))
+            || Number(maxRequests.value) < required
+          )
+        );
+      };
+      maxRequests.addEventListener("input", refreshActionState);
+      approval.addEventListener("change", refreshActionState);
+      panel.append(actionButton);
     }
     if (batchJob?.job_id) {
       panel.append(
@@ -3045,7 +3080,7 @@
   }
 
   function selectedBatchMode() {
-    return document.getElementById("batch-production-mode")?.value || "mock";
+    return batchJob?.status === "paused" ? (batchJob.mode || "mock") : batchMode;
   }
 
   async function startBatchJob() {

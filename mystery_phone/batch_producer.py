@@ -60,15 +60,6 @@ TERMINAL_STATES = {
     "billing_uncertain",
     "cancelled",
 }
-CHRISTMAS_GUARD = (
-    "christmas",
-    "xmas",
-    "december 25",
-    "december 24",
-    "eve 2026",
-    "christmas eve 2026",
-    "save santa",
-)
 CHRISTMAS_MUSIC_THEMES = {
     "save_santa",
     "christmas_murder_mystery",
@@ -168,7 +159,7 @@ def _no_christmas_material(value):
         return any(_no_christmas_material(item) for item in value)
     if isinstance(value, str):
         lowered = value.casefold()
-        return any(term in lowered for term in CHRISTMAS_GUARD)
+        return any(term in lowered for term in CHRISTMAS_SECRET_GUARD)
     return False
 
 
@@ -437,6 +428,21 @@ def _case_script(adventure, production, required_events):
             "text": text.strip(),
         }
 
+    def stage_lines(stage, caller_line):
+        dialogue_turns = stage.get("dialogue_turns")
+        if isinstance(dialogue_turns, list) and dialogue_turns:
+            return [
+                turn(item["speaker"], item["text"])
+                for item in dialogue_turns
+            ]
+        caller_speech = stage.get("caller_speech")
+        if not isinstance(caller_speech, str) or not caller_speech.strip():
+            raise BatchProductionError(
+                "stage_dialogue_missing",
+                "A stage requires speaker-tagged dialogue or caller speech.",
+            )
+        return [turn(caller_line, caller_speech)]
+
     first_stage = stages[0]
     scripts = {}
     for event_id in required_events:
@@ -476,13 +482,14 @@ def _case_script(adventure, production, required_events):
         elif event_id.startswith("stage:"):
             index = int(event_id.split(":")[1]) - 1
             stage = stages[index]
-            lines = [turn(caller_line, stage["caller_speech"])]
+            lines = stage_lines(stage, caller_line)
         elif event_id.startswith("recap:"):
             stage = stages[int(event_id.split(":")[1]) - 1]
-            lines = [turn(operator_line, stage["recap"])]
+            recap = stage.get("recap") or "Let's review the clue from this stage."
+            lines = [turn(operator_line, recap)]
         elif event_id.startswith(("replay:", "resume:")):
             stage = stages[int(event_id.split(":")[1]) - 1]
-            lines = [turn(caller_line, stage["caller_speech"])]
+            lines = stage_lines(stage, caller_line)
         elif event_id.startswith("hint:"):
             _, stage_number, hint_number = event_id.split(":")
             stage = stages[int(stage_number) - 1]
@@ -1824,13 +1831,12 @@ class BatchProducer:
             _WORKER_GUARD.release()
             return
         try:
+            job_provider = self.provider
             if job["mode"] == "execute":
-                provider = self.provider
-                if isinstance(provider, AudioProviderClient):
-                    provider = provider.provider
-                provider = provider or GeminiAudioProvider()
-                self.provider = AudioProviderClient(
-                    provider,
+                if isinstance(job_provider, AudioProviderClient):
+                    job_provider = job_provider.provider
+                job_provider = AudioProviderClient(
+                    job_provider or GeminiAudioProvider(),
                     max_requests=job.get("hard_request_limit", 0),
                     request_count=job.get("requests_started", 0),
                     on_request_start=lambda count: self._checkpoint_provider_start(
@@ -1839,8 +1845,8 @@ class BatchProducer:
                     ),
                 )
             elif job["mode"] == "mock":
-                if not isinstance(self.provider, MockAudioProvider):
-                    self.provider = MockAudioProvider()
+                if not isinstance(job_provider, MockAudioProvider):
+                    job_provider = MockAudioProvider()
             self._check_resources()
             if os.name == "posix" and hasattr(os, "nice"):
                 try:
@@ -1850,7 +1856,7 @@ class BatchProducer:
             job["status"] = "running"
             job["stage"] = "speech"
             self._save_job(job)
-            products = self._render_all(job, descriptor)
+            products = self._render_all(job, descriptor, job_provider)
             if job["status"] in TERMINAL_STATES or job["status"] == "paused":
                 return
             package_path = self._build_package(job, descriptor, products)
@@ -2015,7 +2021,7 @@ class BatchProducer:
                 stage="resources",
             )
 
-    def _render_all(self, job, descriptor):
+    def _render_all(self, job, descriptor, job_provider):
         adventure = descriptor["adventure"]
         production = descriptor["production"]
         theme_id = adventure["metadata"]["theme_id"]
@@ -2121,6 +2127,7 @@ class BatchProducer:
                     cue.get("prompt"),
                     None,
                     duration=cue.get("duration_seconds"),
+                    job_provider=job_provider,
                 )
             if not audio:
                 if cue.get("essential") is True:
@@ -2140,10 +2147,13 @@ class BatchProducer:
                 continue
             music_by_event[cue["event_id"]].append({
                 "audio": audio,
-                "anchor_id": f"music-{cue_index + 1}",
+                "anchor_id": cue["cue_type"],
                 "start_seconds": cue["start_seconds"],
                 "duration_seconds": cue["duration_seconds"],
-                "gain_db": production.get("music_gain_db", -18.0),
+                "gain_db": cue.get(
+                    "gain_db",
+                    production.get("music_gain_db", -18.0),
+                ),
                 "speech_overlap_behavior": "between_dialogue_only",
                 "essential": cue.get("essential") is True,
             })
@@ -2184,6 +2194,7 @@ class BatchProducer:
                         turn["text"],
                         turn["voice_id"],
                         direction=turn["performance_direction"],
+                        job_provider=job_provider,
                     )
                     products["turn_assets"][f"{event_id}:{turn_index}"] = {
                         "reuse": False,
@@ -2305,11 +2316,14 @@ class BatchProducer:
         text,
         voice,
         *,
+        job_provider,
         direction="",
         duration=None,
     ):
+        provider_kind = "mock" if job["mode"] == "mock" else "provider"
         signature = _sha256(_canonical_json({
             "plan_hash": job["plan_hash"],
+            "provider_kind": provider_kind,
             "item_key": item_key,
             "model": model,
             "text": text,
@@ -2326,7 +2340,7 @@ class BatchProducer:
                 "An approved local audio asset is missing; offline-assets mode made no provider request.",
                 stage="audio_resolution",
             )
-        provider = self.provider
+        provider = job_provider
         if provider is None:
             raise BatchProductionError(
                 "provider_unavailable",
@@ -2445,128 +2459,137 @@ class BatchProducer:
                 "FFmpeg is required to decode the music result.",
                 stage="music_decode",
             )
-        source = self.root / "jobs" / f"{job_id}-music-{cue_index}.source"
-        destination = self.root / "jobs" / f"{job_id}-music-{cue_index}.wav"
-        _atomic_write(source, content)
         try:
-            result = subprocess.run(
-                [
-                    self.ffmpeg_path,
-                    "-v", "error",
-                    "-nostdin",
-                    "-y",
-                    "-threads", "1",
-                    "-i", str(source),
-                    "-map", "0:a:0",
-                    "-vn",
-                    "-threads", "1",
-                    "-ac", "1",
-                    "-ar", str(audio_mixer.MASTER_SAMPLE_RATE),
-                    "-c:a", "pcm_s16le",
-                    str(destination),
-                ],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-            )
-            if result.returncode != 0:
-                raise BatchProductionError(
-                    "music_decode_failed",
-                    "FFmpeg could not decode a complete music result.",
-                    stage="music_decode",
+            with tempfile.TemporaryDirectory(
+                prefix=f"music-{job_id}-{cue_index}-",
+                dir=self.batch_root,
+            ) as directory:
+                source = Path(directory) / "source.audio"
+                destination = Path(directory) / "music.wav"
+                source.write_bytes(content)
+                result = subprocess.run(
+                    [
+                        self.ffmpeg_path,
+                        "-v", "error",
+                        "-nostdin",
+                        "-y",
+                        "-threads", "1",
+                        "-i", str(source),
+                        "-map", "0:a:0",
+                        "-vn",
+                        "-threads", "1",
+                        "-ac", "1",
+                        "-ar", str(audio_mixer.MASTER_SAMPLE_RATE),
+                        "-c:a", "pcm_s16le",
+                        str(destination),
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
                 )
-            return destination.read_bytes()
+                if result.returncode != 0:
+                    raise BatchProductionError(
+                        "music_decode_failed",
+                        "FFmpeg could not decode a complete music result.",
+                        stage="music_decode",
+                    )
+                return destination.read_bytes()
+        except BatchProductionError:
+            raise
         except (OSError, subprocess.TimeoutExpired):
             raise BatchProductionError(
                 "music_decode_failed",
                 "FFmpeg could not decode the music result within its time limit.",
                 stage="music_decode",
             ) from None
-        finally:
-            for path in (source, destination):
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
 
     def _telephone_derivative(self, master):
-        attempts = [0]
-        for distance in range(1, 25):
-            attempts.extend((-distance, distance))
-        attempts = [gain for gain in attempts if -24 <= gain <= 24]
-        acceptable = None
+        chosen = 0
+        candidate_quality = {
+            "status": "needs_review",
+            "reason": "candidate_validation_failed",
+        }
         candidates = []
-        for gain in attempts:
+        refinement_count = 0
+        for attempt in range(3):
             try:
                 technical = self.library.validate_audio_candidate(
                     master,
                     "authored-master.wav",
-                    telephone_gain_db=gain,
+                    telephone_gain_db=chosen,
                     resource_bounded=True,
                 )
             except (audio_library.AudioLibraryError, OSError):
-                continue
-            quality = technical.get("quality", {})
-            candidates.append((self._quality_score(quality), gain, quality))
-            if self._quality_is_acceptable(quality):
-                acceptable = (gain, quality)
                 break
-        if acceptable is not None:
-            chosen, candidate_quality = acceptable
-        elif candidates:
+            quality = technical.get("quality", {})
+            candidates.append((self._quality_score(quality), chosen, quality))
+            if self._quality_is_acceptable(quality):
+                candidate_quality = quality
+                break
+            candidate_quality = quality
+            if attempt == 2:
+                break
+            try:
+                peak = float(quality["peak_dbfs"])
+                rms = float(quality["rms_dbfs"])
+                if not math.isfinite(peak) or not math.isfinite(rms):
+                    raise ValueError
+                adjustment = min(-18.0 - rms, -3.0 - peak)
+            except (KeyError, TypeError, ValueError):
+                if quality.get("status") != "silent_or_near_silent":
+                    break
+                adjustment = 24.0 - chosen
+            next_gain = max(-24, min(24, round(chosen + adjustment, 2)))
+            if next_gain == chosen:
+                break
+            chosen = next_gain
+            refinement_count += 1
+        if candidates and not self._quality_is_acceptable(candidate_quality):
             _, chosen, candidate_quality = min(candidates, key=lambda item: item[0])
-        else:
-            chosen = 0
-            candidate_quality = {
-                "status": "needs_review",
-                "reason": "candidate_validation_failed",
-            }
 
         telephone = None
         conversion_error = None
         if self.ffmpeg_path:
-            source = self.root / "jobs" / f"{_sha256(master)[:24]}.source.wav"
-            destination = self.root / "jobs" / f"{_sha256(master)[:24]}.telephone.wav"
-            _atomic_write(source, master)
-            command = [
-                self.ffmpeg_path,
-                "-v", "error",
-                "-nostdin",
-                "-y",
-                "-threads", "1",
-                "-i", str(source),
-                "-t", str(self.library.max_duration_seconds),
-                "-map", "0:a:0",
-                "-vn",
-                "-threads", "1",
-                "-ac", "1",
-                "-ar", "8000",
-                "-af", "highpass=f=280,lowpass=f=3400"
-                + (f",volume={chosen:.3f}dB" if chosen else ""),
-                "-c:a", "pcm_s16le",
-                str(destination),
-            ]
             try:
-                result = subprocess.run(
-                    command,
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                )
-                if result.returncode == 0:
-                    telephone = destination.read_bytes()
-                else:
-                    conversion_error = "telephone_conversion_failed"
+                with tempfile.TemporaryDirectory(
+                    prefix="telephone-",
+                    dir=self.batch_root,
+                ) as directory:
+                    source = Path(directory) / "master.wav"
+                    destination = Path(directory) / "telephone.wav"
+                    source.write_bytes(master)
+                    command = [
+                        self.ffmpeg_path,
+                        "-v", "error",
+                        "-nostdin",
+                        "-y",
+                        "-threads", "1",
+                        "-i", str(source),
+                        "-t", str(self.library.max_duration_seconds),
+                        "-map", "0:a:0",
+                        "-vn",
+                        "-threads", "1",
+                        "-ac", "1",
+                        "-ar", "8000",
+                        "-af", "highpass=f=280,lowpass=f=3400"
+                        + (f",volume={chosen:.3f}dB" if chosen else ""),
+                        "-c:a", "pcm_s16le",
+                        str(destination),
+                    ]
+                    result = subprocess.run(
+                        command,
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+                    if result.returncode == 0:
+                        telephone = destination.read_bytes()
+                    else:
+                        conversion_error = "telephone_conversion_failed"
             except (OSError, subprocess.TimeoutExpired):
                 conversion_error = "telephone_conversion_failed"
-            finally:
-                for path in (source, destination):
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        pass
         else:
             conversion_error = "ffmpeg_unavailable"
         if telephone is None:
@@ -2594,6 +2617,7 @@ class BatchProducer:
             "status": quality_status,
             "telephone_gain_db": chosen,
             "gain_search_db": [-24, 24],
+            "gain_refinements": refinement_count,
             "conversion": (
                 "FFmpeg highpass=280,lowpass=3400,mono,8kHz,pcm_s16le,threads=1"
                 if not conversion_error
@@ -2779,7 +2803,7 @@ class BatchProducer:
             with temporary.open("r+b") as archive_file:
                 archive_file.flush()
                 os.fsync(archive_file.fileno())
-            os.replace(temporary, destination)
+            _atomic_replace(temporary, destination)
         except (OSError, zipfile.BadZipFile):
             try:
                 temporary.unlink()

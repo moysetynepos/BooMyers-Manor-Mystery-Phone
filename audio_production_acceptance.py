@@ -13,8 +13,9 @@ import sys
 import uuid
 from unittest.mock import patch
 import zipfile
+import wave
 
-from mystery_phone import audio_library, prepared_adventures
+from mystery_phone import audio_library, engine, prepared_adventures
 from mystery_phone.batch_producer import BatchProducer
 from mystery_phone.prepared_fixture import build_fixture_package
 from mystery_phone.provider_audio import MockAudioProvider
@@ -150,6 +151,51 @@ def run_acceptance():
         checks.append((
             "existing prepared importer reports ready",
             store_entry.get("revisions", {}).get("1", {}).get("validation_status") == "ready",
+        ))
+        game_root = work / "game"
+        media_root = game_root / "media"
+        playback_path = media_root / "last_call.wav"
+        media_root.mkdir(parents=True, exist_ok=True)
+        with (
+            patch.object(engine, "BASE_DIR", os.fspath(game_root)),
+            patch.object(engine, "STATE_FILE", os.fspath(game_root / "case_state.json")),
+            patch.object(engine, "HISTORY_FILE", os.fspath(game_root / "case_history.json")),
+            patch.object(engine, "MEDIA_DIR", os.fspath(media_root)),
+            patch.object(engine, "OUTPUT_WAV", os.fspath(playback_path)),
+            patch.object(engine, "_prepared_store", return_value=store),
+            patch.object(
+                engine,
+                "get_api_key",
+                side_effect=AssertionError("Prepared gameplay attempted provider access."),
+            ),
+            patch("urllib.request.urlopen", side_effect=blocked_network),
+            patch("urllib.request.OpenerDirector.open", side_effect=blocked_network),
+            patch("socket.create_connection", side_effect=blocked_network),
+        ):
+            started = engine.start_prepared_adventure(
+                adventure_id,
+                output_wav=os.fspath(playback_path),
+            )
+            dialed = engine.handle_dial(
+                FIXTURE_ANSWERS[0],
+                output_wav=os.fspath(playback_path),
+            )
+            with wave.open(os.fspath(playback_path), "rb") as playback:
+                local_playback = (
+                    playback.getnchannels() == 1
+                    and playback.getsampwidth() == 2
+                    and playback.getframerate() == 8000
+                    and playback.getnframes() > 0
+                )
+            game_state = engine.load_state()
+        checks.append((
+            "offline prepared engine resolves local WAV playback",
+            bool(
+                started
+                and dialed
+                and local_playback
+                and game_state.get("prepared_adventure_id") == adventure_id
+            ),
         ))
         passed = all(value for _, value in checks)
         outcome = "PASS" if passed else "FAIL"

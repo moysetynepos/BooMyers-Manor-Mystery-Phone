@@ -285,6 +285,47 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             "optional_music_skipped_under_dialogue",
         )
 
+    def test_opening_and_closing_cues_extend_the_master_timeline(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _wav(0.1)}],
+            sound_effects=[
+                {
+                    "audio": _wav(0.05, frequency=550),
+                    "anchor_id": "scene_opening",
+                    "essential": True,
+                },
+                {
+                    "audio": _wav(0.05, frequency=660),
+                    "anchor_id": "scene_ending",
+                    "essential": True,
+                },
+            ],
+            music_cues=[
+                {
+                    "audio": _wav(0.2, frequency=330),
+                    "anchor_id": "opening_signature",
+                    "speech_overlap_behavior": "between_dialogue_only",
+                },
+                {
+                    "audio": _wav(0.3, frequency=440),
+                    "anchor_id": "success_closing",
+                    "speech_overlap_behavior": "between_dialogue_only",
+                },
+            ],
+            diagnostics=diagnostics,
+        )
+        with wave.open(io.BytesIO(output), "rb") as rendered:
+            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 0.84, places=3)
+        statuses = {
+            (cue["kind"], cue["anchor"]): cue
+            for cue in diagnostics["cues"]
+        }
+        self.assertEqual(statuses[("music", "opening_signature")]["start_seconds"], 0)
+        self.assertEqual(statuses[("music", "success_closing")]["start_seconds"], 0.54)
+        self.assertEqual(statuses[("sound_effect", "scene_opening")]["status"], "mixed")
+        self.assertEqual(statuses[("sound_effect", "scene_ending")]["status"], "mixed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -782,7 +782,87 @@ def mix_authored_script(
             samples.extend([0] * gap_frames)
     if len(samples) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
         raise AudioMixError("The authored event exceeds the duration limit.")
-    mixed = array("d", samples)
+    pre_dialogue_anchors = {
+        "opening_signature",
+        "scene_opening",
+        "before_dialogue",
+    }
+    post_dialogue_anchors = {
+        "after_dialogue",
+        "scene_ending",
+        "success_closing",
+        "failure_closing",
+    }
+    pre_dialogue_end = 0
+    post_dialogue_end = 0
+    for cue in [*sound_effects, *music_cues]:
+        if not isinstance(cue, dict):
+            continue
+        anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
+        if anchor not in pre_dialogue_anchors | post_dialogue_anchors:
+            continue
+        audio = cue.get("audio")
+        if not isinstance(audio, bytes):
+            continue
+        try:
+            cue_length = len(_read_master_wav(audio))
+        except AudioMixError:
+            continue
+        offset = cue.get("start_seconds", 0.0)
+        duration = cue.get("duration_seconds")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, (int, float))
+            or not math.isfinite(offset)
+            or offset < 0
+            or isinstance(duration, bool)
+            or (duration is not None and (
+                not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration <= 0
+            ))
+        ):
+            continue
+        cue_frames = cue_length
+        if duration is not None:
+            cue_frames = min(
+                cue_frames,
+                round(float(duration) * MASTER_SAMPLE_RATE),
+            )
+        cue_end = round(float(offset) * MASTER_SAMPLE_RATE) + cue_frames
+        if anchor in pre_dialogue_anchors:
+            pre_dialogue_end = max(pre_dialogue_end, cue_end)
+        else:
+            post_dialogue_end = max(post_dialogue_end, cue_end)
+    pre_dialogue_frames = (
+        pre_dialogue_end + round(0.120 * MASTER_SAMPLE_RATE)
+        if pre_dialogue_end
+        else 0
+    )
+    post_dialogue_start = (
+        pre_dialogue_frames
+        + len(samples)
+        + (round(0.120 * MASTER_SAMPLE_RATE) if post_dialogue_end else 0)
+    )
+    post_dialogue_frames = (
+        post_dialogue_end + round(0.120 * MASTER_SAMPLE_RATE)
+        if post_dialogue_end
+        else 0
+    )
+    if (
+        pre_dialogue_frames
+        + len(samples)
+        + post_dialogue_frames
+        > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+    ):
+        raise AudioMixError("The authored event exceeds the duration limit.")
+    dialogue_intervals = [
+        (start + pre_dialogue_frames, end + pre_dialogue_frames)
+        for start, end in dialogue_intervals
+    ]
+    mixed = array("d", [0.0]) * pre_dialogue_frames
+    mixed.extend(float(sample) for sample in samples)
+    mixed.extend([0.0] * post_dialogue_frames)
     cue_statuses = []
     if ambience is not None:
         ambience_essential = (
@@ -903,7 +983,7 @@ def mix_authored_script(
             raise AudioMixError(f"The {kind} cue is invalid.")
         audio = cue.get("audio")
         essential = cue.get("essential") is True
-        anchor = str(cue.get("anchor_id", ""))
+        anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
         if kind == "sound_effect":
             groups = cue.get("countable_groups")
             expected_count = cue.get("expected_count")
@@ -1041,7 +1121,13 @@ def mix_authored_script(
                     f"Required sound-effect anchor {anchor} has invalid timing."
                 )
             raise AudioMixError(f"The {kind} cue timing is invalid.")
-        start = round(float(offset) * MASTER_SAMPLE_RATE)
+        anchor_start = round(float(offset) * MASTER_SAMPLE_RATE)
+        if anchor in pre_dialogue_anchors:
+            start = anchor_start
+        elif anchor in post_dialogue_anchors:
+            start = post_dialogue_start + anchor_start
+        else:
+            start = pre_dialogue_frames + anchor_start
         count = len(cue_samples)
         if duration is not None:
             count = min(count, round(float(duration) * MASTER_SAMPLE_RATE))
@@ -1094,7 +1180,7 @@ def mix_authored_script(
             "kind": kind,
             "anchor": anchor[:80],
             "status": "mixed",
-            "start_seconds": round(float(offset), 3),
+            "start_seconds": round(start / MASTER_SAMPLE_RATE, 3),
             "duration_seconds": round(count / MASTER_SAMPLE_RATE, 3),
         })
 

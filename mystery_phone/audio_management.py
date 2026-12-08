@@ -1503,6 +1503,18 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 elif action == "cancel":
                     result = self.server.batch_producer.cancel_job(job_id)
                 else:
+                    job = self.server.batch_producer.get_job(job_id)
+                    if (
+                        job
+                        and job.get("mode") == "execute"
+                        and self.server.options.get(
+                            "batch_audio_execution_enabled"
+                        ) is not True
+                    ):
+                        raise BatchProductionError(
+                            "provider_execution_disabled",
+                            "Live provider execution is disabled in this installation.",
+                        )
                     body = self._json_body()
                     if set(body) - {
                         "confirm_spend",

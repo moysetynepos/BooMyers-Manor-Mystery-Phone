@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import wave
 
-from mystery_phone import audio_collections, audio_library, prepared_adventures
+from mystery_phone import audio_collections, audio_library, audio_mixer, prepared_adventures
 from mystery_phone.batch_producer import (
     BatchProducer,
     BatchProductionError,
@@ -377,7 +377,7 @@ class BatchProducerTests(unittest.TestCase):
 
     def test_seasonal_music_guidance_accepts_theme_but_blocks_secret_and_panpipes(self):
         adventure = json.loads(json.dumps(self.adventure))
-        adventure["metadata"]["theme_id"] = "save_santa"
+        adventure["metadata"]["theme_id"] = "christmas_murder_mystery"
         production = {
             "music_cues": [{
                 "event_id": "opening",
@@ -427,6 +427,19 @@ class BatchProducerTests(unittest.TestCase):
             "speaker": "Mara Vale",
             "direction": "Gentle, observant, and quietly urgent.",
         }]
+        stage = adventure["case"]["stages"][0]
+        stage.pop("caller_speech")
+        stage.pop("recap")
+        stage["dialogue_turns"] = [
+            {
+                "speaker": "switchboard_operator",
+                "text": "The line is open. Please tell us what happened.",
+            },
+            {
+                "speaker": "Mara Vale",
+                "text": "I found the lantern burning beside the locked gate.",
+            },
+        ]
         audio_script = {
             "schema_version": 1,
             "events": {
@@ -444,9 +457,19 @@ class BatchProducerTests(unittest.TestCase):
             )
         )
         self.assertEqual(
-            descriptor["script"]["stage:1"][0]["performance_direction"],
+            descriptor["script"]["stage:1"][1]["performance_direction"],
             "Gentle, observant, and quietly urgent.",
         )
+        for event_id in ("stage:1", "replay:1", "resume:1"):
+            self.assertEqual(
+                [turn["speaker_id"] for turn in descriptor["script"][event_id]],
+                ["switchboard_operator", "mara_vale"],
+            )
+            self.assertEqual(
+                descriptor["script"][event_id][1]["performance_direction"],
+                "Gentle, observant, and quietly urgent.",
+            )
+        self.assertIn("review the clue", descriptor["script"]["recap:1"][0]["text"])
         queued = self.producer.start_job(plan["plan_hash"], mode="mock")
         job = self._wait(queued["job_id"])
         self.assertEqual(
@@ -476,7 +499,13 @@ class BatchProducerTests(unittest.TestCase):
 
     def test_mock_production_imports_ready_package_without_network_or_spoilers(self):
         plan = self.producer.create_plan(self.adventure)
-        with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
+        with (
+            patch("urllib.request.urlopen", side_effect=AssertionError("network call")),
+            patch(
+                "mystery_phone.batch_producer._atomic_replace",
+                wraps=_atomic_replace,
+            ) as atomic_replace,
+        ):
             queued = self.producer.start_job(plan["plan_hash"], mode="mock")
             job = self._wait(queued["job_id"])
         self.assertEqual(job["status"], "completed")
@@ -499,6 +528,10 @@ class BatchProducerTests(unittest.TestCase):
             registry["assignment26-batch-fixture"]["revisions"]["1"]["validation_status"],
             "ready",
         )
+        self.assertTrue(any(
+            Path(args[1]).suffix == ".zip"
+            for args, _kwargs in atomic_replace.call_args_list
+        ))
         stored_job = self.producer._load_job(job["job_id"])
         stored_job["status"] = "failed"
         self.producer._save_job(stored_job)
@@ -702,7 +735,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "billing_uncertain")
         self.assertEqual(opener.calls, 1)
 
-    def test_pause_resume_reuses_verified_audio_cache_without_rebilling(self):
+    def test_execute_pause_resume_reuses_verified_audio_cache_without_rebilling(self):
         entered = threading.Event()
         release = threading.Event()
 
@@ -721,13 +754,24 @@ class BatchProducerTests(unittest.TestCase):
         provider = PausableMockProvider()
         self.producer.provider = provider
         plan = self.producer.create_plan(self.adventure)
-        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        queued = self.producer.start_job(
+            plan["plan_hash"],
+            mode="execute",
+            confirm_spend=True,
+            approved_plan_hash=plan["plan_hash"],
+            hard_request_limit=plan["request_count"],
+        )
         self.assertTrue(entered.wait(5))
         self.producer.pause_job(queued["job_id"])
         release.set()
         paused = self._wait(queued["job_id"])
         self.assertEqual(paused["status"], "paused")
-        resumed = self.producer.resume_job(queued["job_id"])
+        resumed = self.producer.resume_job(
+            queued["job_id"],
+            confirm_spend=True,
+            approved_plan_hash=plan["plan_hash"],
+            hard_request_limit=plan["request_count"],
+        )
         completed = self._wait(resumed["job_id"])
         report = self.producer.get_report(resumed["job_id"])
         self.assertEqual(
@@ -767,6 +811,7 @@ class BatchProducerTests(unittest.TestCase):
                 "cue_type": "opening_signature",
                 "start_seconds": 0,
                 "duration_seconds": 3,
+                "gain_db": -7.5,
                 "prompt": "An original warm orchestral signature.",
             }]},
         )
@@ -777,10 +822,19 @@ class BatchProducerTests(unittest.TestCase):
         paused = self._wait(queued["job_id"])
         self.assertEqual(paused["status"], "paused")
         self.assertEqual(provider.speech_calls, 0)
-        resumed = self.producer.resume_job(queued["job_id"])
-        complete = self._wait(resumed["job_id"])
+        with patch(
+            "mystery_phone.batch_producer.audio_mixer.mix_authored_script",
+            wraps=audio_mixer.mix_authored_script,
+        ) as mix_spy:
+            resumed = self.producer.resume_job(queued["job_id"])
+            complete = self._wait(resumed["job_id"])
         self.assertEqual(complete["status"], "completed")
         self.assertEqual(provider.music_calls, 1)
+        self.assertTrue(any(
+            cue.get("gain_db") == -7.5
+            for call in mix_spy.call_args_list
+            for cue in call.kwargs.get("music_cues", ())
+        ))
 
         entered.clear()
         release.clear()
@@ -865,16 +919,74 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(revision["validation_status"], "needs_review")
         self.assertFalse(revision["enabled"])
 
+    def test_mock_cache_isolated_from_execute_and_provider_is_job_local(self):
+        class CountingProvider:
+            def __init__(self):
+                self.mock = MockAudioProvider()
+                self.calls = 0
+
+            def synthesize_speech(self, *args, **kwargs):
+                self.calls += 1
+                return self.mock.synthesize_speech(*args, **kwargs)
+
+            def generate_music(self, *args, **kwargs):
+                self.calls += 1
+                return self.mock.generate_music(*args, **kwargs)
+
+        provider = CountingProvider()
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure)
+        mocked = self.producer.start_job(plan["plan_hash"], mode="mock")
+        mock_result = self._wait(mocked["job_id"])
+        self.assertEqual(mock_result["status"], "completed")
+        self.assertIs(self.producer.provider, provider)
+        self.assertEqual(provider.calls, 0)
+
+        executed = self.producer.start_job(
+            plan["plan_hash"],
+            mode="execute",
+            confirm_spend=True,
+            approved_plan_hash=plan["plan_hash"],
+            hard_request_limit=plan["request_count"],
+        )
+        execute_result = self._wait(executed["job_id"])
+        self.assertEqual(
+            execute_result["status"],
+            "completed",
+            (
+                f"Failures: {execute_result.get('failures')!r}\n"
+                f"Report: {(self.producer.get_report(executed['job_id']) or b'').decode('utf-8')}"
+            ),
+        )
+        self.assertEqual(provider.calls, plan["request_count"])
+        self.assertEqual(execute_result["requests_started"], plan["request_count"])
+        self.assertIs(self.producer.provider, provider)
+
     def test_actual_final_telephone_wav_is_revalidated_even_when_poor(self):
+        measured_gains = []
+
+        def measure(_master, _name, *, telephone_gain_db, **_kwargs):
+            measured_gains.append(telephone_gain_db)
+            if telephone_gain_db == 0:
+                quality = {
+                    "status": "high_level_review",
+                    "peak_dbfs": -45.0,
+                    "rms_dbfs": -60.0,
+                    "clipped_fraction": 0.0,
+                }
+            else:
+                quality = {
+                    "status": "valid",
+                    "peak_dbfs": -21.0,
+                    "rms_dbfs": -36.0,
+                    "clipped_fraction": 0.0,
+                }
+            return {"quality": quality}
+
         with patch.object(
             self.library,
             "validate_audio_candidate",
-            return_value={"quality": {
-                "status": "silent_or_near_silent",
-                "peak_dbfs": -90.0,
-                "rms_dbfs": -90.0,
-                "clipped_fraction": 0,
-            }},
+            side_effect=measure,
         ):
             telephone, quality = self.producer._telephone_derivative(_test_wav(1))
         with wave.open(io.BytesIO(telephone), "rb") as wav:
@@ -883,6 +995,31 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(wav.getsampwidth(), 2)
             self.assertGreater(wav.getnframes(), 0)
         self.assertEqual(quality["status"], "needs_review")
+        self.assertEqual(measured_gains, [0, 24])
+        self.assertLessEqual(quality["gain_refinements"], 2)
+        self.assertEqual(list(self.producer.batch_root.glob("telephone-*")), [])
+
+    def test_ffmpeg_scratch_directories_are_cleaned_after_music_normalization(self):
+        self.producer.ffmpeg_path = "ffmpeg"
+        scratch_directories = []
+
+        def normalize(command, **_kwargs):
+            source = Path(command[command.index("-i") + 1])
+            destination = Path(command[-1])
+            scratch_directories.append(source.parent)
+            destination.write_bytes(_test_wav())
+            return SimpleNamespace(returncode=0)
+
+        with patch(
+            "mystery_phone.batch_producer.subprocess.run",
+            side_effect=normalize,
+        ):
+            result = self.producer._normalize_music(b"provider-audio", "job", 1)
+
+        self.assertTrue(result.startswith(b"RIFF"))
+        self.assertEqual(len(scratch_directories), 1)
+        self.assertFalse(scratch_directories[0].exists())
+        self.assertFalse((self.root / "jobs").exists())
 
     def test_provider_timeout_is_billing_uncertain_without_retry_or_secret(self):
         class FakeEngine:
@@ -1139,10 +1276,27 @@ class BatchProducerTests(unittest.TestCase):
                 if failure_report
                 else "No job report was saved.",
             )
-            # The prior mock job populated the content-addressed cache for
-            # this exact plan, so execute mode must reuse it without rebilling.
-            self.assertEqual(progress["requests_started"], 0)
+            self.assertEqual(progress["requests_started"], plan["request_count"])
             self.assertEqual(progress["completed_items"], progress["total_items"])
+            stored = producer._load_job(simulated["job_id"])
+            stored["status"] = "paused"
+            stored["stage"] = "paused"
+            producer._save_job(stored)
+            server.options["batch_audio_execution_enabled"] = False
+            status, body = request(
+                f"api/batch-production/jobs/{simulated['job_id']}/resume",
+                "POST",
+                json.dumps({
+                    "plan_hash": plan["plan_hash"],
+                    "approve_paid_spend": True,
+                    "max_provider_requests": plan["request_count"],
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                json.loads(body)["code"],
+                "provider_execution_disabled",
+            )
         finally:
             server.shutdown()
             thread.join()
@@ -1172,6 +1326,9 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("approve_paid_spend", frontend)
         self.assertIn("max_requests", frontend)
         self.assertIn("max_provider_requests", frontend)
+        self.assertNotIn('node("select", "form-select")', frontend)
+        self.assertIn('node("div", "segmented-control")', frontend)
+        self.assertIn('setAttribute("aria-pressed"', frontend)
         self.assertIn("Open Production Office", frontend)
 
 
