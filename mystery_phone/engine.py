@@ -5418,6 +5418,7 @@ def _apply_transition_updates(state, updates):
         "active",
         "current_stage",
         "hint_index",
+        "hints_used_on_stage",
         "lives_left",
         "terminal_outcome",
         "terminal_reason",
@@ -5501,6 +5502,7 @@ def _validate_prepared_pending_transition(state, pending):
                 "active": False,
                 "terminal_outcome": "success",
                 "terminal_reason": "success",
+                "hints_used_on_stage": 0,
             }
         else:
             expected_event = f"correct:{stage_number}"
@@ -5508,6 +5510,7 @@ def _validate_prepared_pending_transition(state, pending):
                 "current_stage": stage_index + 1,
                 "lives_left": state.get("max_lives"),
                 "hint_index": 0,
+                "hints_used_on_stage": 0,
             }
     elif action == "incorrect_answer":
         answer = stages[stage_index].get("answer")
@@ -5545,6 +5548,25 @@ def _validate_prepared_pending_transition(state, pending):
             next_hint = min(hint_index + 1, len(hints) - 1)
             expected_event = f"hint:{stage_number}:{hint_index + 1}"
             expected_updates = {"hint_index": next_hint}
+            if (
+                "hints_used_on_stage" in state
+                or "hints_used_on_stage" in updates
+            ):
+                expected_updates["hints_used_on_stage"] = min(
+                    max(
+                        prepared_hints_used_on_stage(state) + 1,
+                        hint_index + 1,
+                    ),
+                    len(hints),
+                    3,
+                )
+
+    if action == "correct_answer" and isinstance(expected_updates, dict):
+        if (
+            "hints_used_on_stage" not in state
+            and "hints_used_on_stage" not in updates
+        ):
+            expected_updates.pop("hints_used_on_stage", None)
     elif action == "pause":
         expected_event = "pause"
         expected_updates = {"active": False}
@@ -5605,14 +5627,21 @@ def _render_pending_gameplay_audio(state, pending, output_path):
     audio = pending.get("audio", {})
     kind = audio.get("kind")
     if kind == "prepared":
-        recording_path = _prepared_store().resolve_event(
-            state.get("prepared_adventure_id"),
-            state.get("prepared_revision"),
-            audio.get("event_id"),
-        )
-        copy_audio(os.fspath(recording_path), os.fspath(output_path))
-        if not _validate_asterisk_wav(output_path):
-            raise RuntimeError("Prepared adventure recording failed WAV validation.")
+        if pending.get("action") == "case_opening":
+            _render_prepared_event_sequence(
+                state,
+                ("opening", "stage:1"),
+                os.fspath(output_path),
+            )
+        else:
+            recording_path = _prepared_store().resolve_event(
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+                audio.get("event_id"),
+            )
+            copy_audio(os.fspath(recording_path), os.fspath(output_path))
+            if not _validate_asterisk_wav(output_path):
+                raise RuntimeError("Prepared adventure recording failed WAV validation.")
         return
     if kind == "stage":
         opening_turns = []
@@ -10154,6 +10183,251 @@ def _play_prepared_event(state, event_id, output_wav):
     return True
 
 
+def _render_prepared_event_sequence(state, event_ids, output_wav):
+    if (
+        not isinstance(state, dict)
+        or state.get("game_mode") != "prepared"
+        or not isinstance(event_ids, (list, tuple))
+        or not event_ids
+    ):
+        raise RuntimeError("A valid pinned prepared-event sequence is required.")
+
+    recordings = []
+    for event_id in event_ids:
+        recording_path = _prepared_store().resolve_event(
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            event_id,
+        )
+        try:
+            with wave.open(os.fspath(recording_path), "rb") as recording:
+                if (
+                    recording.getnchannels() != 1
+                    or recording.getsampwidth() != 2
+                    or recording.getframerate() != 8000
+                ):
+                    raise prepared_adventures.PreparedAdventureError(
+                        "playback_audio_format_invalid",
+                        "A pinned prepared recording no longer matches telephone playback format.",
+                        field=f"playback_events.{event_id}",
+                        expected="8 kHz mono 16-bit PCM WAV",
+                        actual="recording format changed after validation",
+                        adventure_id=state.get("prepared_adventure_id"),
+                        revision=state.get("prepared_revision"),
+                        stage="playback_delivery",
+                        retry_possible=False,
+                        next_action="Restore the validated pinned recording from its prepared revision.",
+                    )
+                frame_count = recording.getnframes()
+                pcm = recording.readframes(frame_count)
+                if frame_count <= 0 or len(pcm) != frame_count * 2:
+                    raise RuntimeError("A pinned prepared recording is incomplete.")
+        except prepared_adventures.PreparedAdventureError:
+            raise
+        except (OSError, EOFError, wave.Error) as error:
+            raise prepared_adventures.PreparedAdventureError(
+                "prepared_playback_io_failure",
+                "A pinned prepared recording could not be read for playback.",
+                field=f"playback_events.{event_id}",
+                expected="readable 8 kHz mono 16-bit PCM WAV",
+                actual=type(error).__name__,
+                adventure_id=state.get("prepared_adventure_id"),
+                revision=state.get("prepared_revision"),
+                stage="playback_delivery",
+                next_action="Close any application holding the recording, then restore or retry the pinned local recording.",
+            ) from error
+        recordings.append(pcm)
+
+    output_path = os.path.abspath(os.fspath(output_wav))
+    output_directory = os.path.dirname(output_path)
+    os.makedirs(output_directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=output_directory,
+            prefix=".prepared-sequence-",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = temporary.name
+        silence = b"\0" * (int(8000 * 0.7) * 2)
+        with wave.open(temporary_path, "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(8000)
+            for index, pcm in enumerate(recordings):
+                output.writeframes(pcm)
+                if index + 1 < len(recordings):
+                    output.writeframes(silence)
+        if not _validate_asterisk_wav(temporary_path):
+            raise RuntimeError(
+                "The prepared event sequence failed telephone WAV validation."
+            )
+        os.replace(temporary_path, output_path)
+        temporary_path = None
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def _play_prepared_event_sequence(state, event_ids, output_wav):
+    _render_prepared_event_sequence(state, event_ids, output_wav)
+    _publish_gameplay_recording(output_wav, output_wav)
+    return True
+
+
+def prepared_hints_used_on_stage(state):
+    if not isinstance(state, dict) or state.get("game_mode") != "prepared":
+        return 0
+    case = state.get("case")
+    stages = case.get("stages") if isinstance(case, dict) else None
+    stage_index = state.get("current_stage")
+    if (
+        not isinstance(stages, list)
+        or type(stage_index) is not int
+        or not 0 <= stage_index < len(stages)
+        or not isinstance(stages[stage_index], dict)
+    ):
+        return 0
+    hints = stages[stage_index].get("hints")
+    if not isinstance(hints, list):
+        return 0
+    maximum = min(len(hints), 3)
+    used = state.get("hints_used_on_stage")
+    if type(used) is int and 0 <= used <= 3:
+        return min(used, maximum)
+    if "hints_used_on_stage" in state:
+        return 0
+
+    hint_index = state.get("hint_index")
+    unlocked = (
+        min(hint_index, maximum)
+        if type(hint_index) is int and hint_index >= 0
+        else 0
+    )
+    transition = state.get("last_transition")
+    if (
+        isinstance(transition, dict)
+        and transition.get("action") == "hint"
+        and transition.get("source_stage") == stage_index
+    ):
+        audio = transition.get("audio")
+        event_id = audio.get("event_id") if isinstance(audio, dict) else None
+        match = re.fullmatch(
+            rf"hint:{stage_index + 1}:([1-3])",
+            event_id if isinstance(event_id, str) else "",
+        )
+        if match:
+            unlocked = max(unlocked, min(int(match.group(1)), maximum))
+    return unlocked
+
+
+def replay_prepared_hints(
+    hint_number,
+    *,
+    output_wav=None,
+    expected_case_id=None,
+    expected_stage=None,
+    expected_hints_used=None,
+):
+    output_wav = output_wav or OUTPUT_WAV
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if (
+            not isinstance(state, dict)
+            or state.get("game_mode") != "prepared"
+            or state.get("active") is not True
+            or state.get("terminal_outcome") in {"success", "failure"}
+            or isinstance(state.get("pending_transition"), dict)
+        ):
+            raise prepared_adventures.PreparedAdventureError(
+                "no_active_adventure",
+                "There is no active prepared adventure for hint replay.",
+                field="gameplay_state",
+                expected="active prepared adventure with no pending transition",
+                actual="no safely playable active adventure",
+                stage="playback_delivery",
+                next_action="Resume the prepared adventure and wait for any recovery to finish.",
+            )
+        if (
+            state.get("case_id") != expected_case_id
+            or state.get("current_stage") != expected_stage
+            or prepared_hints_used_on_stage(state) != expected_hints_used
+        ):
+            raise prepared_adventures.PreparedAdventureError(
+                "stale_action",
+                "The prepared stage changed before its hint could be replayed.",
+                field="gameplay_state",
+                expected="the stage and unlocked-hint count shown to the player",
+                actual="a newer prepared-game state",
+                adventure_id=state.get("prepared_adventure_id"),
+                revision=state.get("prepared_revision"),
+                stage="playback_authorization",
+                retry_possible=True,
+                next_action="Refresh the player and choose an unlocked hint on the current stage.",
+            )
+        case = state.get("case")
+        stage_index = state.get("current_stage")
+        stages = case.get("stages") if isinstance(case, dict) else None
+        if (
+            type(stage_index) is not int
+            or not isinstance(stages, list)
+            or not 0 <= stage_index < len(stages)
+            or not isinstance(stages[stage_index], dict)
+        ):
+            raise prepared_adventures.PreparedAdventureError(
+                "saved_stage_invalid",
+                "The saved prepared stage cannot be verified for hint replay.",
+                field="current_stage",
+                expected="a stage in the pinned adventure",
+                actual="invalid saved stage",
+                adventure_id=state.get("prepared_adventure_id"),
+                revision=state.get("prepared_revision"),
+                stage="playback_delivery",
+                next_action="Preserve the save and export a support report.",
+            )
+        unlocked = prepared_hints_used_on_stage(state)
+        if hint_number == "all":
+            if unlocked == 0:
+                raise prepared_adventures.PreparedAdventureError(
+                    "hint_not_unlocked",
+                    "No hints have been unlocked on this stage.",
+                    field="hint_number",
+                    expected="at least one unlocked hint",
+                    actual="zero unlocked hints",
+                    adventure_id=state.get("prepared_adventure_id"),
+                    revision=state.get("prepared_revision"),
+                    stage="playback_authorization",
+                    retry_possible=False,
+                    next_action="Request a hint on this stage before replaying it.",
+                )
+            hint_numbers = range(1, unlocked + 1)
+        elif type(hint_number) is int and hint_number >= 1:
+            if hint_number > unlocked:
+                raise prepared_adventures.PreparedAdventureError(
+                    "hint_not_unlocked",
+                    "The requested hint has not been unlocked on this stage.",
+                    field="hint_number",
+                    expected=f"hint number 1 through {unlocked}",
+                    actual=f"hint number {hint_number}",
+                    adventure_id=state.get("prepared_adventure_id"),
+                    revision=state.get("prepared_revision"),
+                    stage="playback_authorization",
+                    retry_possible=False,
+                    next_action="Request that hint on the current stage before replaying it.",
+                )
+            hint_numbers = (hint_number,)
+        else:
+            raise ValueError("A valid unlocked hint number or 'all' is required.")
+
+        stage_number = stage_index + 1
+        event_ids = [
+            f"hint:{stage_number}:{number}" for number in hint_numbers
+        ]
+        _play_prepared_event_sequence(state, event_ids, output_wav)
+        return True
+
+
 def select_prepared_adventure(
     *,
     adventure_id=None,
@@ -10215,6 +10489,7 @@ def _prepared_state(selection):
         "lives_left": 5,
         "current_stage": 0,
         "hint_index": 0,
+        "hints_used_on_stage": 0,
         "case": copy.deepcopy(selection["case"]),
     }
 
@@ -10530,6 +10805,40 @@ def _handle_prepared_dial(raw_code, output_wav):
         )
 
     if code == "0202":
+        if isinstance(state, dict) and state.get("game_mode") == "prepared":
+            stage_index = state.get("current_stage")
+            case = state.get("case")
+            stages = case.get("stages") if isinstance(case, dict) else None
+            if (
+                type(stage_index) is not int
+                or not isinstance(stages, list)
+                or not 0 <= stage_index < len(stages)
+            ):
+                return _prepared_unavailable(
+                    output_wav,
+                    code="saved_stage_invalid",
+                    field="current_stage",
+                    expected="a stage in the pinned adventure",
+                    actual="invalid saved stage",
+                    state=state,
+                )
+            stage_number = stage_index + 1
+            event_ids = (
+                ("opening", "stage:1")
+                if stage_number == 1
+                else (f"stage:{stage_number}",)
+            )
+            try:
+                return _play_prepared_event_sequence(
+                    state, event_ids, output_wav
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                _write_prepared_failure_report(error, state)
+                return _prepared_unavailable(
+                    output_wav,
+                    state=state,
+                    error=error,
+                )
         if _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
             OUTPUT_WAV
         ):
@@ -10537,18 +10846,6 @@ def _handle_prepared_dial(raw_code, output_wav):
             if output_wav != OUTPUT_WAV:
                 copy_audio(output_wav, OUTPUT_WAV)
             return True
-        if isinstance(state, dict) and state.get("game_mode") == "prepared":
-            stage_number = state.get("current_stage", 0) + 1
-            try:
-                return _play_prepared_event(
-                    state, f"replay:{stage_number}", output_wav
-                )
-            except prepared_adventures.PreparedAdventureError as error:
-                return _prepared_unavailable(
-                    output_wav,
-                    state=state,
-                    error=error,
-                )
         return _prepared_unavailable(
             output_wav,
             code="replay_unavailable",
@@ -10686,28 +10983,45 @@ def _handle_prepared_dial(raw_code, output_wav):
         and state.get("game_mode") == "prepared"
         and state.get("active")
     ):
-        stage_number = state.get("current_stage", 0) + 1
-        stages = state.get("case", {}).get("stages", [])
-        if not 1 <= stage_number <= len(stages):
+        stage_index = state.get("current_stage")
+        case = state.get("case")
+        stages = case.get("stages") if isinstance(case, dict) else None
+        if (
+            type(stage_index) is not int
+            or not isinstance(stages, list)
+            or not 0 <= stage_index < len(stages)
+        ):
             return _prepared_unavailable(
                 output_wav,
                 code="saved_stage_invalid",
                 field="current_stage",
-                expected=f"stage 1 through {len(stages)}",
+                expected="a stage in the pinned adventure",
                 actual="invalid saved stage",
                 state=state,
             )
+        stage_number = stage_index + 1
         if code == "0101":
             stage = stages[stage_number - 1]
             hints = stage["hints"]
             hint_index = min(state.get("hint_index", 0), len(hints) - 1)
             next_hint = min(hint_index + 1, len(hints) - 1)
+            next_hints_used = min(
+                max(
+                    prepared_hints_used_on_stage(state) + 1,
+                    hint_index + 1,
+                ),
+                len(hints),
+                3,
+            )
             try:
                 _begin_gameplay_transition(
                     state,
                     "hint",
                     code,
-                    {"hint_index": next_hint},
+                    {
+                        "hint_index": next_hint,
+                        "hints_used_on_stage": next_hints_used,
+                    },
                     {
                         "kind": "prepared",
                         "event_id": f"hint:{stage_number}:{hint_index + 1}",
@@ -10752,6 +11066,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                     "terminal_outcome": "success",
                     "terminal_reason": "success",
                     "terminal_completed_at": _utc_now(),
+                    "hints_used_on_stage": 0,
                 }
             else:
                 event_id = f"correct:{stage_number}"
@@ -10759,6 +11074,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                     "current_stage": next_index,
                     "lives_left": state["max_lives"],
                     "hint_index": 0,
+                    "hints_used_on_stage": 0,
                 }
             try:
                 _begin_gameplay_transition(

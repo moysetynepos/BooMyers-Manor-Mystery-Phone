@@ -1998,7 +1998,8 @@
         currentPage = "player";
         window.history.pushState({ page: "player" }, "", "#player");
       } else if (action === "answer" || action === "hint" || action === "replay" ||
-          action === "recap" || action === "pause" || action === "resume" || action === "end") {
+          action === "replay_hint" || action === "recap" || action === "pause" ||
+          action === "resume" || action === "end") {
         if (action === "answer") keypadDraft = "";
         currentPage = "player";
         window.history.replaceState({ page: "player" }, "", "#player");
@@ -2616,6 +2617,37 @@
     });
     prependIcon(replay, "replay", 22);
     replay.dataset.gameAction = "replay";
+    const unlockedHints = Number.isInteger(adventure.hints_used_on_stage)
+      ? Math.max(0, Math.min(3, adventure.hints_used_on_stage))
+      : 0;
+    const replayHint = button("REPLAY HINT", "button-secondary", () => {
+      if (unlockedHints === 1) {
+        void performAction("replay_hint", { hint_number: 1 });
+        return;
+      }
+      const choices = Array.from({ length: unlockedHints }, (_, index) => ({
+        value: index + 1,
+        label: `Hint ${index + 1}`,
+      }));
+      choices.push({
+        value: "all",
+        label: "Play All Unlocked Hints",
+        meta: "In order",
+      });
+      chooseOne(
+        "Replay an Unlocked Hint",
+        choices,
+        null,
+        (hintNumber) => {
+          void performAction("replay_hint", { hint_number: hintNumber });
+        },
+        "bulb",
+      );
+    }, {
+      disabled: adventure.status !== "active" || playerLocked || unlockedHints === 0,
+    });
+    prependIcon(replayHint, "bulb", 22);
+    replayHint.dataset.gameAction = "replay_hint";
     const pauseResume = adventure.status === "paused"
       ? button("Resume Adventure", "button-positive", () => performAction("resume"), {
         disabled: playerLocked,
@@ -2631,7 +2663,7 @@
     });
     prependIcon(end, "phoneOff", 22);
     end.dataset.gameAction = "end";
-    actions.append(hint, replay, pauseResume, end);
+    actions.append(hint, replay, replayHint, pauseResume, end);
     player.append(actions);
 
     if (state.transport_message) {
