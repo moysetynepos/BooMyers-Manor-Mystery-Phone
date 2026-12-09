@@ -41,6 +41,9 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('button("Clear"', render)
         self.assertIn('"Dial Code"', render)
         self.assertIn('"dial-keypad": renderDirectDialKeypad', JAVASCRIPT)
+        self.assertIn('if (["active", "paused"].includes(active?.status))', render)
+        self.assertIn('"Return to Mobile Player"', render)
+        self.assertNotIn('state?.transport === "physical_in_flight"', render)
         self.assertIn('api("api/boomyers/test-dial"', submit)
         self.assertIn('currentPage = "player"', submit)
         self.assertNotIn("api/boomyers/deliveries", submit)
@@ -96,7 +99,10 @@ class MobileFrontendTests(unittest.TestCase):
         ):
             self.assertIn(f'"{action}"', perform_action)
         notify = _function_source("notify")
-        self.assertIn('["warning", "error"].includes(type)', notify)
+        toast_filter = 'if (!["warning", "error"].includes(type)) return;'
+        self.assertIn(toast_filter, notify)
+        self.assertLess(notify.index(toast_filter), notify.index("notification.hidden = false"))
+        self.assertIn('notification.className = `notification ${type}`', notify)
         self.assertIn("notification.hidden = false", notify)
         self.assertIn('notify(reason, "error", true)', perform_action)
         self.assertIn("notification.classList.contains(\"processing\")", _function_source("clearProcessingToast"))
