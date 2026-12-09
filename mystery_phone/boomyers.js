@@ -122,6 +122,7 @@
   let batchJob = null;
   let batchMode = "mock";
   let batchError = "";
+  let batchRestoreError = "";
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
@@ -212,6 +213,17 @@
     if (options.disabled) element.disabled = true;
     if (options.id) element.id = options.id;
     if (action) element.addEventListener("click", action);
+    return element;
+  }
+
+  function downloadLink(label, path, filename) {
+    const element = node(
+      "a",
+      "button button-secondary button-wide",
+      label,
+    );
+    element.href = path;
+    element.download = filename;
     return element;
   }
 
@@ -3209,6 +3221,20 @@
     if (batchError) {
       panel.append(node("p", "error-message", batchError));
     }
+    if (batchRestoreError) {
+      panel.append(
+        node(
+          "p",
+          "error-message",
+          `Saved production progress could not be restored: ${batchRestoreError}`,
+        ),
+        button("Retry loading saved job", "button-secondary button-wide", () => {
+          batchJobsLoaded = false;
+          batchRestoreError = "";
+          renderProduction();
+        }),
+      );
+    }
     if (batchPlan) {
       panel.append(
         node("h3", "section-heading", "Reviewed plan"),
@@ -3373,38 +3399,43 @@
         ));
       }
       if (batchJob.report_available) {
-        panel.append(button(
+        panel.append(downloadLink(
           "Download Spoiler-Free Report",
-          "button-secondary button-wide",
-          () => downloadFile(
-            `api/batch-production/jobs/${batchJob.job_id}/report`,
-            `audio-production-${batchJob.job_id}-report.txt`,
-          ),
+          batchJob.report_endpoint
+            || `api/batch-production/jobs/${batchJob.job_id}/report`,
+          `audio-production-${batchJob.job_id}-report.txt`,
         ));
       }
+      if (batchJob.import_summary) {
+        panel.append(
+          node("p", "availability-note", batchJob.import_summary),
+          downloadLink(
+            "Download Package Import Report",
+            batchJob.import_report_endpoint
+              || `api/batch-production/jobs/${batchJob.job_id}/import-report`,
+            `package-import-${batchJob.job_id}-report.txt`,
+          ),
+        );
+      }
       if (batchJob.package_available) {
-        panel.append(button(
+        panel.append(downloadLink(
           "Download Production Review Report",
-          "button-secondary button-wide",
-          () => downloadFile(
-            `api/batch-production/jobs/${batchJob.job_id}/production-review-report`,
-            `production-review-report-${batchJob.job_id}.json`,
-          ),
+          batchJob.review_report_endpoint
+            || `api/batch-production/jobs/${batchJob.job_id}/production-review-report`,
+          `production-review-report-${batchJob.job_id}.json`,
         ));
       }
       if (batchJob.package_available) {
-        panel.append(button(
+        panel.append(downloadLink(
           "Download Prepared Package",
-          "button-secondary button-wide",
-          () => downloadFile(
-            `api/batch-production/jobs/${batchJob.job_id}/package`,
-            `prepared-adventure-${batchJob.job_id}.zip`,
-          ),
+          batchJob.package_endpoint
+            || `api/batch-production/jobs/${batchJob.job_id}/package`,
+          `prepared-adventure-${batchJob.job_id}.zip`,
         ));
       }
     }
     app.append(panel);
-    if (!batchJobsLoaded && !batchJob) loadRecentBatchJobs();
+    if (!batchJobsLoaded && !batchJob) loadLatestBatchJob();
     if (batchJob && ["queued", "running", "pause_requested"].includes(batchJob.status)) {
       scheduleBatchProgress();
     }
@@ -3564,18 +3595,23 @@
   function pauseBatchJob() { return batchAction("pause"); }
   function cancelBatchJob() { return batchAction("cancel"); }
 
-  async function loadRecentBatchJobs() {
+  async function loadLatestBatchJob() {
     batchJobsLoaded = true;
+    batchRestoreError = "";
     try {
-      const jobs = await api("api/batch-production/jobs");
-      if (currentPage !== "production" || !Array.isArray(jobs)) return;
-      batchJob = [...jobs].reverse().find((job) =>
-        ["queued", "running", "pause_requested", "paused"].includes(job.status),
-      ) || null;
-      renderProduction();
-    } catch (_error) {
-      // The Production Office remains usable for planning if progress is unavailable.
+      const response = await api("api/batch-production/latest");
+      if (
+        !response
+        || !Object.prototype.hasOwnProperty.call(response, "job")
+        || (response.job !== null && typeof response.job !== "object")
+      ) {
+        throw new Error("The saved production-job response was invalid.");
+      }
+      if (!batchJob) batchJob = response.job;
+    } catch (error) {
+      batchRestoreError = error.message || "The latest saved job is unavailable.";
     }
+    if (currentPage === "production") renderProduction();
   }
 
   function scheduleBatchProgress() {

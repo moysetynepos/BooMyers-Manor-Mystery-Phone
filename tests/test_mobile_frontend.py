@@ -193,6 +193,32 @@ for (const status of [null, "active", "paused"]) {
         ):
             self.assertNotIn(retired_symbol, JAVASCRIPT)
 
+    def test_production_office_restores_latest_job_and_uses_native_download_links(self):
+        render_batch = _function_source("renderBatchProduction")
+        load_latest = _function_source("loadLatestBatchJob")
+        download_link = _function_source("downloadLink")
+        self.assertIn(
+            "if (!batchJobsLoaded && !batchJob) loadLatestBatchJob()",
+            render_batch,
+        )
+        self.assertIn('api("api/batch-production/latest")', load_latest)
+        self.assertIn("batchJob = response.job", load_latest)
+        self.assertIn('["queued", "running", "pause_requested"]', render_batch)
+        self.assertIn("batchJob.import_summary", render_batch)
+        self.assertIn("Download Package Import Report", render_batch)
+
+        package_label = render_batch.index('"Download Prepared Package"')
+        package_download = render_batch[
+            render_batch.rfind("if (batchJob.package_available)", 0, package_label):
+        ]
+        self.assertIn("downloadLink(", package_download)
+        self.assertIn('"Download Prepared Package"', package_download)
+        self.assertIn("batchJob.package_endpoint", package_download)
+        self.assertNotIn("downloadFile(", package_download)
+        self.assertRegex(download_link, r'node\(\s*"a"')
+        self.assertIn("element.href = path", download_link)
+        self.assertIn("element.download = filename", download_link)
+
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")
         cycle = _function_source("playRingtoneCycle")

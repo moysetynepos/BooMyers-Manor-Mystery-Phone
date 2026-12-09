@@ -2453,6 +2453,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._send_json(200, self._options())
+        if path == "/api/batch-production/latest":
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            return self._send_json(
+                200,
+                {"job": self.server.batch_producer.latest_job()},
+            )
         batch_plan_report = re.fullmatch(
             r"/api/batch-production/plans/([a-f0-9]{64})/report",
             path,
@@ -2471,7 +2478,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 f"audio-production-plan-{batch_plan_report.group(1)[:12]}.txt",
             )
         batch_job_match = re.fullmatch(
-            r"/api/batch-production/jobs/([a-f0-9]{32})(?:/(report|package|progress|production-review-report))?",
+            r"/api/batch-production/jobs/([a-f0-9]{32})(?:/(report|import-report|package|progress|production-review-report))?",
             path,
         )
         if batch_job_match:
@@ -2486,6 +2493,18 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     report,
                     "text/plain; charset=utf-8",
                     f"audio-production-{job_id}-report.txt",
+                )
+            if resource == "import-report":
+                report = self.server.batch_producer.get_import_report(job_id)
+                if report is None:
+                    return self._send_error(
+                        404,
+                        "No package import report is available.",
+                    )
+                return self._send_download(
+                    report,
+                    "text/plain; charset=utf-8",
+                    f"package-import-{job_id}-report.txt",
                 )
             if resource == "package":
                 package = self.server.batch_producer.get_package(job_id)

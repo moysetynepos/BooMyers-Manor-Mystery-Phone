@@ -691,6 +691,7 @@ def _safe_job(job):
         "package_available",
         "outcome",
         "next_action",
+        "import_summary",
     )
     result = {key: copy.deepcopy(job.get(key)) for key in keys if key in job}
     result["billing_uncertain"] = job.get("status") == "billing_uncertain"
@@ -1576,6 +1577,84 @@ class BatchProducer:
                 jobs.append(job)
         return jobs[-50:]
 
+    def latest_job(self):
+        job_ids = {
+            path.stem
+            for root in (self.jobs_root, *self._legacy_jobs_roots)
+            for path in root.glob("*.json")
+            if re_full_job_id(path.stem)
+        }
+        latest = None
+        latest_updated = float("-inf")
+        for job_id in sorted(job_ids):
+            try:
+                job = self._load_job(job_id)
+            except BatchProductionError:
+                continue
+            if not isinstance(job, dict) or job.get("job_id") != job_id:
+                continue
+            try:
+                updated = float(job.get("updated_at"))
+                if not math.isfinite(updated):
+                    raise ValueError
+            except (TypeError, ValueError):
+                record_path = next(
+                    (
+                        path
+                        for path in self._job_paths(job_id)
+                        if path.is_file()
+                    ),
+                    None,
+                )
+                try:
+                    updated = record_path.stat().st_mtime
+                except (AttributeError, OSError):
+                    continue
+            if updated > latest_updated:
+                latest = job
+                latest_updated = updated
+        if latest is None:
+            return None
+
+        result = _safe_job(latest)
+        job_id = latest["job_id"]
+        saved_paths = latest.get("paths")
+        paths = saved_paths if isinstance(saved_paths, dict) else {}
+        result["paths"] = {
+            key: copy.deepcopy(paths[key])
+            for key in ("package", "import_status", "import_report")
+            if isinstance(paths.get(key), str)
+        }
+        result["import_status"] = result["paths"].get(
+            "import_status",
+            "unknown",
+        )
+
+        report_path = self.reports_root / f"{job_id}.txt"
+        result["report_available"] = report_path.is_file()
+        if result["report_available"]:
+            result["report_endpoint"] = (
+                f"api/batch-production/jobs/{job_id}/report"
+            )
+
+        import_report_path = self.reports_root / f"import-{job_id}.txt"
+        if import_report_path.is_file():
+            result["import_report_endpoint"] = (
+                f"api/batch-production/jobs/{job_id}/import-report"
+            )
+
+        package_path = self.packages_root / f"{job_id}.zip"
+        result["package_available"] = package_path.is_file()
+        if result["package_available"]:
+            result["package_endpoint"] = (
+                f"api/batch-production/jobs/{job_id}/package"
+            )
+            if self.get_production_review_report(job_id) is not None:
+                result["review_report_endpoint"] = (
+                    f"api/batch-production/jobs/{job_id}/production-review-report"
+                )
+        return result
+
     def pause_job(self, job_id):
         job = self._load_job(job_id)
         if job.get("status") not in {"queued", "running", "pause_requested"}:
@@ -1662,6 +1741,15 @@ class BatchProducer:
         except OSError:
             return None
 
+    def get_import_report(self, job_id):
+        if not re_full_job_id(job_id):
+            return None
+        path = self.reports_root / f"import-{job_id}.txt"
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
     def get_production_review_report(self, job_id):
         if not re_full_job_id(job_id):
             return None
@@ -1703,7 +1791,7 @@ class BatchProducer:
 
     def get_package(self, job_id):
         job = self._load_job(job_id)
-        if not job or job.get("status") not in {"completed", "needs_review"}:
+        if not job:
             return None
         path = self.packages_root / f"{job_id}.zip"
         try:
@@ -1994,6 +2082,9 @@ class BatchProducer:
             job["paths"]["import_status"] = import_result.get(
                 "playback_readiness", "unknown"
             )
+            job["import_summary"] = self._import_summary(import_result)
+            job["stage"] = "package_import_report"
+            self._write_import_report(job, import_result)
             if (
                 needs_review
                 or import_result.get("playback_readiness") == "needs_review"
@@ -2090,6 +2181,12 @@ class BatchProducer:
             self._save_job(job)
             self._write_report(job, descriptor)
         except BatchProductionError as error:
+            if error.stage == "package_import":
+                self._record_import_failure(
+                    job,
+                    error.code,
+                    error.stage,
+                )
             job["in_flight"] = None
             job.setdefault("failures", []).append({
                 "code": error.code,
@@ -2110,6 +2207,13 @@ class BatchProducer:
             self._save_job(job)
             self._write_report(job, descriptor)
         except Exception as error:
+            if job.get("stage") == "package_import":
+                self._record_import_failure(
+                    job,
+                    "local_package_import_failure",
+                    "package_import",
+                    error_type=type(error).__name__,
+                )
             job["in_flight"] = None
             failure = {
                 "code": "local_processing_failure",
@@ -3373,6 +3477,102 @@ class BatchProducer:
                         stage="package_import",
                     )
         return result
+
+    @staticmethod
+    def _import_summary(import_result):
+        validation = import_result.get("validation_status")
+        readiness = import_result.get("playback_readiness")
+        if validation == "ready" and readiness == "ready":
+            return None
+        if validation == "needs_review" or readiness == "needs_review":
+            return (
+                    "Package import needs review before this revision can be made "
+                    "available. Review the Package Import Report."
+            )
+        failed_condition = import_result.get("failed_condition")
+        if isinstance(failed_condition, dict):
+            code = failed_condition.get("code")
+            stage = failed_condition.get("stage")
+            if (
+                not isinstance(code, str)
+                or re.fullmatch(r"[a-z0-9_]{1,80}", code) is None
+            ):
+                    code = "validation_failed"
+            reason = code.replace("_", " ")
+            if isinstance(stage, str) and re.fullmatch(r"[a-z0-9_]{1,80}", stage):
+                    return (
+                        f"Package import failed during {stage.replace('_', ' ')}: "
+                        f"{reason}. Review the Package Import Report."
+                    )
+            return (
+                    f"Package import failed: {reason}. "
+                    "Review the Package Import Report."
+            )
+        return (
+            "Package import did not produce a ready package. "
+            "Review the Package Import Report for validation details."
+        )
+
+    def _write_import_report(self, job, import_result):
+        report_path = self.reports_root / f"import-{job['job_id']}.txt"
+        prepared_adventures.support_report(
+            [import_result],
+            report_path,
+            operation="batch package import",
+        )
+        job.setdefault("paths", {})["import_report"] = str(report_path)
+
+    def _record_import_failure(
+        self,
+        job,
+        code,
+        stage,
+        *,
+        error_type=None,
+    ):
+        safe_code = (
+            code
+            if isinstance(code, str)
+            and re.fullmatch(r"[a-z0-9_]{1,80}", code)
+            else "package_import_failed"
+        )
+        safe_stage = (
+            stage
+            if isinstance(stage, str)
+            and re.fullmatch(r"[a-z0-9_]{1,80}", stage)
+            else "package_import"
+        )
+        import_result = {
+            "package_index": 1,
+            "package_id": "unknown",
+            "import_operation_status": "failed",
+            "validation_status": "failed",
+            "publication_status": "not_published",
+            "playback_readiness": "not_ready",
+            "failed_condition": {
+                "code": safe_code,
+                "stage": safe_stage,
+                "expected": "the prepared package imports successfully",
+                "actual": error_type or "the package import failed",
+            },
+            "existing_content_preserved": True,
+            "retry_possible": True,
+            "next_action": (
+                "Review the Package Import Report and correct the local import "
+                "or storage issue before retrying."
+            ),
+        }
+        job.setdefault("paths", {})["import_status"] = "not_ready"
+        job["import_summary"] = self._import_summary(import_result)
+        try:
+            self._write_import_report(job, import_result)
+        except OSError as report_error:
+            job.setdefault("failures", []).append({
+                "code": "import_report_write_failed",
+                "stage": "package_import_report",
+                "error_type": type(report_error).__name__,
+                "retry_possible": False,
+            })
 
     def _next_package_revision(self, adventure_id, attempted_revision):
         if (
