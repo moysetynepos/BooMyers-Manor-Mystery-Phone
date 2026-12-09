@@ -1519,6 +1519,23 @@ class BatchProducerTests(unittest.TestCase):
             self.producer._load_job(job["job_id"])["paths"]["import_status"],
             "needs_review",
         )
+        stored_job = self.producer._load_job(job["job_id"])
+        self.assertIn("needs review", stored_job["import_summary"].lower())
+        self.assertIn(
+            b"Playback readiness: needs_review",
+            self.producer.get_import_report(job["job_id"]),
+        )
+        older_job_id = "0" * 32
+        older_job = self.producer.jobs_root / f"{older_job_id}.json"
+        older_job.write_text(
+            json.dumps({
+                "job_id": older_job_id,
+                "status": "completed",
+                "updated_at": stored_job["updated_at"] - 1,
+                "paths": {},
+            }),
+            encoding="utf-8",
+        )
         record = self.store._read_registry()["adventures"][
             "assignment26-batch-fixture"
         ]
@@ -1531,6 +1548,63 @@ class BatchProducerTests(unittest.TestCase):
         revision = record["revisions"]["2"]
         self.assertEqual(revision["validation_status"], "needs_review")
         self.assertFalse(revision["enabled"])
+
+        restarted = BatchProducer(
+            self.library,
+            self.root / "batch",
+            store=self.store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
+        )
+        latest = restarted.latest_job()
+        self.assertEqual(latest["job_id"], job["job_id"])
+        self.assertEqual(latest["import_summary"], stored_job["import_summary"])
+        self.assertEqual(latest["import_status"], "needs_review")
+        self.assertIn("import_report", latest["paths"])
+        self.assertTrue(latest["import_report_endpoint"].endswith("/import-report"))
+        self.assertTrue(latest["report_endpoint"].endswith("/report"))
+        self.assertTrue(latest["review_report_endpoint"].endswith("/production-review-report"))
+        self.assertTrue(latest["package_endpoint"].endswith("/package"))
+
+    def test_import_exception_saves_spoiler_safe_summary_and_report(self):
+        plan = self.producer.create_plan(self.adventure)
+        with patch.object(
+            self.producer,
+            "_import_package",
+            side_effect=BatchProductionError(
+                "prepared_store_unavailable",
+                "The existing prepared-adventure import service is unavailable.",
+                stage="package_import",
+            ),
+        ):
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("prepared store unavailable", job["import_summary"])
+        self.assertNotIn("2846", job["import_summary"])
+        import_report = self.producer.get_import_report(job["job_id"])
+        self.assertIsNotNone(import_report)
+        self.assertIn(b"prepared_store_unavailable", import_report)
+        self.assertIn(b"Story text, puzzle answers", import_report)
+        self.assertTrue(self.producer.get_package(job["job_id"]).startswith(b"PK"))
+
+        restarted = BatchProducer(
+            self.library,
+            self.root / "batch",
+            store=self.store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
+        )
+        latest = restarted.latest_job()
+        self.assertEqual(latest["job_id"], job["job_id"])
+        self.assertEqual(latest["import_summary"], job["import_summary"])
+        self.assertEqual(latest["import_status"], "not_ready")
+        self.assertIn("import_report", latest["paths"])
+        self.assertTrue(latest["import_report_endpoint"].endswith("/import-report"))
+        self.assertTrue(latest["package_endpoint"].endswith("/package"))
 
     def test_execute_uses_current_server_key_and_rejects_mock_provider(self):
         self.producer.provider = MockAudioProvider()
@@ -2236,6 +2310,9 @@ class BatchProducerTests(unittest.TestCase):
         try:
             status, _ = request("api/batch-production/jobs", authenticated=False)
             self.assertEqual(status, 403)
+            status, body = request("api/batch-production/latest")
+            self.assertEqual(status, 200)
+            self.assertIsNone(json.loads(body)["job"])
             status, body = request(
                 "api/batch-production/plan",
                 "POST",
@@ -2327,6 +2404,36 @@ class BatchProducerTests(unittest.TestCase):
                 json.loads(review_report)["outcome"],
                 "ready_for_import",
             )
+            status, import_report = request(
+                f"api/batch-production/jobs/{job['job_id']}/import-report"
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(b"Playback readiness: ready", import_report)
+            status, _ = request(
+                "api/batch-production/latest",
+                authenticated=False,
+            )
+            self.assertEqual(status, 403)
+
+            producer = BatchProducer(
+                api_library,
+                server_root / "batch",
+                store=api_store,
+                provider=MockAudioProvider(),
+                disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+                ffmpeg_path=OFFLINE_FFMPEG,
+            )
+            server.batch_producer = producer
+            status, latest_response = request("api/batch-production/latest")
+            self.assertEqual(status, 200)
+            latest = json.loads(latest_response)["job"]
+            self.assertEqual(latest["job_id"], job["job_id"])
+            self.assertEqual(latest["import_status"], "ready")
+            self.assertEqual(latest["paths"]["import_status"], "ready")
+            self.assertTrue(latest["report_endpoint"].endswith("/report"))
+            self.assertTrue(latest["import_report_endpoint"].endswith("/import-report"))
+            self.assertTrue(latest["review_report_endpoint"].endswith("/production-review-report"))
+            self.assertTrue(latest["package_endpoint"].endswith("/package"))
             provider = GeminiAudioProvider()
             with (
                 patch.object(
