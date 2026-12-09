@@ -89,6 +89,7 @@ def run_acceptance():
     work = Path(tempfile.mkdtemp(prefix="assignment26-work-", dir=output))
     checks = []
     provider = _CountingMockProvider()
+    producer = None
     detail = "All local preparation stages completed."
     try:
         adventure_id = "assignment26-acceptance-" + uuid.uuid4().hex[:8]
@@ -133,7 +134,10 @@ def run_acceptance():
                     "needs_review",
                     "failed",
                     "billing_uncertain",
-                }:
+                } and job.get("report_available") and (
+                    producer._worker is None
+                    or not producer._worker.is_alive()
+                ):
                     break
                 __import__("time").sleep(0.1)
             checks.append(("mock production completed", bool(job and job["status"] == "completed")))
@@ -204,6 +208,18 @@ def run_acceptance():
             if passed
             else "A required offline acceptance check failed; inspect the saved spoiler-free report."
         )
+        if not passed and job:
+            detail = (
+                f"Batch job status: {job.get('status')}; "
+                f"stage: {job.get('stage')}; "
+                f"package available: {job.get('package_available')}; "
+                f"report available: {job.get('report_available')}."
+            )
+        for name, check_passed in checks:
+            print(
+                f"Assignment 26 acceptance check: {name}: "
+                f"{'PASS' if check_passed else 'FAIL'}"
+            )
         _write_report(report_path, outcome, checks, detail)
         return 0 if passed else 1
     except Exception as error:
@@ -212,10 +228,18 @@ def run_acceptance():
             f"Failure stage: local acceptance; error type: {type(error).__name__}. "
             "Next action: run the targeted batch-production tests and inspect local storage/FFmpeg readiness."
         )
+        for name, passed in checks:
+            print(f"Assignment 26 acceptance check: {name}: {'PASS' if passed else 'FAIL'}")
         _write_report(report_path, "FAIL", checks, detail)
         return 1
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        worker = producer._worker if producer is not None else None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5)
+        if worker is not None and worker.is_alive():
+            print(f"Preserved active acceptance work directory: {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
         print(f"Assignment 26 spoiler-free report: {report_path}")
 
 
