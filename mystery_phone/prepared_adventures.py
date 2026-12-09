@@ -2379,6 +2379,101 @@ class PreparedAdventureStore:
             "case": adventure["case"],
         }
 
+    def asset_usage_counts(self):
+        """Return validated reference counts and adventure IDs for shared audio."""
+        registry = self._read_registry()
+        asset_usage = {}
+
+        def collect_references(value, references):
+            if isinstance(value, dict):
+                asset_id = value.get("asset_id")
+                if (
+                    isinstance(asset_id, str)
+                    and re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", asset_id)
+                ):
+                    references[asset_id] = references.get(asset_id, 0) + 1
+                for child in value.values():
+                    collect_references(child, references)
+            elif isinstance(value, list):
+                for child in value:
+                    collect_references(child, references)
+
+        for adventure_id, record in sorted(registry["adventures"].items()):
+            for revision_text, revision_info in sorted(
+                record.get("revisions", {}).items(),
+                key=lambda item: int(item[0]),
+            ):
+                if revision_info.get("validation_status") != "ready":
+                    continue
+                revision = int(revision_text)
+                revision_root, _, _ = self._read_installed_adventure(
+                    adventure_id, revision, revision_info
+                )
+                references = {}
+                for filename, digest in sorted(
+                    revision_info["file_hashes"].items()
+                ):
+                    if not filename.lower().endswith(".json"):
+                        continue
+                    safe_name = _safe_package_path(filename)
+                    path_parts = PurePosixPath(safe_name).parts
+                    candidate = revision_root.joinpath(*path_parts)
+                    try:
+                        current = revision_root
+                        for part in path_parts:
+                            current = current / part
+                            if _is_link_or_reparse_point(current):
+                                raise ValueError(
+                                    "JSON reference path contains a link or reparse point"
+                                )
+                        resolved = candidate.resolve(strict=True)
+                        resolved.relative_to(revision_root.resolve(strict=True))
+                        content = resolved.read_bytes()
+                    except (OSError, ValueError) as error:
+                        raise PreparedAdventureError(
+                            "asset_usage_revision_unavailable",
+                            "A validated adventure reference file is unavailable.",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            affected_file=safe_name,
+                            expected="a readable file inside the validated revision",
+                            actual="missing or unsafe file",
+                            stage="asset_usage",
+                            retry_possible=False,
+                            next_action="Restore the exact prepared revision from backup before refreshing audio usage.",
+                        ) from error
+                    actual_digest = hashlib.sha256(content).hexdigest()
+                    if not hmac.compare_digest(actual_digest, digest):
+                        raise PreparedAdventureError(
+                            "asset_usage_hash_mismatch",
+                            "A validated adventure reference file no longer matches its registry hash.",
+                            adventure_id=adventure_id,
+                            revision=revision,
+                            affected_file=safe_name,
+                            expected="the registered SHA-256 digest",
+                            actual="a different file hash",
+                            stage="asset_usage",
+                            retry_possible=False,
+                            next_action="Restore the exact prepared revision from backup before refreshing audio usage.",
+                        )
+                    document = _strict_json(content, field=safe_name)
+                    collect_references(document, references)
+                for asset_id, count in references.items():
+                    usage = asset_usage.setdefault(
+                        asset_id,
+                        {"usage_count": 0, "used_in_adventures": set()},
+                    )
+                    usage["usage_count"] += count
+                    usage["used_in_adventures"].add(adventure_id)
+
+        return {
+            asset_id: {
+                "usage_count": usage["usage_count"],
+                "used_in_adventures": sorted(usage["used_in_adventures"]),
+            }
+            for asset_id, usage in asset_usage.items()
+        }
+
     def public_adventures(self):
         """Return spoiler-safe metadata for ready, published ordinary adventures."""
         registry = self._read_registry()

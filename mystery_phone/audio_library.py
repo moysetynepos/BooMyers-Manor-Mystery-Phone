@@ -19,11 +19,13 @@ import wave
 import zipfile
 
 if __package__:
-    from . import creative_resources
+    from . import audio_collections, creative_resources
 else:
+    import audio_collections
     import creative_resources
 
 
+LYRIA_FOLEY_PRESETS = audio_collections.LYRIA_FOLEY_PRESETS
 CATALOG_SCHEMA_VERSION = 1
 TELEPHONE_FORMAT = {
     "sample_rate_hz": 8000,
@@ -1775,10 +1777,18 @@ class AudioLibrary:
         return updated
 
     def add_recording(
-        self, asset_id, content, filename, metadata, telephone_gain_db=0.0
+        self,
+        asset_id,
+        content,
+        filename,
+        metadata,
+        telephone_gain_db=0.0,
+        approval_status=None,
     ):
         if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
             raise AudioLibraryError("Asset ID must use lowercase letters, numbers, dots, underscores, or hyphens.")
+        if approval_status not in {None, "approved"}:
+            raise AudioLibraryError("Generated recordings can only be explicitly approved.")
         with self._lock:
             catalog = self._catalog()
             if any(asset["id"] == asset_id for asset in catalog["assets"]):
@@ -1789,6 +1799,11 @@ class AudioLibrary:
                 content, filename, telephone_gain_db
             )
             quality = technical.get("quality", {})
+            if approval_status == "approved" and quality.get("status") != "valid":
+                raise AudioQualityError(
+                    "The generated recording did not meet the approved telephone quality envelope.",
+                    diagnostics=quality,
+                )
             if quality.get("status") not in {None, "valid"}:
                 metadata = dict(metadata)
                 metadata["enabled"] = False
@@ -1800,6 +1815,8 @@ class AudioLibrary:
                     f"{quality.get('rms_dbfs')} dBFS, clipped fraction "
                     f"{quality.get('clipped_fraction')}."
                 )
+            elif approval_status == "approved":
+                technical["approval_status"] = "approved"
             editable = self._validate_editable_metadata(metadata)
             if editable["suggested_duration_limits"]["maximum_seconds"] < technical["duration_seconds"]:
                 raise AudioLibraryError("The recording exceeds its suggested duration limit.")
@@ -1830,8 +1847,18 @@ class AudioLibrary:
             return json.loads(json.dumps(asset))
 
     def replace_recording(
-        self, asset_id, content, filename, expected_metadata_revision=None
+        self,
+        asset_id,
+        content,
+        filename,
+        expected_metadata_revision=None,
+        *,
+        telephone_gain_db=0.0,
+        approval_status=None,
+        replacement_metadata=None,
     ):
+        if approval_status not in {None, "approved"}:
+            raise AudioLibraryError("Generated recordings can only be explicitly approved.")
         with self._lock:
             catalog = self._catalog()
             index = next(
@@ -1849,8 +1876,14 @@ class AudioLibrary:
                     "This recording changed in another session. Reload it before replacing."
                 )
             content_hash, master_ref, telephone_ref, technical = self._store_upload(
-                content, filename
+                content, filename, telephone_gain_db
             )
+            quality = technical.get("quality", {})
+            if approval_status == "approved" and quality.get("status") != "valid":
+                raise AudioQualityError(
+                    "The generated recording did not meet the approved telephone quality envelope.",
+                    diagnostics=quality,
+                )
             if (
                 old_asset["suggested_duration_limits"]["maximum_seconds"]
                 < technical["duration_seconds"]
@@ -1865,44 +1898,58 @@ class AudioLibrary:
                     and "source_provenance" not in revision
                 ):
                     revision["source_provenance"] = self._source_provenance(old_asset)
-            replacement_metadata = dict(old_asset)
-            replacement_metadata["revisions"] = previous_revisions
-            replacement_metadata.update(
-                {
-                    "source": "Owner replacement; provenance pending verification",
-                    "source_url": "",
-                    "source_title": "",
-                    "source_description": "",
-                    "source_categories": [],
-                    "source_creator": "",
-                    "source_licence": "",
-                    "source_prompt": "",
-                    "source_prompt_sha256": "",
-                    "source_relevance": {
-                        "status": "not_assessed",
-                        "score": 0.0,
-                        "matched_required_concepts": [],
-                        "missing_required_concepts": [],
-                        "matched_preferred_concepts": [],
-                        "incompatible_concepts": [],
-                        "metadata_fields_considered": [],
-                        "uncertainty": (
-                            "The recording was replaced by the owner; its source "
-                            "metadata has not been independently assessed."
+            updated_metadata = dict(old_asset)
+            updated_metadata["revisions"] = previous_revisions
+            if replacement_metadata is None:
+                updated_metadata.update(
+                    {
+                        "source": "Owner replacement; provenance pending verification",
+                        "source_url": "",
+                        "source_title": "",
+                        "source_description": "",
+                        "source_categories": [],
+                        "source_creator": "",
+                        "source_licence": "",
+                        "source_prompt": "",
+                        "source_prompt_sha256": "",
+                        "source_relevance": {
+                            "status": "not_assessed",
+                            "score": 0.0,
+                            "matched_required_concepts": [],
+                            "missing_required_concepts": [],
+                            "matched_preferred_concepts": [],
+                            "incompatible_concepts": [],
+                            "metadata_fields_considered": [],
+                            "uncertainty": (
+                                "The recording was replaced by the owner; its source "
+                                "metadata has not been independently assessed."
+                            ),
+                        },
+                        "technical_validation_status": "valid",
+                        "modification_notice": (
+                            "Recording replaced by the owner; confirm the new source, "
+                            "licence and attribution before distribution."
                         ),
-                    },
-                    "technical_validation_status": "valid",
-                    "modification_notice": (
-                        "Recording replaced by the owner; confirm the new source, "
-                        "licence and attribution before distribution."
-                    ),
-                    "attribution": "",
-                    "licence": "Owner supplied; verify distribution rights.",
-                    "owner_supplied": True,
-                }
-            )
+                        "attribution": "",
+                        "licence": "Owner supplied; verify distribution rights.",
+                        "owner_supplied": True,
+                    }
+                )
+            else:
+                editable = self._validate_editable_metadata(
+                    replacement_metadata, old_asset
+                )
+                updated_metadata.update(editable)
+                if quality.get("status") not in {None, "valid"}:
+                    updated_metadata["enabled"] = False
+                    technical["approval_status"] = "needs_review"
+                    technical["quality_review_reason"] = (
+                        "Telephone derivative did not meet the approved quality envelope."
+                    )
+                elif approval_status == "approved":
+                    technical["approval_status"] = "approved"
             updated = self._next_revision(
-                replacement_metadata,
+                updated_metadata,
                 content_hash,
                 master_ref,
                 telephone_ref,
