@@ -122,6 +122,8 @@ class LyriaPresetTests(unittest.TestCase):
         self.library = audio_library.AudioLibrary(
             self.root / "audio_library", seed=False
         )
+        self.library.ffmpeg_path = None
+        self.library.ffprobe_path = None
         ringtone_id = "shared.ringtone.rotary_twin_bell"
         self.store = prepared_adventures.PreparedAdventureStore(
             self.root / "prepared_adventures",
