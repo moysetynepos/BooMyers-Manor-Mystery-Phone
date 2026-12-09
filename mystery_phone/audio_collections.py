@@ -15,7 +15,268 @@ LYRIA_MODEL_PRICES_USD = {
     LYRIA_3_PRO_MODEL: 0.08,
 }
 
-LYRIA_FOLEY_PRESETS = (
+def _offline_foley_variant(
+    asset_id,
+    display_name,
+    category,
+    description,
+    duration_seconds,
+    resonances_hz,
+    impact_hz,
+    event_interval_seconds,
+    event_count,
+    decay_seconds,
+    texture_gain,
+    impact_gain,
+):
+    return {
+        "id": asset_id,
+        "display_name": display_name,
+        "category": category,
+        "description": description,
+        "duration_seconds": duration_seconds,
+        "resonances_hz": resonances_hz,
+        "impact_hz": impact_hz,
+        "event_interval_seconds": event_interval_seconds,
+        "event_count": event_count,
+        "decay_seconds": decay_seconds,
+        "texture_gain": texture_gain,
+        "impact_gain": impact_gain,
+    }
+
+
+OFFLINE_FOLEY_VARIANTS = tuple(
+    _offline_foley_variant(*variant)
+    for variant in (
+        (
+            "core_foley.sfx.gravel_path_crunch",
+            "Gravel Path Crunch",
+            "footsteps",
+            "Several measured shoe steps crunching over loose dry gravel.",
+            4.0, (180, 720, 2100), 110, 0.54, 6, 0.12, 0.16, 0.56,
+        ),
+        (
+            "core_foley.sfx.wooden_floorboards",
+            "Creaking Wooden Floorboards",
+            "footsteps",
+            "Slow steps flexing and creaking old indoor floorboards.",
+            4.0, (115, 290, 650), 82, 0.64, 5, 0.30, 0.12, 0.52,
+        ),
+        (
+            "core_foley.sfx.stone_corridor_footsteps",
+            "Echoing Stone Corridor",
+            "footsteps",
+            "Hard-soled steps with short stone-corridor reflections.",
+            5.0, (150, 600, 1700), 145, 0.72, 5, 0.20, 0.10, 0.48,
+        ),
+        (
+            "core_foley.sfx.wet_cobblestone_steps",
+            "Wet Cobblestone Street",
+            "footsteps",
+            "Leather-soled steps on wet cobbles with small splashy textures.",
+            4.0, (220, 950, 2400), 135, 0.46, 6, 0.10, 0.19, 0.50,
+        ),
+        (
+            "christmas.sfx.deep_snow_footsteps",
+            "Winter Boots in Deep Snow",
+            "footsteps",
+            "Muffled winter boots compressing and releasing deep snow.",
+            5.0, (120, 380, 1050), 92, 0.68, 5, 0.22, 0.17, 0.55,
+        ),
+        (
+            "core_foley.sfx.heavy_oak_door",
+            "Heavy Oak Door Creak",
+            "doors",
+            "A weighty timber hinge groan followed by a low wooden stop.",
+            5.0, (95, 310, 760), 68, 1.35, 3, 0.42, 0.14, 0.58,
+        ),
+        (
+            "core_foley.sfx.rusty_iron_gate_latch",
+            "Rusty Iron Gate Latch",
+            "doors",
+            "A gritty scrape, loose metal rattle, and iron latch clank.",
+            4.0, (520, 1150, 2450), 740, 0.30, 5, 0.14, 0.16, 0.56,
+        ),
+        (
+            "core_foley.sfx.three_rap_door_knock",
+            "Sharp Three-Rap Door Knock",
+            "doors",
+            "Three sharp wooden raps with a short, hollow room response.",
+            3.0, (170, 580, 1500), 155, 0.30, 3, 0.11, 0.10, 0.70,
+        ),
+        (
+            "core_foley.sfx.brass_key_lock",
+            "Heavy Brass Key Turning in a Lock",
+            "doors",
+            "A brass key scrapes, turns mechanical tumblers, and clicks home.",
+            4.0, (470, 1150, 2600), 640, 0.19, 7, 0.13, 0.15, 0.55,
+        ),
+        (
+            "core_foley.sfx.sliding_iron_bolt",
+            "Sliding Iron Bolt Latch",
+            "doors",
+            "A heavy iron bolt scrapes along its guide and stops with a clank.",
+            4.0, (220, 650, 1750), 190, 0.42, 4, 0.20, 0.14, 0.58,
+        ),
+        (
+            "core_foley.sfx.grandfather_clock_chime",
+            "Grandfather Clock Chime",
+            "bells_clocks",
+            "A measured low clock chime with layered metal modes and room decay.",
+            5.0, (440, 880, 1760), 490, 0.82, 1, 0.52, 0.08, 0.46,
+        ),
+        (
+            "core_foley.sfx.village_church_bell",
+            "Distant Village Church Bell",
+            "bells_clocks",
+            "A distant bell toll with a soft, long outdoor resonance.",
+            6.0, (280, 560, 1120), 305, 1.40, 2, 0.72, 0.09, 0.44,
+        ),
+        (
+            "core_foley.sfx.brass_counter_bell",
+            "Brass Shop Counter Bell",
+            "bells_clocks",
+            "One bright brass counter-bell strike with a short indoor shimmer.",
+            3.0, (780, 1560, 2850), 920, 0.80, 1, 0.32, 0.07, 0.48,
+        ),
+        (
+            "core_foley.sfx.brass_ships_bell",
+            "Brass Ship's Bell",
+            "bells_clocks",
+            "A clear ship's bell strike with a lightly hollow timber response.",
+            4.0, (620, 1240, 2480), 690, 0.76, 2, 0.44, 0.08, 0.47,
+        ),
+        (
+            "core_foley.sfx.pocket_watch_ticking",
+            "Mechanical Pocket-Watch Ticking",
+            "bells_clocks",
+            "Close alternating escapement ticks with a faint case resonance.",
+            5.0, (420, 920, 1880), 760, 0.24, 17, 0.07, 0.09, 0.44,
+        ),
+        (
+            "christmas.sfx.sleigh_bells",
+            "Leather-Strap Sleigh Bells",
+            "bells_clocks",
+            "A handful of loose brass bells jingle against a leather strap.",
+            4.0, (900, 1780, 2940), 1080, 0.22, 14, 0.16, 0.13, 0.43,
+        ),
+        (
+            "core_foley.sfx.rain_windowpane",
+            "Steady Rain on a Windowpane",
+            "weather_outdoors",
+            "Steady fine rain with scattered heavier drops striking glass.",
+            5.0, (500, 1320, 2650), 1760, 0.31, 15, 0.05, 0.23, 0.27,
+        ),
+        (
+            "core_foley.sfx.coastal_moorland_gale",
+            "Coastal Moorland Gale",
+            "weather_outdoors",
+            "A gusting coastal wind with a low, uneven moorland rumble.",
+            6.0, (165, 520, 1120), 78, 1.35, 5, 0.44, 0.27, 0.25,
+        ),
+        (
+            "core_foley.sfx.distant_thunderclap",
+            "Distant Rolling Thunderclap",
+            "weather_outdoors",
+            "A low distant thunder roll that swells and gradually recedes.",
+            5.0, (58, 145, 390), 74, 1.55, 3, 0.66, 0.13, 0.32,
+        ),
+        (
+            "core_foley.sfx.harbour_waves_gulls",
+            "Harbour Waves",
+            "weather_outdoors",
+            "Slow harbour water washing against stone and timber pilings.",
+            6.0, (105, 360, 860), 165, 0.92, 6, 0.32, 0.21, 0.31,
+        ),
+        (
+            "christmas.sfx.north_pole_blizzard",
+            "North Pole Winter Blizzard",
+            "weather_outdoors",
+            "Layered icy wind gusts with granular snow hiss and low buffeting.",
+            6.0, (310, 880, 2250), 105, 0.72, 8, 0.27, 0.26, 0.30,
+        ),
+        (
+            "core_foley.sfx.outdoor_campfire",
+            "Outdoor Crackling Campfire",
+            "weather_outdoors",
+            "A quiet outdoor fire with dry crackle and occasional twig pops.",
+            5.0, (260, 760, 2150), 930, 0.28, 16, 0.07, 0.19, 0.31,
+        ),
+        (
+            "core_foley.sfx.study_fireplace",
+            "Study and Yuletide Fireplace",
+            "atmosphere_props",
+            "An intimate hearth with steady wood crackle and soft log pops.",
+            5.0, (190, 650, 1920), 820, 0.36, 12, 0.10, 0.16, 0.34,
+        ),
+        (
+            "core_foley.sfx.telegraph_morse_key",
+            "Brass Telegraph Morse-Key Clicks",
+            "atmosphere_props",
+            "A short irregular sequence of crisp mechanical key clicks.",
+            4.0, (650, 1420, 2750), 1280, 0.22, 10, 0.06, 0.09, 0.46,
+        ),
+        (
+            "core_foley.sfx.valve_wireless_tuning",
+            "Vintage Valve Wireless Tuning Static",
+            "atmosphere_props",
+            "Soft valve-radio static, filtered tuning noise, and brief crackle.",
+            5.0, (320, 1120, 2580), 2040, 0.38, 9, 0.08, 0.21, 0.28,
+        ),
+        (
+            "core_foley.sfx.steam_locomotive",
+            "Steam Locomotive Chug",
+            "atmosphere_props",
+            "A low, rhythmic steam-engine chug with valve hiss and carriage rumble.",
+            6.0, (92, 260, 620), 105, 0.66, 8, 0.18, 0.21, 0.40,
+        ),
+        (
+            "core_foley.sfx.parchment_letter_rustle",
+            "Parchment and Letter Paper Rustle",
+            "atmosphere_props",
+            "Dry folded paper and parchment rustles in several gentle movements.",
+            4.0, (560, 1480, 2760), 1350, 0.48, 7, 0.10, 0.20, 0.32,
+        ),
+        (
+            "core_foley.sfx.heavy_safe_dial",
+            "Heavy Safe-Dial Clicks",
+            "atmosphere_props",
+            "A heavy combination dial turns through spaced metallic clicks.",
+            5.0, (440, 1080, 2300), 790, 0.36, 11, 0.10, 0.11, 0.48,
+        ),
+        (
+            "core_foley.sfx.decanter_teacup_clink",
+            "Glass Decanter and Teacup Clink",
+            "atmosphere_props",
+            "Delicate glass and ceramic clinks with brief drawing-room resonance.",
+            4.0, (720, 1480, 2820), 1190, 0.57, 5, 0.22, 0.08, 0.43,
+        ),
+        (
+            "core_foley.sfx.rotary_dial_spin",
+            "Vintage Rotary-Dial Spin",
+            "atmosphere_props",
+            "A rotary dial winds back through ratchet clicks and a final stop.",
+            5.0, (440, 980, 2160), 880, 0.13, 25, 0.06, 0.08, 0.44,
+        ),
+        (
+            "christmas.sfx.workshop_clockwork",
+            "Workshop Clockwork Gears",
+            "atmosphere_props",
+            "Small gears turn with alternating ticks and a faint metal rattle.",
+            5.0, (570, 1190, 2350), 1010, 0.30, 16, 0.08, 0.10, 0.42,
+        ),
+        (
+            "christmas.sfx.sleigh_runners_snow",
+            "Wooden Sleigh Runners on Snow",
+            "atmosphere_props",
+            "Wooden runners glide over packed snow with soft granular friction.",
+            5.0, (110, 340, 1120), 138, 0.78, 7, 0.19, 0.20, 0.38,
+        ),
+    )
+)
+
+
+_RETIRED_LYRIA_FOLEY_PRESETS = (
     {
         "id": "shared.ringtone.rotary_twin_bell",
         "pack": "ringtone",
@@ -448,6 +709,9 @@ LYRIA_FOLEY_PRESETS = (
         ),
     },
 )
+
+
+LYRIA_FOLEY_PRESETS = ()
 
 
 def select_lyria_model(intended_duration_seconds, model_override=None):

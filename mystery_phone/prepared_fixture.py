@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import wave
 import zipfile
+from functools import lru_cache
 
 if __package__:
     from . import engine
@@ -29,6 +30,123 @@ FIXTURE_TITLE = "The Lantern Keeper's Note"
 FIXTURE_CONTENT_SHA256 = (
     "c934dd4213d74336b5436ea75b174b504e9bb1f3a9d0f58916e483b2c67219e4"
 )
+
+
+@lru_cache(maxsize=4)
+def rotary_twin_bell_wav(sample_rate=8000):
+    """Synthesize a clean three-second British GPO twin-bell telephone ring."""
+    if type(sample_rate) is not int or sample_rate not in {8000, 16000, 24000, 48000}:
+        raise ValueError("The rotary telephone bell needs a supported PCM sample rate.")
+
+    duration = 3.0
+    ring_duration = 0.4
+    strike_rate_hz = 22.0
+    frame_count = int(sample_rate * duration)
+    samples = [0.0] * frame_count
+    nyquist = sample_rate / 2
+    gongs = ((1860.0, 0.62), (1915.0, 0.56))
+    modes = ((1.0, 1.0, 0.11), (1.414, 0.34, 0.08), (2.76, 0.13, 0.045))
+    fm_ratios = (1.414, 2.76)
+    fm_depths = (0.024, 0.011)
+    strike_interval = sample_rate / strike_rate_hz
+    ring_starts = (0.0, 0.6)
+
+    def noise_sample(index, strike_number, gong_number):
+        state = (
+            index * 1103515245
+            + strike_number * 12345
+            + gong_number * 2654435761
+        ) & 0x7FFFFFFF
+        return state / 0x7FFFFFFF * 2.0 - 1.0
+
+    strike_number = 0
+    for ring_start in ring_starts:
+        strike_index = 0
+        while strike_index * strike_interval / sample_rate < ring_duration:
+            strike_time = ring_start + strike_index / strike_rate_hz
+            strike_start = int(round(strike_time * sample_rate))
+            strike_number += 1
+            for gong_number, (carrier_hz, gong_level) in enumerate(gongs):
+                last_frame = min(
+                    frame_count,
+                    strike_start + int(sample_rate * 0.56),
+                )
+                previous_noise = noise_sample(
+                    strike_start, strike_number, gong_number
+                )
+                for frame in range(strike_start, last_frame):
+                    age = (frame - strike_start) / sample_rate
+                    fm = sum(
+                        depth
+                        * math.sin(
+                            2.0 * math.pi * carrier_hz * ratio * age
+                        )
+                        for ratio, depth in zip(fm_ratios, fm_depths)
+                    )
+                    gong = 0.0
+                    for ratio, mode_level, decay_seconds in modes:
+                        frequency = carrier_hz * ratio
+                        if frequency >= nyquist * 0.98:
+                            continue
+                        phase = (
+                            2.0 * math.pi * frequency * age
+                            + fm
+                        )
+                        gong += (
+                            mode_level
+                            * math.exp(-age / decay_seconds)
+                            * math.sin(phase)
+                        )
+                    current_noise = noise_sample(
+                        frame, strike_number, gong_number
+                    )
+                    click = (current_noise - previous_noise) * math.exp(
+                        -age / 0.0014
+                    )
+                    previous_noise = current_noise
+                    samples[frame] += gong_level * (
+                        0.24 * gong + 0.035 * click
+                    )
+            strike_index += 1
+
+    dry = samples.copy()
+    reflection_delay = int(sample_rate * 0.018)
+    for frame in range(reflection_delay, frame_count):
+        samples[frame] += dry[frame - reflection_delay] * 0.095
+
+    fade_frames = max(1, int(sample_rate * 0.015))
+    for frame in range(frame_count):
+        envelope = 1.0
+        if frame < fade_frames:
+            envelope *= 0.5 - 0.5 * math.cos(
+                math.pi * frame / fade_frames
+            )
+        remaining = frame_count - 1 - frame
+        if remaining < fade_frames:
+            envelope *= 0.5 - 0.5 * math.cos(
+                math.pi * remaining / fade_frames
+            )
+        samples[frame] *= envelope
+
+    peak = max((abs(sample) for sample in samples), default=0.0)
+    target_peak = 0.70 * 32767
+    scale = target_peak / peak if peak else 0.0
+    pcm = struct.pack(
+        f"<{frame_count}h",
+        *(
+            max(-32767, min(32767, int(round(sample * scale))))
+            for sample in samples
+        ),
+    )
+    from io import BytesIO
+
+    output = BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm)
+    return output.getvalue()
 
 
 def _tone(event_id, sample_rate=8000):

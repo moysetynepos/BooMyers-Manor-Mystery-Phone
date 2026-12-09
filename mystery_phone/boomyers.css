@@ -756,17 +756,6 @@ a { color: var(--brass-highlight); }
 }
 .control-room-actions > * { min-width: 0; }
 .control-room-actions .button { width: 100%; }
-.archive-preset-estimates { display: grid; gap: 3px; margin: 10px 0 14px; }
-.lyria-request-limit { display: grid; gap: 6px; min-width: 0; }
-.lyria-request-limit input {
-  width: 100%;
-  min-height: 48px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--card-raised);
-  color: var(--ivory);
-}
 .checkbox-row {
   display: flex;
   min-width: 0;
