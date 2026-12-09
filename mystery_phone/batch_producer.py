@@ -721,6 +721,7 @@ class BatchProducer:
         self.plans_root = self.batch_root / "plans"
         self.jobs_root = self.root / "preparation-progress"
         self.cache_root = self.batch_root / "cache"
+        self.speech_cache_root = self.batch_root / "speech_cache"
         self.packages_root = self.batch_root / "packages"
         self.reports_root = self.batch_root / "reports"
         self.recovery_root = self.root / "generation-recovery"
@@ -729,6 +730,7 @@ class BatchProducer:
             self.plans_root,
             self.jobs_root,
             self.cache_root,
+            self.speech_cache_root,
             self.packages_root,
             self.reports_root,
             self.recovery_root,
@@ -859,6 +861,8 @@ class BatchProducer:
             for model in sorted(TTS_MODELS | LYRIA_MODELS)
         }
         reusable_by_turn = {}
+        speech_cache_by_turn = {}
+        invalid_speech_cache_found = False
         offline_assets = production.get("offline_assets", {})
         if not isinstance(offline_assets, dict) or set(offline_assets) - set(required):
             raise BatchProductionError(
@@ -915,7 +919,34 @@ class BatchProducer:
                     ):
                         asset_id = candidate_id
                 reusable_by_turn[f"{event_id}\0{turn_index}"] = asset_id
-                counts[tts_model]["reuse" if asset_id else "billable"] += 1
+                turn_key = f"{event_id}\0{turn_index}"
+                if not asset_id:
+                    speech_cache_key = self._speech_cache_key(turn, tts_model)
+                    speech_cache = self._read_speech_cache(speech_cache_key)
+                    if speech_cache is not None:
+                        speech_cache_by_turn[turn_key] = {
+                            "key_sha256": speech_cache_key,
+                            "master_sha256": speech_cache["master_sha256"],
+                            "telephone_sha256": speech_cache[
+                                "telephone_sha256"
+                            ],
+                        }
+                    elif (
+                        (self.speech_cache_root / f"{speech_cache_key}.json").exists()
+                        or (
+                            self.speech_cache_root
+                            / f"{speech_cache_key}.master.wav"
+                        ).exists()
+                        or (
+                            self.speech_cache_root
+                            / f"{speech_cache_key}.telephone.wav"
+                        ).exists()
+                    ):
+                        invalid_speech_cache_found = True
+                counts[tts_model][
+                    "reuse" if asset_id or turn_key in speech_cache_by_turn
+                    else "billable"
+                ] += 1
         if len(scripts) != len(required):
             raise BatchProductionError(
                 "required_events_invalid",
@@ -956,6 +987,8 @@ class BatchProducer:
             and isinstance(specification.get("groups"), list)
         }
         warnings = []
+        if invalid_speech_cache_found:
+            warnings.append("invalid_speech_cache_ignored")
         for anchor, cue in sfx.items():
             if not isinstance(cue, dict):
                 raise BatchProductionError(
@@ -1292,6 +1325,7 @@ class BatchProducer:
                 if (
                     tts_model == "gemini-3.8-flash-tts"
                     and not reusable_by_turn.get(f"{event_id}\0{turn_index}")
+                    and f"{event_id}\0{turn_index}" not in speech_cache_by_turn
                 ):
                     flash_tts_text_tokens += max(
                         1,
@@ -1319,6 +1353,7 @@ class BatchProducer:
             "script": scripts,
             "audio_script": authored_audio_script,
             "reusable": reusable_by_turn,
+            "speech_cache": speech_cache_by_turn,
             "offline_assets": offline_assets,
             "music": music_plan,
             "model_counts": counts,
@@ -2324,8 +2359,9 @@ class BatchProducer:
             for turn_index, turn in enumerate(scripts[event_id]):
                 if self._pause_or_cancel(job):
                     return products
+                turn_key = f"{event_id}\0{turn_index}"
                 reusable_id = descriptor["reusable"].get(
-                    f"{event_id}\0{turn_index}"
+                    turn_key
                 )
                 if reusable_id:
                     asset = self.library.get_asset(reusable_id)
@@ -2339,24 +2375,51 @@ class BatchProducer:
                             "asset_id": reusable_id,
                         }
                 if not reusable_id:
-                    audio = self._get_or_create_audio(
-                        job,
-                        descriptor,
-                        f"speech:{event_id}:{turn_index}",
-                        production.get("tts_model", "gemini-3.8-flash-tts"),
-                        turn["text"],
-                        turn["voice_id"],
-                        direction=turn["performance_direction"],
-                        job_provider=job_provider,
-                    )
-                    if (
-                        job.get("status") in TERMINAL_STATES
-                        or job.get("status") == "paused"
-                    ):
-                        return products
-                    products["turn_assets"][f"{event_id}:{turn_index}"] = {
-                        "reuse": False,
-                    }
+                    speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
+                    if speech_cache:
+                        cached_speech = self._read_speech_cache(
+                            speech_cache.get("key_sha256"),
+                            expected_master_sha256=speech_cache.get(
+                                "master_sha256"
+                            ),
+                            expected_telephone_sha256=speech_cache.get(
+                                "telephone_sha256"
+                            ),
+                        )
+                        if cached_speech is None:
+                            raise BatchProductionError(
+                                "speech_cache_invalid",
+                                "A previously validated speech clip changed after this plan was created; create a new plan before continuing.",
+                                stage="audio_resolution",
+                            )
+                        audio = cached_speech["master"]
+                        products["turn_assets"][f"{event_id}:{turn_index}"] = {
+                            "reuse": True,
+                            "speech_cache_key_sha256": speech_cache["key_sha256"],
+                        }
+                    else:
+                        model = production.get(
+                            "tts_model",
+                            "gemini-3.8-flash-tts",
+                        )
+                        audio = self._get_or_create_audio(
+                            job,
+                            descriptor,
+                            f"speech:{event_id}:{turn_index}",
+                            model,
+                            turn["text"],
+                            turn["voice_id"],
+                            direction=turn["performance_direction"],
+                            job_provider=job_provider,
+                        )
+                        if (
+                            job.get("status") in TERMINAL_STATES
+                            or job.get("status") == "paused"
+                        ):
+                            return products
+                        products["turn_assets"][f"{event_id}:{turn_index}"] = {
+                            "reuse": False,
+                        }
                 if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
                     audio = _pcm_to_wav(audio)
                 rendered_turns.append({
@@ -2531,6 +2594,14 @@ class BatchProducer:
         cached = self._read_cache(signature)
         if cached is not None:
             if cached != expected_mock_audio:
+                self._cache_generated_speech(
+                    job,
+                    model,
+                    text,
+                    voice,
+                    direction,
+                    cached,
+                )
                 return cached
             self._warn_mock_cache_rejected(job)
         if provider_kind == "gemini-v1":
@@ -2543,6 +2614,14 @@ class BatchProducer:
                 if legacy_cached == expected_mock_audio:
                     self._warn_mock_cache_rejected(job)
                 else:
+                    self._cache_generated_speech(
+                        job,
+                        model,
+                        text,
+                        voice,
+                        direction,
+                        legacy_cached,
+                    )
                     return legacy_cached
         if job["mode"] == "offline-assets":
             raise BatchProductionError(
@@ -2645,6 +2724,14 @@ class BatchProducer:
                 "Provider audio returned but could not be durably checkpointed; do not retry.",
                 code="checkpoint_failed",
             ) from None
+        self._cache_generated_speech(
+            job,
+            model,
+            text,
+            voice,
+            direction,
+            cache_key,
+        )
         return cache_key
 
     @staticmethod
@@ -2689,6 +2776,204 @@ class BatchProducer:
         if not path.exists():
             _atomic_write(path, content)
         return path.read_bytes()
+
+    @staticmethod
+    def _speech_cache_key(turn, model):
+        return _sha256(_canonical_json({
+            "voice_id": turn["voice_id"],
+            "model": model,
+            "performance_direction": turn["performance_direction"],
+            "text": turn["text"],
+        }))
+
+    def _cache_generated_speech(self, job, model, text, voice, direction, audio):
+        if model in TTS_MODELS and job.get("mode") == "execute":
+            self._write_speech_cache(
+                self._speech_cache_key({
+                    "voice_id": voice,
+                    "performance_direction": direction,
+                    "text": text,
+                }, model),
+                audio,
+                job,
+            )
+
+    def _read_speech_cache(
+        self,
+        key_sha256,
+        *,
+        expected_master_sha256=None,
+        expected_telephone_sha256=None,
+    ):
+        if (
+            not isinstance(key_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", key_sha256)
+        ):
+            return None
+        manifest_path = self.speech_cache_root / f"{key_sha256}.json"
+        master_path = self.speech_cache_root / f"{key_sha256}.master.wav"
+        telephone_path = self.speech_cache_root / f"{key_sha256}.telephone.wav"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            master_digest = manifest.get("master_sha256")
+            telephone_digest = manifest.get("telephone_sha256")
+            if (
+                manifest.get("schema_version") != 1
+                or manifest.get("key_sha256") != key_sha256
+                or manifest.get("master_filename") != master_path.name
+                or manifest.get("telephone_filename") != telephone_path.name
+                or not isinstance(master_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", master_digest)
+                or not isinstance(telephone_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", telephone_digest)
+                or (
+                    expected_master_sha256 is not None
+                    and master_digest != expected_master_sha256
+                )
+                or (
+                    expected_telephone_sha256 is not None
+                    and telephone_digest != expected_telephone_sha256
+                )
+            ):
+                return None
+            maximum_master_bytes = (
+                audio_mixer.MASTER_SAMPLE_RATE
+                * self.library.max_duration_seconds
+                * 2
+                + 64 * 1024
+            )
+            maximum_telephone_bytes = (
+                8000 * self.library.max_duration_seconds * 2 + 64 * 1024
+            )
+            with master_path.open("rb") as master_file:
+                master = master_file.read(maximum_master_bytes + 1)
+            with telephone_path.open("rb") as telephone_file:
+                telephone = telephone_file.read(maximum_telephone_bytes + 1)
+        except (
+            OSError,
+            AttributeError,
+            TypeError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ):
+            return None
+        if (
+            len(master) > maximum_master_bytes
+            or len(telephone) > maximum_telephone_bytes
+            or _sha256(master) != master_digest
+            or _sha256(telephone) != telephone_digest
+            or not self._valid_cached_master_wav(master)
+            or not self._valid_cached_speech_wav(telephone)
+        ):
+            return None
+        return {
+            "master": master,
+            "master_sha256": master_digest,
+            "telephone_sha256": telephone_digest,
+        }
+
+    def _valid_cached_master_wav(self, content):
+        try:
+            with wave.open(io.BytesIO(content), "rb") as wav_file:
+                return (
+                    wav_file.getnchannels() == 1
+                    and wav_file.getsampwidth() == 2
+                    and wav_file.getframerate()
+                    == audio_mixer.MASTER_SAMPLE_RATE
+                    and wav_file.getcomptype() == "NONE"
+                    and 0 < wav_file.getnframes()
+                    <= audio_mixer.MASTER_SAMPLE_RATE
+                    * self.library.max_duration_seconds
+                )
+        except (OSError, EOFError, wave.Error):
+            return False
+
+    def _valid_cached_speech_wav(self, content):
+        try:
+            with wave.open(io.BytesIO(content), "rb") as wav_file:
+                if (
+                    wav_file.getnchannels() != 1
+                    or wav_file.getsampwidth() != 2
+                    or wav_file.getframerate() != 8000
+                    or wav_file.getcomptype() != "NONE"
+                    or wav_file.getnframes() <= 0
+                    or wav_file.getnframes()
+                    > 8000 * self.library.max_duration_seconds
+                ):
+                    return False
+        except (OSError, EOFError, wave.Error):
+            return False
+        quality = self._inspect_final_telephone(content)
+        return (
+            quality.get("status") == "valid"
+            and self._quality_is_acceptable(quality)
+        )
+
+    def _write_speech_cache(self, key_sha256, audio, job):
+        if job.get("mode") != "execute":
+            return
+        try:
+            if self._read_speech_cache(key_sha256) is not None:
+                return
+            master = (
+                audio_mixer._master_wav_bytes(
+                    audio_mixer._read_master_wav(audio)
+                )
+                if audio.startswith(b"RIFF")
+                else _pcm_to_wav(audio)
+            )
+            if not self._valid_cached_master_wav(master):
+                raise audio_mixer.AudioMixError(
+                    "The normalized speech master is invalid."
+                )
+            telephone, quality = self._telephone_derivative(master)
+            if (
+                quality.get("status") != "valid"
+                or not self._quality_is_acceptable(quality)
+            ):
+                warning_codes = job.setdefault("warning_codes", [])
+                if "speech_cache_quality_rejected" not in warning_codes:
+                    warning_codes.append("speech_cache_quality_rejected")
+                return
+            master_sha256 = _sha256(master)
+            telephone_sha256 = _sha256(telephone)
+            master_path = self.speech_cache_root / f"{key_sha256}.master.wav"
+            telephone_path = (
+                self.speech_cache_root / f"{key_sha256}.telephone.wav"
+            )
+            manifest_path = self.speech_cache_root / f"{key_sha256}.json"
+            _atomic_write(master_path, master)
+            _atomic_write(telephone_path, telephone)
+            _atomic_write(
+                manifest_path,
+                _canonical_json({
+                    "schema_version": 1,
+                    "key_sha256": key_sha256,
+                    "master_sha256": master_sha256,
+                    "telephone_sha256": telephone_sha256,
+                    "master_filename": master_path.name,
+                    "telephone_filename": telephone_path.name,
+                }),
+            )
+            if self._read_speech_cache(
+                key_sha256,
+                expected_master_sha256=master_sha256,
+                expected_telephone_sha256=telephone_sha256,
+            ) is None:
+                warning_codes = job.setdefault("warning_codes", [])
+                if "speech_cache_verification_failed" not in warning_codes:
+                    warning_codes.append("speech_cache_verification_failed")
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            audio_library.AudioLibraryError,
+            audio_mixer.AudioMixError,
+            subprocess.TimeoutExpired,
+        ):
+            warning_codes = job.setdefault("warning_codes", [])
+            if "speech_cache_write_failed" not in warning_codes:
+                warning_codes.append("speech_cache_write_failed")
 
     def _normalize_music(self, content, job_id, cue_index):
         try:

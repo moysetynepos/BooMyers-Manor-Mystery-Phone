@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -38,6 +39,7 @@ from mystery_phone.provider_audio import (
     TTS_MODELS,
 )
 from mystery_phone.audio_management import (
+    AudioLibraryManagementServer,
     create_server,
     provider_execution_enabled,
 )
@@ -979,6 +981,172 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertEqual(calls, plan["request_count"])
 
+    def test_cross_plan_speech_cache_reuses_validated_clips_without_provider_calls(self):
+        provider = GeminiAudioProvider()
+        calls = 0
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return _test_speech_pcm()
+
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure)
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch(
+                "mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS",
+                0,
+            ),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            completed = self._wait(queued["job_id"])
+            self.assertEqual(completed["status"], "completed")
+            first_plan_calls = calls
+            self.assertGreater(first_plan_calls, 0)
+
+            next_plan = self.producer.create_plan(self.adventure)
+            self.assertEqual(
+                next_plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
+                first_plan_calls,
+            )
+            self.assertEqual(
+                next_plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
+                0,
+            )
+            self.assertEqual(next_plan["request_count"], 0)
+            descriptor = self.producer._load_plan(next_plan["plan_hash"])
+            cached_speech = next(iter(descriptor["speech_cache"].values()))
+            master_path = (
+                self.producer.speech_cache_root
+                / f"{cached_speech['key_sha256']}.master.wav"
+            )
+            with wave.open(os.fspath(master_path), "rb") as cached_master:
+                self.assertEqual(
+                    cached_master.getframerate(),
+                    audio_mixer.MASTER_SAMPLE_RATE,
+                )
+                self.assertEqual(cached_master.getnchannels(), 1)
+                self.assertEqual(cached_master.getsampwidth(), 2)
+            queued = self.producer.start_job(
+                next_plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=next_plan["plan_hash"],
+                hard_request_limit=0,
+            )
+            completed = self._wait(queued["job_id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(calls, first_plan_calls)
+
+        (
+            self.producer.speech_cache_root
+            / f"{cached_speech['key_sha256']}.telephone.wav"
+        ).write_bytes(b"corrupt cached audio")
+        damaged_plan = self.producer.create_plan(self.adventure)
+        damaged_counts = damaged_plan["model_counts"]["gemini-3.8-flash-tts"]
+        self.assertGreater(damaged_counts["billable"], 0)
+        self.assertIn("invalid_speech_cache_ignored", damaged_plan["warnings"])
+        self.assertEqual(calls, first_plan_calls)
+
+    def test_configured_gemini_timeout_is_used_for_tts_and_lyria_requests(self):
+        class FakeResponse:
+            def __init__(self, url, body):
+                self.url = url
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def geturl(self):
+                return self.url
+
+            def getcode(self):
+                return 200
+
+            def read(self, _maximum):
+                return self.body
+
+        class CapturingOpener:
+            def __init__(self, responses):
+                self.responses = iter(responses)
+                self.timeouts = []
+
+            def open(self, request, timeout):
+                self.timeouts.append(timeout)
+                return next(self.responses)
+
+        speech_response = json.dumps({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "data": base64.b64encode(
+                                _test_speech_pcm()
+                            ).decode("ascii")
+                        }
+                    }]
+                }
+            }]
+        }).encode("utf-8")
+        music_response = json.dumps({
+            "output_audio": {
+                "data": base64.b64encode(b"offline-test-music").decode("ascii")
+            }
+        }).encode("utf-8")
+        opener = CapturingOpener([
+            FakeResponse(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "gemini-3.8-flash-tts:generateContent",
+                speech_response,
+            ),
+            FakeResponse(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                music_response,
+            ),
+        ])
+        management_server = object.__new__(AudioLibraryManagementServer)
+        management_server.options = {
+            "gemini_api_key": "offline-test-key",
+            "gemini_request_timeout_seconds": 180,
+        }
+        provider = management_server._create_execute_provider()
+        provider.engine = SimpleNamespace(
+            get_api_key=lambda: "offline-test-key"
+        )
+        provider.opener = opener
+        provider.synthesize_speech("Offline test speech.", "Kore")
+        provider.generate_music(
+            "Original instrumental test cue.",
+            next(iter(LYRIA_MODELS)),
+            3,
+        )
+        self.assertEqual(opener.timeouts, [180.0, 180.0])
+
+    def test_gemini_timeout_defaults_to_180_and_clamps_environment_values(self):
+        with patch.dict(os.environ):
+            os.environ.pop("GEMINI_REQUEST_TIMEOUT_SECONDS", None)
+            provider = GeminiAudioProvider(provider_engine=object())
+        self.assertEqual(provider.timeout_seconds, 180.0)
+
+        for configured, expected in (("20", 30.0), ("301", 300.0)):
+            with self.subTest(configured=configured), patch.dict(
+                os.environ,
+                {"GEMINI_REQUEST_TIMEOUT_SECONDS": configured},
+            ):
+                provider = GeminiAudioProvider(provider_engine=object())
+                self.assertEqual(provider.timeout_seconds, expected)
+
     def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
         plan = self.producer.create_plan(self.adventure)
         provider = GeminiAudioProvider()
@@ -1024,6 +1192,7 @@ class BatchProducerTests(unittest.TestCase):
         with (
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
             patch.object(provider, "generate_music", side_effect=generate_music),
+            patch.object(self.producer, "_cache_generated_speech"),
             patch(
                 "mystery_phone.batch_producer.time.sleep",
                 side_effect=fake_sleep,
