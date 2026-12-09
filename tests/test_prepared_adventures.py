@@ -719,6 +719,96 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.provider_calls, 0)
 
+    def test_prepared_correct_answer_plays_transition_then_next_stage(self):
+        package = build_fixture_package(self.root / "stage-transition.zip")
+        self.store.import_packages([package])
+        for provider_patch in self._provider_boundaries():
+            provider_patch.start()
+            self.addCleanup(provider_patch.stop)
+
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        state = engine.load_state()
+        answer = state["case"]["stages"][0]["answer"]
+        correct = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "correct:1")
+        )
+        next_stage = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "stage:2")
+        )
+
+        self.assertTrue(engine.handle_dial(answer, str(self.output)))
+
+        delivered = _read_wav(self.output)
+        expected_pcm = correct[4] + (b"\0" * (5600 * 2)) + next_stage[4]
+        self.assertEqual(delivered[:3], (1, 2, 8000))
+        self.assertEqual(delivered[3], correct[3] + 5600 + next_stage[3])
+        self.assertEqual(delivered[4], expected_pcm)
+        self.assertEqual(engine.load_state()["current_stage"], 1)
+        self.assertEqual(self.provider_calls, 0)
+
+    def test_prepared_pending_transition_validator_accepts_each_action(self):
+        package = build_fixture_package(self.root / "action-validation.zip")
+        self.store.import_packages([package])
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        base_state = engine.load_state()
+        answer = base_state["case"]["stages"][0]["answer"]
+        cases = (
+            ("case_opening", "1101", "opening", {"active": True}, {}),
+            (
+                "correct_answer",
+                answer,
+                "correct:1",
+                {
+                    "current_stage": 1,
+                    "lives_left": base_state["max_lives"],
+                    "hint_index": 0,
+                    "hints_used_on_stage": 0,
+                },
+                {},
+            ),
+            ("incorrect_answer", "0000", "wrong:4", {"lives_left": 4}, {}),
+            (
+                "hint",
+                "0000",
+                "hint:1:1",
+                {"hint_index": 1, "hints_used_on_stage": 1},
+                {},
+            ),
+            ("pause", "0000", "pause", {"active": False}, {"active": True}),
+            ("resume", "0000", "resume:1", {"active": True}, {"active": False}),
+            (
+                "give_up",
+                "9999",
+                "give_up:1",
+                {
+                    "active": False,
+                    "terminal_outcome": "failure",
+                    "terminal_reason": "abandoned",
+                    "terminal_completed_at": "2026-01-01T00:00:00Z",
+                },
+                {},
+            ),
+            ("directory", "0001", "directory", {"active": False}, {}),
+        )
+        for index, (action, code, event_id, updates, state_overrides) in enumerate(cases, 1):
+            with self.subTest(action=action):
+                state = {**base_state, **state_overrides}
+                transition_id = f"{index:032x}"
+                pending = {
+                    "action": action,
+                    "action_code": code,
+                    "case_id": state["case_id"],
+                    "source_stage": state["current_stage"],
+                    "transition_id": transition_id,
+                    "recording_file": f"transition-{transition_id}.wav",
+                    "updates": updates,
+                    "audio": {"kind": "prepared", "event_id": event_id},
+                }
+
+                engine._validate_prepared_pending_transition(state, pending)
+
+        self.assertEqual(self.provider_calls, 0)
+
     def test_active_session_stays_pinned_when_a_new_revision_is_published(self):
         first = build_fixture_package(
             self.root / "pinned-v1.zip", adventure_id=FIXTURE_ID

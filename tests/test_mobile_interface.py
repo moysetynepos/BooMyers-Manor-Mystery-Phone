@@ -1600,6 +1600,24 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertEqual(self.provider_calls, [])
 
+    def test_direct_dial_remains_blocked_during_silent_test_mode(self):
+        before = self.application.state()
+        self.application.options["silent_test_mode"] = True
+
+        with self.assertRaises(MobileInterfaceError) as blocked:
+            self.application.direct_dial({
+                "code": "2701",
+                "action_id": "c" * 32,
+                "state_version": before["state_version"],
+            })
+
+        self.assertEqual(blocked.exception.code, "silent_test_dial_blocked")
+        self.assertEqual(
+            self.application.state()["active_adventure"],
+            before["active_adventure"],
+        )
+        self.assertEqual(self.provider_calls, [])
+
     def test_physical_delivery_in_flight_blocks_mobile_resume_without_state_change(self):
         before = self.application.state()
         started = self.application.act({

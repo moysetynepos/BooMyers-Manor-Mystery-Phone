@@ -375,6 +375,13 @@
     }
   }
 
+  function clearProcessingToast() {
+    if (!notification.hidden && notification.classList.contains("processing")) {
+      window.clearTimeout(lastNotificationTimer);
+      notification.hidden = true;
+    }
+  }
+
   function showErrorPage(message, retry) {
     const section = node("section", "empty-state");
     section.append(
@@ -675,30 +682,48 @@
   }
 
   function playRingtoneBell(when) {
-    for (const [frequency, level] of [
-      [392, 0.024],
-      [440, 0.024],
-      [784, 0.009],
-      [880, 0.009],
-    ]) {
-      const oscillator = ringtoneContext.createOscillator();
-      const gain = ringtoneContext.createGain();
-      oscillator.type = "sine";
-      oscillator.frequency.value = frequency;
-      gain.gain.setValueAtTime(0.0001, when);
-      gain.gain.exponentialRampToValueAtTime(level, when + 0.018);
-      gain.gain.setValueAtTime(level, when + 0.34);
-      gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.4);
-      oscillator.connect(gain);
-      gain.connect(ringtoneContext.destination);
-      oscillator.start(when);
-      oscillator.stop(when + 0.405);
-      ringtoneOscillators.push(oscillator);
-      oscillator.addEventListener("ended", () => {
-        ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
-        oscillator.disconnect();
-        gain.disconnect();
-      }, { once: true });
+    const partials = [
+      [820, 0.024],
+      [1240, 0.016],
+      [1690, 0.009],
+      [2480, 0.004],
+    ];
+    const bells = [
+      { detune: -6, offset: 0, level: 0.58 },
+      { detune: 7, offset: 0.02, level: 0.42 },
+    ];
+    const hammerInterval = 1 / 25;
+    const ringEndsAt = when + 0.4;
+    for (const [frequency, level] of partials) {
+      for (const bell of bells) {
+        const oscillator = ringtoneContext.createOscillator();
+        const gain = ringtoneContext.createGain();
+        const startAt = when + bell.offset;
+        const peak = level * bell.level;
+        oscillator.type = "sine";
+        oscillator.frequency.value = frequency;
+        oscillator.detune.value = bell.detune;
+        gain.gain.setValueAtTime(0.0001, startAt);
+        gain.gain.exponentialRampToValueAtTime(peak, startAt + 0.002);
+        for (let strike = hammerInterval; strike <= 0.28; strike += hammerInterval) {
+          const strikeAt = startAt + strike;
+          gain.gain.setValueAtTime(peak * 0.18, strikeAt - 0.006);
+          gain.gain.exponentialRampToValueAtTime(peak, strikeAt + 0.0015);
+          gain.gain.exponentialRampToValueAtTime(peak * 0.3, strikeAt + 0.026);
+        }
+        gain.gain.setValueAtTime(peak * 0.2, when + 0.34);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ringEndsAt);
+        oscillator.connect(gain);
+        gain.connect(ringtoneContext.destination);
+        oscillator.start(startAt);
+        oscillator.stop(ringEndsAt + 0.005);
+        ringtoneOscillators.push(oscillator);
+        oscillator.addEventListener("ended", () => {
+          ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
+          oscillator.disconnect();
+          gain.disconnect();
+        }, { once: true });
+      }
     }
   }
 
@@ -949,15 +974,7 @@
         window.history.pushState({ page: "delivery" }, "", "#delivery");
       }
       if (dialog.open) dialog.close();
-      notify(
-        result.status === "incoming"
-          ? "The local incoming-call presentation is ready."
-          : result.message
-            || "This delivery request was already recorded; its current status is shown below.",
-        result.status === "incoming" || result.status === "requested"
-          ? "success"
-          : "info",
-      );
+      clearProcessingToast();
       render();
       scheduleDeliveryPoll();
       return result;
@@ -1991,7 +2008,7 @@
       }
       setAudioSource(result.audio_url || result.state.current_audio_url);
       if (options.closeDialog && dialog.open) dialog.close();
-      notify(result.message || "The local action completed.", "success");
+      clearProcessingToast();
       if (action === "start" || action === "random") {
         selectedAdventure = state.active_adventure;
         keypadDraft = "";
@@ -2113,7 +2130,7 @@
       setAudioSource(result.audio_url || result.state.current_audio_url);
       currentPage = "player";
       window.history.replaceState({ page: "player" }, "", "#player");
-      notify(result.message || "The prepared adventure is ready.", "success");
+      clearProcessingToast();
       render();
     } catch (error) {
       notify(`${error.message} The prepared adventure remains unchanged.`, "error", true);
@@ -2784,9 +2801,9 @@
       directDialActionId = "";
       directDialRecoveryRequired = false;
       selectedAdventure = state.active_adventure || null;
-      currentPage = state.active_adventure ? "player" : "telephone";
+      currentPage = "player";
       window.history.pushState({ page: currentPage }, "", `#${currentPage}`);
-      notify(result.message || "The local test code completed.", "success");
+      clearProcessingToast();
       render();
     } catch (error) {
       if (error.code === "stale_action") {
@@ -2842,7 +2859,7 @@
     }
 
     const panel = node("section", "surface-card telephone-keypad");
-    panel.append(node("p", "eyebrow", "Local test keypad"));
+    panel.append(node("p", "eyebrow", "Local brass keypad"));
     const back = button("Back to Telephone", "button-quiet button-wide", () => goto("telephone"));
     prependIcon(back, "chevronLeft", 18);
     panel.append(back);
@@ -2880,7 +2897,7 @@
 
     const edit = node("div", "keypad-edit-actions");
     edit.append(
-      button("Delete", "button-secondary", () => {
+      button("Backspace", "button-secondary", () => {
         directDialDraft = directDialDraft.slice(0, -1);
         directDialActionId = "";
         renderDirectDialKeypad();
@@ -2895,7 +2912,7 @@
     prependIcon(edit.children[1], "close", 20);
     panel.append(edit);
     panel.append(button(
-      directDialRecoveryRequired ? "Retry Same Code" : "Dial Code Locally",
+      directDialRecoveryRequired ? "Retry Same Code" : "Dial Code",
       "button-primary keypad-submit",
       submitDirectDialCode,
       {

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 import threading
@@ -22,6 +23,7 @@ from mystery_phone.batch_producer import (
     _atomic_replace,
     _canonical_json,
     _pcm_to_wav,
+    _case_script,
     _sha256,
     _safe_asset_audio,
 )
@@ -40,6 +42,10 @@ from mystery_phone.audio_management import (
     provider_execution_enabled,
 )
 from produce_adventure_audio import _parser as _audio_cli_parser
+
+
+OFFLINE_FFMPEG = "offline-test-ffmpeg"
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 
 def _read_adventure(package_path):
@@ -123,7 +129,28 @@ class BatchProducerTests(unittest.TestCase):
             store=self.store,
             provider=MockAudioProvider(),
             disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
         )
+        ffmpeg_patch = patch(
+            "mystery_phone.batch_producer.subprocess.run",
+            side_effect=self._run_offline_ffmpeg,
+        )
+        ffmpeg_patch.start()
+        self.addCleanup(ffmpeg_patch.stop)
+
+    def _run_offline_ffmpeg(self, command, **kwargs):
+        if not command or command[0] != OFFLINE_FFMPEG:
+            return _ORIGINAL_SUBPROCESS_RUN(command, **kwargs)
+        source = Path(command[command.index("-i") + 1])
+        destination = Path(command[-1])
+        filter_options = command[command.index("-af") + 1]
+        gain = 0.0
+        if "volume=" in filter_options:
+            gain = float(filter_options.split("volume=", 1)[1].split("dB", 1)[0])
+        destination.write_bytes(
+            self.producer._fallback_telephone(source.read_bytes(), gain)
+        )
+        return SimpleNamespace(returncode=0)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -171,6 +198,7 @@ class BatchProducerTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             job = self.producer.get_job(job_id)
+            worker = self.producer._worker
             if job and job["status"] in {
                 "completed",
                 "needs_review",
@@ -178,7 +206,9 @@ class BatchProducerTests(unittest.TestCase):
                 "billing_uncertain",
                 "cancelled",
                 "paused",
-            } and job.get("report_available"):
+            } and job.get("report_available") and (
+                worker is None or not worker.is_alive()
+            ):
                 return job
             time.sleep(0.05)
         self.fail("Batch producer worker did not reach a stable state.")
@@ -230,6 +260,45 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(plan["event_count"], 17)
             self.assertTrue(plan["network_free"])
             self.assertEqual(plan["provider_calls"], 0)
+
+    def test_correct_transition_and_next_stage_are_separate_authored_events(self):
+        scripts, _, _ = _case_script(
+            self.adventure,
+            {},
+            ["correct:1", "stage:2"],
+        )
+        transition = self.adventure["case"]["stages"][0].get(
+            "success_transition", []
+        )
+        expected_transition_text = [
+            item["text"] for item in transition
+        ]
+        if not expected_transition_text:
+            self.assertEqual(len(scripts["correct:1"]), 1)
+            self.assertEqual(scripts["correct:1"][0]["role"], "operator")
+        else:
+            self.assertEqual(
+                [item["text"] for item in scripts["correct:1"]],
+                expected_transition_text,
+            )
+        next_stage = self.adventure["case"]["stages"][1]
+        next_stage_turns = next_stage.get("dialogue_turns")
+        expected_stage_text = (
+            [item["text"] for item in next_stage_turns]
+            if isinstance(next_stage_turns, list) and next_stage_turns
+            else [next_stage["caller_speech"]]
+        )
+        next_stage_text = set(expected_stage_text)
+        self.assertTrue(next_stage_text)
+        self.assertFalse(
+            next_stage_text.intersection(
+                item["text"] for item in scripts["correct:1"]
+            )
+        )
+        self.assertEqual(
+            [item["text"] for item in scripts["stage:2"]],
+            expected_stage_text,
+        )
 
     def test_planner_reports_precise_source_validation_errors(self):
         source = json.loads(
@@ -1593,6 +1662,20 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(record["revisions"]["1"]["validation_status"], "ready")
         self.assertEqual(record["revisions"]["2"]["validation_status"], "ready")
 
+    def test_missing_ffmpeg_keeps_the_valid_pcm_fallback_in_needs_review(self):
+        self.producer.ffmpeg_path = None
+
+        telephone, quality = self.producer._telephone_derivative(_test_wav())
+
+        self.assertTrue(telephone.startswith(b"RIFF"))
+        self.assertEqual(quality["status"], "needs_review")
+        self.assertIn("needs review", quality["conversion"])
+        self.assertGreaterEqual(quality["peak_dbfs"], -54.19)
+        self.assertLess(quality["peak_dbfs"], -0.46)
+        self.assertGreaterEqual(quality["rms_dbfs"], -66.23)
+        self.assertLess(quality["rms_dbfs"], -6.23)
+        self.assertLessEqual(quality["clipped_fraction"], 0.001)
+
     def test_actual_final_telephone_wav_is_revalidated_even_when_poor(self):
         measured_gains = []
 
@@ -1824,6 +1907,7 @@ class BatchProducerTests(unittest.TestCase):
             store=api_store,
             provider=MockAudioProvider(),
             disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
         )
         server = create_server(
             ("127.0.0.1", 0),
