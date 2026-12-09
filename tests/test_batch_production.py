@@ -198,6 +198,7 @@ class BatchProducerTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             job = self.producer.get_job(job_id)
+            worker = self.producer._worker
             if job and job["status"] in {
                 "completed",
                 "needs_review",
@@ -205,7 +206,9 @@ class BatchProducerTests(unittest.TestCase):
                 "billing_uncertain",
                 "cancelled",
                 "paused",
-            } and job.get("report_available"):
+            } and job.get("report_available") and (
+                worker is None or not worker.is_alive()
+            ):
                 return job
             time.sleep(0.05)
         self.fail("Batch producer worker did not reach a stable state.")
