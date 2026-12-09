@@ -125,6 +125,7 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.store = prepared_adventures.PreparedAdventureStore(
             self.root / "prepared",
+            shared_asset_resolver=self.library.is_revision_available,
         )
         self.producer = BatchProducer(
             self.library,
@@ -352,6 +353,76 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(plan["request_count"], 28)
         self.assertEqual(plan["provider_calls"], 0)
         self.assertTrue(plan["network_free"])
+        self.assertIn("plan_hash", plan)
+        self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
+
+    def _add_core_foley(self, asset_id="core_foley.sfx.coastal_moorland_gale"):
+        variant = audio_library.OFFLINE_FOLEY_BY_ID[asset_id]
+        return self.library.add_recording(
+            asset_id,
+            audio_library.generate_offline_foley_wav(asset_id),
+            f"{asset_id}.wav",
+            audio_library._offline_foley_metadata(variant),
+        )
+
+    def test_sound_archive_preflight_rejects_bad_ids_revisions_and_disabled_assets(self):
+        asset = self._add_core_foley()
+        typo = asset["id"].replace("gale", "gael")
+        production = {
+            "sfx_anchors": {
+                "scene_opening": {
+                    "asset_id": typo,
+                    "revision": 1,
+                },
+            },
+        }
+        with self.assertRaises(BatchProductionError) as missing_id:
+            self.producer.create_plan(self.adventure, production)
+        self.assertEqual(
+            missing_id.exception.code,
+            "sound_archive_preflight_failed",
+        )
+        self.assertIn(asset["id"], str(missing_id.exception))
+        self.assertEqual(
+            missing_id.exception.details["issues"][0]["field"],
+            "production.sfx_anchors.scene_opening",
+        )
+
+        production["sfx_anchors"]["scene_opening"] = {
+            "asset_id": asset["id"],
+            "revision": 88,
+        }
+        with self.assertRaises(BatchProductionError) as missing_revision:
+            self.producer.create_plan(self.adventure, production)
+        self.assertIn("revision 88 was not found", str(missing_revision.exception))
+        self.assertIn("revision 1", str(missing_revision.exception))
+
+        production["sfx_anchors"]["scene_opening"]["revision"] = 1
+        valid_plan = self.producer.create_plan(self.adventure, production)
+        self.library.disable_asset(
+            asset["id"],
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        with self.assertRaises(BatchProductionError) as disabled:
+            self.producer.create_plan(self.adventure, production)
+        self.assertIn("recording is disabled", str(disabled.exception))
+        provider_setup_calls = []
+        self.producer.execute_provider_factory = (
+            lambda: provider_setup_calls.append(True)
+        )
+        with self.assertRaises(BatchProductionError) as stale_plan:
+            self.producer.start_job(
+                valid_plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=valid_plan["plan_hash"],
+                hard_request_limit=valid_plan["request_count"],
+            )
+        self.assertEqual(
+            stale_plan.exception.code,
+            "sound_archive_preflight_failed",
+        )
+        self.assertEqual(provider_setup_calls, [])
         self.assertEqual(tuple(SFX_ANCHORS), (
             "scene_opening",
             "before_dialogue",
@@ -361,8 +432,6 @@ class BatchProducerTests(unittest.TestCase):
             "scene_ending",
             "dramatic_interruption",
         ))
-        self.assertIn("plan_hash", plan)
-        self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
 
     def test_one_stage_fogpoint_adventure_plans_complete_17_event_set(self):
         source = json.loads(
@@ -860,6 +929,91 @@ class BatchProducerTests(unittest.TestCase):
             "ready_for_import",
         )
 
+    def test_core_foley_mixes_imports_and_counts_once_as_shared_asset(self):
+        asset = self._add_core_foley()
+        asset_id = asset["id"]
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["shared_assets"] = [{
+            "asset_id": asset_id,
+            "revision": 1,
+            "purpose": "A restrained opening weather effect.",
+        }]
+        production = {
+            "sfx_anchors": {
+                "scene_opening": {
+                    "asset_id": asset_id,
+                    "revision": 1,
+                    "essential": True,
+                },
+            },
+        }
+        self.assertEqual(
+            self.store.asset_usage_counts().get(asset_id, {}).get("usage_count", 0),
+            0,
+        )
+        plan = self.producer.create_plan(adventure, production)
+        self.assertFalse(any(
+            warning.startswith("optional_sfx_missing:")
+            for warning in plan["warnings"]
+        ))
+
+        with patch(
+            "mystery_phone.audio_mixer.mix_authored_script",
+            wraps=audio_mixer.mix_authored_script,
+        ) as mixer:
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["warnings"], 0)
+        opening = next(
+            call for call in mixer.call_args_list
+            if any(
+                cue.get("asset_id") == asset_id
+                for cue in call.kwargs["sound_effects"]
+            )
+        )
+        cue = next(
+            cue for cue in opening.kwargs["sound_effects"]
+            if cue.get("asset_id") == asset_id
+        )
+        self.assertEqual(cue["revision"], 1)
+        self.assertEqual(
+            cue["audio"],
+            self.library.read_audio(asset_id, kind="master", revision=1),
+        )
+        self.assertTrue(any(
+            item.get("kind") == "sound_effect"
+            and item.get("anchor") == "scene_opening"
+            and item.get("status") == "mixed"
+            for item in opening.kwargs["diagnostics"]["cues"]
+        ))
+        self.assertEqual(
+            self.store.asset_usage_counts()[asset_id]["usage_count"],
+            1,
+        )
+        imported = self.store._read_registry()["adventures"][
+            adventure["adventure_id"]
+        ]
+        self.assertEqual(
+            imported["revisions"]["1"]["validation_status"],
+            "ready",
+        )
+        with zipfile.ZipFile(
+            io.BytesIO(self.producer.get_package(job["job_id"]))
+        ) as archive:
+            packaged_adventure = json.loads(archive.read("adventure.json"))
+            self.assertEqual(
+                packaged_adventure["shared_assets"][0]["asset_id"],
+                asset_id,
+            )
+            for name in archive.namelist():
+                if name.startswith("audio/") and name.endswith(".wav"):
+                    with wave.open(io.BytesIO(archive.read(name)), "rb") as wav:
+                        self.assertEqual(wav.getframerate(), 8000)
+                        self.assertEqual(wav.getnchannels(), 1)
+                        self.assertEqual(wav.getsampwidth(), 2)
+
     def test_operator_reuse_is_limited_to_manifest_and_verified_text(self):
         phrase = audio_collections.operator_phrase_manifest()[0]
         self.assertEqual(len(audio_collections.operator_phrase_manifest()), 52)
@@ -920,21 +1074,44 @@ class BatchProducerTests(unittest.TestCase):
                 self.asset = {
                     "id": "test.ambience",
                     "category": "ambience",
+                    "revision": 1,
                     "enabled": True,
+                    "owner_supplied": True,
                     "technical_metadata": {
                         "approval_status": approval_status,
                     },
+                    "revisions": [{
+                        "revision": 1,
+                        "telephone_file_reference": "test.wav",
+                        "technical_metadata": {
+                            "approval_status": approval_status,
+                        },
+                    }],
                 }
 
             def get_asset(self, _asset_id):
                 return self.asset
 
             @staticmethod
+            def _revision_for(asset, revision):
+                return next(
+                    (
+                        item for item in asset["revisions"]
+                        if item["revision"] == revision
+                    ),
+                    None,
+                )
+
+            @staticmethod
+            def is_revision_available(_asset_id, revision):
+                return revision == 1
+
+            @staticmethod
             def _has_valid_recording(_asset):
                 return True
 
             @staticmethod
-            def read_audio(_asset_id, *, kind):
+            def read_audio(_asset_id, *, kind, revision):
                 return b"approved-test-audio"
 
         for approval_status in (None, "pending", "needs_review", "rejected"):
@@ -1862,13 +2039,11 @@ class BatchProducerTests(unittest.TestCase):
             "sfx_anchors": {
                 "scene_opening": {
                     "asset_id": clock_asset["id"],
+                    "revision": 1,
                     "essential": True,
                     "gain_db": -24.0,
                 },
-                "dramatic_interruption": {
-                    "asset_id": "shared.optional.missing",
-                    "essential": False,
-                },
+                "dramatic_interruption": {},
             },
             "music_cues": [
                 {
@@ -1912,10 +2087,10 @@ class BatchProducerTests(unittest.TestCase):
             descriptor["production"]["sfx_anchors"]["scene_opening"]["asset_id"],
             clock_asset["id"],
         )
-        self.assertIn(
-            "optional_sfx_missing:dramatic_interruption",
-            plan["warnings"],
-        )
+        self.assertFalse(any(
+            warning.startswith("optional_sfx_missing:")
+            for warning in plan["warnings"]
+        ))
 
         provider = GeminiAudioProvider()
         calls = 0

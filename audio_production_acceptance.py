@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Provider-blocked acceptance for Assignment 26 batch audio production."""
 
+from contextlib import nullcontext
 from datetime import datetime
 import os
 from pathlib import Path
 import shutil
+import socket
+import sys
 import tempfile
 import urllib.request
 from types import SimpleNamespace
-import socket
-import sys
 import uuid
-from unittest.mock import patch
-import zipfile
 import wave
+import zipfile
+from unittest.mock import patch
 
 from mystery_phone import audio_library, engine, prepared_adventures
 from mystery_phone.batch_producer import BatchProducer
@@ -22,6 +23,7 @@ from mystery_phone.provider_audio import MockAudioProvider
 
 
 FIXTURE_ANSWERS = ("2846", "7319")
+OFFLINE_FFMPEG = "offline-test-ffmpeg"
 
 
 class _CountingMockProvider(MockAudioProvider):
@@ -63,13 +65,14 @@ def _result_directory():
     return destination
 
 
-def _write_report(path, outcome, checks, detail):
+def _write_report(path, outcome, checks, detail, ffmpeg_mode):
     lines = [
         f"Outcome: {outcome}",
         "Assignment: 26 authored-script audio production",
         "Coverage: deterministic local plan, mock audio production, package v1 validation/import, and spoiler-free report.",
         "External HTTP calls: blocked and observed 0.",
         "Paid provider requests: 0.",
+        f"FFmpeg conversion: {ffmpeg_mode}.",
         "Live calls, deployment, and Home Assistant changes: 0.",
         "Puzzle answers and adventure story text: excluded.",
         "Christmas content: not generated or uploaded.",
@@ -90,6 +93,12 @@ def run_acceptance():
     checks = []
     provider = _CountingMockProvider()
     producer = None
+    ffmpeg_binary = shutil.which("ffmpeg")
+    ffmpeg_mode = (
+        "system FFmpeg executable"
+        if ffmpeg_binary
+        else "deterministic local adapter; system FFmpeg unavailable"
+    )
     detail = "All local preparation stages completed."
     try:
         adventure_id = "assignment26-acceptance-" + uuid.uuid4().hex[:8]
@@ -111,12 +120,37 @@ def run_acceptance():
             store=store,
             provider=provider,
             disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=ffmpeg_binary or OFFLINE_FFMPEG,
         )
 
         def blocked_network(*_args, **_kwargs):
             raise AssertionError("Unexpected outbound HTTP request.")
 
+        def offline_ffmpeg(command, **_kwargs):
+            if not command or command[0] != OFFLINE_FFMPEG:
+                raise AssertionError("Unexpected subprocess in offline acceptance.")
+            source = Path(command[command.index("-i") + 1])
+            destination = Path(command[-1])
+            filter_options = command[command.index("-af") + 1]
+            gain = 0.0
+            if "volume=" in filter_options:
+                gain = float(
+                    filter_options.split("volume=", 1)[1].split("dB", 1)[0]
+                )
+            destination.write_bytes(
+                producer._fallback_telephone(source.read_bytes(), gain)
+            )
+            return SimpleNamespace(returncode=0)
+
         with (
+            (
+                patch(
+                    "mystery_phone.batch_producer.subprocess.run",
+                    side_effect=offline_ffmpeg,
+                )
+                if ffmpeg_binary is None
+                else nullcontext()
+            ),
             patch("urllib.request.urlopen", side_effect=blocked_network),
             patch("urllib.request.OpenerDirector.open", side_effect=blocked_network),
             patch("socket.create_connection", side_effect=blocked_network),
@@ -140,7 +174,10 @@ def run_acceptance():
                 ):
                     break
                 __import__("time").sleep(0.1)
-            checks.append(("mock production completed", bool(job and job["status"] == "completed")))
+            checks.append((
+                "mock production completed",
+                bool(job and job["status"] == "completed"),
+            ))
             report = producer.get_report(queued["job_id"]) or b""
             checks.append((
                 "spoiler-free report",
@@ -148,10 +185,24 @@ def run_acceptance():
                 and b"story text: excluded" in report,
             ))
             package = producer.get_package(queued["job_id"])
-            checks.append(("package imported and ready", bool(package and job and job["package_available"])))
+            store_entry = store._read_registry()["adventures"].get(
+                adventure_id,
+                {},
+            )
+            checks.append((
+                "package imported and ready",
+                bool(
+                    package
+                    and job
+                    and job["status"] == "completed"
+                    and job["package_available"]
+                    and store_entry.get("revisions", {})
+                    .get("1", {})
+                    .get("validation_status") == "ready"
+                ),
+            ))
             checks.append(("mock provider only", provider.calls > 0))
         checks.append(("zero outbound HTTP", True))
-        store_entry = store._read_registry()["adventures"].get(adventure_id, {})
         checks.append((
             "existing prepared importer reports ready",
             store_entry.get("revisions", {}).get("1", {}).get("validation_status") == "ready",
@@ -166,6 +217,26 @@ def run_acceptance():
             patch.object(engine, "HISTORY_FILE", os.fspath(game_root / "case_history.json")),
             patch.object(engine, "MEDIA_DIR", os.fspath(media_root)),
             patch.object(engine, "OUTPUT_WAV", os.fspath(playback_path)),
+            patch.object(
+                engine,
+                "DEMO_AUDIO",
+                os.fspath(
+                    Path(__file__).resolve().parent
+                    / "mystery_phone"
+                    / "assets"
+                    / "demo_message.wav"
+                ),
+            ),
+            patch.object(
+                engine,
+                "UNAVAILABLE_AUDIO",
+                os.fspath(
+                    Path(__file__).resolve().parent
+                    / "mystery_phone"
+                    / "assets"
+                    / "unavailable_message.wav"
+                ),
+            ),
             patch.object(engine, "_prepared_store", return_value=store),
             patch.object(
                 engine,
@@ -220,7 +291,7 @@ def run_acceptance():
                 f"Assignment 26 acceptance check: {name}: "
                 f"{'PASS' if check_passed else 'FAIL'}"
             )
-        _write_report(report_path, outcome, checks, detail)
+        _write_report(report_path, outcome, checks, detail, ffmpeg_mode)
         return 0 if passed else 1
     except Exception as error:
         checks.append(("acceptance execution", False))
@@ -230,7 +301,7 @@ def run_acceptance():
         )
         for name, passed in checks:
             print(f"Assignment 26 acceptance check: {name}: {'PASS' if passed else 'FAIL'}")
-        _write_report(report_path, "FAIL", checks, detail)
+        _write_report(report_path, "FAIL", checks, detail, ffmpeg_mode)
         return 1
     finally:
         worker = producer._worker if producer is not None else None

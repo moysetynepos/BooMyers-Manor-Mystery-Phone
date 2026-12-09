@@ -2391,7 +2391,7 @@ class PreparedAdventureStore:
                     isinstance(asset_id, str)
                     and re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", asset_id)
                 ):
-                    references[asset_id] = references.get(asset_id, 0) + 1
+                    references.add(asset_id)
                 for child in value.values():
                     collect_references(child, references)
             elif isinstance(value, list):
@@ -2409,7 +2409,7 @@ class PreparedAdventureStore:
                 revision_root, _, _ = self._read_installed_adventure(
                     adventure_id, revision, revision_info
                 )
-                references = {}
+                references = set()
                 for filename, digest in sorted(
                     revision_info["file_hashes"].items()
                 ):
@@ -2458,17 +2458,16 @@ class PreparedAdventureStore:
                         )
                     document = _strict_json(content, field=safe_name)
                     collect_references(document, references)
-                for asset_id, count in references.items():
+                for asset_id in references:
                     usage = asset_usage.setdefault(
                         asset_id,
-                        {"usage_count": 0, "used_in_adventures": set()},
+                        {"used_in_adventures": set()},
                     )
-                    usage["usage_count"] += count
                     usage["used_in_adventures"].add(adventure_id)
 
         return {
             asset_id: {
-                "usage_count": usage["usage_count"],
+                "usage_count": len(usage["used_in_adventures"]),
                 "used_in_adventures": sorted(usage["used_in_adventures"]),
             }
             for asset_id, usage in asset_usage.items()

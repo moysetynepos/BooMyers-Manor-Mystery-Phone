@@ -25,7 +25,8 @@ class EngineStub:
     def __init__(self, base_dir):
         self.BASE_DIR = str(base_dir)
 
-    def _prepared_store(self):
+    def _prepared_store(self, shared_asset_resolver=None):
+        self.shared_asset_resolver = shared_asset_resolver
         return None
 
 
@@ -64,6 +65,7 @@ def main():
             {"audio_library_management_enabled": True},
             trusted_proxy_ip="127.0.0.1",
         )
+        assert callable(engine.shared_asset_resolver)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

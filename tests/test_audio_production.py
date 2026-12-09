@@ -20,6 +20,7 @@ from mystery_phone.audio_library import (
     AudioLibraryError,
     AudioStorageLow,
     export_audio_library_bundle,
+    import_audio_library_bundle,
     reusable_speech_text_sha256,
     validate_cue_specification,
 )
@@ -27,8 +28,8 @@ from mystery_phone.audio_preparation import (
     _audio_is_usable,
     _audio_review_reason,
 )
-from mystery_phone import engine
-from mystery_phone.audio_management import create_server
+from mystery_phone import audio_library, engine
+from mystery_phone.audio_management import _asset_identifier, create_server
 from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
 from mystery_phone.audio_mixer import (
     AudioMixError,
@@ -122,9 +123,67 @@ class AudioLibraryTests(unittest.TestCase):
         self.assertIsNotNone(asset)
         self.assertEqual(asset["category"], "music")
         self.assertGreater(len(library.read_audio(asset["id"])), 44)
+        self.assertEqual(
+            library.get_asset("shared.clock.chime")["display_name"],
+            "Clock Chime",
+        )
+        for variant in audio_library.OFFLINE_FOLEY_VARIANTS:
+            if variant["id"].startswith("core_foley."):
+                self.assertIsNotNone(
+                    audio_library.CORE_FOLEY_ASSET_ID_PATTERN.fullmatch(
+                        variant["id"]
+                    )
+                )
+                seeded = library.get_asset(variant["id"])
+                self.assertEqual(
+                    seeded["display_name"],
+                    audio_library.title_case_display_name(
+                        variant["display_name"]
+                    ),
+                )
         mr_x = library.get_asset("resident_evil.mrx.footsteps")
         self.assertEqual(mr_x["characters"], ["mr_x_game"])
         self.assertEqual(mr_x["interpretations"], ["resident_evil_2"])
+
+    def test_owner_recording_ids_are_canonical_and_names_are_title_case(self):
+        self.assertEqual(
+            _asset_identifier(
+                self.library, "Wooden Ship Bell", "weather", []
+            ),
+            "custom.sfx.wooden_ship_bell",
+        )
+        self.assertEqual(
+            _asset_identifier(
+                self.library, "Parlour Piano", "music", []
+            ),
+            "custom.music.parlour_piano",
+        )
+        recording = make_asset(
+            self.library,
+            "custom.sfx.wooden_ship_bell",
+            display_name="wooden ship bell",
+        )
+        self.assertEqual(recording["display_name"], "Wooden Ship Bell")
+
+    def test_bulk_bundle_import_rejects_noncanonical_owner_ids(self):
+        source = AudioLibrary(
+            self.root / "legacy-owner-source",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        make_asset(source, "old.music.parlour-piano", category="music")
+        bundle = self.root / "legacy-owner-bundle.zip"
+        export_audio_library_bundle(source, bundle)
+        destination = AudioLibrary(
+            self.root / "owner-import-destination",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+
+        with self.assertRaises(AudioLibraryError) as malformed:
+            import_audio_library_bundle(destination, bundle)
+
+        self.assertIn("custom.music.<snake_case_name>", str(malformed.exception))
 
     def test_persistence_stable_id_and_content_revisions(self):
         original_wav = make_wav()
@@ -963,13 +1022,13 @@ class AudioManagementTests(unittest.TestCase):
         )
         incoming = make_asset(
             source,
-            "shared.puzzle_sound.unreviewed",
+            "custom.sfx.unreviewed_puzzle_sound",
             category="puzzle_sound",
             puzzle_safety="not_verified",
         )
         existing = make_asset(
             self.library,
-            "shared.weather.existing",
+            "custom.sfx.existing_weather",
             description="Keep this destination recording.",
         )
         existing_audio = self.library.read_audio(existing["id"])
@@ -1014,7 +1073,7 @@ class AudioManagementTests(unittest.TestCase):
         )
         destination_asset = make_asset(
             self.library,
-            "shared.weather.conflict",
+            "custom.sfx.conflict_weather",
             description="Destination description remains authoritative.",
         )
         make_asset(
@@ -1065,7 +1124,7 @@ class AudioManagementTests(unittest.TestCase):
     def test_upload_search_metadata_edit_preview_and_safe_replace(self):
         body, content_type = self.multipart(
             {
-                "display_name": "Soft rain",
+                "display_name": "soft rain",
                 "category": "weather",
                 "themes": '["save_santa"]',
                 "characters": "[]",
@@ -1088,7 +1147,8 @@ class AudioManagementTests(unittest.TestCase):
         )
         self.assertEqual(uploaded.code, 201)
         asset = json.loads(uploaded.read())
-        self.assertEqual(asset["id"], "save_santa.weather.soft-rain")
+        self.assertEqual(asset["id"], "custom.sfx.soft_rain")
+        self.assertEqual(asset["display_name"], "Soft Rain")
         self.assertTrue(asset["owner_supplied"])
 
         searched = self.request(

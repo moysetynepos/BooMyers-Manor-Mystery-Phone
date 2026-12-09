@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.27"
+APPLICATION_VERSION = "0.1.28"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -120,12 +120,14 @@ class BooMyersApplication:
         mobile_notification_dispatcher=None,
         silent_test_lock=None,
         silent_test_delivery_active=None,
+        shared_asset_resolver=None,
     ):
         self.engine = engine
         self.delivery_journal = delivery_journal
         self.options = options or {}
         self.delivery_dispatcher = delivery_dispatcher
         self.mobile_notification_dispatcher = mobile_notification_dispatcher
+        self.shared_asset_resolver = shared_asset_resolver
         self._silent_test_lock = (
             silent_test_lock
             or self.options.get("_silent_test_lock")
@@ -143,7 +145,9 @@ class BooMyersApplication:
         self._last_delivery_failure = None
 
     def _store(self):
-        return self.engine._prepared_store()
+        return self.engine._prepared_store(
+            shared_asset_resolver=self.shared_asset_resolver
+        )
 
     @staticmethod
     def _safe_result(result):

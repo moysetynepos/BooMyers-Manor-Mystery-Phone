@@ -2060,7 +2060,7 @@ class AudioPreparationTests(unittest.TestCase):
 
     def test_audio_library_bundle_preserves_revisions_and_does_not_replace_ids(self):
         self.library.add_recording(
-            "test.transferable.audio",
+            "custom.sfx.transferable_test_audio",
             make_wav(),
             "transferable.wav",
             {
@@ -2086,7 +2086,10 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(imported["imported_asset_count"], 1)
         self.assertEqual(imported["imported_revision_count"], 1)
         self.assertEqual(
-            destination.get_asset("test.transferable.audio")["revision"], 1
+            destination.get_asset("custom.sfx.transferable_test_audio")[
+                "revision"
+            ],
+            1,
         )
         duplicate = import_audio_library_bundle(destination, bundle_path)
         self.assertEqual(duplicate["imported_asset_count"], 0)
@@ -2096,7 +2099,7 @@ class AudioPreparationTests(unittest.TestCase):
         prompt = "An original instrumental Christmas transition."
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         asset = self.library.add_recording(
-            "test.generated.music",
+            "custom.music.generated_christmas_transition",
             make_wav(),
             "generated-music.wav",
             {

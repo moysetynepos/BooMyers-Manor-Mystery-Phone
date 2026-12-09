@@ -7,6 +7,7 @@ import time
 import unittest
 import wave
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -22,6 +23,7 @@ from mystery_phone import (
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
 from mystery_phone.delivery import DeliveryJournal
+from mystery_phone.batch_producer import BatchProducer
 
 
 def _read_wav(path):
@@ -91,6 +93,197 @@ class MobilePublicAccessTests(unittest.TestCase):
         self.assertEqual(
             result["failed_condition"]["field"], "playback_events.stage:2"
         )
+
+
+class SoundArchiveIngressTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.root = Path(self.temporary_directory.name)
+        self.library = audio_library.AudioLibrary(
+            self.root / "audio_library",
+            low_space_min_bytes=0,
+        )
+        self.store = prepared_adventures.PreparedAdventureStore(
+            self.root / "prepared",
+            shared_asset_resolver=self.library.is_revision_available,
+        )
+        self.producer = BatchProducer(self.library, self.root, store=self.store)
+        self.server = audio_management.AudioLibraryManagementServer(
+            ("127.0.0.1", 0),
+            audio_management.AudioLibraryManagementHandler,
+            self.library,
+            object(),
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=self.producer,
+        )
+        self.server_thread = threading.Thread(
+            target=self.server.serve_forever,
+            daemon=True,
+        )
+        self.server_thread.start()
+        self.addCleanup(self._stop_server)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.ingress_path = "/api/hassio_ingress/" + ("c" * 24)
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=3)
+
+    def _get(self, path):
+        request = Request(
+            self.base_url + self.ingress_path + path,
+            headers={"X-Ingress-Path": self.ingress_path},
+        )
+        with urlopen(request, timeout=15) as response:
+            body = response.read()
+            return response.status, body, response.headers
+
+    def test_sound_archive_page_load_get_burst_completes_through_ingress(self):
+        status, collection_body, _ = self._get(
+            "/api/preparations/collections"
+        )
+        self.assertEqual(status, 200)
+        collections = json.loads(collection_body)
+        paths = [
+            "/sound-archive/",
+            "/audio_library.js",
+            "/boomyers.css",
+            "/favicon.ico",
+            "/api/options",
+            "/api/diagnostics",
+            "/api/audio-library/recordings",
+            "/api/preparations/collections",
+            "/api/preparations/jobs",
+            "/api/speech/batch-plan",
+            "/api/audio-library/recordings?character=shared",
+            "/api/audio-library/recordings?theme=shared",
+            "/api/audio-library/recordings?category=sfx",
+        ]
+        if collections:
+            paths.append(
+                "/api/preparations/collections/"
+                + collections[0]["id"]
+            )
+
+        def fetch(path):
+            return path, self._get(path)
+
+        with ThreadPoolExecutor(max_workers=len(paths)) as executor:
+            responses = list(executor.map(fetch, paths))
+
+        for path, (status, body, headers) in responses:
+            with self.subTest(path=path):
+                self.assertEqual(status, 204 if path == "/favicon.ico" else 200)
+                if "Content-Length" in headers:
+                    self.assertEqual(len(body), int(headers["Content-Length"]))
+
+    def test_shared_filter_and_catalogue_export_are_accurate(self):
+        status, body, _ = self._get(
+            "/api/audio-library/recordings?character=shared"
+        )
+        self.assertEqual(status, 200)
+        shared_recordings = json.loads(body)
+        self.assertTrue(shared_recordings)
+        self.assertTrue(all(
+            not recording["characters"] for recording in shared_recordings
+        ))
+        self.assertNotIn(
+            "resident_evil.mrx.footsteps",
+            {recording["id"] for recording in shared_recordings},
+        )
+        clock = next(
+            recording for recording in shared_recordings
+            if recording["id"] == "shared.clock.chime"
+        )
+        self.assertEqual(clock["display_name"], "Clock Chime")
+
+        status, body, _ = self._get(
+            "/api/audio-library/recordings?theme=shared"
+        )
+        self.assertEqual(status, 200)
+        theme_shared = json.loads(body)
+        self.assertTrue(theme_shared)
+        self.assertTrue(all(not recording["themes"] for recording in theme_shared))
+
+        status, body, headers = self._get(
+            "/api/audio-library/catalogue.json"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(int(headers["Content-Length"]), len(body))
+        catalogue = json.loads(body)
+        self.assertIn("naming_convention", catalogue)
+        self.assertTrue(catalogue["recordings"])
+        expected_fields = {
+            "asset_id",
+            "revision",
+            "title",
+            "category",
+            "theme_associations",
+            "character_associations",
+            "enabled",
+            "validation_status",
+            "usage_count",
+            "duration_seconds",
+            "default_gain_db",
+            "speech_overlap_behavior",
+            "alternative_group",
+            "overrides_asset_ids",
+        }
+        self.assertTrue(
+            expected_fields.issubset(catalogue["recordings"][0])
+        )
+        first = catalogue["recordings"][0]
+        asset = self.library.get_asset(first["asset_id"])
+        self.assertEqual(first["revision"], asset["revision"])
+
+    def test_production_plan_ingress_preflight_suggests_closest_asset(self):
+        source_package = build_fixture_package(
+            self.root / "preflight-fixture.zip",
+            adventure_id="sound-archive-preflight-fixture",
+        )
+        with zipfile.ZipFile(source_package) as archive:
+            adventure = json.loads(archive.read("adventure.json"))
+        provider_setup_calls = []
+        self.producer.execute_provider_factory = (
+            lambda: provider_setup_calls.append(True)
+        )
+        payload = {
+            "adventure": adventure,
+            "production": {
+                "sfx_anchors": {
+                    "scene_opening": {
+                        "asset_id": (
+                            "core_foley.sfx.coastal_moorland_gael"
+                        ),
+                        "revision": 1,
+                    },
+                },
+            },
+        }
+        request = Request(
+            self.base_url + self.ingress_path + "/api/batch-production/plan",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "Content-Type": "application/json",
+            },
+        )
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(request, timeout=15)
+
+        self.assertEqual(rejected.exception.code, 400)
+        result = json.loads(rejected.exception.read())
+        self.assertEqual(result["code"], "sound_archive_preflight_failed")
+        self.assertEqual(result["stage"], "preflight")
+        self.assertIn(
+            "core_foley.sfx.coastal_moorland_gale (revision 1)",
+            result["error"],
+        )
+        self.assertEqual(provider_setup_calls, [])
 
 
 class MobileGameplayIntegrationTests(unittest.TestCase):

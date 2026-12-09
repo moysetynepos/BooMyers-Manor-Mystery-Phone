@@ -9916,9 +9916,10 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 )
 
 
-def _prepared_store():
+def _prepared_store(shared_asset_resolver=None):
     return prepared_adventures.PreparedAdventureStore(
-        os.path.join(BASE_DIR, "prepared_adventures")
+        os.path.join(BASE_DIR, "prepared_adventures"),
+        shared_asset_resolver=shared_asset_resolver,
     )
 
 
