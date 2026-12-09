@@ -31,6 +31,7 @@ from mystery_phone.audio_collections import (
 from mystery_phone.audio_library import (
     AudioLibraryError,
     AudioLibrary,
+    OFFLINE_FOLEY_VARIANTS,
     export_audio_library_bundle,
     import_audio_library_bundle,
     reusable_speech_text_sha256,
@@ -737,8 +738,14 @@ class AudioPreparationTests(unittest.TestCase):
 
         self.assertEqual(plan["counts"]["manifest_assets"], 36)
         self.assertEqual(plan["counts"]["existing_valid_assets"], 0)
-        self.assertEqual(plan["counts"]["eligible_existing_recordings"], 14)
-        self.assertEqual(plan["counts"]["installed_procedural_recordings"], 14)
+        self.assertEqual(
+            plan["counts"]["eligible_existing_recordings"],
+            14 + len(OFFLINE_FOLEY_VARIANTS),
+        )
+        self.assertEqual(
+            plan["counts"]["installed_procedural_recordings"],
+            14 + len(OFFLINE_FOLEY_VARIANTS),
+        )
         self.assertEqual(plan["counts"]["external_recordings_obtained"], 0)
         self.assertEqual(plan["counts"]["optional_paid_music_installed"], 0)
         self.assertEqual(plan["counts"]["automatically_obtainable_candidates"], 18)

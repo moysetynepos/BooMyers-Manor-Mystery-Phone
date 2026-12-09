@@ -416,45 +416,42 @@ Model details, pricing, and terms were checked against Google's published
 environment, so verify current model access, terms, and price before the first
 owner-approved request. No paid request was made for this assignment.
 
-### Owner-approved Foley and vintage ringtone presets
+### Offline Foley and vintage ringtone
 
-The Main Dashboard's **The Archives → The Sound Archive** now includes a
-separate **Generate Real Sound Effects (Lyria 3)** panel. Its 39 built-in
-`lyria-3-clip-preview` presets are short 3–6 second Foley clips: one vintage
-British twin-bell ringtone, eight Christmas Eve effects, and 30 core effects
-for footsteps, doors, bells and clocks, weather, and atmosphere. The panel
-offers the nine-clip ringtone-and-Christmas pack, the 30-clip core Foley pack,
-or one selected preset. These are advance-production operations, not
-gameplay-time generation.
+The Sound Archive's Foley catalogue is generated locally by a deterministic
+physical/acoustic renderer. It contains 32 distinct variants: five footsteps,
+five doors and locks, six bells and clocks, six weather and outdoor sounds,
+and ten atmosphere and prop sounds. The renderer layers seeded filtered noise,
+resonant modes, impact transients, natural decays, short reflections, and
+30 ms/80 ms fade-in/fade-out envelopes. It creates validated 8 kHz mono,
+16-bit PCM WAV files without Internet, AI, provider requests, or licensing
+costs.
 
-Each clip is a separate paid request. At the listed US$0.04 Clip Preview price,
-the estimated totals are US$0.36 for nine clips, US$1.20 for 30 clips, and
-US$1.56 for all 39. The owner must check the spend-approval box and set a
-maximum request count that covers the selected ungenerated clips. The server
-also requires both `audio_production_enabled` and
-`batch_audio_execution_enabled`, plus the configured Gemini API key. Existing
-presets are skipped unless the owner explicitly selects regeneration; a
-recoverable local conversion can resume from its saved source without making a
-new provider request.
+Existing unedited system-generated variant assets (`owner_supplied: false`,
+metadata revision 1) are upgraded in place as new revisions, preserving prior
+revision pins. Owner-supplied recordings and assets with edited metadata are
+not overwritten. The obsolete system-owned
+`shared.ringtone.rotary_twin_bell` recording is hidden from the Sound Archive;
+its pinned revisions remain available to existing prepared content, while a
+manually uploaded owner recording with that ID remains visible.
 
-The generated source is locally converted and validated as an 8 kHz, mono,
-16-bit PCM WAV and must pass the existing telephone-quality checks before it
-is saved as an approved Sound Archive recording. The vintage ringtone endpoint
-serves only that validated local WAV; until one exists, incoming-call and
-owner-requested test ringing use the existing offline Web Audio fallback.
-Prepared-adventure usage counts are derived from `asset_id` references in
-ready validated adventure JSON. `usage_count` counts reference occurrences,
-while `used_in_adventures` lists each adventure ID once; the Sound Archive
-shows both and offers least-used, most-used, and title sorting.
+Incoming calls use a separate locally synthesized 1930s/1940s British GPO
+twin-bell WAV. It is a three-second 8 kHz mono 16-bit PCM cycle with 0.40 s
+ring, 0.20 s pause, 0.40 s ring, and 2.00 s pause. The endpoint generates and
+validates this ringtone directly rather than reading a music or Foley asset
+from the library, and sends it with `Cache-Control: no-store`. The Web Audio
+bell remains only as the browser playback-failure fallback.
 
-Provider timeouts, HTTP 408/5xx responses, interrupted streams, and uncertain
-connections are journalled as billing-uncertain and are never retried
-automatically. Check provider billing before explicitly authorizing any
-separate request. Every operation writes a local report; successful provider
-audio remains available for local recovery if conversion or storage fails.
-The same-origin catalog, generation, job, report, and ringtone routes are
-available only through authenticated Home Assistant ingress. No live or paid
-provider request was made while developing this feature.
+The paid Lyria Foley generator panel and catalog/job routes have been removed;
+`POST /api/audio-library/generate-presets` returns HTTP 410 without parsing a
+request or contacting a provider. Lyria 3 Clip and Pro remain available only
+to the existing bounded advance-production workflows for authored music cues.
+Ordinary prepared-adventure gameplay remains offline and provider-free.
+
+Prepared-adventure usage counts continue to be derived from `asset_id`
+references in ready validated adventure JSON. `usage_count` counts reference
+occurrences, while `used_in_adventures` lists each adventure ID once; the Sound
+Archive shows both and offers least-used, most-used, and title sorting.
 
 ### Categories and asset identifiers
 

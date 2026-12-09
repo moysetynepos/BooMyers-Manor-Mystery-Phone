@@ -5,28 +5,28 @@ import math
 import struct
 import tempfile
 import threading
-import time
 import unittest
 import wave
-import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
-from mystery_phone import audio_library, audio_management, prepared_adventures
-from mystery_phone.audio_collections import LYRIA_3_CLIP_MODEL, LYRIA_FOLEY_PRESETS
-from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
-from mystery_phone.provider_audio import BillingUncertainTimeoutError
+from mystery_phone import audio_library, audio_management, audio_collections
+from mystery_phone import prepared_adventures, prepared_fixture
 
 
-def _wav(sample_rate, duration_seconds, amplitude=3000):
+FIXTURE_ID = prepared_fixture.FIXTURE_ID
+RINGTONE_ID = "shared.ringtone.rotary_twin_bell"
+
+
+def _wav(sample_rate, duration_seconds, amplitude=3000, frequency=440):
     frame_count = round(sample_rate * duration_seconds)
     pcm = struct.pack(
         f"<{frame_count}h",
         *(
-            int(amplitude * math.sin(2 * math.pi * 440 * index / sample_rate))
+            int(amplitude * math.sin(2 * math.pi * frequency * index / sample_rate))
             for index in range(frame_count)
         ),
     )
@@ -40,12 +40,13 @@ def _wav(sample_rate, duration_seconds, amplitude=3000):
 
 
 def _package_with_sfx_references(destination, asset_id):
-    source = build_fixture_package(destination.with_name("source-fixture.zip"))
+    source = prepared_fixture.build_fixture_package(
+        destination.with_name("source-fixture.zip")
+    )
+    import zipfile
+
     with zipfile.ZipFile(source) as archive:
-        files = {
-            name: archive.read(name)
-            for name in archive.namelist()
-        }
+        files = {name: archive.read(name) for name in archive.namelist()}
     adventure = json.loads(files["adventure.json"])
     adventure["shared_assets"] = [{
         "asset_id": asset_id,
@@ -78,75 +79,42 @@ def _package_with_sfx_references(destination, asset_id):
     return destination
 
 
-class LyriaPresetTests(unittest.TestCase):
-    def test_curated_catalog_has_all_39_distinct_presets_and_expected_packs(self):
-        preset_ids = [preset["id"] for preset in LYRIA_FOLEY_PRESETS]
-        self.assertEqual(len(preset_ids), 39)
-        self.assertEqual(len(set(preset_ids)), 39)
-        self.assertEqual(
-            {
-                pack: sum(preset["pack"] == pack for preset in LYRIA_FOLEY_PRESETS)
-                for pack in ("ringtone", "christmas", "core_foley")
-            },
-            {"ringtone": 1, "christmas": 8, "core_foley": 30},
-        )
-        self.assertEqual(
-            {
-                category: sum(
-                    preset["category"] == category
-                    for preset in LYRIA_FOLEY_PRESETS
-                    if preset["pack"] == "core_foley"
-                )
-                for category in (
-                    "footsteps", "doors", "clock", "bells", "weather", "atmosphere"
-                )
-            },
-            {
-                "footsteps": 5,
-                "doors": 5,
-                "clock": 2,
-                "bells": 3,
-                "weather": 6,
-                "atmosphere": 9,
-            },
-        )
-        for preset in LYRIA_FOLEY_PRESETS:
-            self.assertEqual(LYRIA_3_CLIP_MODEL, "lyria-3-clip-preview")
-            self.assertIn(preset["duration_seconds"], range(3, 7))
-            self.assertTrue(preset["prompt"].strip())
-
+class OfflineFoleyTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary_directory.cleanup)
         self.root = Path(self.temporary_directory.name)
+        self.used_asset_id = audio_library.OFFLINE_FOLEY_VARIANTS[0]["id"]
         self.library = audio_library.AudioLibrary(
-            self.root / "audio_library", seed=False
+            self.root / "audio_library",
+            seed=False,
         )
         self.library.ffmpeg_path = None
         self.library.ffprobe_path = None
-        ringtone_id = "shared.ringtone.rotary_twin_bell"
+        variant = audio_library.OFFLINE_FOLEY_BY_ID[self.used_asset_id]
+        self.library.add_recording(
+            self.used_asset_id,
+            audio_library.generate_offline_foley_wav(self.used_asset_id),
+            f"{self.used_asset_id}.wav",
+            audio_library._offline_foley_metadata(variant),
+        )
         self.store = prepared_adventures.PreparedAdventureStore(
             self.root / "prepared_adventures",
             shared_asset_resolver=lambda asset_id, revision: (
-                asset_id == ringtone_id and revision == 1
+                asset_id == self.used_asset_id and revision == 1
             ),
         )
         self.store.import_packages([
             _package_with_sfx_references(
-                self.root / "fixture-with-sfx.zip", ringtone_id
+                self.root / "fixture-with-sfx.zip",
+                self.used_asset_id,
             )
         ])
         self.pipeline = SimpleNamespace(
             store=self.store,
-            ffmpeg_path="offline-ffmpeg",
-            _telephone_derivative=self._validate_telephone_audio,
+            ffmpeg_path=None,
         )
-        options = {
-            "audio_library_management_enabled": True,
-            "audio_production_enabled": True,
-            "batch_audio_execution_enabled": True,
-            "gemini_api_key": "offline-test-key",
-        }
+        options = {"audio_library_management_enabled": True}
         self.server = audio_management.AudioLibraryManagementServer(
             ("127.0.0.1", 0),
             audio_management.AudioLibraryManagementHandler,
@@ -157,7 +125,8 @@ class LyriaPresetTests(unittest.TestCase):
             batch_producer=self.pipeline,
         )
         self.server_thread = threading.Thread(
-            target=self.server.serve_forever, daemon=True
+            target=self.server.serve_forever,
+            daemon=True,
         )
         self.server_thread.start()
         self.addCleanup(self._stop_server)
@@ -169,18 +138,6 @@ class LyriaPresetTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.server_thread.join(timeout=3)
-
-    def _validate_telephone_audio(self, content):
-        technical = self.library.validate_audio_candidate(
-            content,
-            "lyria-generated.wav",
-            telephone_gain_db=0.0,
-        )
-        return b"", {
-            **technical["quality"],
-            "status": "valid",
-            "telephone_gain_db": 0.0,
-        }
 
     def _request(self, method, path, body=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -195,454 +152,416 @@ class LyriaPresetTests(unittest.TestCase):
         )
         try:
             with urlopen(request, timeout=3) as response:
-                return response.status, response.read()
+                return response.status, response.read(), response.headers
         except HTTPError as error:
-            return error.code, error.read()
+            return error.code, error.read(), error.headers
 
-    def _wait_for_job(self, job_id):
-        endpoint = f"/api/audio-library/generate-presets/jobs/{job_id}"
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            status, content = self._request("GET", endpoint)
-            self.assertEqual(status, 200)
-            job = json.loads(content)
-            if job["status"] not in {"queued", "running"}:
-                return job
-            time.sleep(0.01)
-        self.fail("Lyria preset job did not finish within the offline test limit.")
+    @staticmethod
+    def _read_wav(content):
+        with wave.open(io.BytesIO(content), "rb") as recording:
+            parameters = recording.getparams()
+            samples = [
+                value[0]
+                for value in struct.iter_unpack("<h", recording.readframes(-1))
+            ]
+        return parameters, samples
 
-    def _post_preset(self, preset_id):
-        return self._request(
-            "POST",
-            "/api/audio-library/generate-presets",
-            {
-                "preset_id": preset_id,
-                "approve_paid_spend": True,
-                "max_requests": 1,
-            },
+    @staticmethod
+    def _rms(samples):
+        if not samples:
+            return 0.0
+        return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+
+    def test_ringtone_endpoint_serves_unclipped_physical_model_wav_without_library_lookup(self):
+        with patch.object(self.library, "get_asset") as get_asset:
+            status, content, headers = self._request(
+                "GET",
+                "/api/boomyers/ringtone.wav",
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "audio/wav")
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        get_asset.assert_not_called()
+        parameters, samples = self._read_wav(content)
+        self.assertEqual(parameters.nchannels, 1)
+        self.assertEqual(parameters.sampwidth, 2)
+        self.assertEqual(parameters.framerate, 8000)
+        self.assertEqual(parameters.comptype, "NONE")
+        self.assertEqual(parameters.nframes, 24000)
+        self.assertNotEqual(content, _wav(8000, 3.0))
+        self.assertEqual(samples[0], 0)
+        self.assertEqual(samples[-1], 0)
+        self.assertLess(max(abs(sample) for sample in samples), 32767)
+        self.assertGreater(
+            self._rms(samples[:3200]),
+            self._rms(samples[3200:4800]),
+        )
+        self.assertGreater(
+            self._rms(samples[4800:8000]),
+            self._rms(samples[8000:]),
         )
 
-    def test_uncertain_retry_skips_existing_assets_without_regenerating_them(self):
-        manager = self.server.lyria_presets
-        existing_id = "shared.ringtone.rotary_twin_bell"
-        uncertain_id = "christmas.sfx.festive_chime_swell"
-        existing_preset = audio_management.LYRIA_PRESET_BY_ID[existing_id]
-        self.library.add_recording(
-            existing_id,
-            _wav(8000, 3),
-            f"{existing_id}.wav",
-            manager._asset_metadata(existing_preset),
-            approval_status="approved",
-        )
-        self.server.lyria_presets._save_journal({
-            "schema_version": 1,
-            "presets": {
-                uncertain_id: {
-                    "status": "billing_uncertain",
-                    "job_id": "3" * 32,
-                    "request_count": 1,
-                    "max_requests": 1,
-                }
-            },
-        })
-        body = {
-            "preset_ids": [existing_id, uncertain_id],
-            "approve_paid_spend": True,
-            "max_requests": 1,
-            "regenerate": False,
-            "retry_billing_uncertain": True,
-        }
-
-        with patch("mystery_phone.audio_management.threading.Thread") as thread:
-            job = manager.start(body)
-
-        self.assertEqual(job["status"], "queued")
+    def test_all_32_offline_foley_variants_are_valid_and_fade_cleanly(self):
+        variants = audio_library.OFFLINE_FOLEY_VARIANTS
+        self.assertEqual(len(variants), 32)
         self.assertEqual(
-            [item["status"] for item in job["items"]],
-            ["skipped_existing", "pending"],
-        )
-        self.assertEqual(job["estimated_cost_usd"], 0.04)
-        worker_args = thread.call_args.kwargs["args"]
-        self.assertEqual(worker_args[1], [uncertain_id])
-        self.assertEqual(worker_args[2], [])
-        self.assertFalse(worker_args[3])
-        self.assertTrue(worker_args[4])
-
-    def test_generation_requires_explicit_approval_and_request_ceiling(self):
-        base = {
-            "preset_id": "shared.ringtone.rotary_twin_bell",
-            "max_requests": 1,
-        }
-        status, content = self._request(
-            "POST", "/api/audio-library/generate-presets", base
-        )
-        self.assertEqual(status, 409)
-        self.assertEqual(json.loads(content)["code"], "spend_approval_required")
-
-        status, content = self._request(
-            "POST",
-            "/api/audio-library/generate-presets",
             {
-                "pack": "core_foley",
-                "approve_paid_spend": True,
-                "max_requests": 1,
+                category: sum(item["category"] == category for item in variants)
+                for category in (
+                    "footsteps",
+                    "doors",
+                    "bells_clocks",
+                    "weather_outdoors",
+                    "atmosphere_props",
+                )
+            },
+            {
+                "footsteps": 5,
+                "doors": 5,
+                "bells_clocks": 6,
+                "weather_outdoors": 6,
+                "atmosphere_props": 10,
             },
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(content)["code"], "max_requests_exceeded")
-
-        status, content = self._request(
-            "POST",
-            "/api/audio-library/generate-presets",
-            {
-                "pack": [],
-                "approve_paid_spend": True,
-                "max_requests": 1,
-            },
+        self.assertEqual(
+            len({item["id"] for item in variants}),
+            32,
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(content)["code"], "preset_pack_invalid")
+        content_hashes = set()
+        with tempfile.TemporaryDirectory() as directory:
+            for variant in variants:
+                with self.subTest(asset_id=variant["id"]):
+                    content = audio_library.generate_offline_foley_wav(
+                        variant["id"]
+                    )
+                    content_hashes.add(hashlib.sha256(content).hexdigest())
+                    parameters, samples = self._read_wav(content)
+                    self.assertEqual(parameters.nchannels, 1)
+                    self.assertEqual(parameters.sampwidth, 2)
+                    self.assertEqual(parameters.framerate, 8000)
+                    self.assertEqual(parameters.comptype, "NONE")
+                    self.assertEqual(
+                        parameters.nframes,
+                        round(variant["duration_seconds"] * 8000),
+                    )
+                    self.assertEqual(samples[0], 0)
+                    self.assertEqual(samples[-1], 0)
+                    self.assertGreater(len(set(samples)), 100)
+                    self.assertGreater(max(abs(sample) for sample in samples), 64)
+                    self.assertLess(max(abs(sample) for sample in samples), 32760)
+                    self.assertLess(
+                        self._rms(samples[:240]),
+                        self._rms(samples[240:480]),
+                    )
+                    self.assertLess(
+                        self._rms(samples[-640:]),
+                        self._rms(samples[-1280:-640]),
+                    )
+                    candidate = Path(directory) / "candidate.wav"
+                    candidate.write_bytes(content)
+                    self.assertEqual(
+                        audio_library.AudioLibrary._inspect_telephone(candidate)[
+                            "status"
+                        ],
+                        "valid",
+                    )
+        self.assertEqual(len(content_hashes), 32)
 
-        for gate in (
-            "audio_production_enabled",
-            "batch_audio_execution_enabled",
+    def test_countable_bell_and_clock_starters_remain_single_clean_impacts(self):
+        self.assertEqual(
+            audio_library.OFFLINE_FOLEY_BY_ID[
+                "core_foley.sfx.grandfather_clock_chime"
+            ]["event_count"],
+            1,
+        )
+        for asset_id in (
+            "shared.knocks",
+            "shared.bell.clear",
+            "shared.clock.chime",
+            "shared.puzzle.knock.single",
+            "shared.puzzle.bell.single",
+            "shared.puzzle.clock.single",
         ):
-            original = self.server.options[gate]
-            self.server.options[gate] = False
-            try:
-                status, content = self._request(
-                    "POST",
-                    "/api/audio-library/generate-presets",
-                    {**base, "approve_paid_spend": True},
-                )
-                self.assertEqual(status, 409)
-                self.assertEqual(
-                    json.loads(content)["code"], "provider_execution_disabled"
-                )
-            finally:
-                self.server.options[gate] = original
+            with self.subTest(asset_id=asset_id):
+                samples = audio_library._procedural_samples(asset_id)
+                self.assertEqual(samples[0], 0)
+                self.assertEqual(samples[-1], 0)
+                self.assertGreater(len(set(samples)), 100)
+                self.assertLess(max(abs(sample) for sample in samples), 32768)
 
-    def test_generation_converts_and_saves_approved_ringtone_and_usage(self):
-        status, _ = self._request("GET", "/api/boomyers/ringtone.wav")
+    def test_existing_unedited_system_assets_upgrade_and_owner_uploads_are_preserved(self):
+        root = self.root / "upgrade_library"
+        library = audio_library.AudioLibrary(root, seed=False)
+        library.ffmpeg_path = None
+        library.ffprobe_path = None
+        sleigh_id = "christmas.sfx.sleigh_bells"
+        sleigh_variant = audio_library.OFFLINE_FOLEY_BY_ID[sleigh_id]
+        library.add_recording(
+            sleigh_id,
+            _wav(8000, 4.0),
+            "old-sleigh.wav",
+            audio_library._offline_foley_metadata(sleigh_variant),
+        )
+        library.add_recording(
+            RINGTONE_ID,
+            _wav(8000, 3.0),
+            "old-ringtone.wav",
+            audio_library._offline_ringtone_metadata(),
+        )
+        starter_id = "shared.bell.clear"
+        starter_metadata = dict(
+            next(
+                seed
+                for seed in audio_library._STARTER_ASSETS
+                if seed["id"] == starter_id
+            )
+        )
+        starter_metadata.update({
+            "source": "Bundled original procedural recording",
+            "attribution": "Generated by the original starter renderer.",
+            "licence": "Original procedural sound.",
+            "owner_supplied": False,
+        })
+        library.add_recording(
+            starter_id,
+            _wav(8000, 1.1),
+            "old-clear-bell.wav",
+            starter_metadata,
+        )
+        protected_starter_id = "shared.clock.chime"
+        protected_metadata = dict(
+            next(
+                seed
+                for seed in audio_library._STARTER_ASSETS
+                if seed["id"] == protected_starter_id
+            )
+        )
+        protected_metadata.update({
+            "source": "Owner upload",
+            "attribution": "Owner supplied.",
+            "licence": "Owner supplied; verify distribution rights.",
+            "owner_supplied": True,
+        })
+        library.add_recording(
+            protected_starter_id,
+            _wav(8000, 1.1, amplitude=2800, frequency=615),
+            "owner-clock.wav",
+            protected_metadata,
+        )
+        custom_id = "core_foley.sfx.heavy_oak_door"
+        custom_metadata = audio_library._offline_foley_metadata(
+            audio_library.OFFLINE_FOLEY_BY_ID[custom_id]
+        )
+        custom_metadata.update({
+            "owner_supplied": True,
+            "source": "Owner upload",
+            "licence": "Owner supplied; verify distribution rights.",
+        })
+        library.add_recording(
+            custom_id,
+            _wav(8000, 2.0, amplitude=2500, frequency=710),
+            "owner-custom.wav",
+            custom_metadata,
+        )
+        old_sleigh_hash = library.get_asset(sleigh_id)["content_sha256"]
+        old_ring_hash = library.get_asset(RINGTONE_ID)["content_sha256"]
+        old_starter_hash = library.get_asset(starter_id)["content_sha256"]
+        protected_starter_hash = library.get_asset(
+            protected_starter_id
+        )["content_sha256"]
+        custom_hash = library.get_asset(custom_id)["content_sha256"]
+
+        with patch("mystery_phone.audio_library.shutil.which", return_value=None):
+            upgraded = audio_library.AudioLibrary(root, seed=True)
+
+        self.assertEqual(len(upgraded.list_assets()), len(upgraded._catalog()["assets"]))
+        self.assertEqual(
+            upgraded.get_asset(sleigh_id)["revision"],
+            2,
+        )
+        self.assertNotEqual(
+            upgraded.get_asset(sleigh_id)["content_sha256"],
+            old_sleigh_hash,
+        )
+        self.assertEqual(upgraded.get_asset(starter_id)["revision"], 2)
+        self.assertNotEqual(
+            upgraded.get_asset(starter_id)["content_sha256"],
+            old_starter_hash,
+        )
+        self.assertEqual(
+            upgraded.get_asset(starter_id)["fade_preferences"],
+            {"in_seconds": 0.03, "out_seconds": 0.08},
+        )
+        self.assertEqual(
+            upgraded.get_asset(starter_id)["source"],
+            "BooMyers offline procedural acoustic Foley generator",
+        )
+        self.assertEqual(
+            upgraded.get_asset(protected_starter_id)["content_sha256"],
+            protected_starter_hash,
+        )
+        self.assertIs(
+            upgraded.get_asset(protected_starter_id)["owner_supplied"],
+            True,
+        )
+        self.assertIs(
+            upgraded.get_asset(sleigh_id)["owner_supplied"],
+            False,
+        )
+        self.assertEqual(
+            upgraded.get_asset(RINGTONE_ID)["revision"],
+            2,
+        )
+        self.assertNotEqual(
+            upgraded.get_asset(RINGTONE_ID)["content_sha256"],
+            old_ring_hash,
+        )
+        self.assertEqual(
+            upgraded.get_asset(custom_id)["content_sha256"],
+            custom_hash,
+        )
+        self.assertIs(upgraded.get_asset(custom_id)["owner_supplied"], True)
+        self.assertTrue(
+            all(
+                upgraded.get_asset(variant["id"]) is not None
+                for variant in audio_library.OFFLINE_FOLEY_VARIANTS
+            )
+        )
+
+        owner_ring_root = self.root / "owner_ring_library"
+        owner_ring_library = audio_library.AudioLibrary(
+            owner_ring_root,
+            seed=False,
+        )
+        owner_ring_metadata = audio_library._offline_ringtone_metadata()
+        owner_ring_metadata.update({
+            "owner_supplied": True,
+            "source": "Owner upload",
+            "licence": "Owner supplied; verify distribution rights.",
+        })
+        owner_ring_content = _wav(8000, 3.0, amplitude=2800, frequency=690)
+        owner_ring_library.add_recording(
+            RINGTONE_ID,
+            owner_ring_content,
+            "owner-ringtone.wav",
+            owner_ring_metadata,
+        )
+        owner_ring_hash = owner_ring_library.get_asset(RINGTONE_ID)[
+            "content_sha256"
+        ]
+        with patch("mystery_phone.audio_library.shutil.which", return_value=None):
+            owner_ring_upgraded = audio_library.AudioLibrary(
+                owner_ring_root,
+                seed=True,
+            )
+        self.assertEqual(
+            owner_ring_upgraded.get_asset(RINGTONE_ID)["content_sha256"],
+            owner_ring_hash,
+        )
+        self.assertIs(
+            owner_ring_upgraded.get_asset(RINGTONE_ID)["owner_supplied"],
+            True,
+        )
+
+    def test_system_ringtone_is_removed_from_archive_and_paid_foley_api_is_disabled(self):
+        self.library.add_recording(
+            RINGTONE_ID,
+            _wav(8000, 3.0),
+            "legacy-ringtone.wav",
+            audio_library._offline_ringtone_metadata(),
+        )
+        status, content, _ = self._request(
+            "GET",
+            "/api/audio-library/recordings",
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(
+            RINGTONE_ID,
+            {asset["id"] for asset in json.loads(content)},
+        )
+        status, _, _ = self._request(
+            "GET",
+            f"/api/assets/{RINGTONE_ID}",
+        )
         self.assertEqual(status, 404)
 
-        status, content = self._request(
-            "GET", "/api/audio-library/lyria-presets"
-        )
-        self.assertEqual(status, 200)
-        initial_catalog = json.loads(content)
-        self.assertEqual(initial_catalog["estimated_request_count"], 39)
-        self.assertEqual(initial_catalog["estimated_cost_usd"], 1.56)
-        self.assertEqual(
-            initial_catalog["packs"]["ringtone"]["estimated_cost_usd"], 0.04
-        )
-        self.assertEqual(
-            initial_catalog["packs"]["christmas"]["estimated_cost_usd"], 0.32
-        )
-        self.assertEqual(
-            initial_catalog["packs"]["core_foley"]["estimated_cost_usd"], 1.2
-        )
-
-        original_wav = _wav(24000, 3)
-        converter_calls = []
-
-        def fake_ffmpeg(command, **kwargs):
-            source = Path(command[command.index("-i") + 1])
-            destination = Path(command[-1])
-            converter_calls.append(command)
-            audio_library.AudioLibrary._wav_to_telephone(
-                source, destination, 0.0
-            )
-            return SimpleNamespace(returncode=0)
-
-        with (
-            patch.object(
-                audio_management.GeminiAudioProvider,
-                "generate_music",
-                return_value=original_wav,
-            ) as provider,
-            patch("mystery_phone.audio_management.subprocess.run", side_effect=fake_ffmpeg),
-        ):
-            status, content = self._post_preset(
-                "shared.ringtone.rotary_twin_bell"
-            )
-            self.assertIn(status, {200, 202})
-            job = self._wait_for_job(json.loads(content)["job_id"])
-
-        self.assertEqual(job["status"], "completed", job)
-        self.assertEqual(job["request_count"], 1)
-        provider.assert_called_once()
-        self.assertEqual(len(converter_calls), 1)
-
-        asset = self.library.get_asset("shared.ringtone.rotary_twin_bell")
-        self.assertIsNotNone(asset)
-        self.assertEqual(asset["technical_metadata"]["approval_status"], "approved")
-        self.assertIs(asset["owner_supplied"], False)
-        self.assertEqual(
-            asset["licence"],
-            "Generated via Google Lyria 3 for private BooMyers Manor playback",
-        )
-        telephone = self.library.read_audio(
-            "shared.ringtone.rotary_twin_bell",
-            kind="telephone",
-            revision=asset["revision"],
-        )
-        with wave.open(io.BytesIO(telephone), "rb") as recording:
-            self.assertEqual(recording.getnchannels(), 1)
-            self.assertEqual(recording.getsampwidth(), 2)
-            self.assertEqual(recording.getframerate(), 8000)
-            self.assertGreater(recording.getnframes(), 0)
-
-        status, content = self._request("GET", "/api/boomyers/ringtone.wav")
-        self.assertEqual(status, 200)
-        self.assertEqual(content, telephone)
-
-        usage = self.store.asset_usage_counts()["shared.ringtone.rotary_twin_bell"]
-        self.assertEqual(usage["usage_count"], 3)
-        self.assertEqual(usage["used_in_adventures"], [FIXTURE_ID])
-        status, content = self._request("GET", "/api/audio-library/recordings")
-        self.assertEqual(status, 200)
-        recording = next(
-            item for item in json.loads(content)
-            if item["id"] == "shared.ringtone.rotary_twin_bell"
-        )
-        self.assertEqual(recording["usage_count"], 3)
-        self.assertEqual(recording["used_in_adventures"], [FIXTURE_ID])
-
-        status, content = self._request(
-            "GET", "/api/audio-library/lyria-presets"
-        )
-        self.assertEqual(status, 200)
-        catalog = json.loads(content)
-        self.assertEqual(catalog["model"], LYRIA_3_CLIP_MODEL)
-        self.assertEqual(
-            {
-                pack: len(catalog["packs"][pack]["presets"])
-                for pack in ("ringtone", "christmas", "core_foley")
-            },
-            {"ringtone": 1, "christmas": 8, "core_foley": 30},
-        )
-        generated = catalog["packs"]["ringtone"]["presets"][0]
-        self.assertTrue(generated["generated"])
-        self.assertTrue(generated["approved"])
-        self.assertEqual(generated["estimated_request_count"], 0)
-
-    def test_rounded_duration_clips_save_normalized_telephone_wav(self):
-        preset_ids = [
-            "shared.ringtone.rotary_twin_bell",
-            "christmas.sfx.festive_chime_swell",
-        ]
-        output_durations = [2.99, 3.02]
-        generated_inputs = []
-        saved_assets = {}
-        source_wav = _wav(24000, 3)
-        manager = self.server.lyria_presets
-        original_save_asset = manager._save_asset
-
-        def fake_ffmpeg(command, **kwargs):
-            duration = output_durations[len(generated_inputs)]
-            destination = Path(command[-1])
-            destination.write_bytes(_wav(8000, duration))
-            generated_inputs.append(duration)
-            return SimpleNamespace(returncode=0)
-
-        def normalize_telephone(content):
-            with wave.open(io.BytesIO(content), "rb") as recording:
-                duration = recording.getnframes() / recording.getframerate()
-            telephone_wav = _wav(8000, duration, amplitude=4500)
-            return telephone_wav, {
-                "status": "valid",
-                "telephone_gain_db": -12.0,
-            }
-
-        def capture_save_asset(
-            preset_id, content, preset, quality, telephone_gain_db=0.0
-        ):
-            saved_assets[preset_id] = (content, telephone_gain_db)
-            return original_save_asset(
-                preset_id,
-                content,
-                preset,
-                quality,
-                telephone_gain_db=telephone_gain_db,
-            )
-
-        self.pipeline._telephone_derivative = normalize_telephone
-        with (
-            patch.object(
-                audio_management.GeminiAudioProvider,
-                "generate_music",
-                return_value=source_wav,
-            ) as provider,
-            patch(
-                "mystery_phone.audio_management.subprocess.run",
-                side_effect=fake_ffmpeg,
-            ),
-            patch.object(
-                manager, "_save_asset", side_effect=capture_save_asset
-            ),
-        ):
-            status, content = self._request(
+        with patch.object(
+            audio_management.GeminiAudioProvider,
+            "generate_music",
+            side_effect=AssertionError("Lyria Foley generation must not run"),
+        ) as provider:
+            status, content, _ = self._request(
                 "POST",
                 "/api/audio-library/generate-presets",
                 {
-                    "preset_ids": preset_ids,
+                    "preset_id": RINGTONE_ID,
                     "approve_paid_spend": True,
-                    "max_requests": 2,
+                    "max_requests": 1,
                 },
             )
-            self.assertIn(status, {200, 202})
-            job = self._wait_for_job(json.loads(content)["job_id"])
-
-        self.assertEqual(job["status"], "completed", job)
-        self.assertEqual(generated_inputs, output_durations)
-        self.assertEqual(set(saved_assets), set(preset_ids))
-        for preset_id, duration in zip(preset_ids, output_durations):
-            self.assertEqual(
-                saved_assets[preset_id],
-                (_wav(8000, duration, amplitude=4500), 0.0),
-            )
-            limits = manager._asset_metadata(
-                audio_management.LYRIA_PRESET_BY_ID[preset_id]
-            )["suggested_duration_limits"]
-            self.assertEqual(limits, {
-                "minimum_seconds": 2.0,
-                "maximum_seconds": 4.0,
-            })
-        self.assertEqual(provider.call_count, 2)
-
-    def test_saved_provider_audio_recovers_locally_after_ffmpeg_failure(self):
-        source_wav = _wav(24000, 3)
-        ffmpeg_calls = []
-
-        def fail_then_convert(command, **kwargs):
-            ffmpeg_calls.append(command)
-            if len(ffmpeg_calls) == 1:
-                return SimpleNamespace(returncode=1)
-            source = Path(command[command.index("-i") + 1])
-            destination = Path(command[-1])
-            audio_library.AudioLibrary._wav_to_telephone(
-                source, destination, 0.0
-            )
-            return SimpleNamespace(returncode=0)
-
-        with (
-            patch.object(
-                audio_management.GeminiAudioProvider,
-                "generate_music",
-                return_value=source_wav,
-            ) as provider,
-            patch(
-                "mystery_phone.audio_management.subprocess.run",
-                side_effect=fail_then_convert,
-            ),
-        ):
-            status, content = self._post_preset("christmas.sfx.sleigh_bells")
-            self.assertIn(status, {200, 202})
-            first_job = self._wait_for_job(json.loads(content)["job_id"])
-            self.assertEqual(first_job["status"], "recoverable")
-            self.assertEqual(first_job["request_count"], 1)
-            status, report = self._request(
-                "GET",
-                f"/api/audio-library/generate-presets/jobs/{first_job['job_id']}/report",
-            )
-            self.assertEqual(status, 200)
-            self.assertIn(b"Failure code: ffmpeg_conversion_failed", report)
-
-            status, content = self._post_preset("christmas.sfx.sleigh_bells")
-            self.assertIn(status, {200, 202})
-            recovered_job = self._wait_for_job(json.loads(content)["job_id"])
-            self.assertEqual(recovered_job["status"], "completed")
-            self.assertEqual(recovered_job["request_count"], 0)
-            provider.assert_called_once()
-
-        self.assertIsNotNone(self.library.get_asset("christmas.sfx.sleigh_bells"))
-        self.assertEqual(len(ffmpeg_calls), 2)
-
-    def test_catalog_refresh_does_not_mark_an_active_request_uncertain(self):
-        started = threading.Event()
-        release = threading.Event()
-        source_wav = _wav(24000, 3)
-
-        def wait_for_approval(*args, **kwargs):
-            started.set()
-            if not release.wait(5):
-                raise TimeoutError("offline test release timed out")
-            return source_wav
-
-        def fake_ffmpeg(command, **kwargs):
-            source = Path(command[command.index("-i") + 1])
-            destination = Path(command[-1])
-            audio_library.AudioLibrary._wav_to_telephone(
-                source, destination, 0.0
-            )
-            return SimpleNamespace(returncode=0)
-
-        try:
-            with (
-                patch.object(
-                    audio_management.GeminiAudioProvider,
-                    "generate_music",
-                    side_effect=wait_for_approval,
-                ),
-                patch(
-                    "mystery_phone.audio_management.subprocess.run",
-                    side_effect=fake_ffmpeg,
-                ),
-            ):
-                status, content = self._post_preset(
-                    "christmas.sfx.sleigh_bells"
-                )
-                self.assertIn(status, {200, 202})
-                job_id = json.loads(content)["job_id"]
-                self.assertTrue(started.wait(3))
-                status, _ = self._request(
-                    "GET", "/api/audio-library/lyria-presets"
-                )
-                self.assertEqual(status, 200)
-                journal = self.server.lyria_presets._load_journal()
-                self.assertEqual(
-                    journal["presets"]["christmas.sfx.sleigh_bells"]["status"],
-                    "in_flight",
-                )
-                release.set()
-                self.assertEqual(
-                    self._wait_for_job(job_id)["status"], "completed"
-                )
-        finally:
-            release.set()
-
-    def test_recovery_reports_only_the_journal_entries_it_changes(self):
-        first_job = "1" * 32
-        untouched_job = "2" * 32
-        self.server.lyria_presets._save_journal({
-            "schema_version": 1,
-            "presets": {
-                "christmas.sfx.sleigh_bells": {
-                    "status": "in_flight",
-                    "job_id": first_job,
-                },
-                "christmas.sfx.deep_snow_footsteps": {
-                    "status": "billing_uncertain",
-                    "job_id": untouched_job,
-                },
-            },
-        })
-
-        journal = self.server.lyria_presets._recover_interrupted_requests()
-
+        self.assertEqual(status, 410)
         self.assertEqual(
-            journal["presets"]["christmas.sfx.sleigh_bells"]["status"],
-            "billing_uncertain",
+            json.loads(content)["code"],
+            "paid_foley_generation_removed",
         )
-        self.assertTrue(
-            self.server.lyria_presets._job_report_path(first_job).is_file()
+        provider.assert_not_called()
+        status, _, _ = self._request("GET", "/api/audio-library/lyria-presets")
+        self.assertEqual(status, 404)
+        self.assertEqual(audio_collections.LYRIA_FOLEY_PRESETS, ())
+        self.assertEqual(audio_collections.LYRIA_3_CLIP_MODEL, "lyria-3-clip-preview")
+
+    def test_owner_supplied_ringtone_remains_visible_in_archive(self):
+        owner_library = audio_library.AudioLibrary(
+            self.root / "owner_archive_library",
+            seed=False,
         )
-        self.assertFalse(
-            self.server.lyria_presets._job_report_path(untouched_job).exists()
+        owner_library.ffmpeg_path = None
+        owner_library.ffprobe_path = None
+        owner_metadata = audio_library._offline_ringtone_metadata()
+        owner_metadata.update({
+            "owner_supplied": True,
+            "source": "Owner upload",
+            "licence": "Owner supplied; verify distribution rights.",
+        })
+        owner_library.add_recording(
+            RINGTONE_ID,
+            _wav(8000, 3.0, amplitude=2800, frequency=690),
+            "owner-ringtone.wav",
+            owner_metadata,
+        )
+        old_library = self.server.library
+        old_manager_library = self.server.lyria_presets.library
+        self.server.library = owner_library
+        self.server.lyria_presets.library = owner_library
+        try:
+            status, content, _ = self._request(
+                "GET",
+                "/api/audio-library/recordings",
+            )
+        finally:
+            self.server.library = old_library
+            self.server.lyria_presets.library = old_manager_library
+        self.assertEqual(status, 200)
+        self.assertIn(
+            RINGTONE_ID,
+            {asset["id"] for asset in json.loads(content)},
         )
 
-    def test_sound_archive_displays_usage_and_uses_themed_sort_choices(self):
+    def test_archive_usage_counters_and_usage_sorting_remain_available(self):
+        status, content, _ = self._request(
+            "GET",
+            "/api/audio-library/recordings",
+        )
+        self.assertEqual(status, 200)
+        recording = next(
+            item
+            for item in json.loads(content)
+            if item["id"] == self.used_asset_id
+        )
+        usage = self.store.asset_usage_counts()[self.used_asset_id]
+        self.assertEqual(recording["usage_count"], usage["usage_count"])
+        self.assertEqual(recording["used_in_adventures"], [FIXTURE_ID])
+
         repository_root = Path(__file__).resolve().parents[1]
         html = (repository_root / "mystery_phone" / "audio_library.html").read_text(
             encoding="utf-8"
@@ -656,44 +575,6 @@ class LyriaPresetTests(unittest.TestCase):
         self.assertIn("Least used first", javascript)
         self.assertIn("Most used first", javascript)
         self.assertIn('["title", "Title"]', javascript)
-        self.assertIn("installCustomSelectors", javascript)
-        dashboard = (
-            repository_root / "mystery_phone" / "boomyers.js"
-        ).read_text(encoding="utf-8")
-        for label in (
-            "Generate Real Sound Effects (Lyria 3)",
-            "Generate Vintage Ringtone + Christmas Pack (9 clips)",
-            "Generate 30-Sound Theme Foley Pack (30 clips)",
-        ):
-            self.assertIn(label, dashboard)
-        self.assertIn("generated_count || 0", dashboard)
-        self.assertIn("job.total || 0", dashboard)
-
-    def test_billing_uncertainty_is_not_retried_automatically(self):
-        with patch.object(
-            audio_management.GeminiAudioProvider,
-            "generate_music",
-            side_effect=BillingUncertainTimeoutError(
-                "provider timeout; do not retry"
-            ),
-        ) as provider:
-            status, content = self._post_preset("christmas.sfx.sleigh_bells")
-            self.assertIn(status, {200, 202})
-            job = self._wait_for_job(json.loads(content)["job_id"])
-            self.assertTrue(job["failure"]["billing_uncertain"], job)
-            self.assertEqual(job["request_count"], 1)
-            provider.assert_called_once()
-
-            status, content = self._post_preset("christmas.sfx.sleigh_bells")
-            self.assertEqual(status, 409)
-            self.assertEqual(json.loads(content)["code"], "billing_uncertain")
-            provider.assert_called_once()
-            status, report = self._request(
-                "GET",
-                f"/api/audio-library/generate-presets/jobs/{job['job_id']}/report",
-            )
-            self.assertEqual(status, 200)
-            self.assertIn(b"Billing uncertain: yes", report)
 
 
 if __name__ == "__main__":

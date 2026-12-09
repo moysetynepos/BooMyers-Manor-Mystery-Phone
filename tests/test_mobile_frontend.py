@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -127,8 +128,8 @@ function makeContext(state) {
   vm.createContext(context);
   return { app, context };
 }
-const renderKeypad = process.argv[1];
-const renderTelephone = process.argv[2];
+const renderKeypad = __RENDER_KEYPAD__;
+const renderTelephone = __RENDER_TELEPHONE__;
 for (const state of [{}, { active_adventure: { status: "completed" } }]) {
   const { app, context } = makeContext(state);
   vm.runInContext(`${renderKeypad}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
@@ -162,65 +163,35 @@ for (const status of [null, "active", "paused"]) {
   );
 }
 """
-        result = subprocess.run(
-            [
-                "node",
-                "-e",
-                source,
-                _function_source("renderDirectDialKeypad"),
-                _function_source("renderTelephone"),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        source = source.replace(
+            "__RENDER_KEYPAD__",
+            json.dumps(_function_source("renderDirectDialKeypad")),
+        ).replace(
+            "__RENDER_TELEPHONE__",
+            json.dumps(_function_source("renderTelephone")),
         )
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "frontend-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JavaScript execution.")
-    def test_billing_uncertain_retry_does_not_enable_regeneration(self):
-        source = r"""
-const vm = require("node:vm");
-const assert = require("node:assert/strict");
-let submitted;
-const context = {
-  lyriaPresetSpendApproved: true,
-  lyriaPresetMaxRequests: 9,
-  lyriaPresetRegenerate: false,
-  lyriaPresetRetryUncertain: true,
-  lyriaPresetJob: null,
-  currentPage: "sound-archive",
-  api: async (path, options) => {
-    assert.equal(path, "api/audio-library/generate-presets");
-    submitted = JSON.parse(options.body);
-    return { status: "queued", job_id: "offline-test-job" };
-  },
-  notify: () => {},
-  pollLyriaPresetJob: () => {},
-  render: () => {},
-};
-vm.createContext(context);
-(async () => {
-  await vm.runInContext(
-    `${process.argv[1]}\nstartLyriaPresetGeneration({ pack: "ringtone_and_christmas" });`,
-    context,
-    { timeout: 1000 },
-  );
-  assert.equal(submitted.retry_billing_uncertain, true);
-  assert.equal(submitted.regenerate, false);
-})().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
-"""
-        result = subprocess.run(
-            ["node", "-e", source, _function_source("startLyriaPresetGeneration")],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_paid_lyria_foley_generator_is_removed_from_the_frontend(self):
+        for retired_symbol in (
+            "renderLyriaPresetGenerator",
+            "startLyriaPresetGeneration",
+            "pollLyriaPresetJob",
+            "lyriaPresetSpendApproved",
+            "api/audio-library/generate-presets",
+            "api/audio-library/lyria-presets",
+        ):
+            self.assertNotIn(retired_symbol, JAVASCRIPT)
 
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")

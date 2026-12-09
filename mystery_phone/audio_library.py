@@ -2,6 +2,7 @@
 
 import hashlib
 import copy
+from functools import lru_cache
 import io
 import json
 import math
@@ -25,7 +26,27 @@ else:
     import creative_resources
 
 
-LYRIA_FOLEY_PRESETS = audio_collections.LYRIA_FOLEY_PRESETS
+OFFLINE_FOLEY_VARIANTS = audio_collections.OFFLINE_FOLEY_VARIANTS
+OFFLINE_FOLEY_BY_ID = {
+    variant["id"]: variant for variant in OFFLINE_FOLEY_VARIANTS
+}
+_OFFLINE_STARTER_VARIANTS = {
+    "shared.bell.clear": "core_foley.sfx.brass_counter_bell",
+    "shared.clock.chime": "core_foley.sfx.grandfather_clock_chime",
+    "shared.footsteps.heavy": "core_foley.sfx.stone_corridor_footsteps",
+    "shared.door.creak": "core_foley.sfx.heavy_oak_door",
+    "shared.rain.soft": "core_foley.sfx.rain_windowpane",
+    "shared.wind.thunder": "core_foley.sfx.distant_thunderclap",
+    "shared.radio.static": "core_foley.sfx.valve_wireless_tuning",
+    "shared.telephone.interference": "core_foley.sfx.valve_wireless_tuning",
+    "save_santa.sleigh_bells": "christmas.sfx.sleigh_bells",
+    "christmas_ghost_story.winter_wind": "christmas.sfx.north_pole_blizzard",
+    "wartime_coastal_wireless_1940s.shortwave": "core_foley.sfx.valve_wireless_tuning",
+    "haunted_hotel_1930s.elevator.storm": "core_foley.sfx.distant_thunderclap",
+    "silent_hill.radio.static": "core_foley.sfx.valve_wireless_tuning",
+    "resident_evil.mrx.footsteps": "core_foley.sfx.stone_corridor_footsteps",
+    "murdoch_mysteries.telegraph": "core_foley.sfx.telegraph_morse_key",
+}
 CATALOG_SCHEMA_VERSION = 1
 TELEPHONE_FORMAT = {
     "sample_rate_hz": 8000,
@@ -228,6 +249,214 @@ def _pcm_wav_bytes(samples, sample_rate=24000):
         return stream.read()
 
 
+def _resonant_bandpass(samples, sample_rate, center_hz, quality):
+    omega = 2.0 * math.pi * center_hz / sample_rate
+    alpha = math.sin(omega) / (2.0 * quality)
+    a0 = 1.0 + alpha
+    b0 = alpha / a0
+    b1 = 0.0
+    b2 = -alpha / a0
+    a1 = -2.0 * math.cos(omega) / a0
+    a2 = (1.0 - alpha) / a0
+    output = []
+    x1 = x2 = y1 = y2 = 0.0
+    for sample in samples:
+        value = b0 * sample + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        output.append(value)
+        x2, x1 = x1, sample
+        y2, y1 = y1, value
+    return output
+
+
+@lru_cache(maxsize=64)
+def generate_offline_foley_wav(asset_id, sample_rate=8000):
+    """Create a deterministic, layered original acoustic Foley WAV offline."""
+    if type(sample_rate) is not int or sample_rate != 8000:
+        raise ValueError("Offline Foley assets must use 8 kHz telephone audio.")
+    variant = OFFLINE_FOLEY_BY_ID.get(asset_id)
+    if variant is None:
+        raise AudioLibraryError("No offline Foley variant is registered for this asset.")
+
+    frame_count = int(round(variant["duration_seconds"] * sample_rate))
+    seed = int.from_bytes(hashlib.sha256(asset_id.encode("ascii")).digest()[:8], "big")
+    generator = random.Random(seed)
+    noise = [generator.uniform(-1.0, 1.0) for _ in range(frame_count)]
+    samples = [0.0] * frame_count
+    layer_gains = (1.0, 0.62, 0.35)
+    qualities = (0.9, 2.4, 4.8)
+    phase_offset = (seed % 6283) / 1000.0
+
+    for layer_index, (center_hz, layer_gain, quality) in enumerate(
+        zip(variant["resonances_hz"], layer_gains, qualities)
+    ):
+        filtered = _resonant_bandpass(
+            noise,
+            sample_rate,
+            min(float(center_hz), sample_rate * 0.44),
+            quality,
+        )
+        gain = variant["texture_gain"] * layer_gain
+        for frame, value in enumerate(filtered):
+            seconds = frame / sample_rate
+            slow_motion = 0.78 + 0.22 * math.sin(
+                2.0 * math.pi * (0.17 + layer_index * 0.07) * seconds
+                + phase_offset
+            )
+            samples[frame] += value * gain * slow_motion
+
+    event_interval = variant["event_interval_seconds"]
+    decay_seconds = variant["decay_seconds"]
+    for event_index in range(variant["event_count"]):
+        jitter = generator.uniform(-0.012, 0.012)
+        event_seconds = max(
+            0.06,
+            0.12 + event_index * event_interval + jitter,
+        )
+        event_start = int(event_seconds * sample_rate)
+        if event_start >= frame_count:
+            continue
+        event_frames = min(
+            frame_count - event_start,
+            max(1, int(sample_rate * min(0.65, decay_seconds * 5.0))),
+        )
+        impact_hz = float(variant["impact_hz"])
+        modal_frequencies = (
+            min(impact_hz, sample_rate * 0.42),
+            min(impact_hz * 1.414, sample_rate * 0.42),
+            min(impact_hz * 2.16, sample_rate * 0.42),
+        )
+        previous_noise = noise[event_start - 1] if event_start else 0.0
+        for offset in range(event_frames):
+            frame = event_start + offset
+            age = offset / sample_rate
+            attack = min(1.0, age / 0.0015)
+            envelope = attack * math.exp(-age / decay_seconds)
+            modal = sum(
+                level * math.sin(
+                    2.0 * math.pi * frequency * age
+                    + 0.014 * math.sin(2.0 * math.pi * frequency * 1.414 * age)
+                )
+                for frequency, level in zip(
+                    modal_frequencies, (1.0, 0.34, 0.15)
+                )
+            )
+            current_noise = noise[frame]
+            click = current_noise - previous_noise
+            previous_noise = current_noise
+            samples[frame] += variant["impact_gain"] * envelope * (
+                0.36 * modal + 0.12 * click
+            )
+
+    reflection_delay = int(sample_rate * 0.021)
+    dry = samples.copy()
+    for frame in range(reflection_delay, frame_count):
+        samples[frame] += dry[frame - reflection_delay] * 0.075
+
+    fade_in_frames = int(sample_rate * 0.03)
+    fade_out_frames = int(sample_rate * 0.08)
+    for frame in range(frame_count):
+        envelope = 1.0
+        if frame < fade_in_frames:
+            envelope *= 0.5 - 0.5 * math.cos(
+                math.pi * frame / fade_in_frames
+            )
+        remaining = frame_count - 1 - frame
+        if remaining < fade_out_frames:
+            envelope *= 0.5 - 0.5 * math.cos(
+                math.pi * remaining / fade_out_frames
+            )
+        samples[frame] *= envelope
+
+    peak = max((abs(sample) for sample in samples), default=0.0)
+    target_peak = 11500.0
+    scale = target_peak / peak if peak else 0.0
+    pcm = struct.pack(
+        f"<{frame_count}h",
+        *(
+            max(-32767, min(32767, int(round(sample * scale))))
+            for sample in samples
+        ),
+    )
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm)
+    return output.getvalue()
+
+
+def _offline_foley_metadata(variant):
+    return {
+        "display_name": variant["display_name"],
+        "category": variant["category"],
+        "themes": [],
+        "characters": [],
+        "description": variant["description"],
+        "intended_use": (
+            "Original locally synthesized Foley for reviewed, prepared adventures."
+        ),
+        "prohibited_uses": [],
+        "default_gain_db": -18.0,
+        "loop_suitable": False,
+        "fade_preferences": {"in_seconds": 0.03, "out_seconds": 0.08},
+        "speech_overlap_behavior": "between_dialogue_only",
+        "suggested_duration_limits": {
+            "minimum_seconds": 0.0,
+            "maximum_seconds": 8.0,
+        },
+        "selection_weight": 1.0,
+        "enabled": True,
+        "source": "BooMyers offline procedural acoustic Foley generator",
+        "source_description": (
+            "Deterministic original synthesis; no external recording or provider."
+        ),
+        "source_creator": "BooMyers Mystery Phone",
+        "source_licence": "Original offline procedural audio.",
+        "technical_validation_status": "valid",
+        "attribution": (
+            "Generated locally by BooMyers Mystery Phone's offline Foley renderer."
+        ),
+        "licence": "Original offline procedural audio; no third-party recording.",
+        "owner_supplied": False,
+    }
+
+
+def _offline_ringtone_metadata():
+    return {
+        "display_name": "British GPO Twin-Bell Telephone Ring",
+        "category": "ringtone",
+        "themes": [],
+        "characters": [],
+        "description": (
+            "A locally synthesized 1930s/1940s twin-bell telephone ring "
+            "with the classic UK double-ring cadence."
+        ),
+        "intended_use": "Incoming-call presentation only.",
+        "prohibited_uses": [],
+        "default_gain_db": -12.0,
+        "loop_suitable": False,
+        "fade_preferences": {"in_seconds": 0.015, "out_seconds": 0.015},
+        "speech_overlap_behavior": "never_overlap_dialogue",
+        "suggested_duration_limits": {
+            "minimum_seconds": 2.0,
+            "maximum_seconds": 4.0,
+        },
+        "selection_weight": 1.0,
+        "enabled": True,
+        "source": "BooMyers offline physical-model renderer",
+        "source_description": (
+            "Synthesized locally; no external recording or provider."
+        ),
+        "source_creator": "BooMyers Mystery Phone",
+        "source_licence": "Original offline procedural audio.",
+        "technical_validation_status": "valid",
+        "attribution": "Generated locally by BooMyers Mystery Phone.",
+        "licence": "Original offline procedural audio; no third-party recording.",
+        "owner_supplied": False,
+    }
+
+
 def _procedural_samples(asset_id):
     """Return small deterministic original sound effects, not commercial recordings."""
     sample_rate = 24000
@@ -237,13 +466,17 @@ def _procedural_samples(asset_id):
         output = []
         for index in range(count):
             seconds = index / sample_rate
-            envelope = min(1.0, index / 48, (count - index) / 160)
+            envelope = min(1.0, index / (sample_rate * 0.03), (count - index) / (sample_rate * 0.08))
             envelope *= math.exp(-decay * seconds)
-            tone = math.sin(2 * math.pi * frequency * seconds)
+            modulation = 0.035 * math.sin(2 * math.pi * frequency * 0.013 * seconds)
+            tone = math.sin(2 * math.pi * frequency * seconds + modulation)
+            tone += 0.32 * math.sin(2 * math.pi * frequency * 1.414 * seconds)
+            tone += 0.12 * math.sin(2 * math.pi * frequency * 2.76 * seconds)
             if overtone:
                 tone += overtone * math.sin(2 * math.pi * frequency * 1.73 * seconds)
             noise = (((index * 1103515245 + seed * 12345) & 0x7FFFFFFF) / 0x7FFFFFFF) * 2 - 1
-            value = amplitude * envelope * (tone + 0.025 * noise)
+            transient = noise * math.exp(-seconds * 180.0)
+            value = amplitude * envelope * (tone * 0.48 + 0.18 * noise + 0.34 * transient)
             output.append(max(-32768, min(32767, int(value * 32767))))
         return output
 
@@ -267,20 +500,15 @@ def _procedural_samples(asset_id):
     if asset_id == "shared.knocks":
         return hit(150, 0.16, 0.52, seed=2)
     if asset_id == "shared.bell.clear":
-        return tone_mix(((784, 1.0), (1176, 0.48), (1568, 0.18)), 1.1, 0.2, 2.4)
+        return hit(784, 1.1, 0.2, decay=2.4, overtone=0.48, seed=3)
     if asset_id == "shared.clock.chime":
-        return tone_mix(((659, 0.8), (988, 0.4), (1318, 0.2)), 1.25, 0.18, 1.9)
+        return hit(659, 1.25, 0.18, decay=1.9, overtone=0.4, seed=4)
     if asset_id == "shared.puzzle.knock.single":
         return hit(145, 0.18, 0.6, decay=9.0, seed=41)
     if asset_id == "shared.puzzle.bell.single":
-        return tone_mix(
-            ((880, 1.0), (1320, 0.46), (1760, 0.16)),
-            0.95,
-            0.22,
-            3.2,
-        )
+        return hit(880, 0.95, 0.22, decay=3.2, overtone=0.46, seed=42)
     if asset_id == "shared.puzzle.clock.single":
-        return tone_mix(((660, 0.9), (990, 0.38), (1320, 0.13)), 1.1, 0.2, 2.8)
+        return hit(660, 1.1, 0.2, decay=2.8, overtone=0.38, seed=43)
     if asset_id == "shared.music.soft_transition":
         return tone_mix(((220, 0.45), (330, 0.6), (440, 0.38)), 1.8, 0.13, 1.2)
     if asset_id == "shared.music.revelation":
@@ -673,6 +901,10 @@ class AudioLibrary:
         self._ensure_directories()
         if self.catalog_path.exists():
             self._read_catalog()
+            if seed:
+                self._seed_offline_foley()
+                self._upgrade_legacy_starters()
+                self._upgrade_legacy_ringtone()
         else:
             self._write_catalog({"schema_version": CATALOG_SCHEMA_VERSION, "assets": []})
             if seed:
@@ -1681,7 +1913,13 @@ class AudioLibrary:
         for seed in _STARTER_ASSETS:
             asset_id = seed["id"]
             if asset_id not in {asset["id"] for asset in self._read_catalog()["assets"]}:
-                content = _pcm_wav_bytes(_procedural_samples(asset_id))
+                variant_id = _OFFLINE_STARTER_VARIANTS.get(asset_id)
+                variant = OFFLINE_FOLEY_BY_ID.get(variant_id)
+                content = (
+                    generate_offline_foley_wav(variant_id)
+                    if variant_id is not None
+                    else _pcm_wav_bytes(_procedural_samples(asset_id))
+                )
                 metadata = {
                     **seed,
                     "source": "Bundled original procedural recording",
@@ -1699,7 +1937,125 @@ class AudioLibrary:
                         "maximum_seconds": min(8.0, MAX_ASSET_DURATION_SECONDS),
                     },
                 }
+                if variant is not None:
+                    offline_metadata = _offline_foley_metadata(variant)
+                    for field in (
+                        "fade_preferences",
+                        "source",
+                        "source_description",
+                        "source_creator",
+                        "source_licence",
+                        "technical_validation_status",
+                        "attribution",
+                        "licence",
+                    ):
+                        metadata[field] = offline_metadata[field]
                 self.add_recording(asset_id, content, f"{asset_id}.wav", metadata)
+        self._seed_offline_foley()
+        self._upgrade_legacy_starters()
+        self._upgrade_legacy_ringtone()
+
+    def _seed_offline_foley(self):
+        for variant in OFFLINE_FOLEY_VARIANTS:
+            asset_id = variant["id"]
+            current = self.get_asset(asset_id)
+            if current is not None and (
+                current.get("owner_supplied") is not False
+                or current.get("metadata_revision") != 1
+            ):
+                continue
+            content = generate_offline_foley_wav(asset_id)
+            if current is None:
+                self.add_recording(
+                    asset_id,
+                    content,
+                    f"{asset_id}.wav",
+                    _offline_foley_metadata(variant),
+                )
+            elif current.get("content_sha256") != _sha256(content):
+                self.replace_recording(
+                    asset_id,
+                    content,
+                    f"{asset_id}.wav",
+                    expected_metadata_revision=current["metadata_revision"],
+                    replacement_metadata=_offline_foley_metadata(variant),
+                )
+
+    def _upgrade_legacy_ringtone(self):
+        asset_id = "shared.ringtone.rotary_twin_bell"
+        current = self.get_asset(asset_id)
+        if (
+            current is None
+            or current.get("owner_supplied") is not False
+            or current.get("metadata_revision") != 1
+        ):
+            return
+        if __package__:
+            from .prepared_fixture import rotary_twin_bell_wav
+        else:
+            from prepared_fixture import rotary_twin_bell_wav
+        content = rotary_twin_bell_wav()
+        if current.get("content_sha256") == _sha256(content):
+            return
+        self.replace_recording(
+            asset_id,
+            content,
+            "rotary-twin-bell.wav",
+            expected_metadata_revision=current["metadata_revision"],
+            replacement_metadata=_offline_ringtone_metadata(),
+        )
+
+    def _upgrade_legacy_starters(self):
+        for asset_id, variant_id in _OFFLINE_STARTER_VARIANTS.items():
+            current = self.get_asset(asset_id)
+            if (
+                current is None
+                or current.get("owner_supplied") is not False
+                or current.get("metadata_revision") != 1
+            ):
+                continue
+            content = generate_offline_foley_wav(variant_id)
+            if current.get("content_sha256") == _sha256(content):
+                continue
+            variant = OFFLINE_FOLEY_BY_ID[variant_id]
+            replacement_metadata = dict(current)
+            offline_metadata = _offline_foley_metadata(variant)
+            for field in (
+                "fade_preferences",
+                "source",
+                "source_description",
+                "source_creator",
+                "source_licence",
+                "technical_validation_status",
+                "attribution",
+                "licence",
+                "owner_supplied",
+            ):
+                replacement_metadata[field] = offline_metadata[field]
+            replacement_metadata.update({
+                "source_url": "",
+                "source_title": "",
+                "source_categories": [],
+                "source_prompt": "",
+                "source_prompt_sha256": "",
+                "source_relevance": {
+                    "status": "not_assessed",
+                    "score": 0.0,
+                    "matched_required_concepts": [],
+                    "missing_required_concepts": [],
+                    "matched_preferred_concepts": [],
+                    "incompatible_concepts": [],
+                    "metadata_fields_considered": [],
+                    "uncertainty": "",
+                },
+            })
+            self.replace_recording(
+                asset_id,
+                content,
+                f"{asset_id}.wav",
+                expected_metadata_revision=current["metadata_revision"],
+                replacement_metadata=replacement_metadata,
+            )
 
     def _catalog(self):
         return self._read_catalog()

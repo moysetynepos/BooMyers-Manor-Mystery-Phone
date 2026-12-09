@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
     from . import creative_resources
+    from . import prepared_fixture
     from .mobile_interface import (
         APPLICATION_VERSION,
         BooMyersApplication,
@@ -59,6 +60,7 @@ if __package__:
     )
 else:
     import creative_resources
+    import prepared_fixture
     from mobile_interface import (
         APPLICATION_VERSION,
         BooMyersApplication,
@@ -389,7 +391,7 @@ def _atomic_write_bytes(path, content):
 
 
 class LyriaPresetGenerationManager:
-    """Single-worker, explicitly approved Lyria Foley production with durable recovery."""
+    """Disabled legacy state reader; new Foley generation is offline-only."""
 
     def __init__(
         self,
@@ -730,6 +732,13 @@ class LyriaPresetGenerationManager:
         return selected
 
     def start(self, body):
+        raise LyriaPresetError(
+            "paid_foley_generation_removed",
+            "Paid Lyria Foley generation has been removed; use the offline Foley archive.",
+            status=410,
+            stage="disabled",
+            next_action="Select a locally generated Foley asset from the Sound Archive.",
+        )
         allowed = {
             "pack",
             "preset_id",
@@ -1663,6 +1672,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         usage_counts = self.server.lyria_presets._usage_counts()
         results = []
         for asset in self.server.library.list_assets():
+            if (
+                asset["id"] == "shared.ringtone.rotary_twin_bell"
+                and asset.get("owner_supplied") is False
+            ):
+                continue
             if enabled_filter and asset["enabled"] is not (enabled_filter == "true"):
                 continue
             if category and asset["category"] != category:
@@ -2013,89 +2027,26 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "Prepared adventure state could not be read safely.",
                 )
         if path == "/api/boomyers/ringtone.wav":
-            asset = self.server.library.get_asset(
-                "shared.ringtone.rotary_twin_bell"
-            )
-            technical = (
-                asset.get("technical_metadata", {}) if isinstance(asset, dict) else {}
-            )
-            quality = (
-                technical.get("quality", {})
-                if isinstance(technical, dict)
-                else {}
-            )
-            if (
-                not isinstance(asset, dict)
-                or asset.get("enabled") is not True
-                or technical.get("validation_status") != "valid"
-                or quality.get("status") != "valid"
-            ):
-                return self._send_error(404, "The approved local ringtone is not available.")
             try:
-                content = self.server.library.read_audio(
-                    "shared.ringtone.rotary_twin_bell",
-                    kind="telephone",
-                    revision=asset["revision"],
-                )
+                content = prepared_fixture.rotary_twin_bell_wav()
                 with wave.open(io.BytesIO(content), "rb") as wav_file:
                     if (
                         wav_file.getnchannels() != 1
                         or wav_file.getsampwidth() != 2
                         or wav_file.getframerate() != 8000
                         or wav_file.getcomptype() != "NONE"
-                        or wav_file.getnframes() <= 0
+                        or wav_file.getnframes() != 24000
                     ):
-                        return self._send_error(
-                            404, "The approved local ringtone is not available."
-                        )
-            except (AudioLibraryError, OSError, ValueError, wave.Error) as error:
+                        raise ValueError("The synthesized ringtone failed WAV validation.")
+            except (ArithmeticError, OSError, ValueError, wave.Error) as error:
                 LOG.warning(
-                    "Local ringtone unavailable stage=audio_validation error_type=%s.",
+                    "Local ringtone synthesis failed stage=render error_type=%s.",
                     type(error).__name__,
                 )
                 return self._send_error(
-                    404, "The approved local ringtone is not available."
+                    503, "The local telephone ringtone could not be synthesized."
                 )
             return self._send_bytes(200, content, "audio/wav")
-        if path == "/api/audio-library/lyria-presets":
-            try:
-                return self._send_json(200, self.server.lyria_presets.catalog())
-            except LyriaPresetError as error:
-                return self._send_json(error.status, {
-                    "error": str(error),
-                    "code": error.code,
-                    "stage": error.stage,
-                    "next_action": error.next_action,
-                })
-            except prepared_adventures.PreparedAdventureError as error:
-                LOG.error(
-                    "Lyria preset catalog usage scan failed code=%s stage=%s.",
-                    error.code,
-                    error.stage,
-                )
-                return self._send_error(
-                    503,
-                    "Prepared-adventure audio usage could not be verified.",
-                )
-        preset_job_match = re.fullmatch(
-            r"/api/audio-library/generate-presets/jobs/([a-f0-9]{32})(?:/(report))?",
-            path,
-        )
-        if preset_job_match:
-            job_id, resource = preset_job_match.groups()
-            if resource == "report":
-                report = self.server.lyria_presets.report(job_id)
-                if report is None:
-                    return self._send_error(404, "No local preparation report is available.")
-                return self._send_download(
-                    report,
-                    "text/plain; charset=utf-8",
-                    f"lyria-presets-{job_id}-report.txt",
-                )
-            job = self.server.lyria_presets.get_job(job_id)
-            if job is None:
-                return self._send_error(404, "Lyria preset job not found.")
-            return self._send_json(200, job)
         if path == "/api/boomyers/christmas/readiness":
             application = self._mobile_application()
             if application is None:
@@ -2685,6 +2636,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             asset = self.server.library.get_asset(asset_id)
             if not asset:
                 return self._send_error(404, "Recording not found.")
+            if (
+                asset_id == "shared.ringtone.rotary_twin_bell"
+                and asset.get("owner_supplied") is False
+            ):
+                return self._send_error(404, "Recording not found.")
             if not audio_kind:
                 try:
                     return self._send_json(
@@ -2746,28 +2702,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if self._serve_boomyers_post(path) is not False:
             return
         if path == "/api/audio-library/generate-presets":
-            try:
-                body = self._json_body()
-                job = self.server.lyria_presets.start(body)
-            except ValueError as error:
-                status = getattr(error, "status", 400)
-                response = {"error": str(error)}
-                for field in ("code", "stage", "next_action"):
-                    value = getattr(error, field, None)
-                    if value is not None:
-                        response[field] = value
-                return self._send_json(status, response)
-            except (OSError, AudioLibraryError) as error:
-                LOG.error(
-                    "Lyria preset preparation could not start error_type=%s.",
-                    type(error).__name__,
-                )
-                return self._send_error(
-                    503,
-                    "The local preparation operation could not start safely.",
-                )
-            status = 202 if job["status"] in {"queued", "running"} else 200
-            return self._send_json(status, job)
+            return self._send_json(410, {
+                "error": (
+                    "Paid Lyria Foley preset generation has been removed. "
+                    "The built-in offline Foley archive is used instead."
+                ),
+                "code": "paid_foley_generation_removed",
+                "next_action": "Select an existing locally prepared Foley recording.",
+            })
         if path == "/api/batch-production/plan":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")
