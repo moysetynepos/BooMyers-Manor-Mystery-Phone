@@ -1,6 +1,7 @@
 """Reviewed authored-script batch production with explicit provider safeguards."""
 
 import copy
+import difflib
 import hashlib
 import io
 import json
@@ -92,10 +93,11 @@ _WORKER_GUARD = threading.Lock()
 class BatchProductionError(ValueError):
     """A safe, actionable authored-script production error."""
 
-    def __init__(self, code, message, *, stage="validation"):
+    def __init__(self, code, message, *, stage="validation", details=None):
         super().__init__(message)
         self.code = code
         self.stage = stage
+        self.details = details or {}
 
 
 def _canonical_json(value):
@@ -579,7 +581,14 @@ def _eligible_reusable_phrase(library, turn, phrase_by_text):
     return asset
 
 
-def _safe_asset_audio(library, asset_id, theme_id, *, expected_categories=None):
+def _safe_asset_audio(
+    library,
+    asset_id,
+    theme_id,
+    *,
+    expected_categories=None,
+    revision=None,
+):
     if not isinstance(asset_id, str) or not asset_id:
         return None
     asset = library.get_asset(asset_id)
@@ -588,11 +597,19 @@ def _safe_asset_audio(library, asset_id, theme_id, *, expected_categories=None):
         and asset.get("category") not in expected_categories
     ):
         return None
-    technical = asset.get("technical_metadata", {})
+    revision = asset.get("revision") if revision is None else revision
+    revision_record = library._revision_for(asset, revision)
+    if not revision_record or not library.is_revision_available(asset_id, revision):
+        return None
+    technical = revision_record.get("technical_metadata", {})
     is_reusable_speech = asset.get("category") == "reusable_speech"
+    approval_status = technical.get("approval_status")
+    approved = approval_status == "approved" or (
+        approval_status is None and asset.get("owner_supplied") is False
+    )
     if (
         not asset.get("enabled")
-        or technical.get("approval_status") != "approved"
+        or not approved
         or (
             is_reusable_speech
             and (
@@ -600,16 +617,160 @@ def _safe_asset_audio(library, asset_id, theme_id, *, expected_categories=None):
                 or "reusable_speech" not in expected_categories
             )
         )
-        or not library._has_valid_recording(asset)
+        or not library._has_valid_recording({
+            **asset,
+            "technical_metadata": technical,
+            "telephone_file_reference": revision_record.get(
+                "telephone_file_reference"
+            ),
+        })
     ):
         return None
     try:
         return {
             "asset": asset,
-            "audio": library.read_audio(asset_id, kind="master"),
+            "revision": revision,
+            "audio": library.read_audio(
+                asset_id, kind="master", revision=revision
+            ),
         }
     except (OSError, audio_library.AudioLibraryError):
         return None
+
+
+def _sound_archive_reference_issues(library, adventure, production):
+    assets = library.list_assets()
+    enabled_assets = {
+        asset["id"]: asset
+        for asset in assets
+        if asset.get("enabled") is True
+    }
+
+    def suggestions(asset_id, *, current=None):
+        candidates = sorted(enabled_assets)
+        matches = (
+            difflib.get_close_matches(asset_id, candidates, n=3, cutoff=0.45)
+            if isinstance(asset_id, str)
+            else []
+        )
+        result = [
+            f"{match} (revision {enabled_assets[match]['revision']})"
+            for match in matches
+            if library.is_revision_available(
+                match, enabled_assets[match]["revision"]
+            )
+        ]
+        if current and current not in result:
+            result.insert(0, current)
+        return result[:3]
+
+    issues = []
+
+    def inspect_reference(field, asset_id, revision):
+        reason = None
+        asset = None
+        if (
+            not isinstance(asset_id, str)
+            or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+        ):
+            reason = "asset_id is missing or malformed"
+        else:
+            asset = library.get_asset(asset_id)
+            if asset is None:
+                reason = "asset_id was not found in the Sound Archive"
+            elif asset.get("enabled") is not True:
+                reason = "the Sound Archive recording is disabled"
+            elif type(revision) is not int or revision < 1:
+                reason = "a positive pinned revision is required"
+            elif library._revision_for(asset, revision) is None:
+                reason = f"revision {revision} was not found"
+            elif not library.is_revision_available(asset_id, revision):
+                reason = f"revision {revision} is disabled or failed validation"
+        if reason is None:
+            return
+        current = None
+        if asset and asset.get("enabled") is True:
+            latest = asset.get("revision")
+            if type(latest) is int and library.is_revision_available(
+                asset["id"], latest
+            ):
+                current = f"{asset['id']} (revision {latest})"
+        issues.append({
+            "field": field,
+            "asset_id": asset_id[:100] if isinstance(asset_id, str) else None,
+            "revision": revision,
+            "reason": reason,
+            "suggestions": suggestions(
+                asset_id,
+                current=current if reason != "the Sound Archive recording is disabled" else None,
+            ),
+        })
+
+    shared_assets = adventure.get("shared_assets", [])
+    if isinstance(shared_assets, list):
+        for index, reference in enumerate(shared_assets):
+            if isinstance(reference, dict):
+                inspect_reference(
+                    f"shared_assets[{index}]",
+                    reference.get("asset_id"),
+                    reference.get("revision"),
+                )
+            else:
+                issues.append({
+                    "field": f"shared_assets[{index}]",
+                    "asset_id": None,
+                    "revision": None,
+                    "reason": "a shared asset reference must be an object",
+                    "suggestions": [],
+                })
+
+    anchors = production.get("sfx_anchors", {})
+    if isinstance(anchors, dict):
+        for anchor, cue in anchors.items():
+            if isinstance(cue, dict) and "asset_id" in cue:
+                inspect_reference(
+                    f"production.sfx_anchors.{anchor}",
+                    cue.get("asset_id"),
+                    cue.get("revision"),
+                )
+    return issues
+
+
+def _validate_sound_archive_references(library, adventure, production):
+    reference_issues = _sound_archive_reference_issues(
+        library,
+        adventure,
+        production,
+    )
+    if not reference_issues:
+        return
+    issue_lines = []
+    for issue in reference_issues:
+        asset_id = issue["asset_id"] or "<missing>"
+        revision = issue["revision"]
+        revision_label = (
+            f"revision {revision}"
+            if type(revision) is int
+            else f"revision {revision!r}"
+        )
+        line = (
+            f"{issue['field']}: {asset_id} {revision_label} — "
+            f"{issue['reason']}."
+        )
+        if issue["suggestions"]:
+            line += (
+                " Closest valid Sound Archive IDs: "
+                + ", ".join(issue["suggestions"])
+                + "."
+            )
+        issue_lines.append(line)
+    raise BatchProductionError(
+        "sound_archive_preflight_failed",
+        "Sound Archive pre-flight failed; correct these references "
+        "before starting production:\n" + "\n".join(issue_lines),
+        stage="preflight",
+        details={"issues": reference_issues},
+    )
 
 
 def _sfx_anchor_event_defaults(event_ids):
@@ -803,8 +964,15 @@ class BatchProducer:
                 "guarded_special_content",
                 "Christmas story and guarded special-event content is not accepted; seasonal music directions are handled separately.",
             )
+        _validate_sound_archive_references(self.library, source, production)
         try:
             adventure_id, revision, _ = prepared_adventures._validate_metadata(source)
+            prepared_adventures._validate_shared_assets(
+                source,
+                self.library.is_revision_available,
+                adventure_id,
+                revision,
+            )
             case = prepared_adventures._validate_case(source, adventure_id, revision)
             prepared_adventures._validate_reviews(source, adventure_id, revision)
         except prepared_adventures.PreparedAdventureError as error:
@@ -998,6 +1166,7 @@ class BatchProducer:
                 )
             if set(cue) - {
                 "asset_id",
+                "revision",
                 "essential",
                 "event_id",
                 "start_seconds",
@@ -1089,13 +1258,14 @@ class BatchProducer:
                 self.library,
                 cue.get("asset_id"),
                 source["metadata"]["theme_id"],
+                revision=cue.get("revision"),
             )
             if asset is None and cue.get("essential") is True:
                 raise BatchProductionError(
                     "essential_sfx_missing",
                     "A required sound-effect anchor has no approved local recording.",
                 )
-            if not asset:
+            if not asset and cue.get("asset_id"):
                 warnings.append(f"optional_sfx_missing:{anchor}")
 
         production["sfx_anchors"] = sfx
@@ -1464,6 +1634,11 @@ class BatchProducer:
                 "plan_hash_mismatch",
                 "The persisted plan no longer matches its approved hash.",
             )
+        _validate_sound_archive_references(
+            self.library,
+            descriptor.get("adventure", {}),
+            descriptor.get("production", {}),
+        )
         request_count = sum(
             item["billable"]
             for item in descriptor["model_counts"].values()
@@ -1721,6 +1896,19 @@ class BatchProducer:
                     stage="resume",
                 )
         descriptor = self._load_plan(job["plan_hash"])
+        try:
+            _validate_sound_archive_references(
+                self.library,
+                descriptor.get("adventure", {}),
+                descriptor.get("production", {}),
+            )
+        except BatchProductionError as error:
+            self._write_preparation_failure(
+                error.code,
+                error.stage,
+                str(error),
+            )
+            raise
         with self._lock:
             if self._worker and self._worker.is_alive():
                 self._worker.join(timeout=5)
@@ -2106,6 +2294,11 @@ class BatchProducer:
             _WORKER_GUARD.release()
             return
         try:
+            _validate_sound_archive_references(
+                self.library,
+                descriptor.get("adventure", {}),
+                descriptor.get("production", {}),
+            )
             job_provider = self.provider
             if job["mode"] == "execute":
                 job_provider = self._resolve_execute_provider()
@@ -2435,6 +2628,7 @@ class BatchProducer:
                 self.library,
                 cue.get("asset_id"),
                 theme_id,
+                revision=cue.get("revision"),
             )
             if not asset:
                 if cue.get("essential") is True:
@@ -2443,7 +2637,10 @@ class BatchProducer:
                         "A required sound-effect anchor is unavailable.",
                         stage="mix",
                     )
-                job["warning_codes"].append(f"optional_sfx_missing:{anchor}")
+                if cue.get("asset_id"):
+                    job["warning_codes"].append(
+                        f"optional_sfx_missing:{anchor}"
+                    )
             event_id = cue.get("event_id", anchor_event_defaults[anchor])
             if not isinstance(event_id, str) or event_id not in sfx_events:
                 raise BatchProductionError(
@@ -2453,6 +2650,8 @@ class BatchProducer:
                 )
             sfx_events[event_id].append({
                 "audio": asset["audio"] if asset else None,
+                "asset_id": cue.get("asset_id"),
+                "revision": cue.get("revision"),
                 "anchor_id": anchor,
                 "essential": cue.get("essential") is True,
                 "start_seconds": cue.get(

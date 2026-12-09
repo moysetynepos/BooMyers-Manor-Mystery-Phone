@@ -22,23 +22,63 @@ function showStatus(message, isError = false) {
   element.setAttribute("role", isError ? "alert" : "status");
 }
 
+function requestOperation(path) {
+  const endpoint = path.split("?")[0];
+  const operations = {
+    "api/options": "Load Sound Archive filter options",
+    "api/diagnostics": "Load Sound Archive storage diagnostics",
+    "api/audio-library/recordings": "Load Sound Archive recordings",
+    "api/preparations/collections": "Load audio preparation collections",
+    "api/speech/batch-plan": "Load the Operator speech preparation preview",
+    "api/preparations/jobs": "Load audio preparation jobs",
+    "api/audio-library/catalogue.json": "Export the Sound Archive catalogue",
+  };
+  return {
+    endpoint,
+    label: operations[endpoint] || `Sound Archive request ${endpoint}`,
+  };
+}
+
 async function request(path, options = {}) {
-  const response = await fetch(ingressUrl(path), {
-    cache: "no-store",
-    credentials: "same-origin",
-    ...options,
-  });
+  const { endpoint, label } = requestOperation(path);
+  let response;
+  try {
+    response = await fetch(ingressUrl(path), {
+      cache: "no-store",
+      credentials: "same-origin",
+      ...options,
+    });
+  } catch (error) {
+    throw new Error(
+      `${label} (${endpoint}) could not reach the API. Check Home Assistant ingress connectivity and retry.`,
+    );
+  }
   const type = response.headers.get("content-type") || "";
-  const body = type.includes("application/json") ? await response.json() : await response.text();
+  let body;
+  try {
+    body = type.includes("application/json")
+      ? await response.json()
+      : await response.text();
+  } catch (_error) {
+    throw new Error(
+      `${label} (${endpoint}) returned an unreadable response. Retry after confirming the add-on is healthy.`,
+    );
+  }
   if (!response.ok) {
-    const message = body && body.error
-      ? [
-        body.error,
-        body.stage ? `Stage: ${body.stage}.` : "",
-        body.next_action ? `Next action: ${body.next_action}` : "",
-      ].filter(Boolean).join(" ")
-      : `Request failed (${response.status}).`;
-    throw new Error(message);
+    const detail = body && typeof body === "object" && body.error
+      ? body.error
+      : `HTTP ${response.status}`;
+    const nextAction = body && typeof body === "object" && body.next_action
+      ? ` Next action: ${body.next_action}`
+      : response.status >= 500
+        ? " Check that the add-on is running and retry through Home Assistant ingress."
+        : " Review the selected values and retry.";
+    const stage = body && typeof body === "object" && body.stage
+      ? ` Stage: ${body.stage}.`
+      : "";
+    throw new Error(
+      `${label} (${endpoint}) failed with HTTP ${response.status}: ${detail}.${stage}${nextAction}`,
+    );
   }
   return body;
 }
@@ -46,7 +86,11 @@ async function request(path, options = {}) {
 function fillOptions(select, items, includeShared = false) {
   select.replaceChildren();
   if (includeShared) {
-    select.add(new Option("Shared / general purpose", ""));
+    const allLabel = select.id === "theme-filter"
+      ? "All themes"
+      : "All characters";
+    select.add(new Option(allLabel, ""));
+    select.add(new Option("Shared / general purpose", "shared"));
   }
   for (const item of items) {
     select.add(new Option(item.name, item.id));
@@ -458,7 +502,7 @@ function appendAssetItem(list, asset) {
   title.textContent = asset.display_name;
   const detail = document.createElement("span");
   detail.className = "muted";
-  detail.textContent = ` — ${asset.category}; ${(asset.themes || []).length ? asset.themes.join(", ") : "shared"}; ${asset.enabled ? "enabled" : "disabled"}; Used ${asset.usage_count || 0} times`;
+  detail.textContent = `Asset ID: ${asset.id} · Revision ${asset.revision} — ${asset.category}; ${(asset.themes || []).length ? asset.themes.join(", ") : "shared"}; ${asset.enabled ? "enabled" : "disabled"}; Used ${asset.usage_count || 0} times`;
   button.append(title, document.createElement("br"), detail);
   button.addEventListener("click", () => openAsset(asset.id));
   item.append(button);
@@ -958,7 +1002,7 @@ function renderJobs(jobs) {
   }
 }
 
-async function refreshJobs() {
+async function refreshJobs(refreshRelated = true) {
   try {
     const jobs = await request("api/preparations/jobs");
     renderJobs(jobs);
@@ -971,11 +1015,13 @@ async function refreshJobs() {
     );
     if (signature !== lastJobStateSignature) {
       lastJobStateSignature = signature;
-      await Promise.all([
-        refreshAssets(),
-        refreshCollectionPlan(),
-        refreshSpeechBatchPlan(),
-      ]);
+      if (refreshRelated) {
+        await Promise.all([
+          refreshAssets(),
+          refreshCollectionPlan(),
+          refreshSpeechBatchPlan(),
+        ]);
+      }
     }
     const active = jobs.some((job) => ["queued", "running"].includes(job.status));
     if (jobTimer) clearTimeout(jobTimer);
@@ -1161,10 +1207,6 @@ async function start() {
       byId("category-filter").add(new Option(category, category));
     }
     refreshCustomSelect(byId("category-filter"));
-    const themeFilter = byId("theme-filter");
-    themeFilter.options[0].value = "";
-    const characterFilter = byId("character-filter");
-    characterFilter.options[0].value = "";
     byId("storage").textContent =
       `Permanent library: ${diagnostics.permanent_bytes} bytes. ` +
       `Soft allocation: ${diagnostics.soft_limit_bytes} bytes` +
@@ -1175,7 +1217,7 @@ async function start() {
       refreshAssets(),
       loadCollections(),
       refreshSpeechBatchPlan(),
-      refreshJobs(),
+      refreshJobs(false),
     ]);
   } catch (error) {
     showStatus(error.message, true);

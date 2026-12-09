@@ -32,6 +32,9 @@
   </header>
   <p id="storage" class="surface-card archive-status" role="status">Loading storage information…</p>
   <p id="status" class="archive-status" role="status" aria-live="polite"></p>
+  <p class="actions">
+    <a class="button button-secondary" href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json">Export Sound Archive Catalogue (JSON)</a>
+  </p>
   <section aria-labelledby="bundle-heading">
     <h2 id="bundle-heading">Bulk transfer from Windows</h2>
     <p class="muted">Use the validated ZIP exported by the existing BooMyers Windows diagnostic. Copy the ZIP to the computer that opens this Home Assistant panel, select it here, then import it without unpacking or renaming it. The import preserves original masters, telephone derivatives, stable IDs, revisions, source/licence metadata, and current review and eligibility state. It validates the bundle, never approves recordings, and rejects conflicting destination IDs rather than replacing them.</p>

@@ -317,27 +317,62 @@
     return row;
   }
 
+  function apiFailureMessage(path, status, body) {
+    const endpoint = path.split("?")[0];
+    const operation = endpoint === "api/batch-production/plan"
+      ? "Inspect the authored production/adventure JSON"
+      : endpoint.startsWith("api/batch-production/")
+        ? "Run or inspect the authored-script production job"
+        : endpoint.startsWith("api/boomyers/import")
+          ? "Import prepared adventure packages"
+          : `Complete the request to ${endpoint}`;
+    const detail = body && typeof body === "object" && body.error
+      ? body.error
+      : `HTTP ${status}`;
+    const nextAction = body && typeof body === "object" && body.next_action
+      ? ` Next action: ${body.next_action}`
+      : status >= 500
+        ? " Check that the add-on is running and retry through Home Assistant ingress."
+        : " Review the selected values and retry.";
+    const stage = body && typeof body === "object" && body.stage
+      ? ` Stage: ${body.stage}.`
+      : "";
+    return `${operation} (${endpoint}) failed with HTTP ${status}: ${detail}.${stage}${nextAction}`;
+  }
+
   async function api(path, options = {}) {
     const method = (options.method || "GET").toUpperCase();
     const headers = new Headers(options.headers || {});
     if (method !== "GET") {
       headers.set("X-BooMyers-Request", "same-origin");
     }
-    const response = await fetch(path, {
-      cache: "no-store",
-      credentials: "same-origin",
-      ...options,
-      headers,
-    });
+    let response;
+    try {
+      response = await fetch(path, {
+        cache: "no-store",
+        credentials: "same-origin",
+        ...options,
+        headers,
+      });
+    } catch (_error) {
+      throw new Error(
+        `Request to ${path.split("?")[0]} could not reach the BooMyers API. Check Home Assistant ingress connectivity and retry.`,
+      );
+    }
     const contentType = response.headers.get("content-type") || "";
-    const body = contentType.includes("application/json")
-      ? await response.json()
-      : await response.text();
+    let body;
+    try {
+      body = contentType.includes("application/json")
+        ? await response.json()
+        : await response.text();
+    } catch (_error) {
+      throw new Error(
+        `Request to ${path.split("?")[0]} returned an unreadable response. Retry after confirming the add-on is healthy.`,
+      );
+    }
     if (!response.ok) {
       const error = new Error(
-        body && typeof body === "object" && body.error
-          ? body.error
-          : `The request failed (${response.status}).`,
+        apiFailureMessage(path, response.status, body),
       );
       error.code = body && typeof body === "object" ? body.code : "";
       error.nextAction = body && typeof body === "object" ? body.next_action : "";
@@ -3197,19 +3232,31 @@
         "Choose reviewed adventure JSON",
         ".json,application/json,text/json,text/plain,application/octet-stream",
         batchAdventureFile,
-        (file) => { batchAdventureFile = file; },
+        (file) => {
+          batchAdventureFile = file;
+          batchPlan = null;
+          batchError = "";
+        },
       ),
       batchJsonPicker(
         "Optional production instructions JSON",
         ".json,application/json,text/json,text/plain,application/octet-stream",
         batchProductionFile,
-        (file) => { batchProductionFile = file; },
+        (file) => {
+          batchProductionFile = file;
+          batchPlan = null;
+          batchError = "";
+        },
       ),
       batchJsonPicker(
         "Optional authored audio script JSON",
         ".json,application/json,text/json,text/plain,application/octet-stream",
         batchAudioScriptFile,
-        (file) => { batchAudioScriptFile = file; },
+        (file) => {
+          batchAudioScriptFile = file;
+          batchPlan = null;
+          batchError = "";
+        },
       ),
     );
     const planButton = button(
@@ -3553,6 +3600,7 @@
   async function createBatchPlan() {
     if (batchBusy || !batchAdventureFile) return;
     batchBusy = true;
+    batchPlan = null;
     batchError = "";
     renderProduction();
     try {

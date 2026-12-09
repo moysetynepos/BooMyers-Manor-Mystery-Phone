@@ -40,6 +40,7 @@ if __package__:
     )
     from .audio_library import (
         ASSET_ID_PATTERN,
+        CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
         AudioLibraryError,
         AudioQualityError,
@@ -47,6 +48,8 @@ if __package__:
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         REUSABLE_SPEECH_KEYS,
+        custom_asset_type,
+        is_canonical_custom_asset_id,
         import_audio_library_bundle,
         reusable_speech_text_sha256,
     )
@@ -76,6 +79,7 @@ else:
     )
     from audio_library import (
         ASSET_ID_PATTERN,
+        CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
         AudioLibraryError,
         AudioQualityError,
@@ -83,6 +87,8 @@ else:
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
         REUSABLE_SPEECH_KEYS,
+        custom_asset_type,
+        is_canonical_custom_asset_id,
         import_audio_library_bundle,
         reusable_speech_text_sha256,
     )
@@ -103,7 +109,7 @@ INGRESS_PATH_PATTERN = re.compile(
 MAX_FORM_BYTES_OVERHEAD = 64 * 1024
 MAX_JSON_BYTES = 64 * 1024
 MAX_SEARCH_LENGTH = 120
-MAX_CONCURRENT_MANAGEMENT_REQUESTS = 4
+MAX_CONCURRENT_MANAGEMENT_REQUESTS = 16
 MANAGEMENT_SOCKET_TIMEOUT_SECONDS = 30
 LYRIA_PRESET_BY_ID = {
     preset["id"]: preset for preset in LYRIA_FOLEY_PRESETS
@@ -307,20 +313,24 @@ def _json_form_list(fields, name):
 
 
 def _asset_identifier(library, display_name, category, themes):
-    normalized = re.sub(r"[^a-z0-9]+", "-", display_name.casefold()).strip("-")
-    normalized = normalized[:48].strip("-") or "recording"
-    prefix = themes[0] if len(themes) == 1 else "shared"
-    category_slug = re.sub(r"[^a-z0-9]+", "_", category.casefold()).strip("_")[:24]
-    base = f"{prefix}.{category_slug}.{normalized}"
-    base = base[:100].rstrip("._-")
+    normalized = re.sub(
+        r"[^a-z0-9]+", "_", display_name.casefold()
+    ).strip("_")
+    normalized = normalized[:80].strip("_") or "recording"
+    base = f"custom.{custom_asset_type(category)}.{normalized}"
     existing = {asset["id"] for asset in library.list_assets()}
     candidate = base
     suffix = 2
     while candidate in existing:
-        candidate = f"{base[:90].rstrip('._-')}-{suffix}"
+        candidate = f"{base}_{suffix}"
         suffix += 1
-    if not ASSET_ID_PATTERN.fullmatch(candidate):
-        raise ValueError("A stable asset identifier could not be created.")
+    if not CUSTOM_ASSET_ID_PATTERN.fullmatch(candidate) or not (
+        is_canonical_custom_asset_id(candidate, category)
+    ):
+        raise ValueError(
+            "A canonical custom asset ID could not be created; use a Title Case "
+            "recording name and a supported category."
+        )
     return candidate
 
 
@@ -1476,12 +1486,15 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         )
         self.batch_producer = batch_producer
         if self.batch_producer is None and hasattr(engine, "BASE_DIR"):
+            store_factory = getattr(engine, "_prepared_store", None)
             self.batch_producer = BatchProducer(
                 library,
                 Path(engine.BASE_DIR),
                 store=(
-                    engine._prepared_store()
-                    if callable(getattr(engine, "_prepared_store", None))
+                    store_factory(
+                        shared_asset_resolver=library.is_revision_available
+                    )
+                    if callable(store_factory)
                     else None
                 ),
                 execute_provider_factory=self._create_execute_provider,
@@ -1490,6 +1503,13 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
             self.batch_producer.execute_provider_factory = (
                 self._create_execute_provider
             )
+            if isinstance(
+                self.batch_producer.store,
+                prepared_adventures.PreparedAdventureStore,
+            ):
+                self.batch_producer.store.shared_asset_resolver = (
+                    library.is_revision_available
+                )
         self.lyria_presets = LyriaPresetGenerationManager(
             library,
             options,
@@ -1506,6 +1526,7 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                 mobile_notification_dispatcher=mobile_notification_dispatcher,
                 silent_test_lock=silent_test_lock,
                 silent_test_delivery_active=silent_test_delivery_active,
+                shared_asset_resolver=library.is_revision_available,
             )
             if hasattr(engine, "BASE_DIR")
             and callable(getattr(engine, "_prepared_store", None))
@@ -1531,7 +1552,27 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
-            request.close()
+            body = b'{"error":"Audio library is busy; retry this request."}'
+            response = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                b"Content-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            try:
+                request.sendall(response)
+            except OSError as error:
+                LOG.debug(
+                    "Busy ingress client disconnected before response (%s).",
+                    type(error).__name__,
+                )
+            finally:
+                request.close()
+            LOG.warning(
+                "Audio library ingress capacity exhausted; returned HTTP 503."
+            )
             return
         try:
             super().process_request(request, client_address)
@@ -1600,7 +1641,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def _write_response_body(self, content):
         try:
             self.wfile.write(content)
-        except (BrokenPipeError, ConnectionResetError) as error:
+        except (
+            BrokenPipeError,
+            ConnectionAbortedError,
+            ConnectionResetError,
+            TimeoutError,
+        ) as error:
             self.close_connection = True
             LOG.debug(
                 "Client disconnected during response transfer (%s).",
@@ -1678,8 +1724,19 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         valid_themes = {
             item["id"] for item in self.server.library.available_themes()
         }
-        if theme and theme not in valid_themes:
+        valid_characters = {
+            character
+            for profile in creative_resources.THEME_PROFILES.values()
+            for character in profile.get("character_ids", [])
+        }
+        if theme and theme != "shared" and theme not in valid_themes:
             raise ValueError("Theme filter is invalid.")
+        if (
+            character
+            and character != "shared"
+            and character not in valid_characters
+        ):
+            raise ValueError("Character filter is invalid.")
         usage_counts = self.server.lyria_presets._usage_counts()
         results = []
         for asset in self.server.library.list_assets():
@@ -1692,9 +1749,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 continue
             if category and asset["category"] != category:
                 continue
-            if theme and theme not in asset["themes"]:
+            if theme == "shared" and asset["themes"]:
                 continue
-            if character and character not in asset["characters"]:
+            if theme and theme != "shared" and theme not in asset["themes"]:
+                continue
+            if character == "shared" and asset["characters"]:
+                continue
+            if character and character != "shared" and character not in asset["characters"]:
                 continue
             searchable = " ".join(
                 [
@@ -1718,12 +1779,69 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     @staticmethod
     def _recording_json(asset, usage_counts=None):
         result = _jsonable_asset(asset)
+        result["asset_id"] = asset["id"]
         usage = (usage_counts or {}).get(asset["id"], {})
         result["used_in_adventures"] = list(
             usage.get("used_in_adventures", [])
         )
         result["usage_count"] = usage.get("usage_count", 0)
         return result
+
+    def _catalogue_export(self):
+        usage_counts = self.server.lyria_presets._usage_counts()
+        recordings = []
+        for asset in sorted(
+            self.server.library.list_assets(),
+            key=lambda item: item["id"],
+        ):
+            technical = asset.get("technical_metadata", {})
+            usage = usage_counts.get(asset["id"], {})
+            recordings.append({
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "title": asset["display_name"],
+                "category": asset["category"],
+                "theme_associations": list(asset.get("themes", [])),
+                "character_associations": list(asset.get("characters", [])),
+                "enabled": asset["enabled"],
+                "validation_status": technical.get(
+                    "validation_status",
+                    asset.get("technical_validation_status", "unknown"),
+                ),
+                "usage_count": usage.get("usage_count", 0),
+                "duration_seconds": technical.get("duration_seconds"),
+                "default_gain_db": asset.get("default_gain_db"),
+                "speech_overlap_behavior": asset.get(
+                    "speech_overlap_behavior"
+                ),
+                "alternative_group": asset.get("alternative_group", ""),
+                "overrides_asset_ids": list(asset.get("overrides", [])),
+            })
+        catalogue = {
+            "schema_version": 1,
+            "naming_convention": {
+                "built_in_procedural_foley": (
+                    "core_foley.sfx.<snake_case_name>"
+                ),
+                "owner_supplied": (
+                    "custom.<type>.<snake_case_name>"
+                ),
+                "custom_types": {
+                    "sfx": "Sound effects, ambience, and Foley",
+                    "music": "Music and musical transitions",
+                    "speech": "Reusable speech recordings",
+                },
+                "display_names": "Title Case",
+                "compatibility": (
+                    "Existing built-in asset IDs, including legacy aliases, "
+                    "are retained."
+                ),
+            },
+            "recordings": recordings,
+        }
+        return (
+            json.dumps(catalogue, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
 
     def _options(self):
         library = self.server.library
@@ -2555,6 +2673,36 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             )
         if path == "/api/diagnostics":
             return self._send_json(200, self.server.library.storage_usage())
+        if path == "/api/audio-library/catalogue.json":
+            try:
+                content = self._catalogue_export()
+            except LyriaPresetError as error:
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            except prepared_adventures.PreparedAdventureError as error:
+                LOG.error(
+                    "Audio catalogue export usage scan failed code=%s stage=%s.",
+                    error.code,
+                    error.stage,
+                )
+                return self._send_error(
+                    503,
+                    "Prepared-adventure audio usage could not be verified; retry after restoring the prepared library.",
+                )
+            except (AudioLibraryError, OSError):
+                return self._send_error(
+                    503,
+                    "The Sound Archive catalogue could not be exported; preserve the audio library and retry.",
+                )
+            return self._send_download(
+                content,
+                "application/json; charset=utf-8",
+                "boomyers-sound-archive-catalogue.json",
+            )
         if path == "/api/attributions.csv":
             try:
                 content = _attribution_csv(self.server.library)
@@ -2769,6 +2917,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "error": str(error),
                     "code": error.code,
                     "stage": error.stage,
+                    "details": error.details,
                 })
             except (OSError, ValueError):
                 return self._send_error(400, "The batch plan could not be validated.")

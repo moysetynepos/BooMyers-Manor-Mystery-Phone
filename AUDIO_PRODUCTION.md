@@ -180,6 +180,8 @@ From the panel, an owner can:
   or retry its failed assets.
 - Inspect automatically derived format, duration, sample rate, channels, file
   sizes, validation, conversion, and storage diagnostics.
+- Download the complete current Sound Archive catalogue as JSON, including
+  stable IDs, revisions, associations, validation state, and usage counts.
 - Upload existing Kore Operator speech with its exact wording, or explicitly
   request one-time Kore TTS preparation. The latter is a paid-provider action
   and is never started automatically.
@@ -199,9 +201,10 @@ From the panel, an owner can:
    (ducked)** for restrained ambience, **Between dialogue only** for a distinct
    event, or **Never overlap dialogue** when clarity is essential. Choose loop
    suitability only for material that can repeat cleanly.
-5. Upload and validate. The catalogue assigns an ID from the selected theme (or
-   `shared`), category, and display name. Later display-name or filename changes
-   do not change that ID.
+5. Upload and validate. Owner recordings receive a stable
+   `custom.<type>.<snake_case_name>` ID (`sfx`, `music`, or `speech`); the
+   display name is normalized to Title Case. Later display-name or filename
+   changes do not change that ID.
 6. Listen to both previews. If the sound is unsuitable, replace it or disable
    it; the previous valid revision remains available to pending transitions.
 
@@ -462,9 +465,16 @@ to the existing bounded advance-production workflows for authored music cues.
 Ordinary prepared-adventure gameplay remains offline and provider-free.
 
 Prepared-adventure usage counts continue to be derived from `asset_id`
-references in ready validated adventure JSON. `usage_count` counts reference
-occurrences, while `used_in_adventures` lists each adventure ID once; the Sound
-Archive shows both and offers least-used, most-used, and title sorting.
+references in ready validated adventure JSON. `usage_count` counts distinct
+adventures using an asset, while `used_in_adventures` lists each adventure ID;
+repeated references within one adventure count once. The Sound Archive shows
+both and offers least-used, most-used, and title sorting.
+
+The authored batch plan validates every pinned `production.sfx_anchors` and
+`shared_assets` reference against the current enabled Sound Archive revision.
+It checks again before starting or resuming production, before any provider
+request can run. Errors identify the source field and suggest close valid IDs
+with their revisions; a failed check does not start paid synthesis.
 
 ### Categories and asset identifiers
 
@@ -475,12 +485,15 @@ Suggested category names include `music`, `ambience`, `footsteps`,
 association and remain eligible across themes unless character or
 interpretation restrictions narrow their use.
 
-Examples of stable semantic IDs are `shared.knocks`,
+Built-in procedural core Foley uses `core_foley.sfx.<snake_case_name>`.
+Owner-supplied recordings use `custom.<type>.<snake_case_name>` where type is
+`sfx`, `music`, or `speech`; malformed owner IDs are rejected on bulk import.
+Existing built-in IDs such as `shared.knocks`,
 `resident_evil.mrx.footsteps`, `save_santa.opening_signature`, and
-`silent_hill.radio.static`. The catalogue stores the ID separately from its
-content-addressed filenames. Theme-specific assets can form an `alternative
-group` or override a shared asset. Disabled assets remain in the catalogue but
-are excluded from new selections.
+`silent_hill.radio.static` remain unchanged for compatibility. The catalogue
+stores the ID separately from its content-addressed filenames. Theme-specific
+assets can form an `alternative group` or override a shared asset. Disabled
+assets remain in the catalogue but are excluded from new selections.
 
 ### Reusable Operator speech
 
@@ -563,7 +576,8 @@ Home Assistant admin-only ingress panel; 8766 is **not** published in the
 add-on `ports` mapping. The server additionally accepts connections only from
 the Supervisor ingress address (`172.30.32.2`), requires the ingress path
 header, bounds request size and duration, and limits concurrent management
-requests. The existing bearer-protected gameplay port 8765, webhooks, Asterisk
+requests to 16; overload receives an explicit HTTP 503 rather than a silently
+closed connection. The existing bearer-protected gameplay port 8765, webhooks, Asterisk
 callbacks, and health check are unchanged. The asset browser only reads this
 catalogue; it has no route to game saves, active cases, private profiles,
 Christmas prepared audio, or credentials.

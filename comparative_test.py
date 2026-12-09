@@ -496,7 +496,11 @@ def _freeze_audio_library(library, run_directory):
     )
     try:
         audio_library.export_audio_library_bundle(library, bundle_path)
-        audio_library.import_audio_library_bundle(snapshot, bundle_path)
+        audio_library.import_audio_library_bundle(
+            snapshot,
+            bundle_path,
+            allow_legacy_owner_ids=True,
+        )
     finally:
         try:
             bundle_path.unlink()
