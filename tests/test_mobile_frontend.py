@@ -212,6 +212,14 @@ for (const status of [null, "active", "paused"]) {
         self.assertIn('["queued", "running", "pause_requested"]', render_batch)
         self.assertIn("batchJob.import_summary", render_batch)
         self.assertIn("Download Package Import Report", render_batch)
+        self.assertIn("batchJob.import_status !== \"ready\"", render_batch)
+        self.assertIn('"Import Saved Package"', render_batch)
+        import_saved = _function_source("importSavedPackage")
+        self.assertIn(
+            "api/batch-production/jobs/${batchJob.job_id}/import",
+            import_saved,
+        )
+        self.assertIn("rememberBatchJob(response.job)", import_saved)
 
         package_label = render_batch.index('"Download Prepared Package"')
         package_download = render_batch[
@@ -284,6 +292,7 @@ const context = {
   batchJobsLoaded: true,
   batchPollingTimer: null,
   currentPage: "production",
+  importSavedPackage: () => {},
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   card: (title) => new Element("section", "surface-card", title),
   batchJsonPicker: (title) => new Element("label", "file-picker", title),
@@ -336,6 +345,10 @@ assert.deepEqual(choices.map((choice) => choice.meta), [
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
 assert.ok(elements.some((element) => element.textContent === review.import_summary));
+assert.ok(elements.some((element) =>
+  element.tagName === "button"
+  && element.textContent === "Import Saved Package"
+));
 assert.ok(links.some((link) =>
   link.textContent === "Download Package Import Report"
   && link.href === review.import_report_endpoint

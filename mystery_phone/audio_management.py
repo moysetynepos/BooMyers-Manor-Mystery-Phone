@@ -1585,7 +1585,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self._headers(content_type, len(content))
         self.end_headers()
-        self.wfile.write(content)
+        self._write_response_body(content)
 
     def _send_download(self, content, content_type, filename):
         self.send_response(200)
@@ -1595,7 +1595,17 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             f'attachment; filename="{filename}"',
         )
         self.end_headers()
-        self.wfile.write(content)
+        self._write_response_body(content)
+
+    def _write_response_body(self, content):
+        try:
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self.close_connection = True
+            LOG.debug(
+                "Client disconnected during response transfer (%s).",
+                type(error).__name__,
+            )
 
     def _send_json(self, status, value):
         content = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -2819,6 +2829,40 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 return self._send_error(400, "The batch job could not be started.")
             return self._send_json(202, job)
+        saved_package_import = re.fullmatch(
+            r"/api/batch-production/jobs/([^/]+)/import",
+            path,
+        )
+        if saved_package_import:
+            if self.server.batch_producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job_id = saved_package_import.group(1)
+            if re.fullmatch(r"[a-f0-9]{32}", job_id) is None:
+                return self._send_error(400, "The batch job identifier is invalid.")
+            try:
+                job = self.server.batch_producer.import_saved_package(job_id)
+            except BatchProductionError as error:
+                if error.code in {"job_unavailable", "package_unavailable"}:
+                    status = 404
+                elif error.code == "worker_busy":
+                    status = 409
+                elif error.code == "import_report_write_failed":
+                    status = 500
+                else:
+                    status = 503
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                })
+            except OSError:
+                return self._send_error(
+                    503,
+                    "The saved package import could not be completed safely.",
+                )
+            if job is None:
+                return self._send_error(404, "Batch production job not found.")
+            return self._send_json(200, {"job": job})
         batch_action_match = re.fullmatch(
             r"/api/batch-production/jobs/([a-f0-9]{32})/(pause|resume|cancel)",
             path,
