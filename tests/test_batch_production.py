@@ -1405,7 +1405,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn(b"GeminiAudioProvider", report)
         self.assertNotIn(b"updated-test-key", report)
 
-    def test_one_stage_valid_speech_without_optional_cues_completes(self):
+    def test_embedded_production_music_and_sfx_mix_to_telephone_wav(self):
         adventure = json.loads(
             (
                 Path(__file__).parent
@@ -1414,21 +1414,93 @@ class BatchProducerTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
         )
         adventure["metadata"]["theme_id"] = self.adventure["metadata"]["theme_id"]
-        plan = self.producer.create_plan(
-            adventure,
-            {"sfx_anchors": {}, "music_cues": []},
+        clock_asset = self.library.add_recording(
+            "shared.clock.chime",
+            _test_wav(),
+            "clock-chime.wav",
+            {
+                "display_name": "Test clock chime",
+                "category": "clock",
+                "description": "A test-only recording for authored-mix coverage.",
+                "intended_use": "Exercise local sound-effect resolution in tests.",
+                "source": "Offline unit-test fixture",
+                "attribution": "Generated only for the test suite.",
+                "licence": "Test fixture",
+                "owner_supplied": False,
+                "default_gain_db": -24.0,
+                "speech_overlap_behavior": "between_dialogue_only",
+                "loop_suitable": False,
+                "themes": [],
+                "characters": [],
+            },
         )
+        catalog = self.library._catalog()
+        stored_clock = next(
+            asset for asset in catalog["assets"] if asset["id"] == clock_asset["id"]
+        )
+        stored_clock["technical_metadata"]["approval_status"] = "approved"
+        stored_clock["revisions"][-1]["technical_metadata"][
+            "approval_status"
+        ] = "approved"
+        self.library._write_catalog(catalog)
+        adventure["production"] = {
+            "sfx_anchors": {
+                "scene_opening": {
+                    "asset_id": clock_asset["id"],
+                    "essential": True,
+                    "gain_db": -24.0,
+                },
+                "dramatic_interruption": {
+                    "asset_id": "shared.optional.missing",
+                    "essential": False,
+                },
+            },
+            "music_cues": [
+                {
+                    "event_id": "opening",
+                    "cue_type": "opening_signature",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "A quiet original instrumental opening; do not imitate existing music.",
+                    "model": audio_collections.LYRIA_3_CLIP_MODEL,
+                    "gain_db": -24.0,
+                },
+                {
+                    "event_id": "directory",
+                    "cue_type": "transition",
+                    "start_seconds": 0,
+                    "duration_seconds": 4,
+                    "prompt": "A restrained original instrumental transition; do not imitate existing music.",
+                    "model": audio_collections.LYRIA_3_PRO_MODEL,
+                    "gain_db": -24.0,
+                },
+            ],
+        }
+        plan = self.producer.create_plan(adventure)
         descriptor = json.loads(
             (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
                 encoding="utf-8"
             )
         )
         self.assertEqual(len(descriptor["adventure"]["case"]["stages"]), 1)
-        self.assertEqual(descriptor["music"], [])
-        self.assertTrue(all(
-            not cue.get("asset_id") and cue.get("essential") is not True
-            for cue in descriptor["production"]["sfx_anchors"].values()
-        ))
+        self.assertNotIn("production", descriptor["adventure"])
+        self.assertEqual(len(descriptor["music"]), 2)
+        self.assertEqual(
+            descriptor["music"][0]["model"],
+            audio_collections.LYRIA_3_CLIP_MODEL,
+        )
+        self.assertEqual(
+            descriptor["music"][1]["model"],
+            audio_collections.LYRIA_3_PRO_MODEL,
+        )
+        self.assertEqual(
+            descriptor["production"]["sfx_anchors"]["scene_opening"]["asset_id"],
+            clock_asset["id"],
+        )
+        self.assertIn(
+            "optional_sfx_missing:dramatic_interruption",
+            plan["warnings"],
+        )
 
         provider = GeminiAudioProvider()
         calls = 0
@@ -1441,7 +1513,12 @@ class BatchProducerTests(unittest.TestCase):
         self.producer.provider = provider
         with (
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
-            patch.object(provider, "generate_music", return_value=_test_wav()),
+            patch.object(provider, "generate_music", return_value=_test_wav()) as music,
+            patch.object(
+                audio_mixer,
+                "mix_authored_script",
+                wraps=audio_mixer.mix_authored_script,
+            ) as mixer,
             patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
         ):
             queued = self.producer.start_job(
@@ -1459,7 +1536,46 @@ class BatchProducerTests(unittest.TestCase):
             "completed",
             report.decode("utf-8", "replace") if report else "No job report.",
         )
-        self.assertEqual(calls, plan["request_count"])
+        self.assertEqual(
+            calls,
+            plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
+        )
+        self.assertEqual(music.call_count, 2)
+        self.assertEqual(
+            {call.args[1] for call in music.call_args_list},
+            {
+                audio_collections.LYRIA_3_CLIP_MODEL,
+                audio_collections.LYRIA_3_PRO_MODEL,
+            },
+        )
+        directory_mix = next(
+            call for call in mixer.call_args_list
+            if any(
+                cue.get("anchor_id") == "transition"
+                for cue in call.kwargs["music_cues"]
+            )
+        )
+        self.assertEqual(
+            directory_mix.kwargs["music_cues"][0]["speech_overlap_behavior"],
+            "duck_under_dialogue",
+        )
+        self.assertTrue(any(
+            cue["kind"] == "music" and cue["status"] == "mixed"
+            for cue in directory_mix.kwargs["diagnostics"]["cues"]
+        ))
+        opening_mix = next(
+            call for call in mixer.call_args_list
+            if any(
+                cue.get("anchor_id") == "scene_opening"
+                for cue in call.kwargs["sound_effects"]
+            )
+        )
+        self.assertTrue(any(
+            cue["kind"] == "sound_effect"
+            and cue["anchor"] == "scene_opening"
+            and cue["status"] == "mixed"
+            for cue in opening_mix.kwargs["diagnostics"]["cues"]
+        ))
         self.assertEqual(
             self.producer._load_job(queued["job_id"])["paths"]["import_status"],
             "ready",

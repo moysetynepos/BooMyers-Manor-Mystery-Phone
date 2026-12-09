@@ -127,7 +127,6 @@
   let batchPollingTimer = null;
   let busy = false;
   let currentPage = "dashboard";
-  let lastNotificationTimer = null;
   let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
   let currentAudioUrl = "";
   let libraryRequestId = 0;
@@ -348,17 +347,11 @@
   }
 
   function notify(message, type = "info", persistent = false) {
-    const currentFailure = !notification.hidden
-      && (notification.classList.contains("warning") || notification.classList.contains("error"));
-    if (currentFailure && !["warning", "error"].includes(type)) return;
-    window.clearTimeout(lastNotificationTimer);
+    if (!["warning", "error"].includes(type)) return;
     notification.className = `notification ${type}`;
     const notificationIcons = {
-      success: "check",
       warning: "warning",
       error: "close",
-      processing: "activity",
-      info: "info",
     };
     notification.querySelector(".notification-icon").replaceChildren(
       svgIcon(notificationIcons[type] || "info", 20),
@@ -368,16 +361,10 @@
     notification.querySelector(".notification-dismiss").onclick = () => {
       notification.hidden = true;
     };
-    if (!persistent && type === "success") {
-      lastNotificationTimer = window.setTimeout(() => {
-        notification.hidden = true;
-      }, 4500);
-    }
   }
 
   function clearProcessingToast() {
     if (!notification.hidden && notification.classList.contains("processing")) {
-      window.clearTimeout(lastNotificationTimer);
       notification.hidden = true;
     }
   }
@@ -2841,15 +2828,13 @@
       "Enter a safe local theme and difficulty code. No telephone call is placed.",
     ));
     const active = state?.active_adventure;
-    const unavailable = state?.transport === "physical_in_flight"
-      || (active && ["active", "paused"].includes(active.status));
-    if (unavailable) {
+    if (["active", "paused"].includes(active?.status)) {
       const message = node("section", "empty-state");
       message.append(
-        node("h2", "", "Direct test dialling is unavailable"),
-        node("p", "", "An adventure or physical transport is already in progress. Return to the current player without changing its state."),
+        node("h2", "", "An adventure is in progress"),
+        node("p", "", "Direct test dialling is unavailable while an adventure is active or paused. Return to the Mobile Player without changing its state."),
         button(
-          "Return to Current Adventure",
+          "Return to Mobile Player",
           "button-primary",
           () => goto("player"),
         ),

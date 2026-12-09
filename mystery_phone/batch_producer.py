@@ -781,7 +781,15 @@ class BatchProducer:
 
     def _create_plan(self, adventure, production=None):
         source = _read_source(adventure)
-        production = copy.deepcopy(production or {})
+        embedded_production = source.pop("production", {})
+        if not isinstance(embedded_production, dict):
+            raise BatchProductionError(
+                "production_script_invalid",
+                "Embedded production instructions must be a JSON object.",
+            )
+        production = copy.deepcopy(
+            embedded_production if production is None else production
+        )
         if not isinstance(production, dict):
             raise BatchProductionError(
                 "production_script_invalid",
@@ -2299,7 +2307,7 @@ class BatchProducer:
                     "gain_db",
                     production.get("music_gain_db", -18.0),
                 ),
-                "speech_overlap_behavior": "between_dialogue_only",
+                "speech_overlap_behavior": "duck_under_dialogue",
                 "essential": cue.get("essential") is True,
             })
             if not cue.get("reuse"):

@@ -58,9 +58,19 @@ Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
 or `failure_closing` (3–10 seconds). The seven SFX anchors are
 `scene_opening`, `before_dialogue`, `between_segments`, `character_arrival`,
 `after_dialogue`, `scene_ending`, and `dramatic_interruption`. Dialogue pauses
-default to 300 ms and are configurable; looped ambience uses an equal-power
-150 ms crossfade and supports either ducked under-dialogue playback or
-between-dialogue-only playback in gaps longer than 600 ms.
+default to 300 ms and are configurable. When a music cue overlaps dialogue,
+it is mixed beneath speech with a 10 dB duck by default; its authored gain is
+applied before ducking. Looped ambience uses an equal-power 150 ms crossfade
+and supports either ducked under-dialogue playback or between-dialogue-only
+playback in gaps longer than 600 ms.
+
+The reviewed source may carry these instructions in a root-level `production`
+object. Calling `create_plan(adventure)` or submitting that adventure directly
+to the Production Office uses its embedded `music_cues` and `sfx_anchors`;
+separately supplied production instructions take precedence. The instruction
+object is removed before the adventure is validated and included in a prepared
+package, so production-only fields do not weaken the prepared-adventure
+package schema.
 
 ## What this feature does
 
