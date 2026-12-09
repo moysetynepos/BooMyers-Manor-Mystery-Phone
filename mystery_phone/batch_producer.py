@@ -56,6 +56,7 @@ MAX_EVENTS = 512
 MAX_SCRIPT_TURNS = 128
 MAX_MUSIC_CUES = 32
 SFX_ANCHORS = audio_mixer.SFX_ANCHORS
+MAX_SFX_CUES = audio_mixer.MAX_AUTHORED_CUES - len(SFX_ANCHORS)
 TERMINAL_STATES = {
     "completed",
     "needs_review",
@@ -84,6 +85,7 @@ MUSIC_DURATION_RANGES = {
     "transition": (1.0, 4.0),
     "motif": (1.0, 4.0),
     "sting": (1.0, 4.0),
+    "underscore": (1.0, 180.0),
     "success_closing": (5.0, 12.0),
     "failure_closing": (3.0, 10.0),
 }
@@ -733,6 +735,15 @@ def _sound_archive_reference_issues(library, adventure, production):
                     cue.get("asset_id"),
                     cue.get("revision"),
                 )
+    timed_sfx = production.get("sfx_cues", [])
+    if isinstance(timed_sfx, list):
+        for index, cue in enumerate(timed_sfx):
+            if isinstance(cue, dict) and "asset_id" in cue:
+                inspect_reference(
+                    f"production.sfx_cues[{index}]",
+                    cue.get("asset_id"),
+                    cue.get("revision"),
+                )
     return issues
 
 
@@ -1171,6 +1182,7 @@ class BatchProducer:
                 "event_id",
                 "start_seconds",
                 "gain_db",
+                "duck_db",
                 "speech_overlap_behavior",
                 "countable_groups",
                 "expected_count",
@@ -1228,7 +1240,7 @@ class BatchProducer:
                     )
                 cue["_expected_event_groups"] = expected_event_groups
             cue["event_id"] = event_id
-            gain = cue.get("gain_db", -18.0)
+            gain = cue.get("gain_db", -10.0)
             if (
                 isinstance(gain, bool)
                 or not isinstance(gain, (int, float))
@@ -1238,6 +1250,17 @@ class BatchProducer:
                 raise BatchProductionError(
                     "sfx_anchor_invalid",
                     "Sound-effect gain must be between -60 and +24 dB.",
+                )
+            duck_db = cue.get("duck_db", -8.0)
+            if (
+                isinstance(duck_db, bool)
+                or not isinstance(duck_db, (int, float))
+                or not math.isfinite(duck_db)
+                or not -24 <= duck_db <= 0
+            ):
+                raise BatchProductionError(
+                    "sfx_anchor_invalid",
+                    "Sound-effect ducking must be between -24 and 0 dB.",
                 )
             start_seconds = cue.get("start_seconds", 0.0)
             if (
@@ -1269,6 +1292,108 @@ class BatchProducer:
                 warnings.append(f"optional_sfx_missing:{anchor}")
 
         production["sfx_anchors"] = sfx
+        timed_sfx = production.get("sfx_cues", [])
+        if not isinstance(timed_sfx, list) or len(timed_sfx) > MAX_SFX_CUES:
+            raise BatchProductionError(
+                "sfx_cues_invalid",
+                f"Timed sound effects must be a list of no more than {MAX_SFX_CUES} cues.",
+            )
+        normalized_sfx_cues = []
+        for index, cue in enumerate(timed_sfx):
+            if not isinstance(cue, dict) or set(cue) - {
+                "event_id",
+                "asset_id",
+                "revision",
+                "start_seconds",
+                "duration_seconds",
+                "gain_db",
+                "duck_db",
+                "essential",
+                "speech_overlap_behavior",
+            }:
+                raise BatchProductionError(
+                    "sfx_cues_invalid",
+                    "A timed sound-effect cue contains unsupported fields.",
+                )
+            event_id = cue.get("event_id")
+            start_seconds = cue.get("start_seconds", 0.0)
+            duration_seconds = cue.get("duration_seconds")
+            gain = cue.get("gain_db", -10.0)
+            duck_db = cue.get("duck_db", -8.0)
+            essential = cue.get("essential", False)
+            overlap_behavior = cue.get(
+                "speech_overlap_behavior",
+                "between_dialogue_only",
+            )
+            if "essential" in cue and type(essential) is not bool:
+                raise BatchProductionError(
+                    "sfx_cues_invalid",
+                    "Timed sound-effect essential flags must be true or false.",
+                )
+            if (
+                not isinstance(event_id, str)
+                or event_id not in required
+                or isinstance(start_seconds, bool)
+                or not isinstance(start_seconds, (int, float))
+                or not math.isfinite(start_seconds)
+                or not 0 <= start_seconds <= audio_mixer.MAX_MIX_DURATION_SECONDS
+                or isinstance(gain, bool)
+                or not isinstance(gain, (int, float))
+                or not math.isfinite(gain)
+                or not -60 <= gain <= 24
+                or isinstance(duck_db, bool)
+                or not isinstance(duck_db, (int, float))
+                or not math.isfinite(duck_db)
+                or not -24 <= duck_db <= 0
+                or overlap_behavior not in audio_library.SPEECH_OVERLAP_BEHAVIORS
+                or isinstance(duration_seconds, bool)
+                or (
+                    duration_seconds is not None
+                    and (
+                        not isinstance(duration_seconds, (int, float))
+                        or not math.isfinite(duration_seconds)
+                        or not 0.01 <= duration_seconds <= 30
+                    )
+                )
+            ):
+                raise BatchProductionError(
+                    "sfx_cue_timing_invalid",
+                    "A timed sound-effect event, timing, gain, or overlap behavior is invalid.",
+                )
+            if (
+                not isinstance(cue.get("asset_id"), str)
+                or not audio_library.ASSET_ID_PATTERN.fullmatch(cue["asset_id"])
+                or type(cue.get("revision")) is not int
+                or cue["revision"] < 1
+            ):
+                raise BatchProductionError(
+                    "sfx_cues_invalid",
+                    "Timed sound effects require an asset ID and pinned positive revision.",
+                )
+            asset = _safe_asset_audio(
+                self.library,
+                cue.get("asset_id"),
+                source["metadata"]["theme_id"],
+                revision=cue.get("revision"),
+            )
+            if asset is None and essential:
+                raise BatchProductionError(
+                    "essential_sfx_missing",
+                    "A required timed sound effect has no approved local recording.",
+                )
+            if not asset:
+                warnings.append(f"optional_sfx_missing:{index}")
+            normalized_sfx_cues.append({
+                **cue,
+                "event_id": event_id,
+                "start_seconds": float(start_seconds),
+                "gain_db": float(gain),
+                "duck_db": float(duck_db),
+                "essential": essential,
+                "speech_overlap_behavior": overlap_behavior,
+            })
+        production["sfx_cues"] = normalized_sfx_cues
+
         ambience = production.get("ambience")
         if ambience is not None:
             if not isinstance(ambience, dict) or set(ambience) - {
@@ -1294,7 +1419,7 @@ class BatchProducer:
                     "Choose under_dialogue or between_dialogue_only ambience.",
                 )
             for name, default, minimum, maximum in (
-                ("gain_db", -24.0, -60.0, 0.0),
+                ("gain_db", -2.0, -60.0, 0.0),
                 ("duck_db", -16.0, -18.0, -14.0),
             ):
                 value = ambience.get(name, default)
@@ -1345,6 +1470,7 @@ class BatchProducer:
                 "model",
                 "essential",
                 "gain_db",
+                "duck_db",
             }:
                 raise BatchProductionError(
                     "music_cue_invalid",
@@ -1401,7 +1527,8 @@ class BatchProducer:
                     "music_model_invalid",
                     "The selected Lyria model is unsupported.",
                 )
-            gain = cue.get("gain_db", -18.0)
+            default_gain_db = -14.0 if cue_type == "underscore" else -16.0
+            gain = cue.get("gain_db", default_gain_db)
             if (
                 isinstance(gain, bool)
                 or not isinstance(gain, (int, float))
@@ -1411,6 +1538,18 @@ class BatchProducer:
                 raise BatchProductionError(
                     "music_cue_invalid",
                     "Music gain must be between -60 and +24 dB.",
+                )
+            default_duck_db = -4.0 if cue_type == "underscore" else -2.0
+            duck_db = cue.get("duck_db", default_duck_db)
+            if (
+                isinstance(duck_db, bool)
+                or not isinstance(duck_db, (int, float))
+                or not math.isfinite(duck_db)
+                or not -18 <= duck_db <= 0
+            ):
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "Music ducking must be between -18 and 0 dB.",
                 )
             asset = _safe_asset_audio(
                 self.library,
@@ -1439,6 +1578,7 @@ class BatchProducer:
                     "reuse": True,
                     "essential": cue.get("essential") is True,
                     "gain_db": gain,
+                    "duck_db": duck_db,
                 })
                 continue
             if cue.get("asset_id"):
@@ -1478,6 +1618,7 @@ class BatchProducer:
                 "reuse": False,
                 "essential": cue.get("essential") is True,
                 "gain_db": gain,
+                "duck_db": duck_db,
             })
         billable = sum(item["billable"] for item in counts.values())
         if billable > MAX_PROVIDER_REQUESTS:
@@ -2617,6 +2758,7 @@ class BatchProducer:
             "audio": {},
             "masters": {},
             "quality": {},
+            "mix_cues": {},
             "turn_assets": {},
         }
         event_ids = descriptor["events"]
@@ -2660,8 +2802,9 @@ class BatchProducer:
                 ),
                 "gain_db": cue.get(
                     "gain_db",
-                    asset["asset"].get("default_gain_db", -18) if asset else -18,
+                    -10.0,
                 ),
+                "duck_db": cue.get("duck_db", -8.0),
                 "speech_overlap_behavior": cue.get(
                     "speech_overlap_behavior",
                     asset["asset"].get(
@@ -2672,6 +2815,38 @@ class BatchProducer:
                 "countable_groups": cue.get("countable_groups"),
                 "expected_count": cue.get("expected_count"),
                 "expected_event_groups": cue.get("_expected_event_groups"),
+            })
+        for cue in production.get("sfx_cues", []):
+            asset = _safe_asset_audio(
+                self.library,
+                cue["asset_id"],
+                theme_id,
+                revision=cue["revision"],
+            )
+            if not asset:
+                if cue.get("essential") is True:
+                    raise BatchProductionError(
+                        "essential_sfx_missing",
+                        "A required timed sound effect is unavailable.",
+                        stage="mix",
+                    )
+                job["warning_codes"].append(
+                    f"optional_sfx_missing:{cue['asset_id']}"
+                )
+            sfx_events[cue["event_id"]].append({
+                "audio": asset["audio"] if asset else None,
+                "asset_id": cue["asset_id"],
+                "revision": cue["revision"],
+                "anchor_id": "between_segments",
+                "essential": cue.get("essential") is True,
+                "start_seconds": cue.get("start_seconds", 0.0),
+                "duration_seconds": cue.get("duration_seconds"),
+                "gain_db": cue.get("gain_db", -10.0),
+                "duck_db": cue.get("duck_db", -8.0),
+                "speech_overlap_behavior": cue.get(
+                    "speech_overlap_behavior",
+                    "between_dialogue_only",
+                ),
             })
         ambience_audio = None
         ambience = production.get("ambience")
@@ -2739,13 +2914,15 @@ class BatchProducer:
                 continue
             music_by_event[cue["event_id"]].append({
                 "audio": audio,
+                "asset_id": cue.get("asset_id"),
                 "anchor_id": cue["cue_type"],
                 "start_seconds": cue["start_seconds"],
                 "duration_seconds": cue["duration_seconds"],
                 "gain_db": cue.get(
                     "gain_db",
-                    production.get("music_gain_db", -18.0),
+                    production.get("music_gain_db", -16.0),
                 ),
+                "duck_db": cue.get("duck_db", -2.0),
                 "speech_overlap_behavior": "duck_under_dialogue",
                 "essential": cue.get("essential") is True,
             })
@@ -2854,7 +3031,7 @@ class BatchProducer:
                         "ambience_crossfade_ms",
                         150,
                     ),
-                    ambience_gain_db=ambience.get("gain_db", -24.0),
+                    ambience_gain_db=ambience.get("gain_db", -2.0),
                     ambience_mode=ambience.get("mode", "under_dialogue"),
                     ambience_duck_db=ambience.get("duck_db", -16.0),
                     diagnostics=mix_diagnostics,
@@ -2871,6 +3048,27 @@ class BatchProducer:
                     str(error),
                     stage="mix",
                 ) from None
+            products["mix_cues"][event_id] = [
+                {
+                    key: cue.get(key)
+                    for key in (
+                        "kind",
+                        "asset_id",
+                        "revision",
+                        "anchor",
+                        "status",
+                        "gain_db",
+                        "duck_db_under_speech",
+                        "effective_gain_db_under_speech",
+                        "requested_start_seconds",
+                        "start_seconds",
+                        "duration_seconds",
+                    )
+                    if key in cue
+                }
+                for cue in mix_diagnostics.get("cues", [])
+                if cue.get("kind") in {"sound_effect", "music"}
+            ]
             master_name = f"masters/{_safe_event_filename(event_id)}.wav"
             master_hash = _sha256(master)
             job["stage"] = f"master_cache:{event_id}"
@@ -3553,7 +3751,10 @@ class BatchProducer:
             "conversion": (
                 "FFmpeg highpass=280,lowpass=3400,mono,8kHz,pcm_s16le,threads=1"
                 if not conversion_error
-                else "valid PCM fallback after FFmpeg conversion failure; needs review"
+                else (
+                    "valid PCM fallback with 280-3400 Hz bandpass after "
+                    "FFmpeg conversion failure; needs review"
+                )
             ),
             **({"reason": conversion_error} if conversion_error else {}),
             **(
@@ -3607,11 +3808,53 @@ class BatchProducer:
         ]
         scale = audio_mixer.gain_from_db(gain)
         downsampled = []
-        for offset in range(0, len(samples), 3):
-            group = samples[offset:offset + 3]
-            if group:
-                sample = round(sum(group) / len(group) * scale)
-                downsampled.append(max(-32768, min(32767, sample)))
+        def coefficients(cutoff_hz, highpass):
+            omega = 2 * math.pi * cutoff_hz / audio_mixer.MASTER_SAMPLE_RATE
+            cosine = math.cos(omega)
+            alpha = math.sin(omega) / (2 * math.sqrt(0.5))
+            a0 = 1 + alpha
+            if highpass:
+                b0 = (1 + cosine) / (2 * a0)
+                b1 = -(1 + cosine) / a0
+                b2 = b0
+            else:
+                b0 = (1 - cosine) / (2 * a0)
+                b1 = (1 - cosine) / a0
+                b2 = b0
+            return b0, b1, b2, -2 * cosine / a0, (1 - alpha) / a0
+
+        highpass = coefficients(280, True)
+        lowpass = coefficients(3400, False)
+        high_x1 = high_x2 = high_y1 = high_y2 = 0.0
+        low_x1 = low_x2 = low_y1 = low_y2 = 0.0
+        group_sum = 0.0
+        group_count = 0
+        for index, source_sample in enumerate(samples):
+            sample = (
+                highpass[0] * source_sample
+                + highpass[1] * high_x1
+                + highpass[2] * high_x2
+                - highpass[3] * high_y1
+                - highpass[4] * high_y2
+            )
+            high_x2, high_x1 = high_x1, source_sample
+            high_y2, high_y1 = high_y1, sample
+            filtered = (
+                lowpass[0] * sample
+                + lowpass[1] * low_x1
+                + lowpass[2] * low_x2
+                - lowpass[3] * low_y1
+                - lowpass[4] * low_y2
+            )
+            low_x2, low_x1 = low_x1, sample
+            low_y2, low_y1 = low_y1, filtered
+            group_sum += filtered
+            group_count += 1
+            if group_count == 3 or index + 1 == len(samples):
+                result = round(group_sum / group_count * scale)
+                downsampled.append(max(-32768, min(32767, result)))
+                group_sum = 0.0
+                group_count = 0
         return _wav_8khz(downsampled)
 
     def _inspect_final_telephone(self, content):
@@ -3702,6 +3945,7 @@ class BatchProducer:
                 for item in products["quality"].values()
             ),
             "quality_measurements": products["quality"],
+            "mixed_cues": products.get("mix_cues", {}),
             "expected_telephone_quality": {
                 "peak_dbfs": "at least -54.19 and below -0.46",
                 "rms_dbfs": "at least -66.23 and below -6.23",

@@ -25,8 +25,8 @@ DEFAULT_MIX_SETTINGS = {
     "sound_effects_enabled": True,
     "speech_only": False,
     "overall_background_gain_db": 0.0,
-    "music_duck_db": -12.0,
-    "ambience_duck_db": -10.0,
+    "music_duck_db": -2.0,
+    "ambience_duck_db": -16.0,
     "effects_duck_db": -6.0,
     "speech_activity_threshold_dbfs": -48.0,
     "peak_ceiling_dbfs": -1.0,
@@ -148,6 +148,15 @@ def _category_duck_db(cue, settings):
     if category in {"ambience", "weather"}:
         return settings["ambience_duck_db"]
     return settings["effects_duck_db"]
+
+
+def _default_cue_gain_db(cue):
+    category = cue.get("category", "")
+    if category in {"music", "musical_transition"}:
+        return -16.0
+    if category in {"ambience", "weather"}:
+        return -2.0
+    return -10.0
 
 
 def _safe_mix_length(frames):
@@ -273,9 +282,11 @@ def mix_telephone_wav(
         used_cue_frames += len(samples)
         if diagnostics is not None:
             record["source_frames"] = len(samples)
-            record["configured_gain_db"] = float(cue.get("gain_db", -18.0))
+            record["configured_gain_db"] = float(
+                cue.get("gain_db", _default_cue_gain_db(cue))
+            )
             record["status"] = "scheduled"
-        gain_db = float(cue.get("gain_db", -18.0)) + float(
+        gain_db = float(cue.get("gain_db", _default_cue_gain_db(cue))) + float(
             settings["overall_background_gain_db"]
         )
         gain = gain_from_db(gain_db)
@@ -729,7 +740,7 @@ def mix_authored_script(
     turn_gap_ms=300,
     turn_pause_ms=None,
     ambience_crossfade_ms=150,
-    ambience_gain_db=-24.0,
+    ambience_gain_db=-2.0,
     ambience_mode="under_dialogue",
     ambience_duck_db=-16.0,
     diagnostics=None,
@@ -794,46 +805,59 @@ def mix_authored_script(
         "failure_closing",
     }
     pre_dialogue_end = 0
-    post_dialogue_end = 0
-    for cue in [*sound_effects, *music_cues]:
-        if not isinstance(cue, dict):
-            continue
-        anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
-        if anchor not in pre_dialogue_anchors | post_dialogue_anchors:
-            continue
-        audio = cue.get("audio")
-        if not isinstance(audio, bytes):
-            continue
-        try:
-            cue_length = len(_read_master_wav(audio))
-        except AudioMixError:
-            continue
-        offset = cue.get("start_seconds", 0.0)
-        duration = cue.get("duration_seconds")
-        if (
-            isinstance(offset, bool)
-            or not isinstance(offset, (int, float))
-            or not math.isfinite(offset)
-            or offset < 0
-            or isinstance(duration, bool)
-            or (duration is not None and (
-                not isinstance(duration, (int, float))
-                or not math.isfinite(duration)
-                or duration <= 0
-            ))
-        ):
-            continue
-        cue_frames = cue_length
-        if duration is not None:
-            cue_frames = min(
-                cue_frames,
-                round(float(duration) * MASTER_SAMPLE_RATE),
-            )
-        cue_end = round(float(offset) * MASTER_SAMPLE_RATE) + cue_frames
-        if anchor in pre_dialogue_anchors:
-            pre_dialogue_end = max(pre_dialogue_end, cue_end)
-        else:
-            post_dialogue_end = max(post_dialogue_end, cue_end)
+    post_music_end = 0
+    post_sfx_end = 0
+    for kind, cues in (("sound_effect", sound_effects), ("music", music_cues)):
+        for cue in cues:
+            if not isinstance(cue, dict):
+                continue
+            anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
+            if anchor not in pre_dialogue_anchors | post_dialogue_anchors:
+                continue
+            audio = cue.get("audio")
+            if not isinstance(audio, bytes):
+                continue
+            try:
+                cue_length = len(_read_master_wav(audio))
+            except AudioMixError:
+                continue
+            offset = cue.get("start_seconds", 0.0)
+            duration = cue.get("duration_seconds")
+            if (
+                isinstance(offset, bool)
+                or not isinstance(offset, (int, float))
+                or not math.isfinite(offset)
+                or offset < 0
+                or isinstance(duration, bool)
+                or (duration is not None and (
+                    not isinstance(duration, (int, float))
+                    or not math.isfinite(duration)
+                    or duration <= 0
+                ))
+            ):
+                continue
+            cue_frames = cue_length
+            if duration is not None:
+                cue_frames = min(
+                    cue_frames,
+                    round(float(duration) * MASTER_SAMPLE_RATE),
+                )
+            cue_end = round(float(offset) * MASTER_SAMPLE_RATE) + cue_frames
+            if anchor in pre_dialogue_anchors:
+                pre_dialogue_end = max(pre_dialogue_end, cue_end)
+            elif kind == "music":
+                post_music_end = max(post_music_end, cue_end)
+            else:
+                post_sfx_end = max(post_sfx_end, cue_end)
+    post_sfx_start_offset = post_music_end + (
+        round(0.120 * MASTER_SAMPLE_RATE)
+        if post_music_end and post_sfx_end
+        else 0
+    )
+    post_dialogue_end = max(
+        post_music_end,
+        post_sfx_start_offset + post_sfx_end,
+    )
     pre_dialogue_frames = (
         pre_dialogue_end + round(0.120 * MASTER_SAMPLE_RATE)
         if pre_dialogue_end
@@ -977,6 +1001,8 @@ def mix_authored_script(
                 "kind": "ambience",
                 "status": ambience_warning,
             })
+
+    reserved_sfx_intervals = []
 
     def place_cue(cue, kind):
         if not isinstance(cue, dict):
@@ -1126,12 +1152,68 @@ def mix_authored_script(
             start = anchor_start
         elif anchor in post_dialogue_anchors:
             start = post_dialogue_start + anchor_start
+            if kind == "sound_effect":
+                start += post_sfx_start_offset
         else:
             start = pre_dialogue_frames + anchor_start
         count = len(cue_samples)
         if duration is not None:
             count = min(count, round(float(duration) * MASTER_SAMPLE_RATE))
         end = start + count
+        overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
+        requested_start = start
+        safe_gap_required = (
+            kind == "sound_effect"
+            and overlap_behavior in {"between_dialogue_only", "never_overlap_dialogue"}
+            and anchor not in pre_dialogue_anchors | post_dialogue_anchors
+        )
+        if safe_gap_required:
+            safe_end = (
+                min(len(mixed), post_dialogue_start)
+                if post_music_end
+                else len(mixed)
+            )
+            safe_gaps = []
+            gap_start = pre_dialogue_frames
+            for dialogue_start, dialogue_end in dialogue_intervals:
+                if gap_start < dialogue_start:
+                    safe_gaps.append((gap_start, min(dialogue_start, safe_end)))
+                gap_start = max(gap_start, dialogue_end)
+                if gap_start >= safe_end:
+                    break
+            if gap_start < safe_end:
+                safe_gaps.append((gap_start, safe_end))
+            scheduled_start = None
+            for gap_start, gap_end in safe_gaps:
+                candidate = max(start, gap_start)
+                if candidate >= gap_end:
+                    continue
+                for occupied_start, occupied_end in reserved_sfx_intervals:
+                    if candidate + count <= occupied_start:
+                        break
+                    if candidate < occupied_end and candidate + count > occupied_start:
+                        candidate = occupied_end
+                if candidate + count <= gap_end:
+                    scheduled_start = candidate
+                    break
+            if scheduled_start is None:
+                if essential:
+                    raise EssentialSFXError(
+                        f"Required sound-effect anchor {anchor} has no safe dialogue gap."
+                    )
+                cue_statuses.append({
+                    "kind": kind,
+                    "anchor": anchor[:80],
+                    "status": "optional_no_safe_dialogue_gap",
+                    "requested_start_seconds": round(
+                        requested_start / MASTER_SAMPLE_RATE, 3
+                    ),
+                })
+                return
+            start = scheduled_start
+            end = start + count
+            reserved_sfx_intervals.append((start, end))
+            reserved_sfx_intervals.sort()
         if end > len(mixed):
             if essential:
                 if kind == "sound_effect":
@@ -1145,7 +1227,6 @@ def mix_authored_script(
                 "status": "optional_timing_out_of_range",
             })
             return
-        overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
         speech_overlap = any(
             start < dialogue_end and end > dialogue_start
             for dialogue_start, dialogue_end in dialogue_intervals
@@ -1159,27 +1240,93 @@ def mix_authored_script(
                 "status": "optional_music_skipped_under_dialogue",
             })
             return
-        gain = gain_from_db(float(cue.get("gain_db", -18.0)))
-        duck_gain = gain_from_db(float(cue.get("duck_db", -10.0)))
+        is_underscore = kind == "music" and anchor == "underscore"
+        default_gain_db = (
+            -14.0
+            if is_underscore
+            else -16.0
+            if kind == "music"
+            else -10.0
+        )
+        gain_db = float(cue.get("gain_db", default_gain_db))
+        default_duck_db = (
+            -4.0
+            if is_underscore
+            else -2.0
+            if kind == "music"
+            else -8.0
+        )
+        duck_db = float(cue.get("duck_db", default_duck_db))
+        gain = gain_from_db(gain_db)
+        duck_gain = gain_from_db(duck_db)
+        duck_release_frames = round(0.250 * MASTER_SAMPLE_RATE)
+        duck_attack_frames = round(0.080 * MASTER_SAMPLE_RATE)
+        duck_intervals = []
+        if overlap_behavior == "duck_under_dialogue":
+            for dialogue_start, dialogue_end in dialogue_intervals:
+                if (
+                    duck_intervals
+                    and dialogue_start
+                    <= duck_intervals[-1][1] + duck_release_frames
+                ):
+                    duck_intervals[-1] = (
+                        duck_intervals[-1][0],
+                        max(duck_intervals[-1][1], dialogue_end),
+                    )
+                else:
+                    duck_intervals.append((dialogue_start, dialogue_end))
         interval_index = 0
         for offset_index in range(count):
             sample_index = start + offset_index
             while (
-                interval_index < len(dialogue_intervals)
-                and sample_index >= dialogue_intervals[interval_index][1]
+                interval_index < len(duck_intervals)
+                and sample_index
+                >= duck_intervals[interval_index][1] + duck_release_frames
             ):
                 interval_index += 1
-            speaking = (
-                interval_index < len(dialogue_intervals)
-                and dialogue_intervals[interval_index][0] <= sample_index
-                < dialogue_intervals[interval_index][1]
-            )
-            scale = duck_gain if speaking and overlap_behavior == "duck_under_dialogue" else 1.0
+            scale = 1.0
+            if interval_index < len(duck_intervals):
+                dialogue_start, dialogue_end = duck_intervals[interval_index]
+                if sample_index < dialogue_start:
+                    scale = 1.0
+                elif sample_index < dialogue_end:
+                    attack = min(
+                        duck_attack_frames,
+                        dialogue_end - dialogue_start,
+                    )
+                    if sample_index < dialogue_start + attack:
+                        position = (
+                            sample_index - dialogue_start + 1
+                        ) / max(1, attack)
+                        scale = 1.0 + (duck_gain - 1.0) * position
+                    else:
+                        scale = duck_gain
+                elif sample_index < dialogue_end + duck_release_frames:
+                    position = (
+                        sample_index - dialogue_end + 1
+                    ) / duck_release_frames
+                    scale = duck_gain + (1.0 - duck_gain) * position
             mixed[sample_index] += cue_samples[offset_index] * gain * scale
         cue_statuses.append({
             "kind": kind,
             "anchor": anchor[:80],
             "status": "mixed",
+            "asset_id": cue.get("asset_id"),
+            "revision": cue.get("revision"),
+            "gain_db": round(gain_db, 2),
+            "duck_db_under_speech": (
+                round(duck_db, 2)
+                if overlap_behavior == "duck_under_dialogue"
+                else None
+            ),
+            "effective_gain_db_under_speech": (
+                round(gain_db + duck_db, 2)
+                if overlap_behavior == "duck_under_dialogue"
+                else None
+            ),
+            "requested_start_seconds": round(
+                requested_start / MASTER_SAMPLE_RATE, 3
+            ),
             "start_seconds": round(start / MASTER_SAMPLE_RATE, 3),
             "duration_seconds": round(count / MASTER_SAMPLE_RATE, 3),
         })

@@ -113,6 +113,39 @@ class AudioLibraryTests(unittest.TestCase):
         self.assertLess(quality["rms_dbfs"], -6.23)
         self.assertLessEqual(quality["clipped_fraction"], 0.001)
 
+    def test_pcm_telephone_fallback_bandpasses_before_8khz_resampling(self):
+        samples_by_frequency = {}
+        for frequency in (100, 440, 7000):
+            source = self.root / f"{frequency}.wav"
+            destination = self.root / f"{frequency}-telephone.wav"
+            source.write_bytes(make_wav(
+                rate=24000,
+                seconds=0.8,
+                amplitude=6000,
+                frequency=frequency,
+            ))
+            self.library._wav_to_telephone(source, destination)
+            with wave.open(str(destination), "rb") as telephone:
+                self.assertEqual(telephone.getframerate(), 8000)
+                self.assertEqual(telephone.getnchannels(), 1)
+                self.assertEqual(telephone.getsampwidth(), 2)
+                samples_by_frequency[frequency] = struct.unpack(
+                    f"<{telephone.getnframes()}h",
+                    telephone.readframes(telephone.getnframes()),
+                )
+
+        def rms(samples):
+            return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+
+        speech_rms = rms(samples_by_frequency[440])
+        self.assertGreater(speech_rms, 2500)
+        self.assertLess(rms(samples_by_frequency[100]), speech_rms * 0.25)
+        self.assertLess(rms(samples_by_frequency[7000]), speech_rms * 0.2)
+        quality = self.library._inspect_telephone(
+            self.root / "440-telephone.wav"
+        )
+        self.assertLessEqual(quality["clipped_fraction"], 0.001)
+
     def test_default_seeded_library_contains_playable_save_santa_signature(self):
         library = AudioLibrary(
             self.root / "seeded",

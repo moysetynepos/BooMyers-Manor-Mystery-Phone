@@ -388,6 +388,158 @@ assert.ok(links.some((link) =>
         self.assertIn("window.setInterval(playRingtoneCycle, 3000)", JAVASCRIPT)
         self.assertIn("state?.silent_test_mode", _function_source("startRingtone"))
         self.assertIn("silent_test_mode", _function_source("testRingtone"))
+        self.assertIn(
+            "playRecordedRingtone(ringtonePlaybackGeneration, false)",
+            _function_source("testRingtone"),
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for audio playback tests.")
+    def test_incoming_ringtone_waits_for_decode_and_never_switches_mid_ring(self):
+        names = (
+            "prepareRingtone",
+            "loadRingtoneBuffer",
+            "playOfflineRingtone",
+            "playBufferedRingtone",
+            "playRecordedRingtone",
+            "startRingtone",
+            "stopRingtone",
+        )
+        functions = "\n".join(_function_source(name) for name in names)
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const decodedBuffer = { duration: 3 };
+const calls = { fetches: 0, decodes: 0, sources: [], oscillators: 0 };
+const timers = [];
+let resolveFetch;
+let failNextSource = false;
+class TestAudioContext {
+  constructor() {
+    this.state = "running";
+    this.currentTime = 0;
+    this.destination = {};
+  }
+  resume() { return Promise.resolve(); }
+  decodeAudioData() {
+    calls.decodes += 1;
+    return Promise.resolve(decodedBuffer);
+  }
+  createBufferSource() {
+    if (failNextSource) throw new Error("simulated source restart failure");
+    const listeners = {};
+    const source = {
+      buffer: null,
+      started: 0,
+      addEventListener(name, callback) { listeners[name] = callback; },
+      connect() {},
+      disconnect() {},
+      start() { this.started += 1; },
+      stop() {},
+      listeners,
+    };
+    calls.sources.push(source);
+    return source;
+  }
+  createOscillator() {
+    calls.oscillators += 1;
+    throw new Error("synthetic ringing must not start mid-call");
+  }
+}
+const window = {
+  AudioContext: TestAudioContext,
+  setTimeout(callback, delay) {
+    timers.push({ callback, delay });
+    return timers.length;
+  },
+  clearTimeout() {},
+  clearInterval() {},
+  setInterval() { throw new Error("the buffered recording owns ring cadence"); },
+};
+function fetch(url, options) {
+  calls.fetches += 1;
+  assert.equal(url, "api/boomyers/ringtone.wav");
+  assert.equal(options.credentials, "same-origin");
+  return new Promise((resolve) => { resolveFetch = resolve; });
+}
+let state = {
+  silent_test_mode: false,
+  current_delivery: {
+    destination: "home_assistant",
+    notification_target: "this_screen",
+    screen_owner_id: "screen-owner",
+  },
+};
+let pendingDelivery = null;
+let screenOwnerId = "screen-owner";
+let currentPage = "incoming";
+let ringtoneContext = null;
+let ringtoneTimer = null;
+let ringtoneOscillators = [];
+let ringtoneSources = [];
+let ringtoneMessage = "";
+let ringtoneBuffer = null;
+let ringtoneBufferPromise = null;
+let ringtonePlaybackMode = null;
+let ringtoneStartingGeneration = null;
+let ringtonePlaybackGeneration = 0;
+function render() {}
+__FUNCTIONS__
+async function flushMicrotasks() {
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+}
+async function test() {
+  startRingtone();
+  await flushMicrotasks();
+  assert.equal(calls.fetches, 1, "ring playback must fetch the recording before starting");
+  assert.equal(calls.sources.length, 0, "no partial recording may play while loading");
+  resolveFetch({
+    ok: true,
+    arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)),
+  });
+  await flushMicrotasks();
+  assert.equal(calls.decodes, 1);
+  assert.equal(calls.sources.length, 1);
+  assert.strictEqual(calls.sources[0].buffer, decodedBuffer);
+  assert.equal(calls.sources[0].started, 1);
+  assert.equal(ringtonePlaybackMode, "recorded");
+  calls.sources[0].listeners.ended();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 2000);
+  failNextSource = true;
+  timers[0].callback();
+  assert.equal(calls.sources.length, 1);
+  assert.equal(calls.fetches, 1, "ring repeats must reuse the decoded buffer");
+  assert.equal(calls.oscillators, 0, "a failed repeat must not switch to synthetic ringing");
+  assert.equal(ringtonePlaybackMode, "recorded");
+  assert.match(ringtoneMessage, /buffered ringtone stopped/);
+}
+test().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace("__FUNCTIONS__", functions)
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "ringtone-playback-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_answer_and_audio_url_changes_stop_previous_playback(self):
+        perform_action = _function_source("performAction")
+        self.assertLess(
+            perform_action.index('if (action === "answer" && !audio.paused) audio.pause();'),
+            perform_action.index('await api("api/boomyers/actions"'),
+        )
+        set_source = _function_source("setAudioSource")
+        self.assertLess(set_source.index("audio.pause()"), set_source.index("audio.src = url"))
+        self.assertNotRegex(JAVASCRIPT, r"\bnew Audio\s*\(")
 
     def test_gameplay_success_toasts_are_suppressed_without_hiding_failures(self):
         for name in (

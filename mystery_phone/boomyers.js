@@ -172,8 +172,12 @@
   let ringtoneContext = null;
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
+  let ringtoneSources = [];
   let ringtoneMessage = "";
-  let ringtoneRecording = null;
+  let ringtoneBuffer = null;
+  let ringtoneBufferPromise = null;
+  let ringtonePlaybackMode = null;
+  let ringtoneStartingGeneration = null;
   let ringtonePlaybackGeneration = 0;
 
   const node = (tag, className, text) => {
@@ -703,19 +707,46 @@
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) {
       ringtoneMessage = "Local ringtone is not supported by this browser.";
-      return;
+      return Promise.resolve(null);
     }
     try {
       ringtoneContext ||= new AudioContextClass();
-      const resumed = ringtoneContext.resume();
-      if (resumed?.catch) {
-        resumed.catch(() => {
+      return Promise.resolve(ringtoneContext.resume()).then(
+        () => ringtoneContext,
+        () => {
           ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-        });
-      }
+          return null;
+        },
+      );
     } catch {
       ringtoneMessage = "Local ringtone could not start. Use the on-screen Answer control.";
+      return Promise.resolve(null);
     }
+  }
+
+  function loadRingtoneBuffer() {
+    if (ringtoneBuffer) return Promise.resolve(ringtoneBuffer);
+    if (ringtoneBufferPromise) return ringtoneBufferPromise;
+    if (!ringtoneContext?.decodeAudioData || typeof fetch !== "function") {
+      return Promise.reject(new Error("Buffered ringtone playback is unavailable."));
+    }
+    ringtoneBufferPromise = fetch("api/boomyers/ringtone.wav", {
+      credentials: "same-origin",
+      cache: "force-cache",
+    }).then((response) => {
+      if (!response.ok) throw new Error("The local ringtone could not be loaded.");
+      return response.arrayBuffer();
+    }).then((content) => ringtoneContext.decodeAudioData(content)).then((buffer) => {
+      if (!buffer || !Number.isFinite(buffer.duration) || buffer.duration <= 0) {
+        throw new Error("The local ringtone recording is invalid.");
+      }
+      ringtoneBuffer = buffer;
+      return buffer;
+    }).catch((error) => {
+      ringtoneBufferPromise = null;
+      throw error;
+    });
+    return ringtoneBufferPromise;
   }
 
   function playRingtoneBell(when) {
@@ -776,18 +807,19 @@
 
   function playOfflineRingtone(generation, repeat) {
     if (generation !== ringtonePlaybackGeneration) return;
-    prepareRingtone();
     const showBlocked = () => {
       if (generation !== ringtonePlaybackGeneration) return;
       ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
       if (currentPage === "incoming") render();
     };
-    if (!ringtoneContext?.resume) {
-      showBlocked();
-      return;
-    }
-    ringtoneContext.resume().then(() => {
+    prepareRingtone().then((context) => {
       if (generation !== ringtonePlaybackGeneration) return;
+      if (!context || context.state !== "running") {
+        showBlocked();
+        return;
+      }
+      ringtoneStartingGeneration = null;
+      ringtonePlaybackMode = "synthetic";
       ringtoneMessage = "Local offline ringtone is playing on this device.";
       playRingtoneCycle();
       if (repeat) ringtoneTimer = window.setInterval(playRingtoneCycle, 3000);
@@ -795,56 +827,59 @@
     }).catch(showBlocked);
   }
 
-  function playRecordedRingtone(generation, repeat) {
-    let recording;
-    try {
-      recording = new Audio("api/boomyers/ringtone.wav");
-    } catch {
-      playOfflineRingtone(generation, repeat);
-      return;
+  function playBufferedRingtone(generation, repeat, buffer) {
+    if (generation !== ringtonePlaybackGeneration) return;
+    if (!ringtoneContext || ringtoneContext.state !== "running") {
+      throw new Error("Browser audio is blocked.");
     }
-    ringtoneRecording = recording;
-    recording.preload = "auto";
-    recording.addEventListener("error", () => {
-      if (
-        generation !== ringtonePlaybackGeneration
-        || ringtoneRecording !== recording
-      ) return;
-      ringtoneRecording = null;
-      playOfflineRingtone(generation, repeat);
-    }, { once: true });
-    recording.addEventListener("ended", () => {
-      if (
-        !repeat
-        || generation !== ringtonePlaybackGeneration
-        || ringtoneRecording !== recording
-      ) return;
+    const source = ringtoneContext.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ringtoneContext.destination);
+    ringtoneSources.push(source);
+    source.addEventListener("ended", () => {
+      ringtoneSources = ringtoneSources.filter((item) => item !== source);
+      source.disconnect();
+      if (!repeat || generation !== ringtonePlaybackGeneration) return;
       ringtoneTimer = window.setTimeout(() => {
         ringtoneTimer = null;
         if (generation !== ringtonePlaybackGeneration) return;
-        recording.currentTime = 0;
-        Promise.resolve(recording.play()).catch(() => {
-          if (generation !== ringtonePlaybackGeneration) return;
-          ringtoneRecording = null;
-          playOfflineRingtone(generation, true);
-        });
+        try {
+          playBufferedRingtone(generation, true, buffer);
+        } catch {
+          ringtoneMessage = "The buffered ringtone stopped. Use the on-screen controls.";
+          if (currentPage === "incoming") render();
+        }
       }, 2000);
-    });
-    Promise.resolve(recording.play()).then(() => {
-      if (generation !== ringtonePlaybackGeneration) {
-        recording.pause();
+    }, { once: true });
+    source.start();
+    ringtoneStartingGeneration = null;
+    ringtonePlaybackMode = "recorded";
+    ringtoneMessage = repeat
+      ? "The fully buffered Sound Archive twin-bell recording is playing on this device."
+      : "Playing one fully buffered Sound Archive twin-bell recording.";
+    if (currentPage === "incoming") render();
+  }
+
+  function playRecordedRingtone(generation, repeat) {
+    if (generation !== ringtonePlaybackGeneration) return;
+    ringtoneStartingGeneration = generation;
+    prepareRingtone().then((context) => {
+      if (generation !== ringtonePlaybackGeneration) return null;
+      if (!context || context.state !== "running") {
+        throw new Error("Browser audio is blocked.");
+      }
+      return loadRingtoneBuffer();
+    }).then((buffer) => {
+      if (generation !== ringtonePlaybackGeneration || !buffer) return;
+      playBufferedRingtone(generation, repeat, buffer);
+    }).catch(() => {
+      if (generation !== ringtonePlaybackGeneration) return;
+      if (ringtonePlaybackMode === "recorded") {
+        ringtoneStartingGeneration = null;
+        ringtoneMessage = "The buffered ringtone stopped. Use the on-screen controls.";
+        if (currentPage === "incoming") render();
         return;
       }
-      ringtoneMessage = repeat
-        ? "The local Sound Archive twin-bell recording is playing on this device."
-        : "Playing one local Sound Archive twin-bell recording.";
-      if (currentPage === "incoming") render();
-    }).catch(() => {
-      if (
-        generation !== ringtonePlaybackGeneration
-        || ringtoneRecording !== recording
-      ) return;
-      ringtoneRecording = null;
       playOfflineRingtone(generation, repeat);
     });
   }
@@ -870,6 +905,10 @@
           : "This screen does not own the incoming call; use the on-screen controls.";
       return;
     }
+    if (
+      ringtonePlaybackMode
+      || ringtoneStartingGeneration === ringtonePlaybackGeneration
+    ) return;
     stopRingtone(false);
     playRecordedRingtone(ringtonePlaybackGeneration, true);
   }
@@ -944,17 +983,21 @@
 
   function stopRingtone(clearMessage = true) {
     ringtonePlaybackGeneration += 1;
+    ringtonePlaybackMode = null;
+    ringtoneStartingGeneration = null;
     if (ringtoneTimer !== null) {
       window.clearInterval(ringtoneTimer);
       window.clearTimeout(ringtoneTimer);
       ringtoneTimer = null;
     }
-    if (ringtoneRecording) {
-      ringtoneRecording.pause();
-      ringtoneRecording.removeAttribute("src");
-      ringtoneRecording.load();
-      ringtoneRecording = null;
+    for (const source of ringtoneSources) {
+      try {
+        source.stop();
+      } catch {
+        // The source may already have ended.
+      }
     }
+    ringtoneSources = [];
     for (const oscillator of ringtoneOscillators) {
       try {
         oscillator.stop();
@@ -1133,6 +1176,7 @@
       return;
     }
     if (url !== currentAudioUrl) {
+      if (!audio.paused) audio.pause();
       currentAudioUrl = url;
       playbackMessage = "";
       playbackErrorMessage = "";
@@ -2084,6 +2128,7 @@
     }
     try {
       if (!state) await loadState();
+      if (action === "answer" && !audio.paused) audio.pause();
       const actionId = createActionId();
       const result = await api("api/boomyers/actions", {
         method: "POST",

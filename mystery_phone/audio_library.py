@@ -434,7 +434,11 @@ def _offline_foley_metadata(variant):
             "Original locally synthesized Foley for reviewed, prepared adventures."
         ),
         "prohibited_uses": [],
-        "default_gain_db": -18.0,
+        "default_gain_db": (
+            -2.0
+            if variant["category"] in {"ambience", "weather"}
+            else -10.0
+        ),
         "loop_suitable": False,
         "fade_preferences": {"in_seconds": 0.03, "out_seconds": 0.08},
         "speech_overlap_behavior": "between_dialogue_only",
@@ -1219,6 +1223,26 @@ class AudioLibrary:
                 round(frame_count * TELEPHONE_FORMAT["sample_rate_hz"] / rate),
             )
             bytes_per_frame = channels * sample_width
+
+            def coefficients(cutoff_hz, highpass):
+                omega = 2 * math.pi * cutoff_hz / rate
+                cosine = math.cos(omega)
+                alpha = math.sin(omega) / (2 * math.sqrt(0.5))
+                a0 = 1 + alpha
+                if highpass:
+                    b0 = (1 + cosine) / (2 * a0)
+                    b1 = -(1 + cosine) / a0
+                    b2 = b0
+                else:
+                    b0 = (1 - cosine) / (2 * a0)
+                    b1 = (1 - cosine) / a0
+                    b2 = b0
+                return b0, b1, b2, -2 * cosine / a0, (1 - alpha) / a0
+
+            highpass = coefficients(280, True)
+            lowpass = coefficients(min(3400, rate * 0.45), False)
+            high_x1 = high_x2 = high_y1 = high_y2 = 0.0
+            low_x1 = low_x2 = low_y1 = low_y2 = 0.0
             previous = None
             source_index = -1
             output_index = 0
@@ -1248,7 +1272,25 @@ class AudioLibrary:
                             else:
                                 sample = struct.unpack("<i", sample_bytes)[0] >> 16
                             total += sample
-                        current = int(total / channels)
+                        mono = total / channels
+                        filtered = (
+                            highpass[0] * mono
+                            + highpass[1] * high_x1
+                            + highpass[2] * high_x2
+                            - highpass[3] * high_y1
+                            - highpass[4] * high_y2
+                        )
+                        high_x2, high_x1 = high_x1, mono
+                        high_y2, high_y1 = high_y1, filtered
+                        current = (
+                            lowpass[0] * filtered
+                            + lowpass[1] * low_x1
+                            + lowpass[2] * low_x2
+                            - lowpass[3] * low_y1
+                            - lowpass[4] * low_y2
+                        )
+                        low_x2, low_x1 = low_x1, filtered
+                        low_y2, low_y1 = low_y1, current
                         source_index += 1
                         while output_index < output_count:
                             position = (
@@ -1880,7 +1922,17 @@ class AudioLibrary:
             ),
             "prohibited_uses": prohibited_uses,
             "default_gain_db": _finite_number(
-                metadata.get("default_gain_db", previous.get("default_gain_db", -18.0)),
+                metadata.get(
+                    "default_gain_db",
+                    previous.get(
+                        "default_gain_db",
+                        -16.0
+                        if category in {"music", "musical_transition"}
+                        else -2.0
+                        if category in {"ambience", "weather"}
+                        else -10.0,
+                    ),
+                ),
                 "Default gain",
                 -36.0,
                 6.0,
@@ -1971,8 +2023,11 @@ class AudioLibrary:
                     "owner_supplied": False,
                     "default_gain_db": (
                         -6.0 if seed["category"] == "puzzle_sound"
-                        else -24.0 if seed["category"] == "music"
-                        else -18.0
+                        else -16.0
+                        if seed["category"] in {"music", "musical_transition"}
+                        else -2.0
+                        if seed["category"] in {"ambience", "weather"}
+                        else -10.0
                     ),
                     "fade_preferences": {"in_seconds": 0.05, "out_seconds": 0.1},
                     "suggested_duration_limits": {

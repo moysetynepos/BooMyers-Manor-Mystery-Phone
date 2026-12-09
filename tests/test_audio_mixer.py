@@ -182,7 +182,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         )
         self.assertTrue(all(cue["status"] == "mixed" for cue in diagnostics["cues"]))
 
-        turn = [{"audio": _wav()}]
+        turn = [{"audio": _wav()}, {"audio": _wav()}]
         invalid_cues = [
             {"audio": None},
             {"audio": b"not a wav"},
@@ -225,7 +225,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         self.assertEqual(diagnostics["cues"][0]["status"], "optional_silent")
 
     def test_sfx_countable_groups_match_validated_event_groups_not_only_sum(self):
-        turn = [{"audio": _wav()}]
+        turn = [{"audio": _wav()}, {"audio": _wav()}]
         matched = {}
         mix_authored_script(
             turn,
@@ -237,6 +237,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
                 "expected_count": 3,
                 "expected_event_groups": [1, 2],
             }],
+            turn_gap_ms=300,
             diagnostics=matched,
         )
         self.assertEqual(matched["cues"][0]["status"], "mixed")
@@ -252,6 +253,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
                     "expected_count": 3,
                     "expected_event_groups": [2, 1],
                 }],
+                turn_gap_ms=300,
             )
 
     def test_optional_missing_sfx_warns(self):
@@ -285,6 +287,102 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             "optional_music_skipped_under_dialogue",
         )
 
+    def test_multiple_timed_sfx_use_safe_dialogue_gaps_at_audible_gain(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [
+                {"audio": _wav(0.1, amplitude=6000)},
+                {"audio": _wav(0.1, amplitude=6000)},
+                {"audio": _wav(0.1, amplitude=6000)},
+            ],
+            turn_gap_ms=600,
+            sound_effects=[
+                {
+                    "audio": _wav(0.05, frequency=880, amplitude=6000),
+                    "asset_id": f"test.sfx.cue_{index}",
+                    "revision": 1,
+                    "anchor_id": "between_segments",
+                    "start_seconds": start,
+                    "speech_overlap_behavior": "between_dialogue_only",
+                }
+                for index, start in enumerate((0.0, 0.0, 0.75), start=1)
+            ],
+            diagnostics=diagnostics,
+        )
+        cues = diagnostics["cues"]
+        self.assertEqual([cue["status"] for cue in cues], ["mixed"] * 3)
+        self.assertEqual([cue["gain_db"] for cue in cues], [-10.0] * 3)
+        self.assertEqual(
+            [cue["start_seconds"] for cue in cues],
+            [0.1, 0.15, 0.8],
+        )
+        self.assertTrue(all(
+            cues[index]["start_seconds"] + cues[index]["duration_seconds"]
+            <= cues[index + 1]["start_seconds"] + 1e-6
+            for index in range(len(cues) - 1)
+        ))
+        samples = _read_samples(output)
+        speech_rms = _rms(samples[:round(0.1 * MASTER_SAMPLE_RATE)])
+        effect_start = round(0.12 * MASTER_SAMPLE_RATE)
+        effect_end = round(0.14 * MASTER_SAMPLE_RATE)
+        effect_rms = _rms(samples[effect_start:effect_end])
+        self.assertGreater(effect_rms / speech_rms, 0.25)
+        self.assertLess(effect_rms / speech_rms, 0.38)
+
+    def test_essential_mid_scene_sfx_fails_when_no_full_safe_gap_exists(self):
+        with self.assertRaises(EssentialSFXError):
+            mix_authored_script(
+                [{"audio": _wav(0.1)}],
+                sound_effects=[{
+                    "audio": _wav(0.15, frequency=880),
+                    "anchor_id": "between_segments",
+                    "essential": True,
+                    "start_seconds": 0,
+                    "speech_overlap_behavior": "never_overlap_dialogue",
+                }],
+            )
+
+    def test_underscore_music_ducks_to_minus_18_db_and_swells_in_pauses(self):
+        turns = [
+            {"audio": _wav(0.3, amplitude=6000)},
+            {"audio": _wav(0.3, amplitude=6000)},
+        ]
+        speech_only = _read_samples(mix_authored_script(turns, turn_gap_ms=600))
+        diagnostics = {}
+        mixed = _read_samples(mix_authored_script(
+            turns,
+            turn_gap_ms=600,
+            music_cues=[{
+                "audio": _wav(1.2, frequency=880, amplitude=6000),
+                "asset_id": "test.music.underscore",
+                "revision": 1,
+                "anchor_id": "underscore",
+                "start_seconds": 0,
+                "duration_seconds": 1.2,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        ))
+        cue = diagnostics["cues"][0]
+        self.assertEqual(cue["gain_db"], -14.0)
+        self.assertEqual(cue["duck_db_under_speech"], -4.0)
+        self.assertEqual(cue["effective_gain_db_under_speech"], -18.0)
+        music_contribution = [
+            mixed[index] - speech_only[index]
+            for index in range(len(speech_only))
+        ]
+        voice_rms = _rms(speech_only[:round(0.3 * MASTER_SAMPLE_RATE)])
+        under_start = round(0.12 * MASTER_SAMPLE_RATE)
+        under_end = round(0.25 * MASTER_SAMPLE_RATE)
+        pause_start = round(0.65 * MASTER_SAMPLE_RATE)
+        pause_end = round(0.8 * MASTER_SAMPLE_RATE)
+        under_ratio = _rms(music_contribution[under_start:under_end]) / voice_rms
+        pause_ratio = _rms(music_contribution[pause_start:pause_end]) / voice_rms
+        self.assertGreater(under_ratio, 0.10)
+        self.assertLess(under_ratio, 0.15)
+        self.assertGreater(pause_ratio, under_ratio * 1.4)
+        self.assertLess(pause_ratio, 0.24)
+
     def test_opening_and_closing_cues_extend_the_master_timeline(self):
         diagnostics = {}
         output = mix_authored_script(
@@ -316,7 +414,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             diagnostics=diagnostics,
         )
         with wave.open(io.BytesIO(output), "rb") as rendered:
-            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 0.84, places=3)
+            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 1.01, places=3)
         statuses = {
             (cue["kind"], cue["anchor"]): cue
             for cue in diagnostics["cues"]
@@ -325,6 +423,16 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         self.assertEqual(statuses[("music", "success_closing")]["start_seconds"], 0.54)
         self.assertEqual(statuses[("sound_effect", "scene_opening")]["status"], "mixed")
         self.assertEqual(statuses[("sound_effect", "scene_ending")]["status"], "mixed")
+        self.assertAlmostEqual(
+            statuses[("sound_effect", "scene_ending")]["start_seconds"],
+            0.96,
+            places=3,
+        )
+        self.assertLess(
+            statuses[("music", "success_closing")]["start_seconds"]
+            + statuses[("music", "success_closing")]["duration_seconds"],
+            statuses[("sound_effect", "scene_ending")]["start_seconds"],
+        )
 
 
 if __name__ == "__main__":
