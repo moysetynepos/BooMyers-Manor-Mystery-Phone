@@ -1,10 +1,12 @@
 import base64
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import tempfile
 import time
 import threading
@@ -745,6 +747,7 @@ class BatchProducerTests(unittest.TestCase):
             "transition": (1, 4, "directory"),
             "motif": (1, 4, "directory"),
             "sting": (1, 4, "directory"),
+            "underscore": (1, 180, "directory"),
             "success_closing": (5, 12, "ending:success"),
             "failure_closing": (3, 10, "ending:failure:1"),
         }
@@ -946,6 +949,31 @@ class BatchProducerTests(unittest.TestCase):
                     "essential": True,
                 },
             },
+            "sfx_cues": [
+                {
+                    "event_id": "ending:success",
+                    "asset_id": asset_id,
+                    "revision": 1,
+                    "start_seconds": 0.1,
+                    "duration_seconds": 0.05,
+                    "essential": True,
+                },
+                {
+                    "event_id": "ending:success",
+                    "asset_id": asset_id,
+                    "revision": 1,
+                    "start_seconds": 0.2,
+                    "duration_seconds": 0.05,
+                    "essential": True,
+                },
+            ],
+            "music_cues": [{
+                "event_id": "ending:success",
+                "cue_type": "success_closing",
+                "start_seconds": 0,
+                "duration_seconds": 5,
+                "prompt": "A brief original, restrained victory closing.",
+            }],
         }
         self.assertEqual(
             self.store.asset_usage_counts().get(asset_id, {}).get("usage_count", 0),
@@ -969,7 +997,7 @@ class BatchProducerTests(unittest.TestCase):
         opening = next(
             call for call in mixer.call_args_list
             if any(
-                cue.get("asset_id") == asset_id
+                cue.get("anchor_id") == "scene_opening"
                 for cue in call.kwargs["sound_effects"]
             )
         )
@@ -988,9 +1016,11 @@ class BatchProducerTests(unittest.TestCase):
             and item.get("status") == "mixed"
             for item in opening.kwargs["diagnostics"]["cues"]
         ))
+        usage = self.store.asset_usage_counts()[asset_id]
+        self.assertEqual(usage["usage_count"], 1)
         self.assertEqual(
-            self.store.asset_usage_counts()[asset_id]["usage_count"],
-            1,
+            usage["used_in_adventures"],
+            [adventure["adventure_id"]],
         )
         imported = self.store._read_registry()["adventures"][
             adventure["adventure_id"]
@@ -1007,6 +1037,34 @@ class BatchProducerTests(unittest.TestCase):
                 packaged_adventure["shared_assets"][0]["asset_id"],
                 asset_id,
             )
+            review = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+            success_cues = review["mixed_cues"]["ending:success"]
+            timed_effects = [
+                cue for cue in success_cues
+                if cue.get("kind") == "sound_effect"
+                and cue.get("asset_id") == asset_id
+            ]
+            self.assertEqual(len(timed_effects), 2)
+            self.assertTrue(all(cue["gain_db"] == -10.0 for cue in timed_effects))
+            self.assertLessEqual(
+                timed_effects[0]["start_seconds"]
+                + timed_effects[0]["duration_seconds"],
+                timed_effects[1]["start_seconds"] + 1e-6,
+            )
+            closing_music = next(
+                cue for cue in success_cues
+                if cue.get("kind") == "music"
+                and cue.get("anchor") == "success_closing"
+            )
+            self.assertTrue(all(
+                cue["start_seconds"] + cue["duration_seconds"]
+                <= closing_music["start_seconds"] + 1e-6
+                for cue in timed_effects
+            ))
+            self.assertEqual(closing_music["gain_db"], -16.0)
+            self.assertEqual(closing_music["effective_gain_db_under_speech"], -18.0)
             for name in archive.namelist():
                 if name.startswith("audio/") and name.endswith(".wav"):
                     with wave.open(io.BytesIO(archive.read(name)), "rb") as wav:
@@ -2182,6 +2240,8 @@ class BatchProducerTests(unittest.TestCase):
                 item["status"] == "valid"
                 for item in review["quality_measurements"].values()
             ))
+            self.assertTrue(review["mixed_cues"]["opening"])
+            self.assertTrue(review["mixed_cues"]["directory"])
             wav_names = [
                 name
                 for name in archive.namelist()
@@ -2193,6 +2253,117 @@ class BatchProducerTests(unittest.TestCase):
                     self.assertEqual(wav.getframerate(), 8000)
                     self.assertEqual(wav.getnchannels(), 1)
                     self.assertEqual(wav.getsampwidth(), 2)
+
+    def test_telephone_bandpass_preserves_audible_sfx_and_ducked_underscore(self):
+        turns = [
+            {"audio": audio_library._pcm_wav_bytes(
+                [
+                    int(6000 * math.sin(2 * math.pi * 440 * index / 24000))
+                    for index in range(7200)
+                ],
+                sample_rate=24000,
+            )},
+            {"audio": audio_library._pcm_wav_bytes(
+                [
+                    int(6000 * math.sin(2 * math.pi * 440 * index / 24000))
+                    for index in range(7200)
+                ],
+                sample_rate=24000,
+            )},
+        ]
+        music = audio_library._pcm_wav_bytes(
+            [
+                int(6000 * math.sin(2 * math.pi * 1200 * index / 24000))
+                for index in range(28800)
+            ],
+            sample_rate=24000,
+        )
+        effect = audio_library._pcm_wav_bytes(
+            [
+                int(6000 * math.sin(2 * math.pi * 880 * index / 24000))
+                for index in range(1200)
+            ],
+            sample_rate=24000,
+        )
+        underscore = {
+            "audio": music,
+            "anchor_id": "underscore",
+            "start_seconds": 0,
+            "duration_seconds": 1.2,
+            "speech_overlap_behavior": "duck_under_dialogue",
+        }
+        speech_only = audio_mixer.mix_authored_script(turns, turn_gap_ms=600)
+        with_music = audio_mixer.mix_authored_script(
+            turns,
+            turn_gap_ms=600,
+            music_cues=[underscore],
+        )
+        diagnostics = {}
+        with_effect = audio_mixer.mix_authored_script(
+            turns,
+            turn_gap_ms=600,
+            sound_effects=[{
+                "audio": effect,
+                "asset_id": "test.sfx.mid_scene_bell",
+                "revision": 1,
+                "anchor_id": "between_segments",
+                "start_seconds": 0.32,
+                "speech_overlap_behavior": "between_dialogue_only",
+            }],
+            music_cues=[underscore],
+            diagnostics=diagnostics,
+        )
+        telephone_speech = self.producer._fallback_telephone(speech_only, 0)
+        telephone_music = self.producer._fallback_telephone(with_music, 0)
+        telephone_full = self.producer._fallback_telephone(with_effect, 0)
+        quality = self.producer._inspect_final_telephone(telephone_full)
+        self.assertEqual(quality["status"], "valid")
+        self.assertLessEqual(quality["clipped_fraction"], 0.001)
+        effect_diagnostic = next(
+            cue for cue in diagnostics["cues"]
+            if cue["kind"] == "sound_effect"
+        )
+        self.assertEqual(effect_diagnostic["status"], "mixed")
+        self.assertEqual(effect_diagnostic["gain_db"], -10.0)
+        music_diagnostic = next(
+            cue for cue in diagnostics["cues"]
+            if cue["kind"] == "music"
+        )
+        self.assertEqual(music_diagnostic["gain_db"], -14.0)
+        self.assertEqual(music_diagnostic["effective_gain_db_under_speech"], -18.0)
+
+        def samples(content):
+            with wave.open(io.BytesIO(content), "rb") as wav:
+                return list(struct.unpack(
+                    f"<{wav.getnframes()}h",
+                    wav.readframes(wav.getnframes()),
+                ))
+
+        speech_samples = samples(telephone_speech)
+        music_samples = samples(telephone_music)
+        full_samples = samples(telephone_full)
+
+        def rms(values):
+            return (sum(value * value for value in values) / len(values)) ** 0.5
+
+        speech_rms = rms(speech_samples[800:2000])
+        music_under = rms([
+            music_samples[index] - speech_samples[index]
+            for index in range(960, 2000)
+        ]) / speech_rms
+        music_pause = rms([
+            music_samples[index] - speech_samples[index]
+            for index in range(4800, 6000)
+        ]) / speech_rms
+        effect_rms = rms([
+            full_samples[index] - music_samples[index]
+            for index in range(2600, 2920)
+        ]) / speech_rms
+        self.assertGreater(music_under, 0.08)
+        self.assertLess(music_under, 0.18)
+        self.assertGreater(music_pause, music_under * 1.4)
+        self.assertGreater(effect_rms, 0.25)
+        self.assertLess(effect_rms, 0.38)
 
     def test_mock_cache_isolated_from_execute_and_provider_is_job_local(self):
         mock_provider = MockAudioProvider()

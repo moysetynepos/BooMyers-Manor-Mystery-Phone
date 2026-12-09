@@ -68,14 +68,21 @@ approval.
 
 Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
 `transition`/`motif`/`sting` (1–4 seconds), `success_closing` (5–12 seconds),
-or `failure_closing` (3–10 seconds). The seven SFX anchors are
-`scene_opening`, `before_dialogue`, `between_segments`, `character_arrival`,
-`after_dialogue`, `scene_ending`, and `dramatic_interruption`. Dialogue pauses
-default to 300 ms and are configurable. When a music cue overlaps dialogue,
-it is mixed beneath speech with a 10 dB duck by default; its authored gain is
-applied before ducking. Looped ambience uses an equal-power 150 ms crossfade
-and supports either ducked under-dialogue playback or between-dialogue-only
-playback in gaps longer than 600 ms.
+`failure_closing` (3–10 seconds), or `underscore` (1–180 seconds). The seven
+SFX anchors are `scene_opening`, `before_dialogue`, `between_segments`,
+`character_arrival`, `after_dialogue`, `scene_ending`, and
+`dramatic_interruption`. Dialogue pauses default to 300 ms and are
+configurable. Keep object-based `sfx_anchors` for the existing seven slots;
+`production.sfx_cues` can add multiple timed cues using
+`{event_id, asset_id, revision, start_seconds, gain_db, essential}` and an
+optional `duration_seconds`. Each cue is pinned to its library revision.
+Default sound-effect gain is -10 dB. Conventional music defaults to -16 dB
+with a -2 dB speech duck; an `underscore` defaults to -14 dB with a -4 dB
+duck, for an effective -18 dB under dialogue. Looped ambience uses an
+equal-power 150 ms crossfade and supports either ducked under-dialogue
+playback or between-dialogue-only playback in gaps longer than 600 ms.
+`sources/production-review-report.json` records per-event mixed cue status,
+asset revision, placement, and gain before the prepared package is imported.
 
 The reviewed source may carry these instructions in a root-level `production`
 object. Calling `create_plan(adventure)` or submitting that adventure directly
@@ -455,8 +462,11 @@ Incoming calls use a separate locally synthesized 1930s/1940s British GPO
 twin-bell WAV. It is a three-second 8 kHz mono 16-bit PCM cycle with 0.40 s
 ring, 0.20 s pause, 0.40 s ring, and 2.00 s pause. The endpoint generates and
 validates this ringtone directly rather than reading a music or Foley asset
-from the library, and sends it with `Cache-Control: no-store`. The Web Audio
-bell remains only as the browser playback-failure fallback.
+from the library, and sends it with `Cache-Control: no-store`. The browser
+fetches and decodes the complete recording before the first ring, then reuses
+that buffer for every repeat. If preparation fails, the local Web Audio bell
+may be selected before ringing starts; playback never changes ringtone styles
+mid-call.
 
 The paid Lyria Foley generator panel and catalog/job routes have been removed;
 `POST /api/audio-library/generate-presets` returns HTTP 410 without parsing a
@@ -470,8 +480,9 @@ adventures using an asset, while `used_in_adventures` lists each adventure ID;
 repeated references within one adventure count once. The Sound Archive shows
 both and offers least-used, most-used, and title sorting.
 
-The authored batch plan validates every pinned `production.sfx_anchors` and
-`shared_assets` reference against the current enabled Sound Archive revision.
+The authored batch plan validates every pinned `production.sfx_anchors`,
+`production.sfx_cues`, and `shared_assets` reference against the current
+enabled Sound Archive revision.
 It checks again before starting or resuming production, before any provider
 request can run. Errors identify the source field and suggest close valid IDs
 with their revisions; a failed check does not start paid synthesis.
