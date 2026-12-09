@@ -22,7 +22,7 @@ from mystery_phone.provider_audio import BillingUncertainTimeoutError
 
 
 def _wav(sample_rate, duration_seconds, amplitude=3000):
-    frame_count = sample_rate * duration_seconds
+    frame_count = round(sample_rate * duration_seconds)
     pcm = struct.pack(
         f"<{frame_count}h",
         *(
@@ -222,6 +222,52 @@ class LyriaPresetTests(unittest.TestCase):
             },
         )
 
+    def test_uncertain_retry_skips_existing_assets_without_regenerating_them(self):
+        manager = self.server.lyria_presets
+        existing_id = "shared.ringtone.rotary_twin_bell"
+        uncertain_id = "christmas.sfx.festive_chime_swell"
+        existing_preset = audio_management.LYRIA_PRESET_BY_ID[existing_id]
+        self.library.add_recording(
+            existing_id,
+            _wav(8000, 3),
+            f"{existing_id}.wav",
+            manager._asset_metadata(existing_preset),
+            approval_status="approved",
+        )
+        self.server.lyria_presets._save_journal({
+            "schema_version": 1,
+            "presets": {
+                uncertain_id: {
+                    "status": "billing_uncertain",
+                    "job_id": "3" * 32,
+                    "request_count": 1,
+                    "max_requests": 1,
+                }
+            },
+        })
+        body = {
+            "preset_ids": [existing_id, uncertain_id],
+            "approve_paid_spend": True,
+            "max_requests": 1,
+            "regenerate": False,
+            "retry_billing_uncertain": True,
+        }
+
+        with patch("mystery_phone.audio_management.threading.Thread") as thread:
+            job = manager.start(body)
+
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(
+            [item["status"] for item in job["items"]],
+            ["skipped_existing", "pending"],
+        )
+        self.assertEqual(job["estimated_cost_usd"], 0.04)
+        worker_args = thread.call_args.kwargs["args"]
+        self.assertEqual(worker_args[1], [uncertain_id])
+        self.assertEqual(worker_args[2], [])
+        self.assertFalse(worker_args[3])
+        self.assertTrue(worker_args[4])
+
     def test_generation_requires_explicit_approval_and_request_ceiling(self):
         base = {
             "preset_id": "shared.ringtone.rotary_twin_bell",
@@ -380,6 +426,90 @@ class LyriaPresetTests(unittest.TestCase):
         self.assertTrue(generated["generated"])
         self.assertTrue(generated["approved"])
         self.assertEqual(generated["estimated_request_count"], 0)
+
+    def test_rounded_duration_clips_save_normalized_telephone_wav(self):
+        preset_ids = [
+            "shared.ringtone.rotary_twin_bell",
+            "christmas.sfx.festive_chime_swell",
+        ]
+        output_durations = [2.99, 3.02]
+        generated_inputs = []
+        saved_assets = {}
+        source_wav = _wav(24000, 3)
+        manager = self.server.lyria_presets
+        original_save_asset = manager._save_asset
+
+        def fake_ffmpeg(command, **kwargs):
+            duration = output_durations[len(generated_inputs)]
+            destination = Path(command[-1])
+            destination.write_bytes(_wav(8000, duration))
+            generated_inputs.append(duration)
+            return SimpleNamespace(returncode=0)
+
+        def normalize_telephone(content):
+            with wave.open(io.BytesIO(content), "rb") as recording:
+                duration = recording.getnframes() / recording.getframerate()
+            telephone_wav = _wav(8000, duration, amplitude=4500)
+            return telephone_wav, {
+                "status": "valid",
+                "telephone_gain_db": -12.0,
+            }
+
+        def capture_save_asset(
+            preset_id, content, preset, quality, telephone_gain_db=0.0
+        ):
+            saved_assets[preset_id] = (content, telephone_gain_db)
+            return original_save_asset(
+                preset_id,
+                content,
+                preset,
+                quality,
+                telephone_gain_db=telephone_gain_db,
+            )
+
+        self.pipeline._telephone_derivative = normalize_telephone
+        with (
+            patch.object(
+                audio_management.GeminiAudioProvider,
+                "generate_music",
+                return_value=source_wav,
+            ) as provider,
+            patch(
+                "mystery_phone.audio_management.subprocess.run",
+                side_effect=fake_ffmpeg,
+            ),
+            patch.object(
+                manager, "_save_asset", side_effect=capture_save_asset
+            ),
+        ):
+            status, content = self._request(
+                "POST",
+                "/api/audio-library/generate-presets",
+                {
+                    "preset_ids": preset_ids,
+                    "approve_paid_spend": True,
+                    "max_requests": 2,
+                },
+            )
+            self.assertIn(status, {200, 202})
+            job = self._wait_for_job(json.loads(content)["job_id"])
+
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(generated_inputs, output_durations)
+        self.assertEqual(set(saved_assets), set(preset_ids))
+        for preset_id, duration in zip(preset_ids, output_durations):
+            self.assertEqual(
+                saved_assets[preset_id],
+                (_wav(8000, duration, amplitude=4500), 0.0),
+            )
+            limits = manager._asset_metadata(
+                audio_management.LYRIA_PRESET_BY_ID[preset_id]
+            )["suggested_duration_limits"]
+            self.assertEqual(limits, {
+                "minimum_seconds": 2.0,
+                "maximum_seconds": 4.0,
+            })
+        self.assertEqual(provider.call_count, 2)
 
     def test_saved_provider_audio_recovers_locally_after_ffmpeg_failure(self):
         source_wav = _wav(24000, 3)

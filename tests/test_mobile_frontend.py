@@ -177,6 +177,51 @@ for (const status of [null, "active", "paused"]) {
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JavaScript execution.")
+    def test_billing_uncertain_retry_does_not_enable_regeneration(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+let submitted;
+const context = {
+  lyriaPresetSpendApproved: true,
+  lyriaPresetMaxRequests: 9,
+  lyriaPresetRegenerate: false,
+  lyriaPresetRetryUncertain: true,
+  lyriaPresetJob: null,
+  currentPage: "sound-archive",
+  api: async (path, options) => {
+    assert.equal(path, "api/audio-library/generate-presets");
+    submitted = JSON.parse(options.body);
+    return { status: "queued", job_id: "offline-test-job" };
+  },
+  notify: () => {},
+  pollLyriaPresetJob: () => {},
+  render: () => {},
+};
+vm.createContext(context);
+(async () => {
+  await vm.runInContext(
+    `${process.argv[1]}\nstartLyriaPresetGeneration({ pack: "ringtone_and_christmas" });`,
+    context,
+    { timeout: 1000 },
+  );
+  assert.equal(submitted.retry_billing_uncertain, true);
+  assert.equal(submitted.regenerate, false);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        result = subprocess.run(
+            ["node", "-e", source, _function_source("startLyriaPresetGeneration")],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")
         cycle = _function_source("playRingtoneCycle")

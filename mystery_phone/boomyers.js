@@ -3083,7 +3083,7 @@
           ...selection,
           approve_paid_spend: true,
           max_requests: maxRequests,
-          regenerate: lyriaPresetRegenerate || lyriaPresetRetryUncertain,
+          regenerate: lyriaPresetRegenerate,
           retry_billing_uncertain: lyriaPresetRetryUncertain,
         }),
       });

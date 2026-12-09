@@ -1007,7 +1007,7 @@ class LyriaPresetGenerationManager:
                     or sample_rate != 8000
                     or wav_file.getcomptype() != "NONE"
                     or wav_file.getnframes() <= 0
-                    or not 3 <= duration <= preset["duration_seconds"] + 0.1
+                    or not 2.5 <= duration <= preset["duration_seconds"] + 0.5
                 ):
                     raise ValueError("the normalized WAV does not meet the preset format")
         except (OSError, ValueError, wave.Error) as error:
@@ -1019,7 +1019,9 @@ class LyriaPresetGenerationManager:
                 next_action="The paid source audio was preserved; inspect FFmpeg and the local preparation report.",
             ) from error
         try:
-            _, quality = self.batch_producer._telephone_derivative(normalized)
+            telephone_wav, quality = self.batch_producer._telephone_derivative(
+                normalized
+            )
         except (
             AudioLibraryError,
             BatchProductionError,
@@ -1041,7 +1043,11 @@ class LyriaPresetGenerationManager:
                 stage="telephone_quality",
                 next_action="Review the saved audio before using it; no automatic provider retry was made.",
             )
-        return normalized, quality
+        return (
+            telephone_wav
+            if isinstance(telephone_wav, bytes) and telephone_wav
+            else normalized
+        ), quality
 
     @staticmethod
     def _asset_metadata(preset):
@@ -1063,8 +1069,8 @@ class LyriaPresetGenerationManager:
             "speech_overlap_behavior": "between_dialogue_only",
             "puzzle_safety": "not_verified",
             "suggested_duration_limits": {
-                "minimum_seconds": 3.0,
-                "maximum_seconds": float(preset["duration_seconds"]),
+                "minimum_seconds": 2.0,
+                "maximum_seconds": float(preset["duration_seconds"]) + 1.0,
             },
             "source": "Google Lyria 3",
             "source_title": "BooMyers curated Lyria 3 Foley preset",
@@ -1080,7 +1086,9 @@ class LyriaPresetGenerationManager:
             "enabled": True,
         }
 
-    def _save_asset(self, preset_id, content, preset, quality):
+    def _save_asset(
+        self, preset_id, content, preset, quality, telephone_gain_db=0.0
+    ):
         existing = self.library.get_asset(preset_id)
         metadata = self._asset_metadata(preset)
         try:
@@ -1090,7 +1098,7 @@ class LyriaPresetGenerationManager:
                     content,
                     f"{preset_id}.wav",
                     metadata,
-                    telephone_gain_db=quality.get("telephone_gain_db", 0.0),
+                    telephone_gain_db=telephone_gain_db,
                     approval_status="approved",
                 )
             else:
@@ -1099,7 +1107,7 @@ class LyriaPresetGenerationManager:
                     content,
                     f"{preset_id}.wav",
                     expected_metadata_revision=existing["metadata_revision"],
-                    telephone_gain_db=quality.get("telephone_gain_db", 0.0),
+                    telephone_gain_db=telephone_gain_db,
                     approval_status="approved",
                     replacement_metadata=metadata,
                 )
@@ -1316,14 +1324,18 @@ class LyriaPresetGenerationManager:
                     self._write_report(job)
                 try:
                     raw = self._pending_path(preset_id).read_bytes()
-                    normalized, quality = self._normalize_clip(
+                    telephone_wav, quality = self._normalize_clip(
                         preset_id, raw, preset
                     )
                     with self._lock:
                         job["stage"] = "asset_storage"
                         self._write_report(job)
                     asset = self._save_asset(
-                        preset_id, normalized, preset, quality
+                        preset_id,
+                        telephone_wav,
+                        preset,
+                        quality,
+                        telephone_gain_db=0.0,
                     )
                     self._pending_path(preset_id).unlink(missing_ok=True)
                     journal["presets"].pop(preset_id, None)
