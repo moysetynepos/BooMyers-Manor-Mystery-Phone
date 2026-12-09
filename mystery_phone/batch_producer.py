@@ -1577,15 +1577,14 @@ class BatchProducer:
                 jobs.append(job)
         return jobs[-50:]
 
-    def latest_job(self):
+    def _recent_job_ids(self):
         job_ids = {
             path.stem
             for root in (self.jobs_root, *self._legacy_jobs_roots)
             for path in root.glob("*.json")
             if re_full_job_id(path.stem)
         }
-        latest = None
-        latest_updated = float("-inf")
+        records = []
         for job_id in sorted(job_ids):
             try:
                 job = self._load_job(job_id)
@@ -1610,15 +1609,26 @@ class BatchProducer:
                     updated = record_path.stat().st_mtime
                 except (AttributeError, OSError):
                     continue
-            if updated > latest_updated:
-                latest = job
-                latest_updated = updated
-        if latest is None:
-            return None
+            records.append((updated, job_id))
+        return [
+            job_id
+            for _updated, job_id in sorted(
+                records,
+                key=lambda record: (-record[0], record[1]),
+            )
+        ]
 
-        result = _safe_job(latest)
-        job_id = latest["job_id"]
-        saved_paths = latest.get("paths")
+    def describe_job(self, job_id):
+        if not isinstance(job_id, str) or not re_full_job_id(job_id):
+            return None
+        try:
+            job = self._load_job(job_id)
+        except BatchProductionError:
+            return None
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            return None
+        result = _safe_job(job)
+        saved_paths = job.get("paths")
         paths = saved_paths if isinstance(saved_paths, dict) else {}
         result["paths"] = {
             key: copy.deepcopy(paths[key])
@@ -1654,6 +1664,19 @@ class BatchProducer:
                     f"api/batch-production/jobs/{job_id}/production-review-report"
                 )
         return result
+
+    def recent_jobs(self, limit=10):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer.")
+        return [
+            job
+            for job_id in self._recent_job_ids()[:limit]
+            if (job := self.describe_job(job_id)) is not None
+        ]
+
+    def latest_job(self):
+        jobs = self.recent_jobs(limit=1)
+        return jobs[0] if jobs else None
 
     def pause_job(self, job_id):
         job = self._load_job(job_id)

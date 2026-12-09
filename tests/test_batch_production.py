@@ -215,6 +215,52 @@ class BatchProducerTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("Batch producer worker did not reach a stable state.")
 
+    def _write_recent_job(
+        self,
+        producer,
+        *,
+        job_id,
+        status,
+        updated_at,
+        completed_items,
+        import_status="unknown",
+        import_summary=None,
+    ):
+        paths = {"import_status": import_status}
+        job = {
+            "job_id": job_id,
+            "status": status,
+            "stage": "audio_resolution" if status == "failed" else "review",
+            "completed_items": completed_items,
+            "total_items": 41,
+            "updated_at": updated_at,
+            "paths": paths,
+            "package_available": import_summary is not None,
+        }
+        if import_summary is not None:
+            package_path = producer.packages_root / f"{job_id}.zip"
+            with zipfile.ZipFile(package_path, "w") as package:
+                package.writestr(
+                    "sources/production-review-report.json",
+                    json.dumps({
+                        "schema_version": 1,
+                        "outcome": "needs_review",
+                        "spoiler_policy": "No answers or authored story text included.",
+                    }),
+                )
+            import_report_path = producer.reports_root / f"import-{job_id}.txt"
+            import_report_path.write_text("Safe test import report.\n", encoding="utf-8")
+            paths.update({
+                "package": str(package_path),
+                "import_report": str(import_report_path),
+            })
+            job["import_summary"] = import_summary
+        (producer.jobs_root / f"{job_id}.json").write_text(
+            json.dumps(job),
+            encoding="utf-8",
+        )
+        return job
+
     def test_plan_is_network_free_and_resolves_complete_event_set(self):
         with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
             plan = self.producer.create_plan(self.adventure)
@@ -1567,6 +1613,48 @@ class BatchProducerTests(unittest.TestCase):
         self.assertTrue(latest["review_report_endpoint"].endswith("/production-review-report"))
         self.assertTrue(latest["package_endpoint"].endswith("/package"))
 
+    def test_recent_jobs_keep_needs_review_package_after_newer_failure(self):
+        review_id = "1" * 32
+        failed_id = "2" * 32
+        review_summary = (
+            "Package import needs review before this revision can be made available."
+        )
+        now = time.time()
+        self._write_recent_job(
+            self.producer,
+            job_id=review_id,
+            status="needs_review",
+            updated_at=now - 10,
+            completed_items=41,
+            import_status="needs_review",
+            import_summary=review_summary,
+        )
+        self._write_recent_job(
+            self.producer,
+            job_id=failed_id,
+            status="failed",
+            updated_at=now,
+            completed_items=0,
+        )
+
+        recent = self.producer.recent_jobs(limit=10)
+        self.assertEqual([job["job_id"] for job in recent], [failed_id, review_id])
+        self.assertEqual(recent[0]["status"], "failed")
+        self.assertEqual(recent[0]["completed_items"], 0)
+        self.assertEqual(recent[0]["total_items"], 41)
+        self.assertEqual(recent[1]["status"], "needs_review")
+        self.assertEqual(recent[1]["completed_items"], 41)
+        self.assertEqual(recent[1]["import_summary"], review_summary)
+        self.assertEqual(recent[1]["import_status"], "needs_review")
+        self.assertIn("import_report", recent[1]["paths"])
+        self.assertTrue(recent[1]["import_report_endpoint"].endswith("/import-report"))
+        self.assertTrue(recent[1]["review_report_endpoint"].endswith("/production-review-report"))
+        self.assertTrue(recent[1]["package_endpoint"].endswith("/package"))
+        self.assertEqual(
+            self.producer.describe_job(review_id),
+            recent[1],
+        )
+
     def test_import_exception_saves_spoiler_safe_summary_and_report(self):
         plan = self.producer.create_plan(self.adventure)
         with patch.object(
@@ -2434,6 +2522,55 @@ class BatchProducerTests(unittest.TestCase):
             self.assertTrue(latest["import_report_endpoint"].endswith("/import-report"))
             self.assertTrue(latest["review_report_endpoint"].endswith("/production-review-report"))
             self.assertTrue(latest["package_endpoint"].endswith("/package"))
+
+            review_id = "3" * 32
+            failed_id = "4" * 32
+            review_summary = (
+                "Package import needs review before this revision can be made available."
+            )
+            now = time.time()
+            self._write_recent_job(
+                producer,
+                job_id=review_id,
+                status="needs_review",
+                updated_at=now - 10,
+                completed_items=41,
+                import_status="needs_review",
+                import_summary=review_summary,
+            )
+            self._write_recent_job(
+                producer,
+                job_id=failed_id,
+                status="failed",
+                updated_at=now,
+                completed_items=0,
+            )
+            status, response_body = request("api/batch-production/latest")
+            self.assertEqual(status, 200)
+            response = json.loads(response_body)
+            self.assertEqual(response["job"]["job_id"], failed_id)
+            recent_ids = [saved["job_id"] for saved in response["recent_jobs"]]
+            self.assertLess(recent_ids.index(failed_id), recent_ids.index(review_id))
+            saved_review = next(
+                saved
+                for saved in response["recent_jobs"]
+                if saved["job_id"] == review_id
+            )
+            self.assertEqual(saved_review["status"], "needs_review")
+            self.assertEqual(saved_review["completed_items"], 41)
+            self.assertEqual(saved_review["total_items"], 41)
+            self.assertEqual(saved_review["import_summary"], review_summary)
+            self.assertTrue(
+                saved_review["import_report_endpoint"].endswith("/import-report")
+            )
+            self.assertTrue(saved_review["package_endpoint"].endswith("/package"))
+            status, import_report = request(saved_review["import_report_endpoint"])
+            self.assertEqual(status, 200)
+            self.assertIn(b"Safe test import report.", import_report)
+            status, prepared_package = request(saved_review["package_endpoint"])
+            self.assertEqual(status, 200)
+            self.assertTrue(prepared_package.startswith(b"PK"))
+
             provider = GeminiAudioProvider()
             with (
                 patch.object(

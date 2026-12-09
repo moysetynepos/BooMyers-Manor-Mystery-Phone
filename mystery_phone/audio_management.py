@@ -2458,7 +2458,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_error(503, "Batch production is unavailable.")
             return self._send_json(
                 200,
-                {"job": self.server.batch_producer.latest_job()},
+                {
+                    "job": self.server.batch_producer.latest_job(),
+                    "recent_jobs": self.server.batch_producer.recent_jobs(limit=10),
+                },
             )
         batch_plan_report = re.fullmatch(
             r"/api/batch-production/plans/([a-f0-9]{64})/report",

@@ -120,6 +120,7 @@
   let batchAudioScriptFile = null;
   let batchPlan = null;
   let batchJob = null;
+  let batchRecentJobs = [];
   let batchMode = "mock";
   let batchError = "";
   let batchRestoreError = "";
@@ -3352,8 +3353,41 @@
       panel.append(actionButton);
     }
     if (batchJob?.job_id) {
+      panel.append(node("h3", "section-heading", "Production progress"));
+      if (batchRecentJobs.length > 1) {
+        const jobChoices = batchRecentJobs.map((job) => ({
+          value: job.job_id,
+          label: `${job.status || "unknown"} · ${job.completed_items ?? 0} / ${job.total_items ?? 0}`,
+          meta: `${job.import_status || "unknown"} · ${job.job_id.slice(0, 8)}`,
+        }));
+        const selectedChoice = jobChoices.find(
+          (choice) => choice.value === batchJob.job_id,
+        );
+        panel.append(themedSelector(
+          "Saved production job",
+          selectedChoice
+            ? `${selectedChoice.label} · ${selectedChoice.meta}`
+            : "",
+          () => chooseOne(
+            "Saved production job",
+            jobChoices,
+            batchJob.job_id,
+            (jobId) => {
+              const selectedJob = batchRecentJobs.find(
+                (job) => job.job_id === jobId,
+              );
+              if (!selectedJob) return;
+              clearTimeout(batchPollingTimer);
+              batchPollingTimer = null;
+              batchJob = selectedJob;
+              batchError = "";
+              renderProduction();
+            },
+            "package",
+          ),
+        ));
+      }
       panel.append(
-        node("h3", "section-heading", "Production progress"),
         statusRow("Status", String(batchJob.status || "unknown")),
         statusRow("Stage", String(batchJob.stage || "queued")),
         statusRow(
@@ -3526,7 +3560,7 @@
     batchError = "";
     renderProduction();
     try {
-      batchJob = await api("api/batch-production/jobs", {
+      rememberBatchJob(await api("api/batch-production/jobs", {
         method: "POST",
         body: JSON.stringify({
           plan_hash: batchPlan.plan_hash,
@@ -3534,7 +3568,7 @@
           approve_paid_spend: mode === "execute" && approve,
           max_provider_requests: Number.isInteger(maxRequests) ? maxRequests : 0,
         }),
-      });
+      }));
       scheduleBatchProgress();
     } catch (error) {
       batchError = error.message || "The batch could not be started.";
@@ -3558,14 +3592,14 @@
     batchError = "";
     renderProduction();
     try {
-      batchJob = await api(`api/batch-production/jobs/${batchJob.job_id}/resume`, {
+      rememberBatchJob(await api(`api/batch-production/jobs/${batchJob.job_id}/resume`, {
         method: "POST",
         body: JSON.stringify({
           plan_hash: batchJob.plan_hash,
           approve_paid_spend: mode === "execute" && approve,
           max_provider_requests: maxRequests,
         }),
-      });
+      }));
       scheduleBatchProgress();
     } catch (error) {
       batchError = error.message || "The paused batch could not be resumed.";
@@ -3580,10 +3614,10 @@
     batchBusy = true;
     batchError = "";
     try {
-      batchJob = await api(
+      rememberBatchJob(await api(
         `api/batch-production/jobs/${batchJob.job_id}/${action}`,
         { method: "POST" },
-      );
+      ));
     } catch (error) {
       batchError = error.message || `The batch could not be ${action}ed.`;
     } finally {
@@ -3594,6 +3628,19 @@
 
   function pauseBatchJob() { return batchAction("pause"); }
   function cancelBatchJob() { return batchAction("cancel"); }
+
+  function rememberBatchJob(job) {
+    if (!job || typeof job !== "object" || typeof job.job_id !== "string") {
+      batchJob = job;
+      return;
+    }
+    const savedJob = batchRecentJobs.find((saved) => saved.job_id === job.job_id);
+    batchJob = { ...(savedJob || {}), ...job };
+    batchRecentJobs = [
+      batchJob,
+      ...batchRecentJobs.filter((saved) => saved.job_id !== job.job_id),
+    ].slice(0, 10);
+  }
 
   async function loadLatestBatchJob() {
     batchJobsLoaded = true;
@@ -3607,7 +3654,12 @@
       ) {
         throw new Error("The saved production-job response was invalid.");
       }
-      if (!batchJob) batchJob = response.job;
+      batchRecentJobs = Array.isArray(response.recent_jobs)
+        ? response.recent_jobs.filter(
+          (job) => job && typeof job === "object" && typeof job.job_id === "string",
+        )
+        : [];
+      if (!batchJob && response.job) rememberBatchJob(response.job);
     } catch (error) {
       batchRestoreError = error.message || "The latest saved job is unavailable.";
     }
@@ -3623,7 +3675,7 @@
       try {
         const progress = await api(`api/batch-production/jobs/${jobId}/progress`);
         if (batchJob?.job_id !== jobId) return;
-        batchJob = progress;
+        rememberBatchJob(progress);
         if (currentPage === "production") renderProduction();
       } catch (error) {
         batchError = error.message || "Batch progress is temporarily unavailable.";

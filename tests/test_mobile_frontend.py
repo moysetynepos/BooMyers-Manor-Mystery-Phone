@@ -202,7 +202,13 @@ for (const status of [null, "active", "paused"]) {
             render_batch,
         )
         self.assertIn('api("api/batch-production/latest")', load_latest)
-        self.assertIn("batchJob = response.job", load_latest)
+        self.assertIn("batchRecentJobs = Array.isArray(response.recent_jobs)", load_latest)
+        self.assertIn("rememberBatchJob(response.job)", load_latest)
+        self.assertIn("batchRecentJobs.length > 1", render_batch)
+        self.assertIn('themedSelector(\n          "Saved production job"', render_batch)
+        self.assertIn('chooseOne(\n            "Saved production job"', render_batch)
+        self.assertIn("job.import_status", render_batch)
+        self.assertIn("job.job_id.slice(0, 8)", render_batch)
         self.assertIn('["queued", "running", "pause_requested"]', render_batch)
         self.assertIn("batchJob.import_summary", render_batch)
         self.assertIn("Download Package Import Report", render_batch)
@@ -218,6 +224,142 @@ for (const status of [null, "active", "paused"]) {
         self.assertRegex(download_link, r'node\(\s*"a"')
         self.assertIn("element.href = path", download_link)
         self.assertIn("element.download = filename", download_link)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_production_office_switches_to_a_saved_package_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const failed = {
+  job_id: "11111111111111111111111111111111",
+  status: "failed",
+  completed_items: 0,
+  total_items: 41,
+  import_status: "unknown",
+};
+const review = {
+  job_id: "22222222222222222222222222222222",
+  status: "needs_review",
+  completed_items: 41,
+  total_items: 41,
+  import_status: "needs_review",
+  import_summary: "Package import needs review.",
+  import_report_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/import-report`,
+  package_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/package`,
+  package_available: true,
+};
+const app = new Element("main");
+const selectors = [];
+const links = [];
+let openedChoices = null;
+const context = {
+  app,
+  state: { production_office: {} },
+  batchAdventureFile: null,
+  batchProductionFile: null,
+  batchAudioScriptFile: null,
+  batchPlan: null,
+  batchJob: failed,
+  batchRecentJobs: [failed, review],
+  batchMode: "mock",
+  batchError: "",
+  batchRestoreError: "",
+  batchBusy: false,
+  batchJobsLoaded: true,
+  batchPollingTimer: null,
+  currentPage: "production",
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  card: (title) => new Element("section", "surface-card", title),
+  batchJsonPicker: (title) => new Element("label", "file-picker", title),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  statusRow: (label, value) => new Element("div", "status-row", `${label} ${value}`),
+  themedSelector: (label, value, open) => {
+    const selector = new Element("button", "filter-trigger", value);
+    selector.label = label;
+    selector.open = open;
+    selectors.push(selector);
+    return selector;
+  },
+  chooseOne: (title, choices, selectedValue, onChoose) => {
+    openedChoices = { title, choices, selectedValue };
+    onChoose(review.job_id);
+  },
+  downloadLink: (label, path) => {
+    const link = new Element("a", "", label);
+    link.href = path;
+    links.push(link);
+    return link;
+  },
+  createBatchPlan: () => {},
+  clearTimeout: () => {},
+};
+context.renderProduction = () => {
+  app.replaceChildren();
+  vm.runInContext("renderBatchProduction();", context, { timeout: 1000 });
+};
+vm.createContext(context);
+const renderBatch = __RENDER_BATCH__;
+vm.runInContext(`${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+assert.equal(selectors[0].label, "Saved production job");
+selectors[0].open();
+assert.equal(openedChoices.title, "Saved production job");
+const choices = JSON.parse(JSON.stringify(openedChoices.choices));
+assert.deepEqual(choices.map((choice) => choice.label), [
+  "failed · 0 / 41",
+  "needs_review · 41 / 41",
+]);
+assert.deepEqual(choices.map((choice) => choice.meta), [
+  "unknown · 11111111",
+  "needs_review · 22222222",
+]);
+assert.equal(context.batchJob.job_id, review.job_id);
+const elements = walk(app);
+assert.ok(elements.some((element) => element.textContent === review.import_summary));
+assert.ok(links.some((link) =>
+  link.textContent === "Download Package Import Report"
+  && link.href === review.import_report_endpoint
+));
+assert.ok(links.some((link) =>
+  link.textContent === "Download Prepared Package"
+  && link.href === review.package_endpoint
+));
+"""
+        source = source.replace(
+            "__RENDER_BATCH__",
+            json.dumps(_function_source("renderBatchProduction")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "production-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")
