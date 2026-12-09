@@ -1822,6 +1822,84 @@ class BatchProducer:
         except OSError:
             return None
 
+    def import_saved_package(self, job_id):
+        if not re_full_job_id(job_id):
+            raise BatchProductionError(
+                "job_id_invalid",
+                "The batch job identifier is invalid.",
+                stage="package_import",
+            )
+        with self._lock:
+            job = self._load_job(job_id)
+            if not isinstance(job, dict) or job.get("job_id") != job_id:
+                raise BatchProductionError(
+                    "job_unavailable",
+                    "The batch job is unavailable.",
+                    stage="package_import",
+                )
+            package_path = self.packages_root / f"{job_id}.zip"
+            if not package_path.is_file():
+                raise BatchProductionError(
+                    "package_unavailable",
+                    "The saved batch package is unavailable.",
+                    stage="package_import",
+                )
+            if self._worker and self._worker.is_alive():
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Wait for the active batch production job to finish before importing a saved package.",
+                    stage="package_import",
+                )
+
+            import_result = self._import_package(package_path)
+            readiness = import_result.get("playback_readiness", "unknown")
+            paths = job.get("paths")
+            if not isinstance(paths, dict):
+                paths = {}
+                job["paths"] = paths
+            paths["import_status"] = readiness
+            job["import_summary"] = self._import_summary(import_result)
+            job["stage"] = "package_import_report"
+            if readiness == "ready":
+                job["status"] = "completed"
+                job["stage"] = "complete"
+                job["outcome"] = "ready"
+                job["next_action"] = (
+                    "The special package remains inactive and awaits separate explicit publication."
+                    if import_result.get("publication_status")
+                    == "awaiting_explicit_publication"
+                    else "The validated package is available in the prepared library."
+                )
+            else:
+                job["status"] = "needs_review"
+                job["stage"] = "review"
+                job["outcome"] = "not_ready"
+                job["next_action"] = (
+                    "Review the package import report; no adventure was activated."
+                )
+            job["in_flight"] = None
+            try:
+                self._write_import_report(job, import_result)
+            except OSError as error:
+                job.setdefault("failures", []).append({
+                    "code": "import_report_write_failed",
+                    "stage": "package_import_report",
+                    "error_type": type(error).__name__,
+                    "retry_possible": True,
+                })
+                job["next_action"] = (
+                    "The package import completed, but its report could not be saved. "
+                    "Check local storage before importing this package again."
+                )
+                self._save_job(job)
+                raise BatchProductionError(
+                    "import_report_write_failed",
+                    "The package import completed, but its report could not be saved.",
+                    stage="package_import_report",
+                ) from None
+            self._save_job(job)
+            return self.describe_job(job_id)
+
     def _load_job(self, job_id):
         if not re_full_job_id(job_id):
             raise BatchProductionError("job_id_invalid", "The batch job identifier is invalid.")

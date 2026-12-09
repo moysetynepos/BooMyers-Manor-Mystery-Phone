@@ -39,6 +39,7 @@ from mystery_phone.provider_audio import (
     TTS_MODELS,
 )
 from mystery_phone.audio_management import (
+    AudioLibraryManagementHandler,
     AudioLibraryManagementServer,
     create_server,
     provider_execution_enabled,
@@ -196,6 +197,58 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(replace.call_count, 6)
         self.assertEqual(sleep.call_count, 5)
 
+    def test_response_writes_close_cleanly_when_a_client_disconnects(self):
+        class DisconnectedWriter:
+            def __init__(self, error):
+                self.error = error
+
+            def write(self, _content):
+                raise self.error
+
+        for send_method, error in (
+            ("bytes", BrokenPipeError()),
+            ("download", ConnectionResetError()),
+        ):
+            with self.subTest(error=type(error).__name__):
+                headers = []
+                handler = SimpleNamespace(
+                    close_connection=False,
+                    wfile=DisconnectedWriter(error),
+                    send_response=lambda _status: None,
+                    send_header=lambda name, value: headers.append((name, value)),
+                    end_headers=lambda: None,
+                )
+                handler._headers = lambda content_type, length: (
+                    AudioLibraryManagementHandler._headers(
+                        handler,
+                        content_type,
+                        length,
+                    )
+                )
+                handler._write_response_body = lambda content: (
+                    AudioLibraryManagementHandler._write_response_body(
+                        handler,
+                        content,
+                    )
+                )
+                if send_method == "bytes":
+                    AudioLibraryManagementHandler._send_bytes(
+                        handler,
+                        200,
+                        b"saved package bytes",
+                        "application/zip",
+                    )
+                else:
+                    AudioLibraryManagementHandler._send_download(
+                        handler,
+                        b"saved package bytes",
+                        "application/zip",
+                        "saved-package.zip",
+                    )
+                self.assertTrue(handler.close_connection)
+                self.assertIn(("Content-Length", "19"), headers)
+                self.assertIn(("X-Content-Type-Options", "nosniff"), headers)
+
     def _wait(self, job_id, timeout=60):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -260,6 +313,37 @@ class BatchProducerTests(unittest.TestCase):
             encoding="utf-8",
         )
         return job
+
+    def test_import_saved_package_marks_a_locally_imported_revision_ready(self):
+        job_id = "6" * 32
+        self._write_recent_job(
+            self.producer,
+            job_id=job_id,
+            status="needs_review",
+            updated_at=time.time(),
+            completed_items=41,
+            import_status="needs_review",
+            import_summary="The previous import was held for review.",
+        )
+        package_path = self.producer.packages_root / f"{job_id}.zip"
+        package_path.write_bytes(self.source_package.read_bytes())
+        (self.producer.reports_root / f"import-{job_id}.txt").unlink()
+
+        updated = self.producer.import_saved_package(job_id)
+
+        self.assertEqual(updated["status"], "completed")
+        self.assertEqual(updated["import_status"], "ready")
+        self.assertEqual(updated["paths"]["import_status"], "ready")
+        self.assertIsNone(updated["import_summary"])
+        self.assertTrue(
+            updated["import_report_endpoint"].endswith(
+                f"{job_id}/import-report"
+            )
+        )
+        self.assertIn(
+            b"Playback readiness: ready",
+            (self.producer.reports_root / f"import-{job_id}.txt").read_bytes(),
+        )
 
     def test_plan_is_network_free_and_resolves_complete_event_set(self):
         with patch("urllib.request.urlopen", side_effect=AssertionError("network call")):
@@ -2398,9 +2482,25 @@ class BatchProducerTests(unittest.TestCase):
         try:
             status, _ = request("api/batch-production/jobs", authenticated=False)
             self.assertEqual(status, 403)
+            status, _ = request(
+                f"api/batch-production/jobs/{'5' * 32}/import",
+                "POST",
+                authenticated=False,
+            )
+            self.assertEqual(status, 403)
             status, body = request("api/batch-production/latest")
             self.assertEqual(status, 200)
             self.assertIsNone(json.loads(body)["job"])
+            status, _ = request(
+                "api/batch-production/jobs/not-a-job/import",
+                "POST",
+            )
+            self.assertEqual(status, 400)
+            status, _ = request(
+                f"api/batch-production/jobs/{'5' * 32}/import",
+                "POST",
+            )
+            self.assertEqual(status, 404)
             status, body = request(
                 "api/batch-production/plan",
                 "POST",
@@ -2479,11 +2579,17 @@ class BatchProducerTests(unittest.TestCase):
             )
             self.assertEqual(status, 200)
             self.assertNotIn(b"2846", report)
-            status, package = request(
-                f"api/batch-production/jobs/{job['job_id']}/package"
+            package_request = urllib.request.Request(
+                base + f"api/batch-production/jobs/{job['job_id']}/package",
+                headers={"X-Ingress-Path": ingress},
             )
+            with urllib.request.urlopen(package_request, timeout=5) as response:
+                status = response.status
+                content_length = response.headers.get("Content-Length")
+                package = response.read()
             self.assertEqual(status, 200)
             self.assertTrue(package.startswith(b"PK"))
+            self.assertEqual(content_length, str(len(package)))
             status, review_report = request(
                 f"api/batch-production/jobs/{job['job_id']}/production-review-report"
             )
@@ -2567,9 +2673,50 @@ class BatchProducerTests(unittest.TestCase):
             status, import_report = request(saved_review["import_report_endpoint"])
             self.assertEqual(status, 200)
             self.assertIn(b"Safe test import report.", import_report)
+            status, _ = request(
+                f"api/batch-production/jobs/{failed_id}/import",
+                "POST",
+            )
+            self.assertEqual(status, 404)
             status, prepared_package = request(saved_review["package_endpoint"])
             self.assertEqual(status, 200)
             self.assertTrue(prepared_package.startswith(b"PK"))
+            (producer.reports_root / f"import-{review_id}.txt").unlink()
+            with patch.object(
+                producer,
+                "_import_package",
+                wraps=producer._import_package,
+            ) as import_saved_package:
+                status, imported_response = request(
+                    f"api/batch-production/jobs/{review_id}/import",
+                    "POST",
+                )
+            self.assertEqual(status, 200)
+            import_saved_package.assert_called_once_with(
+                producer.packages_root / f"{review_id}.zip"
+            )
+            imported_job = json.loads(imported_response)["job"]
+            self.assertEqual(imported_job["job_id"], review_id)
+            self.assertEqual(imported_job["status"], "needs_review")
+            self.assertEqual(imported_job["import_status"], "not_ready")
+            self.assertEqual(
+                imported_job["paths"]["import_status"],
+                "not_ready",
+            )
+            self.assertTrue(imported_job["import_summary"])
+            self.assertTrue(
+                imported_job["import_report_endpoint"].endswith(
+                    f"{review_id}/import-report"
+                )
+            )
+            self.assertTrue(
+                (producer.reports_root / f"import-{review_id}.txt").is_file()
+            )
+            status, regenerated_report = request(
+                imported_job["import_report_endpoint"]
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"Safe test import report.", regenerated_report)
 
             provider = GeminiAudioProvider()
             with (

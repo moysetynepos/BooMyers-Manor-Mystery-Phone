@@ -3404,6 +3404,17 @@
         ),
         node("p", "muted-copy", batchJob.next_action || ""),
       );
+      if (
+        batchJob.package_available
+        && batchJob.import_status !== "ready"
+      ) {
+        panel.append(button(
+          "Import Saved Package",
+          "button-primary button-wide",
+          importSavedPackage,
+          { disabled: batchBusy },
+        ));
+      }
       if (["queued", "running", "pause_requested"].includes(batchJob.status)) {
         panel.append(button(
           "Pause Safely",
@@ -3472,6 +3483,30 @@
     if (!batchJobsLoaded && !batchJob) loadLatestBatchJob();
     if (batchJob && ["queued", "running", "pause_requested"].includes(batchJob.status)) {
       scheduleBatchProgress();
+    }
+  }
+
+  async function importSavedPackage() {
+    if (
+      batchBusy
+      || !batchJob?.job_id
+      || !batchJob.package_available
+      || batchJob.import_status === "ready"
+    ) return;
+    batchBusy = true;
+    batchError = "";
+    renderProduction();
+    try {
+      const response = await api(
+        `api/batch-production/jobs/${batchJob.job_id}/import`,
+        { method: "POST" },
+      );
+      rememberBatchJob(response.job);
+    } catch (error) {
+      batchError = error.message || "The saved package could not be imported.";
+    } finally {
+      batchBusy = false;
+      renderProduction();
     }
   }
 
