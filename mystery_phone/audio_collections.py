@@ -15,6 +15,440 @@ LYRIA_MODEL_PRICES_USD = {
     LYRIA_3_PRO_MODEL: 0.08,
 }
 
+LYRIA_FOLEY_PRESETS = (
+    {
+        "id": "shared.ringtone.rotary_twin_bell",
+        "pack": "ringtone",
+        "category": "ringtone",
+        "display_name": "Vintage British Bakelite Twin-Bell Telephone",
+        "duration_seconds": 3,
+        "prompt": (
+            "Authentic 1930s/1940s British Bakelite GPO twin-bell rotary "
+            "telephone mechanical ring cadence: crisp brass bell hammer "
+            "clatter, a clear double-ring cadence, dry room acoustics, "
+            "strictly realistic mechanical sound, zero music, no voice."
+        ),
+    },
+    {
+        "id": "christmas.sfx.sleigh_bells",
+        "pack": "christmas",
+        "category": "bells",
+        "display_name": "Leather-Strap Sleigh Bells",
+        "duration_seconds": 4,
+        "prompt": (
+            "Crisp leather-strap brass sleigh bells jingling in cold winter "
+            "air, close and natural, short realistic Foley recording, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.sleigh_runners_snow",
+        "pack": "christmas",
+        "category": "weather",
+        "display_name": "Sleigh Runners on Packed Snow",
+        "duration_seconds": 5,
+        "prompt": (
+            "Wooden sleigh runners gliding smoothly over packed snow with "
+            "soft granular friction, close outdoor Foley, no bells, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.deep_snow_footsteps",
+        "pack": "christmas",
+        "category": "footsteps",
+        "display_name": "Winter Boots in Deep Snow",
+        "duration_seconds": 5,
+        "prompt": (
+            "Heavy winter boots crunching steadily through deep crisp snow, "
+            "several distinct footsteps, quiet winter air, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.yuletide_hearth",
+        "pack": "christmas",
+        "category": "atmosphere",
+        "display_name": "Yuletide Hearth",
+        "duration_seconds": 5,
+        "prompt": (
+            "Warm crackling log fireplace with gentle wood pops, intimate "
+            "indoor hearth Foley, no voices, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.midnight_clock_chime",
+        "pack": "christmas",
+        "category": "clock",
+        "display_name": "Antique Midnight Clock",
+        "duration_seconds": 5,
+        "prompt": (
+            "Deep antique grandfather clock chiming midnight indoors, "
+            "resonant but brief bell strikes with natural room decay, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.north_pole_blizzard",
+        "pack": "christmas",
+        "category": "weather",
+        "display_name": "Cabin-Side Winter Blizzard",
+        "duration_seconds": 6,
+        "prompt": (
+            "Cold winter wind and swirling snowstorm gusts outside a wooden "
+            "cabin, natural changing gusts, muffled timber resonance, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.workshop_clockwork",
+        "pack": "christmas",
+        "category": "atmosphere",
+        "display_name": "Workshop Clockwork",
+        "duration_seconds": 5,
+        "prompt": (
+            "Delicate wooden workshop clockwork gears turning with tiny brass "
+            "bells ticking, close mechanical Foley, no music."
+        ),
+    },
+    {
+        "id": "christmas.sfx.festive_chime_swell",
+        "pack": "christmas",
+        "category": "bells",
+        "display_name": "Festive Chime Swell",
+        "duration_seconds": 3,
+        "prompt": (
+            "A brief warm celesta and sleigh-bell transition shimmer, gentle "
+            "three-second festive chime swell, no voice."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.gravel_path_crunch",
+        "pack": "core_foley",
+        "category": "footsteps",
+        "display_name": "Footsteps on a Gravel Path",
+        "duration_seconds": 4,
+        "prompt": (
+            "Measured shoes crunching across a dry gravel path, several "
+            "distinct realistic footsteps, close Foley, no voices or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.wooden_floorboards",
+        "pack": "core_foley",
+        "category": "footsteps",
+        "display_name": "Creaking Wooden Floorboards",
+        "duration_seconds": 4,
+        "prompt": (
+            "Slow careful footsteps crossing old creaking wooden floorboards, "
+            "distinct timber creaks and weight shifts, indoor Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.stone_corridor_footsteps",
+        "pack": "core_foley",
+        "category": "footsteps",
+        "display_name": "Echoing Stone Corridor",
+        "duration_seconds": 5,
+        "prompt": (
+            "Steady hard-soled footsteps echoing down a stone corridor, "
+            "natural short reverberation, realistic Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.wet_cobblestone_steps",
+        "pack": "core_foley",
+        "category": "footsteps",
+        "display_name": "Wet Cobblestone Street",
+        "duration_seconds": 4,
+        "prompt": (
+            "Brisk footsteps on wet cobblestones with subtle splashes and "
+            "leather shoe taps, outdoor street Foley, no traffic or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.brisk_wooden_stairs",
+        "pack": "core_foley",
+        "category": "footsteps",
+        "display_name": "Brisk Wooden Stairs",
+        "duration_seconds": 4,
+        "prompt": (
+            "Brisk footsteps ascending a short wooden staircase, varied "
+            "hollow steps and one or two creaks, realistic Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.heavy_oak_door",
+        "pack": "core_foley",
+        "category": "doors",
+        "display_name": "Heavy Oak Door Creak",
+        "duration_seconds": 5,
+        "prompt": (
+            "A heavy old oak door slowly opening with a deep wooden creak and "
+            "soft latch movement, close interior Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.rusty_iron_gate_latch",
+        "pack": "core_foley",
+        "category": "doors",
+        "display_name": "Rusty Iron Gate Latch",
+        "duration_seconds": 4,
+        "prompt": (
+            "Rusty iron gate latch lifted and released with a brief gritty "
+            "metal scrape and clank, isolated mechanical Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.three_rap_door_knock",
+        "pack": "core_foley",
+        "category": "doors",
+        "display_name": "Three-Rap Door Knock",
+        "duration_seconds": 3,
+        "prompt": (
+            "A sharp, deliberate three-rap knock on a solid wooden door with "
+            "natural indoor resonance, no speech or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.brass_key_lock",
+        "pack": "core_foley",
+        "category": "doors",
+        "display_name": "Brass Key Turning in a Lock",
+        "duration_seconds": 4,
+        "prompt": (
+            "A heavy brass key inserted and turned in an old mechanical lock, "
+            "crisp metal scrape, tumblers and a solid click, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.sliding_iron_bolt",
+        "pack": "core_foley",
+        "category": "doors",
+        "display_name": "Sliding Iron Bolt Latch",
+        "duration_seconds": 4,
+        "prompt": (
+            "A sliding iron door bolt drawn back and pushed shut, short heavy "
+            "metal scrape and stop, realistic close Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.grandfather_clock_chime",
+        "pack": "core_foley",
+        "category": "clock",
+        "display_name": "Grandfather Clock Chime",
+        "duration_seconds": 5,
+        "prompt": (
+            "A deep antique grandfather clock sounding a brief measured chime "
+            "in a quiet room, natural decay, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.village_church_bell",
+        "pack": "core_foley",
+        "category": "bells",
+        "display_name": "Distant Village Church Bell",
+        "duration_seconds": 6,
+        "prompt": (
+            "One distant village church bell sounding over quiet countryside, "
+            "soft outdoor air and natural decay, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.brass_counter_bell",
+        "pack": "core_foley",
+        "category": "bells",
+        "display_name": "Brass Shop Counter Bell",
+        "duration_seconds": 3,
+        "prompt": (
+            "A small polished brass shop counter bell struck once with a "
+            "bright short ring and room decay, close Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.brass_ships_bell",
+        "pack": "core_foley",
+        "category": "bells",
+        "display_name": "Brass Ship's Bell",
+        "duration_seconds": 4,
+        "prompt": (
+            "A brass ship's bell rung once aboard a quiet vessel, clear metal "
+            "strike with subtle timber resonance, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.pocket_watch_ticking",
+        "pack": "core_foley",
+        "category": "clock",
+        "display_name": "Mechanical Pocket Watch Ticking",
+        "duration_seconds": 5,
+        "prompt": (
+            "Close mechanical pocket-watch ticking with precise alternating "
+            "escapement clicks, intimate dry Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.rain_windowpane",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Steady Rain on a Windowpane",
+        "duration_seconds": 5,
+        "prompt": (
+            "Steady rain pattering against a glass windowpane with a few "
+            "heavier drops, sheltered indoor perspective, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.coastal_moorland_gale",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Coastal Moorland Gale",
+        "duration_seconds": 6,
+        "prompt": (
+            "A howling coastal moorland gale sweeping across rough open ground, "
+            "changing wind gusts with no voices or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.distant_thunderclap",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Distant Rolling Thunder",
+        "duration_seconds": 5,
+        "prompt": (
+            "A distant rolling thunderclap rumbling briefly across open sky, "
+            "natural low-frequency decay, no rain or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.harbour_waves_gulls",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Harbour Waves and Distant Gulls",
+        "duration_seconds": 6,
+        "prompt": (
+            "Gentle harbour waves lapping against a quay with a couple of "
+            "distant gull calls, realistic outdoor ambience, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.night_owl_woods",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Night Owl in Quiet Woods",
+        "duration_seconds": 5,
+        "prompt": (
+            "A single night owl hooting softly in quiet woods with faint "
+            "natural night air, isolated realistic ambience, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.outdoor_campfire",
+        "pack": "core_foley",
+        "category": "weather",
+        "display_name": "Outdoor Campfire and Torch",
+        "duration_seconds": 5,
+        "prompt": (
+            "Small outdoor campfire or torch crackling with occasional twig "
+            "pops in still night air, realistic Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.study_fireplace",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Study Fireplace",
+        "duration_seconds": 5,
+        "prompt": (
+            "Quiet study fireplace crackling steadily with soft log pops and "
+            "subtle room tone, realistic indoor ambience, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.telegraph_morse_key",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Brass Telegraph Morse Key",
+        "duration_seconds": 4,
+        "prompt": (
+            "A brass telegraph Morse key tapped in a short irregular sequence, "
+            "crisp mechanical clicks and release, no tones or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.valve_wireless_tuning",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Vintage Valve Wireless Tuning",
+        "duration_seconds": 5,
+        "prompt": (
+            "A vintage valve wireless radio dial being tuned through soft "
+            "electrical static and brief crackle, no intelligible speech or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.steam_locomotive",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Steam Locomotive Whistle and Chug",
+        "duration_seconds": 6,
+        "prompt": (
+            "A short distant steam locomotive whistle over a few low rhythmic "
+            "steam-engine chugs, natural outdoor perspective, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.parchment_letter_rustle",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Parchment Letter Rustle",
+        "duration_seconds": 4,
+        "prompt": (
+            "A sheet of parchment or old letter unfolded and handled gently, "
+            "dry papery rustles and light creases, close Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.heavy_safe_dial",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Heavy Safe Dial Clicks",
+        "duration_seconds": 5,
+        "prompt": (
+            "A heavy mechanical safe combination dial turned slowly with "
+            "precise metallic clicks and a final stop, close Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.decanter_teacup_clink",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Glass Decanter and Teacup Clink",
+        "duration_seconds": 4,
+        "prompt": (
+            "A glass decanter set beside a fine teacup with a delicate glass "
+            "and ceramic clink, quiet drawing room Foley, no music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.rotary_dial_spin",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Vintage Rotary Dial Spin",
+        "duration_seconds": 5,
+        "prompt": (
+            "An old telephone rotary dial spun and released, spring return "
+            "ratchet clicks and a final mechanical stop, dry Foley, no ring or music."
+        ),
+    },
+    {
+        "id": "core_foley.sfx.harbour_foghorn",
+        "pack": "core_foley",
+        "category": "atmosphere",
+        "display_name": "Harbour Foghorn in the Distance",
+        "duration_seconds": 6,
+        "prompt": (
+            "A low harbour foghorn sounding once in the distance across still "
+            "water, natural open-air decay, no music."
+        ),
+    },
+)
+
 
 def select_lyria_model(intended_duration_seconds, model_override=None):
     """Choose the recording model from usable duration, with a validated override."""

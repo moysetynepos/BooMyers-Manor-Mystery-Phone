@@ -130,6 +130,16 @@
   let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
   let currentAudioUrl = "";
   let libraryRequestId = 0;
+  let lyriaPresetCatalog = null;
+  let lyriaPresetCatalogLoading = false;
+  let lyriaPresetCatalogError = "";
+  let lyriaPresetJob = null;
+  let lyriaPresetPollTimer = null;
+  let lyriaPresetSpendApproved = false;
+  let lyriaPresetRegenerate = false;
+  let lyriaPresetRetryUncertain = false;
+  let lyriaPresetMaxRequests = 39;
+  let lyriaSelectedPresetId = "";
   let librarySearchTimer = null;
   let libraryPage = 1;
   let randomCatalog = null;
@@ -171,6 +181,8 @@
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
   let ringtoneMessage = "";
+  let ringtoneRecording = null;
+  let ringtonePlaybackGeneration = 0;
 
   const node = (tag, className, text) => {
     const element = document.createElement(tag);
@@ -724,6 +736,81 @@
     playRingtoneBell(now + 0.6);
   }
 
+  function playOfflineRingtone(generation, repeat) {
+    if (generation !== ringtonePlaybackGeneration) return;
+    prepareRingtone();
+    const showBlocked = () => {
+      if (generation !== ringtonePlaybackGeneration) return;
+      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
+      if (currentPage === "incoming") render();
+    };
+    if (!ringtoneContext?.resume) {
+      showBlocked();
+      return;
+    }
+    ringtoneContext.resume().then(() => {
+      if (generation !== ringtonePlaybackGeneration) return;
+      ringtoneMessage = "Local offline ringtone is playing on this device.";
+      playRingtoneCycle();
+      if (repeat) ringtoneTimer = window.setInterval(playRingtoneCycle, 3000);
+      if (currentPage === "incoming") render();
+    }).catch(showBlocked);
+  }
+
+  function playRecordedRingtone(generation, repeat) {
+    let recording;
+    try {
+      recording = new Audio("api/boomyers/ringtone.wav");
+    } catch {
+      playOfflineRingtone(generation, repeat);
+      return;
+    }
+    ringtoneRecording = recording;
+    recording.preload = "auto";
+    recording.addEventListener("error", () => {
+      if (
+        generation !== ringtonePlaybackGeneration
+        || ringtoneRecording !== recording
+      ) return;
+      ringtoneRecording = null;
+      playOfflineRingtone(generation, repeat);
+    }, { once: true });
+    recording.addEventListener("ended", () => {
+      if (
+        !repeat
+        || generation !== ringtonePlaybackGeneration
+        || ringtoneRecording !== recording
+      ) return;
+      ringtoneTimer = window.setTimeout(() => {
+        ringtoneTimer = null;
+        if (generation !== ringtonePlaybackGeneration) return;
+        recording.currentTime = 0;
+        Promise.resolve(recording.play()).catch(() => {
+          if (generation !== ringtonePlaybackGeneration) return;
+          ringtoneRecording = null;
+          playOfflineRingtone(generation, true);
+        });
+      }, 2000);
+    });
+    Promise.resolve(recording.play()).then(() => {
+      if (generation !== ringtonePlaybackGeneration) {
+        recording.pause();
+        return;
+      }
+      ringtoneMessage = repeat
+        ? "The local Sound Archive twin-bell recording is playing on this device."
+        : "Playing one local Sound Archive twin-bell recording.";
+      if (currentPage === "incoming") render();
+    }).catch(() => {
+      if (
+        generation !== ringtonePlaybackGeneration
+        || ringtoneRecording !== recording
+      ) return;
+      ringtoneRecording = null;
+      playOfflineRingtone(generation, repeat);
+    });
+  }
+
   function startRingtone() {
     const delivery = pendingDelivery || state?.current_delivery;
     if (state?.silent_test_mode || delivery?.silent_test === true) {
@@ -745,23 +832,8 @@
           : "This screen does not own the incoming call; use the on-screen controls.";
       return;
     }
-    prepareRingtone();
     stopRingtone(false);
-    const showBlocked = () => {
-      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-      if (currentPage === "incoming") render();
-    };
-    if (ringtoneContext?.resume) {
-      ringtoneContext.resume().then(() => {
-        if (currentPage !== "incoming") return;
-        ringtoneMessage = "Local ringtone is playing on this device.";
-        playRingtoneCycle();
-        render();
-      }).catch(showBlocked);
-    } else {
-      showBlocked();
-    }
-    ringtoneTimer = window.setInterval(playRingtoneCycle, 3000);
+    playRecordedRingtone(ringtonePlaybackGeneration, true);
   }
 
   async function testRingtone() {
@@ -780,20 +852,13 @@
       notify(ringtoneMessage, "warning", true);
       return;
     }
-    stopRingtone(false);
-    prepareRingtone();
-    if (!ringtoneContext?.resume) {
-      notify(ringtoneMessage || "Local ringtone is unavailable.", "error", true);
+    if (ringTarget !== "this_screen") {
+      ringtoneMessage = "Test Ringtone is available only when Ring on is set to This screen only.";
+      notify(ringtoneMessage, "warning", true);
       return;
     }
-    ringtoneContext.resume().then(() => {
-      ringtoneMessage = "Playing one local twin-bell test cadence on this device.";
-      playRingtoneCycle();
-      notify(ringtoneMessage, "success");
-    }).catch(() => {
-      ringtoneMessage = "Browser audio is blocked. Allow audio for this screen and try again.";
-      notify(ringtoneMessage, "error", true);
-    });
+    stopRingtone(false);
+    playRecordedRingtone(ringtonePlaybackGeneration, false);
   }
 
   function ringTargetLabel(value = ringTarget) {
@@ -840,9 +905,17 @@
   }
 
   function stopRingtone(clearMessage = true) {
+    ringtonePlaybackGeneration += 1;
     if (ringtoneTimer !== null) {
       window.clearInterval(ringtoneTimer);
+      window.clearTimeout(ringtoneTimer);
       ringtoneTimer = null;
+    }
+    if (ringtoneRecording) {
+      ringtoneRecording.pause();
+      ringtoneRecording.removeAttribute("src");
+      ringtoneRecording.load();
+      ringtoneRecording = null;
     }
     for (const oscillator of ringtoneOscillators) {
       try {
@@ -2896,7 +2969,7 @@
     prependIcon(edit.children[0], "delete", 20);
     prependIcon(edit.children[1], "close", 20);
     panel.append(edit);
-    panel.append(button(
+    const dialButton = button(
       directDialRecoveryRequired ? "Retry Same Code" : "Dial Code",
       "button-primary keypad-submit",
       submitDirectDialCode,
@@ -2904,8 +2977,9 @@
         id: "direct-dial-submit",
         disabled: !/^\d{4}$/.test(directDialDraft) || busy,
       },
-    ));
-    prependIcon(document.getElementById("direct-dial-submit"), "phone", 20);
+    );
+    prependIcon(dialButton, "phone", 20);
+    panel.append(dialButton);
     panel.append(node(
       "p",
       "keypad-note",
@@ -2929,23 +3003,17 @@
         statusRow("Lives remaining", `${active.lives_left} of ${active.maximum_lives}`),
         button("Open Mobile Player", "button-primary button-wide", () => goto("player")),
       );
-      if (
-        !["active", "paused"].includes(active.status)
-        && state.transport !== "physical_in_flight"
-      ) {
-        panel.append(button(
-          "Open Direct Dial Keypad",
-          "button-secondary button-wide",
-          () => goto("dial-keypad"),
-        ));
-      }
     } else {
       panel.append(
         node("p", "body-copy", "Choose a prepared adventure to begin on this mobile device. Your game uses the same pinned revision and transactional rules as the physical telephone."),
         button("Browse Adventure Library", "button-primary button-wide", () => goto("library")),
-        button("Open Direct Dial Keypad", "button-secondary button-wide", () => goto("dial-keypad")),
       );
     }
+    panel.append(button(
+      "Open Direct Dial Keypad",
+      "button-secondary button-wide",
+      () => goto("dial-keypad"),
+    ));
     app.append(panel);
     const transports = card("Independent delivery methods", null);
     transports.append(
@@ -2973,6 +3041,294 @@
     app.append(transports);
   }
 
+  async function loadLyriaPresetCatalog(force = false) {
+    if (lyriaPresetCatalogLoading || (lyriaPresetCatalog && !force)) return;
+    lyriaPresetCatalogLoading = true;
+    try {
+      lyriaPresetCatalog = await api("api/audio-library/lyria-presets");
+      lyriaPresetCatalogError = "";
+    } catch (error) {
+      lyriaPresetCatalogError = error.nextAction
+        ? `${error.message} ${error.nextAction}`
+        : error.message;
+    } finally {
+      lyriaPresetCatalogLoading = false;
+      if (currentPage === "sound-archive") render();
+    }
+  }
+
+  function lyriaPackEstimate(packName) {
+    return lyriaPresetCatalog?.packs?.[packName] || {
+      estimated_request_count: 0,
+      estimated_cost_usd: 0,
+      presets: [],
+    };
+  }
+
+  async function startLyriaPresetGeneration(selection) {
+    if (!lyriaPresetSpendApproved) {
+      notify("Check the explicit Lyria paid-spend approval before starting generation.", "warning", true);
+      return;
+    }
+    const maxRequests = Number(lyriaPresetMaxRequests);
+    if (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 39) {
+      notify("Set a request ceiling from 1 to 39 before starting generation.", "warning", true);
+      return;
+    }
+    try {
+      const job = await api("api/audio-library/generate-presets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...selection,
+          approve_paid_spend: true,
+          max_requests: maxRequests,
+          regenerate: lyriaPresetRegenerate || lyriaPresetRetryUncertain,
+          retry_billing_uncertain: lyriaPresetRetryUncertain,
+        }),
+      });
+      lyriaPresetJob = job;
+      if (job.status === "queued" || job.status === "running") {
+        pollLyriaPresetJob(job.job_id);
+      } else {
+        await loadLyriaPresetCatalog(true);
+      }
+      render();
+    } catch (error) {
+      notify(
+        error.nextAction ? `${error.message} ${error.nextAction}` : error.message,
+        "error",
+        true,
+      );
+    }
+  }
+
+  function pollLyriaPresetJob(jobId) {
+    if (lyriaPresetPollTimer !== null) window.clearTimeout(lyriaPresetPollTimer);
+    const poll = async () => {
+      lyriaPresetPollTimer = null;
+      try {
+        lyriaPresetJob = await api(
+          `api/audio-library/generate-presets/jobs/${jobId}`,
+        );
+        if (currentPage === "sound-archive") render();
+        if (
+          ["completed", "failed", "recoverable", "billing_uncertain"].includes(
+            lyriaPresetJob.status,
+          )
+        ) {
+          await loadLyriaPresetCatalog(true);
+          return;
+        }
+        lyriaPresetPollTimer = window.setTimeout(poll, 1000);
+      } catch (error) {
+        lyriaPresetCatalogError = error.nextAction
+          ? `${error.message} ${error.nextAction}`
+          : error.message;
+        if (currentPage === "sound-archive") render();
+      }
+    };
+    lyriaPresetPollTimer = window.setTimeout(poll, 500);
+  }
+
+  function renderLyriaPresetGenerator() {
+    const panel = card("Generate Real Sound Effects (Lyria 3)", null);
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Owner-initiated advance production only. These recordings are prepared into the local Sound Archive; ordinary gameplay remains offline and provider-free.",
+    ));
+    if (lyriaPresetCatalogLoading && !lyriaPresetCatalog) {
+      panel.append(node("p", "muted-copy", "Loading the local preset catalogue…"));
+    } else if (lyriaPresetCatalogError && !lyriaPresetCatalog) {
+      panel.append(node("p", "availability-note", lyriaPresetCatalogError));
+    }
+    const ringtoneAndChristmas = lyriaPackEstimate("ringtone");
+    const christmas = lyriaPackEstimate("christmas");
+    const core = lyriaPackEstimate("core_foley");
+    const packSummary = node("div", "archive-preset-estimates");
+    packSummary.append(
+      statusRow(
+        "Vintage ringtone + Christmas",
+        `${ringtoneAndChristmas.estimated_request_count + christmas.estimated_request_count} requests · $${(
+          ringtoneAndChristmas.estimated_cost_usd + christmas.estimated_cost_usd
+        ).toFixed(2)} estimated`,
+      ),
+      statusRow(
+        "Theme Foley",
+        `${core.estimated_request_count} requests · $${core.estimated_cost_usd.toFixed(2)} estimated`,
+      ),
+      statusRow(
+        "All 39 presets",
+        `${lyriaPresetCatalog?.estimated_request_count ?? "—"} requests · $${(
+          lyriaPresetCatalog?.estimated_cost_usd ?? 0
+        ).toFixed(2)} estimated`,
+      ),
+    );
+    panel.append(packSummary);
+
+    const guard = node("div", "control-room-actions");
+    const limitLabel = node("label", "lyria-request-limit");
+    limitLabel.append(node("span", "field-label", "Maximum provider requests (1–39)"));
+    const limit = node("input");
+    limit.type = "number";
+    limit.id = "lyria-request-limit";
+    limit.min = "1";
+    limit.max = "39";
+    limit.step = "1";
+    limit.value = String(lyriaPresetMaxRequests);
+    limit.addEventListener("input", () => {
+      lyriaPresetMaxRequests = Number(limit.value);
+    });
+    limitLabel.append(limit);
+    guard.append(limitLabel);
+
+    const spendLabel = node("label", "checkbox-row");
+    const spend = node("input");
+    spend.type = "checkbox";
+    spend.id = "lyria-spend-approved";
+    spend.checked = lyriaPresetSpendApproved;
+    spend.addEventListener("change", () => {
+      lyriaPresetSpendApproved = spend.checked;
+    });
+    spendLabel.append(
+      spend,
+      node(
+        "span",
+        "",
+        "I explicitly approve paid Lyria requests up to this limit; each clip is a separate request.",
+      ),
+    );
+    guard.append(spendLabel);
+
+    const regenerateLabel = node("label", "checkbox-row");
+    const regenerate = node("input");
+    regenerate.type = "checkbox";
+    regenerate.checked = lyriaPresetRegenerate;
+    regenerate.addEventListener("change", () => {
+      lyriaPresetRegenerate = regenerate.checked;
+    });
+    regenerateLabel.append(
+      regenerate,
+      node("span", "", "Regenerate existing presets as new preserved recording revisions."),
+    );
+    guard.append(regenerateLabel);
+
+    const uncertainLabel = node("label", "checkbox-row");
+    const uncertain = node("input");
+    uncertain.type = "checkbox";
+    uncertain.checked = lyriaPresetRetryUncertain;
+    uncertain.addEventListener("change", () => {
+      lyriaPresetRetryUncertain = uncertain.checked;
+    });
+    uncertainLabel.append(
+      uncertain,
+      node(
+        "span",
+        "",
+        "I checked provider billing and explicitly authorize a separate new request for any billing-uncertain preset.",
+      ),
+    );
+    guard.append(uncertainLabel);
+    panel.append(guard);
+
+    const working = Boolean(
+      lyriaPresetJob
+      && ["queued", "running"].includes(lyriaPresetJob.status),
+    );
+    panel.append(
+      button(
+        "Generate Vintage Ringtone + Christmas Pack (9 clips)",
+        "button-secondary button-wide",
+        () => startLyriaPresetGeneration({ pack: "ringtone_and_christmas" }),
+        { disabled: working },
+      ),
+      button(
+        "Generate 30-Sound Theme Foley Pack (30 clips)",
+        "button-secondary button-wide",
+        () => startLyriaPresetGeneration({ pack: "core_foley" }),
+        { disabled: working },
+      ),
+    );
+    const presetChoices = (lyriaPresetCatalog?.packs
+      ? Object.values(lyriaPresetCatalog.packs).flatMap((pack) => pack.presets)
+      : []);
+    const selectedPreset = presetChoices.find(
+      (preset) => preset.preset_id === lyriaSelectedPresetId,
+    );
+    panel.append(
+      themedSelector(
+        "Single sound preset",
+        selectedPreset?.display_name || "Choose a preset",
+        () => chooseOne(
+          "Choose a Lyria Foley preset",
+          presetChoices.map((preset) => ({
+            value: preset.preset_id,
+            label: preset.display_name,
+            meta: [
+              preset.category,
+              `${preset.duration_seconds} seconds`,
+              preset.approved ? "generated and approved" : preset.generated ? "already generated" : "not generated",
+            ].join(" · "),
+          })),
+          lyriaSelectedPresetId,
+          (presetId) => {
+            lyriaSelectedPresetId = presetId;
+            render();
+          },
+          "waveform",
+        ),
+      ),
+      button(
+        "Generate Selected Preset",
+        "button-primary button-wide",
+        () => {
+          if (!lyriaSelectedPresetId) {
+            notify("Choose one sound preset first.", "warning", true);
+            return;
+          }
+          void startLyriaPresetGeneration({ preset_id: lyriaSelectedPresetId });
+        },
+        { disabled: working || presetChoices.length === 0 },
+      ),
+      button(
+        "Refresh Preset and Usage Status",
+        "button-quiet button-wide",
+        () => void loadLyriaPresetCatalog(true),
+        { disabled: working || lyriaPresetCatalogLoading },
+      ),
+    );
+
+    const progress = node("p", "muted-copy");
+    progress.setAttribute("role", "status");
+    progress.setAttribute("aria-live", "polite");
+    if (lyriaPresetJob) {
+      const job = lyriaPresetJob;
+      progress.textContent = [
+        `${job.generated_count || 0} / ${job.total || 0} generated`,
+        `${job.request_count || 0} / ${job.max_requests || 0} requests used`,
+        `Status: ${job.status || "unknown"} (${job.stage || "unknown stage"})`,
+        job.failure?.billing_uncertain
+          ? "Billing is uncertain; no automatic retry was made."
+          : "",
+        job.failure?.message || "",
+        job.failure?.next_action || "",
+      ].filter(Boolean).join(" — ");
+    } else if (lyriaPresetCatalogError) {
+      progress.textContent = lyriaPresetCatalogError;
+    } else {
+      progress.textContent = "No generation job is running. Local request reports are saved after every preparation attempt.";
+    }
+    panel.append(progress);
+    if (lyriaPresetJob?.report_endpoint) {
+      const report = node("a", "button button-quiet button-wide", "Download Local Preparation Report");
+      report.href = lyriaPresetJob.report_endpoint;
+      report.setAttribute("download", "");
+      panel.append(report);
+    }
+    return panel;
+  }
+
   function renderSoundArchive() {
     app.append(sectionHeading("waveform", "The Sound Archive", "Manage the existing local audio catalogue."));
     const intro = card("Local audio management", null);
@@ -2990,6 +3346,7 @@
     );
     intro.append(open);
     app.append(intro);
+    app.append(renderLyriaPresetGenerator());
     app.append(node(
       "p",
       "availability-note",
@@ -3000,6 +3357,13 @@
       "button-secondary button-wide",
       () => goto("production"),
     ));
+    if (
+      !lyriaPresetCatalog
+      && !lyriaPresetCatalogError
+      && !lyriaPresetCatalogLoading
+    ) {
+      void loadLyriaPresetCatalog();
+    }
   }
 
   function renderArchives() {

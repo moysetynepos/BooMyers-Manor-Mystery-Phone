@@ -1,5 +1,8 @@
+import json
 import re
 from pathlib import Path
+import shutil
+import subprocess
 import unittest
 
 
@@ -58,6 +61,121 @@ class MobileFrontendTests(unittest.TestCase):
             JAVASCRIPT,
             r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
         )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_direct_dial_and_telephone_render_with_mock_dom_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+    this.isConnected = true;
+  }
+  append(...items) { this.children.push(...items); }
+  prepend(item) { this.children.unshift(item); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(name, callback) { this.listeners ||= {}; this.listeners[name] = callback; }
+}
+const icons = new Set(["keypad", "chevronLeft", "delete", "close", "phone"]);
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+function makeContext(state) {
+  const app = new Element("main");
+  const context = {
+    app,
+    state,
+    directDialDraft: "",
+    directDialActionId: "",
+    directDialRecoveryRequired: false,
+    busy: false,
+    document: {
+      createElement: (tag) => new Element(tag),
+      getElementById: (id) => walk(app).find((element) => element.id === id) || null,
+    },
+    node: (tag, className = "", text = "") => new Element(tag, className, text),
+    sectionHeading: (icon, title, subtitle) => {
+      if (!icons.has(icon)) throw new Error(`Unknown icon: ${icon}`);
+      return new Element("header", "page-title-card", `${title} ${subtitle}`);
+    },
+    button: (label, className, action, options = {}) => {
+      const element = new Element("button", `button ${className}`, label);
+      element.disabled = Boolean(options.disabled);
+      element.id = options.id || "";
+      element.action = action;
+      return element;
+    },
+    prependIcon: (element, icon) => {
+      if (!element) throw new Error("Cannot prepend an icon to a missing element");
+      if (!icons.has(icon)) throw new Error(`Unknown icon: ${icon}`);
+      element.prepend(new Element("svg", `icon-${icon}`));
+    },
+    submitDirectDialCode: () => {},
+    goto: () => {},
+    card: (title) => new Element("section", "surface-card", title),
+    statusRow: (label, value) => new Element("div", "status-row", `${label} ${value}`),
+    playerStatusLabel: (value) => value,
+    destinationStatus: () => "Available",
+  };
+  vm.createContext(context);
+  return { app, context };
+}
+const renderKeypad = process.argv[1];
+const renderTelephone = process.argv[2];
+for (const state of [{}, { active_adventure: { status: "completed" } }]) {
+  const { app, context } = makeContext(state);
+  vm.runInContext(`${renderKeypad}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
+  const elements = walk(app);
+  const keypadIndex = elements.findIndex((item) => item.className.includes("telephone-keypad"));
+  assert.notEqual(keypadIndex, -1, "the keypad panel must mount");
+  assert.equal(app.children[0].className, "page-title-card");
+  assert.ok(elements[keypadIndex].children.some((item) => item.className.includes("answer-display")));
+  const keys = elements
+    .filter((item) => item.className.includes("keypad-key"))
+    .map((item) => item.textContent);
+  assert.deepEqual(keys, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]);
+  for (const label of ["Backspace", "Clear", "Dial Code"]) {
+    assert.ok(elements.some((item) => item.textContent === label), `${label} must render`);
+  }
+}
+for (const status of [null, "active", "paused"]) {
+  const state = {
+    active_adventure: status
+      ? { status, title: "Test", lives_left: 5, maximum_lives: 5 }
+      : null,
+    transport: "physical_in_flight",
+    delivery_simulation: false,
+    delivery_destinations: {},
+  };
+  const { app, context } = makeContext(state);
+  vm.runInContext(`${renderTelephone}\nrenderTelephone();`, context, { timeout: 1000 });
+  assert.ok(
+    walk(app).some((item) => item.textContent === "Open Direct Dial Keypad"),
+    `The Telephone must keep the keypad button visible in ${status || "idle"} state`,
+  );
+}
+"""
+        result = subprocess.run(
+            [
+                "node",
+                "-e",
+                source,
+                _function_source("renderDirectDialKeypad"),
+                _function_source("renderTelephone"),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")

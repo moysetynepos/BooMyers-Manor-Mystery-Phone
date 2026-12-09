@@ -9,6 +9,7 @@ let jobTimer = null;
 let lastJobStateSignature = "";
 let collections = [];
 let currentSpeechPlan = null;
+let usageSort = "least_used";
 
 function ingressUrl(path) {
   return new URL(path, new URL("../", window.location.href)).toString();
@@ -388,6 +389,7 @@ function populateMetadata(asset) {
   form.hidden = false;
   byId("asset-title").textContent = `${asset.display_name} (${asset.id})`;
   byId("asset-revision").textContent = `Revision ${asset.revision}`;
+  byId("asset-usage").textContent = `Used ${asset.usage_count || 0} times`;
   setFormValue(form, "display_name", asset.display_name);
   setFormValue(form, "category", asset.category);
   setFormValue(form, "description", asset.description);
@@ -456,7 +458,7 @@ function appendAssetItem(list, asset) {
   title.textContent = asset.display_name;
   const detail = document.createElement("span");
   detail.className = "muted";
-  detail.textContent = ` — ${asset.category}; ${(asset.themes || []).length ? asset.themes.join(", ") : "shared"}; ${asset.enabled ? "enabled" : "disabled"}`;
+  detail.textContent = ` — ${asset.category}; ${(asset.themes || []).length ? asset.themes.join(", ") : "shared"}; ${asset.enabled ? "enabled" : "disabled"}; Used ${asset.usage_count || 0} times`;
   button.append(title, document.createElement("br"), detail);
   button.addEventListener("click", () => openAsset(asset.id));
   item.append(button);
@@ -473,7 +475,18 @@ async function refreshAssets() {
   if (byId("category-filter").value) query.set("category", byId("category-filter").value);
   if (byId("character-filter").value) query.set("character", byId("character-filter").value);
   try {
-    const assets = await request(`api/assets?${query}`);
+    const assets = await request(`api/audio-library/recordings?${query}`);
+    assets.sort((left, right) => {
+      if (usageSort === "most_used") {
+        return (right.usage_count || 0) - (left.usage_count || 0)
+          || left.display_name.localeCompare(right.display_name);
+      }
+      if (usageSort === "title") {
+        return left.display_name.localeCompare(right.display_name);
+      }
+      return (left.usage_count || 0) - (right.usage_count || 0)
+        || left.display_name.localeCompare(right.display_name);
+    });
     const list = byId("asset-list");
     list.replaceChildren();
     for (const asset of assets) appendAssetItem(list, asset);
@@ -487,6 +500,47 @@ async function refreshAssets() {
     showStatus(error.message, true);
   }
 }
+
+function openUsageSortChooser() {
+  const choices = [
+    ["least_used", "Least used first"],
+    ["most_used", "Most used first"],
+    ["title", "Title"],
+  ];
+  const options = document.createElement("div");
+  options.className = "dialog-options";
+  options.setAttribute("role", "listbox");
+  options.setAttribute("aria-label", "Sort recordings");
+  for (const [value, label] of choices) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "dialog-option";
+    option.textContent = label;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(value === usageSort));
+    option.addEventListener("click", () => {
+      usageSort = value;
+      byId("usage-sort-trigger").textContent = label;
+      archiveDialog.close();
+      void refreshAssets();
+    });
+    options.append(option);
+  }
+  byId("archive-dialog-icon").textContent = "↕";
+  byId("archive-dialog-title").textContent = "Sort Sound Archive recordings";
+  byId("archive-dialog-content").replaceChildren(options);
+  byId("archive-dialog-actions").replaceChildren();
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "button button-quiet";
+  close.textContent = "Close";
+  close.addEventListener("click", () => archiveDialog.close());
+  byId("archive-dialog-actions").append(close);
+  archiveDialog.showModal();
+  options.querySelector("button")?.focus();
+}
+
+byId("usage-sort-trigger").addEventListener("click", openUsageSortChooser);
 
 function formMetadata(form) {
   const data = new FormData(form);

@@ -63,6 +63,13 @@
           <select id="character-filter"><option value="">All characters</option></select>
         </label>
       </div>
+      <div class="filters">
+        <label>Sort recordings
+          <button id="usage-sort-trigger" class="button button-secondary archive-select-trigger" type="button" aria-haspopup="dialog">
+            Least used first
+          </button>
+        </label>
+      </div>
       <ul id="asset-list"></ul>
     </section>
     <section aria-labelledby="edit-heading">
@@ -70,6 +77,7 @@
       <p id="empty-selection" class="muted">Choose a recording or add one below.</p>
       <form id="metadata-form" hidden>
         <p><strong id="asset-title"></strong> <span id="asset-revision" class="muted"></span></p>
+        <p id="asset-usage" class="muted" role="status"></p>
         <div class="previews">
           <label>Original recording<audio id="original-preview" preload="none"></audio></label>
           <label>Telephone-quality preview<audio id="telephone-preview" preload="none"></audio></label>

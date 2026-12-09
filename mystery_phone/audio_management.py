@@ -4,6 +4,7 @@ import email.policy
 from email.parser import BytesParser
 import csv
 import errno
+import hashlib
 import io
 import json
 import logging
@@ -11,8 +12,12 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,11 +31,17 @@ if __package__:
         provider_execution_enabled,
     )
     from . import prepared_adventures
-    from .audio_collections import OPERATOR_SPEECH_MESSAGES
+    from .audio_collections import (
+        LYRIA_3_CLIP_MODEL,
+        LYRIA_FOLEY_PRESETS,
+        LYRIA_MODEL_PRICES_USD,
+        OPERATOR_SPEECH_MESSAGES,
+    )
     from .audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryConflict,
         AudioLibraryError,
+        AudioQualityError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
@@ -39,8 +50,13 @@ if __package__:
         reusable_speech_text_sha256,
     )
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
-    from .batch_producer import BatchProducer, BatchProductionError
-    from .provider_audio import GeminiAudioProvider
+    from .batch_producer import BatchProducer, BatchProductionError, _atomic_replace
+    from .provider_audio import (
+        AudioProviderClient,
+        BillingUncertainTimeoutError,
+        GeminiAudioProvider,
+        ProviderAudioError,
+    )
 else:
     import creative_resources
     from mobile_interface import (
@@ -50,11 +66,17 @@ else:
         provider_execution_enabled,
     )
     import prepared_adventures
-    from audio_collections import OPERATOR_SPEECH_MESSAGES
+    from audio_collections import (
+        LYRIA_3_CLIP_MODEL,
+        LYRIA_FOLEY_PRESETS,
+        LYRIA_MODEL_PRICES_USD,
+        OPERATOR_SPEECH_MESSAGES,
+    )
     from audio_library import (
         ASSET_ID_PATTERN,
         AudioLibraryConflict,
         AudioLibraryError,
+        AudioQualityError,
         AudioStorageLow,
         MAX_ASSET_COUNT,
         MAX_UPLOAD_BYTES,
@@ -63,8 +85,13 @@ else:
         reusable_speech_text_sha256,
     )
     from audio_preparation import AudioPreparationError, AudioPreparationManager
-    from batch_producer import BatchProducer, BatchProductionError
-    from provider_audio import GeminiAudioProvider
+    from batch_producer import BatchProducer, BatchProductionError, _atomic_replace
+    from provider_audio import (
+        AudioProviderClient,
+        BillingUncertainTimeoutError,
+        GeminiAudioProvider,
+        ProviderAudioError,
+    )
 
 
 LOG = logging.getLogger("boomyers_audio_library")
@@ -76,6 +103,21 @@ MAX_JSON_BYTES = 64 * 1024
 MAX_SEARCH_LENGTH = 120
 MAX_CONCURRENT_MANAGEMENT_REQUESTS = 4
 MANAGEMENT_SOCKET_TIMEOUT_SECONDS = 30
+LYRIA_PRESET_BY_ID = {
+    preset["id"]: preset for preset in LYRIA_FOLEY_PRESETS
+}
+LYRIA_PRESET_PACKS = {
+    "ringtone_and_christmas": tuple(
+        preset["id"]
+        for preset in LYRIA_FOLEY_PRESETS
+        if preset["pack"] in {"ringtone", "christmas"}
+    ),
+    "core_foley": tuple(
+        preset["id"]
+        for preset in LYRIA_FOLEY_PRESETS
+        if preset["pack"] == "core_foley"
+    ),
+}
 SUPERVISOR_INGRESS_IP = "172.30.32.2"
 EDITABLE_FIELDS = {
     "display_name",
@@ -316,6 +358,1069 @@ def _library_io_error(handler, error):
     )
 
 
+class LyriaPresetError(ValueError):
+    def __init__(self, code, message, *, status=400, stage="request", next_action=None):
+        self.code = code
+        self.status = status
+        self.stage = stage
+        self.next_action = next_action
+        super().__init__(message)
+
+
+def _atomic_write_bytes(path, content):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+        if os.name == "posix":
+            os.chmod(temporary_name, 0o600)
+        _atomic_replace(temporary_name, path)
+    finally:
+        try:
+            os.remove(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+class LyriaPresetGenerationManager:
+    """Single-worker, explicitly approved Lyria Foley production with durable recovery."""
+
+    def __init__(
+        self,
+        library,
+        options,
+        *,
+        data_root,
+        provider_factory,
+        batch_producer,
+    ):
+        self.library = library
+        self.options = options
+        self.provider_factory = provider_factory
+        self.batch_producer = batch_producer
+        self.data_root = Path(data_root)
+        self.state_root = self.data_root / "lyria_preset_state"
+        self.pending_root = self.library.root / "lyria-generation" / "pending"
+        self.report_root = self.data_root / "test-results" / "lyria-presets"
+        self.journal_path = self.state_root / "journal.v1.json"
+        self.ffmpeg_path = (
+            getattr(batch_producer, "ffmpeg_path", None)
+            or self.library.ffmpeg_path
+            or shutil.which("ffmpeg")
+        )
+        self._lock = threading.RLock()
+        self._jobs = {}
+        self._active_job_id = None
+
+    def _pending_path(self, preset_id):
+        if preset_id not in LYRIA_PRESET_BY_ID:
+            raise LyriaPresetError(
+                "preset_id_invalid",
+                "The requested sound preset is not in the built-in catalogue.",
+            )
+        return self.pending_root / f"{preset_id}.audio"
+
+    def _load_journal(self):
+        try:
+            content = self.journal_path.read_bytes()
+        except FileNotFoundError:
+            return {"schema_version": 1, "presets": {}}
+        except OSError as error:
+            raise LyriaPresetError(
+                "generation_journal_unreadable",
+                "The Lyria recovery journal could not be read.",
+                status=503,
+                stage="recovery",
+                next_action="Preserve the audio-library data and support report before attempting generation.",
+            ) from error
+        try:
+            journal = json.loads(content)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise LyriaPresetError(
+                "generation_journal_corrupt",
+                "The Lyria recovery journal is corrupt; generation is disabled.",
+                status=503,
+                stage="recovery",
+                next_action="Preserve the journal and support report; do not retry an uncertain provider request.",
+            ) from error
+        if (
+            not isinstance(journal, dict)
+            or set(journal) != {"schema_version", "presets"}
+            or journal.get("schema_version") != 1
+            or not isinstance(journal.get("presets"), dict)
+            or any(
+                preset_id not in LYRIA_PRESET_BY_ID
+                or not isinstance(entry, dict)
+                or entry.get("status")
+                not in {"in_flight", "billing_uncertain", "audio_saved"}
+                or not re.fullmatch(r"[a-f0-9]{32}", str(entry.get("job_id", "")))
+                for preset_id, entry in journal["presets"].items()
+            )
+        ):
+            raise LyriaPresetError(
+                "generation_journal_invalid",
+                "The Lyria recovery journal has an unsupported structure.",
+                status=503,
+                stage="recovery",
+                next_action="Preserve the journal and support report; do not reset billing-uncertain request history.",
+            )
+        return journal
+
+    def _save_journal(self, journal):
+        content = json.dumps(
+            journal, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        _atomic_write_bytes(self.journal_path, content + b"\n")
+
+    def _job_report_path(self, job_id):
+        return self.report_root / f"{job_id}.txt"
+
+    def _write_report(self, job):
+        failure = job.get("failure") or {}
+        lines = [
+            "BooMyers Lyria Foley Preparation Report",
+            f"Operation identity: {job['job_id']}",
+            f"Status: {job.get('status', 'unknown')}",
+            f"Stage: {job.get('stage', 'unknown')}",
+            f"Model: {LYRIA_3_CLIP_MODEL}",
+            f"Requested presets: {job.get('total', 0)}",
+            f"Generated and approved: {job.get('generated_count', 0)}",
+            (
+                f"Provider requests started: {job.get('request_count', 0)} "
+                f"of approved maximum {job.get('max_requests', 0)}"
+            ),
+            f"Estimated approved spend: ${job.get('estimated_cost_usd', 0):.2f}",
+            "Preset IDs: " + ", ".join(job.get("preset_ids", [])),
+        ]
+        if failure:
+            lines.extend(
+                [
+                    f"Failure code: {failure.get('code', 'unknown')}",
+                    f"Failure stage: {failure.get('stage', 'unknown')}",
+                    f"Failure detail: {failure.get('message', 'No further detail available.')}",
+                    f"Billing uncertain: {'yes' if failure.get('billing_uncertain') else 'no'}",
+                    f"Next action: {failure.get('next_action') or 'Review the local report before continuing.'}",
+                ]
+            )
+        _atomic_write_bytes(
+            self._job_report_path(job["job_id"]),
+            ("\n".join(lines) + "\n").encode("utf-8"),
+        )
+
+    def _recover_interrupted_requests(self):
+        with self._lock:
+            return self._recover_interrupted_requests_locked()
+
+    def _recover_interrupted_requests_locked(self):
+        journal = self._load_journal()
+        changed = False
+        active = self._jobs.get(self._active_job_id or "", {})
+        active_job_id = (
+            self._active_job_id
+            if active.get("status") in {"queued", "running"}
+            else None
+        )
+        for preset_id, entry in journal["presets"].items():
+            if active_job_id and entry.get("job_id") == active_job_id:
+                continue
+            entry_changed = False
+            if entry["status"] == "in_flight":
+                if self._pending_path(preset_id).is_file():
+                    entry["status"] = "audio_saved"
+                    entry["failure_code"] = "local_processing_interrupted"
+                else:
+                    entry["status"] = "billing_uncertain"
+                    entry["failure_code"] = "orphan_in_flight"
+                entry_changed = True
+            elif (
+                entry["status"] == "audio_saved"
+                and not self._pending_path(preset_id).is_file()
+            ):
+                entry["status"] = "billing_uncertain"
+                entry["failure_code"] = "saved_audio_missing"
+                entry_changed = True
+            if entry_changed:
+                changed = True
+                status = entry["status"]
+                recovered = {
+                    "job_id": entry["job_id"],
+                    "status": status,
+                    "stage": "restart_recovery",
+                    "total": 1,
+                    "generated_count": 0,
+                    "request_count": entry.get("request_count", 1),
+                    "max_requests": entry.get("max_requests", 1),
+                    "estimated_cost_usd": LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL],
+                    "preset_ids": [preset_id],
+                    "failure": {
+                        "code": entry.get("failure_code", "orphan_in_flight"),
+                        "stage": "restart_recovery",
+                        "message": (
+                            "A provider result was not confirmed before the service restarted."
+                            if status == "billing_uncertain"
+                            else "A paid audio result was saved and needs local processing."
+                        ),
+                        "billing_uncertain": status == "billing_uncertain",
+                        "next_action": (
+                            "Check provider billing before authorizing any separate new request."
+                            if status == "billing_uncertain"
+                            else "Start this preset again to process the saved audio without another provider request."
+                        ),
+                    },
+                }
+                try:
+                    self._write_report(recovered)
+                except OSError:
+                    LOG.error(
+                        "Lyria recovery report save failed operation=%s stage=restart_recovery.",
+                        entry["job_id"],
+                    )
+        if changed:
+            try:
+                self._save_journal(journal)
+            except OSError as error:
+                raise LyriaPresetError(
+                    "recovery_journal_write_failed",
+                    "Recovered billing and audio state could not be saved; new requests are blocked.",
+                    status=503,
+                    stage="restart_recovery",
+                    next_action="Restore writable local state storage and preserve all pending audio before continuing.",
+                ) from error
+        return journal
+
+    def _usage_counts(self):
+        store_factory = getattr(self.batch_producer, "store", None)
+        store = store_factory
+        if store is None:
+            return {}
+        if not callable(getattr(store, "asset_usage_counts", None)):
+            raise LyriaPresetError(
+                "asset_usage_unavailable",
+                "Prepared-adventure audio usage could not be verified.",
+                status=503,
+                stage="asset_usage",
+                next_action="Restore the prepared-adventure registry and retry the archive refresh.",
+            )
+        try:
+            return store.asset_usage_counts()
+        except prepared_adventures.PreparedAdventureError:
+            raise
+
+    def catalog(self, usage_counts=None):
+        usage_counts = usage_counts if usage_counts is not None else self._usage_counts()
+        journal = self._recover_interrupted_requests()
+        packs = {}
+        overall_requests = 0
+        for preset in LYRIA_FOLEY_PRESETS:
+            pack_name = preset["pack"]
+            pack = packs.setdefault(
+                pack_name,
+                {"presets": [], "estimated_request_count": 0, "estimated_cost_usd": 0.0},
+            )
+            asset = self.library.get_asset(preset["id"])
+            technical = asset.get("technical_metadata", {}) if asset else {}
+            quality = technical.get("quality", {}) if isinstance(technical, dict) else {}
+            approval_status = technical.get("approval_status") if isinstance(technical, dict) else None
+            valid_approved = (
+                bool(asset)
+                and technical.get("validation_status") == "valid"
+                and quality.get("status") == "valid"
+                and approval_status == "approved"
+            )
+            recovery = journal["presets"].get(preset["id"])
+            recoverable = bool(
+                recovery
+                and recovery.get("status") == "audio_saved"
+                and self._pending_path(preset["id"]).is_file()
+            )
+            uncertain = bool(
+                recovery and recovery.get("status") == "billing_uncertain"
+            )
+            usage = usage_counts.get(preset["id"], {})
+            item = {
+                "preset_id": preset["id"],
+                "pack": pack_name,
+                "category": preset["category"],
+                "display_name": preset["display_name"],
+                "duration_seconds": preset["duration_seconds"],
+                "generated": asset is not None,
+                "approved": valid_approved,
+                "approval_status": approval_status,
+                "revision": asset.get("revision") if asset else None,
+                "usage_count": usage.get("usage_count", 0),
+                "used_in_adventures": list(
+                    usage.get("used_in_adventures", [])
+                ),
+                "recoverable_audio": recoverable,
+                "billing_uncertain": uncertain,
+                "estimated_request_count": (
+                    0 if asset is not None or recoverable else 1
+                ),
+                "estimated_cost_usd": (
+                    0.0
+                    if asset is not None or recoverable
+                    else LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL]
+                ),
+            }
+            pack["presets"].append(item)
+            pack["estimated_request_count"] += item["estimated_request_count"]
+            pack["estimated_cost_usd"] += item["estimated_cost_usd"]
+            overall_requests += item["estimated_request_count"]
+        for pack in packs.values():
+            pack["estimated_cost_usd"] = round(pack["estimated_cost_usd"], 2)
+        return {
+            "model": LYRIA_3_CLIP_MODEL,
+            "cost_per_request_usd": LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL],
+            "estimated_request_count": overall_requests,
+            "estimated_cost_usd": round(
+                overall_requests * LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL], 2
+            ),
+            "packs": packs,
+        }
+
+    @staticmethod
+    def _select_targets(body):
+        selector_fields = [
+            key for key in ("pack", "preset_id", "preset_ids") if key in body
+        ]
+        if len(selector_fields) != 1:
+            raise LyriaPresetError(
+                "preset_selection_invalid",
+                "Choose one preset, a preset list, or one supported preset pack.",
+            )
+        selector = selector_fields[0]
+        if selector == "pack":
+            pack = body["pack"]
+            if not isinstance(pack, str) or pack not in LYRIA_PRESET_PACKS:
+                raise LyriaPresetError(
+                    "preset_pack_invalid",
+                    "Choose the ringtone_and_christmas or core_foley preset pack.",
+                )
+            return list(LYRIA_PRESET_PACKS[pack])
+        if selector == "preset_id":
+            selected = body["preset_id"]
+            if not isinstance(selected, str) or selected not in LYRIA_PRESET_BY_ID:
+                raise LyriaPresetError(
+                    "preset_id_invalid",
+                    "The requested sound preset is not in the built-in catalogue.",
+                )
+            return [selected]
+        selected = body["preset_ids"]
+        if (
+            not isinstance(selected, list)
+            or not selected
+            or len(selected) > len(LYRIA_FOLEY_PRESETS)
+            or any(
+                not isinstance(preset_id, str)
+                or preset_id not in LYRIA_PRESET_BY_ID
+                for preset_id in selected
+            )
+            or len(set(selected)) != len(selected)
+        ):
+            raise LyriaPresetError(
+                "preset_selection_invalid",
+                "Select one or more distinct presets from the built-in catalogue.",
+            )
+        return selected
+
+    def start(self, body):
+        allowed = {
+            "pack",
+            "preset_id",
+            "preset_ids",
+            "approve_paid_spend",
+            "max_requests",
+            "regenerate",
+            "retry_billing_uncertain",
+        }
+        if set(body) - allowed:
+            raise LyriaPresetError(
+                "request_fields_invalid",
+                "The preset generation request contains unsupported fields.",
+            )
+        if body.get("approve_paid_spend") is not True:
+            raise LyriaPresetError(
+                "spend_approval_required",
+                "Explicit paid-spend approval is required before Lyria requests can start.",
+                status=409,
+                next_action="Review the request count and estimated cost, then explicitly approve spend.",
+            )
+        if not provider_execution_enabled(self.options):
+            raise LyriaPresetError(
+                "provider_execution_disabled",
+                "Live audio production is disabled in this installation.",
+                status=409,
+                next_action="Enable both approved audio production settings and configure the provider key before preparing clips.",
+            )
+        if self.batch_producer is None or not callable(
+            getattr(self.batch_producer, "_telephone_derivative", None)
+        ):
+            raise LyriaPresetError(
+                "audio_conversion_unavailable",
+                "The existing telephone audio preparation pipeline is unavailable.",
+                status=503,
+                stage="preflight",
+                next_action="Restore the audio production service before authorizing provider requests.",
+            )
+        if not self.ffmpeg_path:
+            raise LyriaPresetError(
+                "ffmpeg_unavailable",
+                "FFmpeg is required before paid audio generation can start.",
+                status=503,
+                stage="preflight",
+                next_action="Install or restore the add-on's bundled FFmpeg executable before approving a request.",
+            )
+        selected_ids = self._select_targets(body)
+        max_requests = body.get("max_requests")
+        if (
+            type(max_requests) is not int
+            or not 1 <= max_requests <= len(LYRIA_FOLEY_PRESETS)
+        ):
+            raise LyriaPresetError(
+                "max_requests_invalid",
+                "Set a positive provider request ceiling no greater than 39.",
+            )
+        regenerate = body.get("regenerate", False)
+        retry_uncertain = body.get("retry_billing_uncertain", False)
+        if type(regenerate) is not bool or type(retry_uncertain) is not bool:
+            raise LyriaPresetError(
+                "request_fields_invalid",
+                "Regeneration and billing-uncertain acknowledgements must be true or false.",
+            )
+
+        with self._lock:
+            if self._active_job_id:
+                active = self._jobs.get(self._active_job_id, {})
+                if active.get("status") in {"queued", "running"}:
+                    raise LyriaPresetError(
+                        "worker_busy",
+                        "A Lyria preset batch is already running.",
+                        status=409,
+                        next_action="Wait for the current batch report before starting another operation.",
+                    )
+            journal = self._recover_interrupted_requests()
+            selected = []
+            skipped = []
+            pending_ids = []
+            provider_ids = []
+            for preset_id in selected_ids:
+                asset = self.library.get_asset(preset_id)
+                recovery = journal["presets"].get(preset_id)
+                if recovery and recovery.get("status") == "billing_uncertain":
+                    if not retry_uncertain:
+                        raise LyriaPresetError(
+                            "billing_uncertain",
+                            f"Billing is uncertain for preset {preset_id}; no request was repeated.",
+                            status=409,
+                            stage="billing_uncertain",
+                            next_action="Check provider billing first. Only then select the explicit billing-uncertain retry acknowledgement.",
+                        )
+                if asset is not None and not regenerate:
+                    skipped.append(preset_id)
+                else:
+                    selected.append(preset_id)
+                    if (
+                        recovery
+                        and recovery.get("status") == "audio_saved"
+                        and self._pending_path(preset_id).is_file()
+                    ):
+                        pending_ids.append(preset_id)
+                    else:
+                        provider_ids.append(preset_id)
+            if len(provider_ids) > max_requests:
+                raise LyriaPresetError(
+                    "max_requests_exceeded",
+                    f"{len(provider_ids)} provider requests are needed but the approved maximum is {max_requests}.",
+                    status=400,
+                    stage="request_validation",
+                    next_action="Raise the explicit request ceiling or select fewer ungenerated presets.",
+                )
+            job_id = secrets.token_hex(16)
+            job = {
+                "job_id": job_id,
+                "status": "queued" if selected else "completed",
+                "stage": "queued" if selected else "complete",
+                "total": len(selected_ids),
+                "completed_count": len(skipped),
+                "generated_count": len(skipped),
+                "request_count": 0,
+                "max_requests": max_requests,
+                "estimated_cost_usd": round(
+                    len(provider_ids) * LYRIA_MODEL_PRICES_USD[LYRIA_3_CLIP_MODEL],
+                    2,
+                ),
+                "preset_ids": selected_ids,
+                "items": [
+                    {
+                        "preset_id": preset_id,
+                        "status": (
+                            "skipped_existing"
+                            if preset_id in skipped
+                            else "pending"
+                        ),
+                    }
+                    for preset_id in selected_ids
+                ],
+                "failure": None,
+                "report_endpoint": (
+                    f"api/audio-library/generate-presets/jobs/{job_id}/report"
+                ),
+            }
+            self._jobs[job_id] = job
+            if selected:
+                self._active_job_id = job_id
+            try:
+                self._write_report(job)
+            except OSError as error:
+                self._jobs.pop(job_id, None)
+                if self._active_job_id == job_id:
+                    self._active_job_id = None
+                LOG.error(
+                    "Lyria preparation could not save its initial report "
+                    "operation=%s error_type=%s.",
+                    job_id,
+                    type(error).__name__,
+                )
+                raise LyriaPresetError(
+                    "preparation_report_unavailable",
+                    "A local preparation report could not be saved, so no provider request was started.",
+                    status=503,
+                    stage="preflight",
+                    next_action="Restore writable local report storage before starting a paid request.",
+                ) from error
+            if not selected:
+                return self._public_job(job)
+            worker = threading.Thread(
+                target=self._run_job,
+                args=(job_id, provider_ids, pending_ids, regenerate, retry_uncertain),
+                name=f"lyria-presets-{job_id[:8]}",
+                daemon=True,
+            )
+            worker.start()
+            return self._public_job(job)
+
+    @staticmethod
+    def _public_job(job):
+        return json.loads(json.dumps(job))
+
+    def get_job(self, job_id):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return self._public_job(job) if job else None
+
+    def report(self, job_id):
+        path = self._job_report_path(job_id)
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def _save_provider_result(self, preset_id, content):
+        if not isinstance(content, bytes) or not content:
+            raise LyriaPresetError(
+                "provider_audio_invalid",
+                "The provider returned no usable audio bytes.",
+                status=502,
+                stage="provider_response",
+                next_action="The request outcome may be billable; check the saved report before authorizing another request.",
+            )
+        self.pending_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _atomic_write_bytes(self._pending_path(preset_id), content)
+
+    def _normalize_clip(self, preset_id, content, preset):
+        if len(content) > 16 * 1024 * 1024:
+            raise LyriaPresetError(
+                "provider_audio_too_large",
+                "The generated clip exceeded the safe local audio size limit.",
+                status=413,
+                stage="audio_decode",
+                next_action="The paid result was retained locally; inspect the saved report before deciding whether to continue.",
+            )
+        temporary_root = self.library.root / "temporary"
+        temporary_root.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="lyria-", dir=temporary_root
+            ) as directory:
+                source = Path(directory) / "provider.audio"
+                destination = Path(directory) / "telephone.wav"
+                source.write_bytes(content)
+                result = subprocess.run(
+                    [
+                        self.ffmpeg_path,
+                        "-v", "error",
+                        "-nostdin",
+                        "-y",
+                        "-threads", "1",
+                        "-i", os.fspath(source),
+                        "-t", str(preset["duration_seconds"]),
+                        "-map", "0:a:0",
+                        "-vn",
+                        "-threads", "1",
+                        "-ac", "1",
+                        "-ar", "8000",
+                        "-af", "highpass=f=280,lowpass=f=3400",
+                        "-c:a", "pcm_s16le",
+                        os.fspath(destination),
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    raise LyriaPresetError(
+                        "ffmpeg_conversion_failed",
+                        "FFmpeg could not create the telephone-format Lyria clip.",
+                        status=422,
+                        stage="telephone_conversion",
+                        next_action="The paid source audio was preserved; restore FFmpeg and run local recovery without another provider request.",
+                    )
+                normalized = destination.read_bytes()
+        except LyriaPresetError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise LyriaPresetError(
+                "ffmpeg_conversion_failed",
+                f"FFmpeg could not finish within its local processing limit ({type(error).__name__}).",
+                status=422,
+                stage="telephone_conversion",
+                next_action="The paid source audio was preserved; restore FFmpeg and run local recovery without another provider request.",
+            ) from error
+        try:
+            with wave.open(io.BytesIO(normalized), "rb") as wav_file:
+                sample_rate = wav_file.getframerate()
+                duration = (
+                    wav_file.getnframes() / sample_rate
+                    if sample_rate > 0
+                    else 0
+                )
+                if (
+                    wav_file.getnchannels() != 1
+                    or wav_file.getsampwidth() != 2
+                    or sample_rate != 8000
+                    or wav_file.getcomptype() != "NONE"
+                    or wav_file.getnframes() <= 0
+                    or not 3 <= duration <= preset["duration_seconds"] + 0.1
+                ):
+                    raise ValueError("the normalized WAV does not meet the preset format")
+        except (OSError, ValueError, wave.Error) as error:
+            raise LyriaPresetError(
+                "telephone_format_invalid",
+                "The generated clip did not validate as a 3–6 second 8 kHz mono 16-bit PCM WAV.",
+                status=422,
+                stage="telephone_validation",
+                next_action="The paid source audio was preserved; inspect FFmpeg and the local preparation report.",
+            ) from error
+        try:
+            _, quality = self.batch_producer._telephone_derivative(normalized)
+        except (
+            AudioLibraryError,
+            BatchProductionError,
+            OSError,
+            ValueError,
+        ) as error:
+            raise LyriaPresetError(
+                "telephone_quality_unavailable",
+                f"The telephone quality envelope could not be verified ({type(error).__name__}).",
+                status=422,
+                stage="telephone_quality",
+                next_action="The paid source audio was preserved; restore local audio conversion and run local recovery.",
+            ) from error
+        if not isinstance(quality, dict) or quality.get("status") != "valid":
+            raise LyriaPresetError(
+                "telephone_quality_review",
+                "The generated clip did not pass the BooMyers telephone loudness and clipping envelope.",
+                status=422,
+                stage="telephone_quality",
+                next_action="Review the saved audio before using it; no automatic provider retry was made.",
+            )
+        return normalized, quality
+
+    @staticmethod
+    def _asset_metadata(preset):
+        prompt = preset["prompt"]
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        licence = "Generated via Google Lyria 3 for private BooMyers Manor playback"
+        return {
+            "display_name": preset["display_name"],
+            "category": preset["category"],
+            "themes": [],
+            "characters": [],
+            "description": (
+                f"Owner-authorized Lyria 3 Foley recording: {preset['display_name']}."
+            ),
+            "intended_use": "Prepared-adventure sound-effects and local ringtone playback.",
+            "prohibited_uses": [],
+            "default_gain_db": -18.0,
+            "loop_suitable": False,
+            "speech_overlap_behavior": "between_dialogue_only",
+            "puzzle_safety": "not_verified",
+            "suggested_duration_limits": {
+                "minimum_seconds": 3.0,
+                "maximum_seconds": float(preset["duration_seconds"]),
+            },
+            "source": "Google Lyria 3",
+            "source_title": "BooMyers curated Lyria 3 Foley preset",
+            "source_description": "Locally prepared, owner-authorized Foley asset.",
+            "source_creator": "Google Lyria 3",
+            "source_licence": licence,
+            "source_prompt": prompt,
+            "source_prompt_sha256": prompt_hash,
+            "technical_validation_status": "valid",
+            "attribution": "Generated via Google Lyria 3 for private BooMyers Manor playback",
+            "licence": licence,
+            "owner_supplied": False,
+            "enabled": True,
+        }
+
+    def _save_asset(self, preset_id, content, preset, quality):
+        existing = self.library.get_asset(preset_id)
+        metadata = self._asset_metadata(preset)
+        try:
+            if existing is None:
+                asset = self.library.add_recording(
+                    preset_id,
+                    content,
+                    f"{preset_id}.wav",
+                    metadata,
+                    telephone_gain_db=quality.get("telephone_gain_db", 0.0),
+                    approval_status="approved",
+                )
+            else:
+                asset = self.library.replace_recording(
+                    preset_id,
+                    content,
+                    f"{preset_id}.wav",
+                    expected_metadata_revision=existing["metadata_revision"],
+                    telephone_gain_db=quality.get("telephone_gain_db", 0.0),
+                    approval_status="approved",
+                    replacement_metadata=metadata,
+                )
+        except AudioQualityError as error:
+            raise LyriaPresetError(
+                "telephone_quality_review",
+                str(error),
+                status=422,
+                stage="asset_storage",
+                next_action="The paid source audio was retained; review the local quality report before another attempt.",
+            ) from error
+        except (AudioLibraryError, OSError) as error:
+            raise LyriaPresetError(
+                "asset_storage_failed",
+                f"The validated recording could not be stored locally ({type(error).__name__}): {error}",
+                status=503,
+                stage="asset_storage",
+                next_action="Preserve the pending paid audio and local report; resolve Sound Archive storage before retrying local preparation.",
+            ) from error
+        technical = asset.get("technical_metadata", {})
+        if (
+            technical.get("validation_status") != "valid"
+            or technical.get("quality", {}).get("status") != "valid"
+            or technical.get("approval_status") != "approved"
+        ):
+            raise LyriaPresetError(
+                "asset_approval_failed",
+                "The saved recording did not retain approved telephone-quality metadata.",
+                status=422,
+                stage="asset_validation",
+                next_action="The saved recording is preserved in the Sound Archive for review.",
+            )
+        return asset
+
+    def _run_job(self, job_id, provider_ids, pending_ids, regenerate, retry_uncertain):
+        try:
+            with self._lock:
+                job = self._jobs[job_id]
+                job["status"] = "running"
+                job["stage"] = "provider_preparation"
+                self._write_report(job)
+            journal = self._recover_interrupted_requests()
+            pending_set = set(pending_ids)
+            provider_set = set(provider_ids)
+            for item in job["items"]:
+                preset_id = item["preset_id"]
+                if item["status"] == "skipped_existing":
+                    continue
+                preset = LYRIA_PRESET_BY_ID[preset_id]
+                if preset_id in provider_set:
+                    def checkpoint_request(count, selected_id=preset_id):
+                        with self._lock:
+                            job["request_count"] = count
+                            journal["presets"][selected_id] = {
+                                "status": "in_flight",
+                                "job_id": job_id,
+                                "request_count": count,
+                                "max_requests": job["max_requests"],
+                            }
+                            self._save_journal(journal)
+                            self._write_report(job)
+
+                    provider = self.provider_factory()
+                    client = AudioProviderClient(
+                        provider,
+                        max_requests=job["max_requests"],
+                        request_count=job["request_count"],
+                        on_request_start=checkpoint_request,
+                    )
+                    with self._lock:
+                        item["status"] = "generating"
+                        job["stage"] = "provider_request"
+                        self._write_report(job)
+                    try:
+                        raw = client.generate_music(
+                            preset["prompt"],
+                            LYRIA_3_CLIP_MODEL,
+                            preset["duration_seconds"],
+                        )
+                    except ProviderAudioError as error:
+                        uncertain = error.billing_uncertain or isinstance(
+                            error, BillingUncertainTimeoutError
+                        )
+                        if uncertain:
+                            journal["presets"][preset_id] = {
+                                "status": "billing_uncertain",
+                                "job_id": job_id,
+                                "request_count": job["request_count"],
+                                "max_requests": job["max_requests"],
+                                "failure_code": error.code,
+                            }
+                        else:
+                            journal["presets"].pop(preset_id, None)
+                        try:
+                            self._save_journal(journal)
+                        except OSError as journal_error:
+                            LOG.error(
+                                "Lyria provider outcome journal save failed "
+                                "operation=%s preset=%s error_type=%s.",
+                                job_id,
+                                preset_id,
+                                type(journal_error).__name__,
+                            )
+                        self._fail_job(
+                            job,
+                            code=error.code,
+                            stage="provider_request",
+                            message=str(error),
+                            billing_uncertain=uncertain,
+                            next_action=(
+                                "Check provider billing before authorizing any separate request."
+                                if uncertain
+                                else "Resolve the provider rejection before starting a new explicitly approved operation."
+                            ),
+                        )
+                        return
+                    except Exception as error:
+                        journal["presets"][preset_id] = {
+                            "status": "billing_uncertain",
+                            "job_id": job_id,
+                            "request_count": job["request_count"],
+                            "max_requests": job["max_requests"],
+                            "failure_code": "provider_exception",
+                        }
+                        try:
+                            self._save_journal(journal)
+                        except OSError as journal_error:
+                            LOG.error(
+                                "Lyria uncertainty journal save failed operation=%s "
+                                "preset=%s error_type=%s.",
+                                job_id,
+                                preset_id,
+                                type(journal_error).__name__,
+                            )
+                        self._fail_job(
+                            job,
+                            code="provider_exception",
+                            stage="provider_request",
+                            message=(
+                                "The provider adapter raised "
+                                f"{type(error).__name__}; billing is uncertain."
+                            ),
+                            billing_uncertain=True,
+                            next_action="Check provider billing before authorizing any separate request.",
+                        )
+                        LOG.error(
+                            "Lyria preset provider failed operation=%s preset=%s "
+                            "error_type=%s billing_uncertain=true.",
+                            job_id,
+                            preset_id,
+                            type(error).__name__,
+                        )
+                        return
+                    try:
+                        self._save_provider_result(preset_id, raw)
+                    except (LyriaPresetError, OSError) as error:
+                        journal["presets"][preset_id] = {
+                            "status": "billing_uncertain",
+                            "job_id": job_id,
+                            "request_count": job["request_count"],
+                            "max_requests": job["max_requests"],
+                            "failure_code": "provider_audio_checkpoint_failed",
+                        }
+                        try:
+                            self._save_journal(journal)
+                        except OSError as journal_error:
+                            LOG.error(
+                                "Lyria checkpoint uncertainty journal save failed "
+                                "operation=%s preset=%s error_type=%s.",
+                                job_id,
+                                preset_id,
+                                type(journal_error).__name__,
+                            )
+                        self._fail_job(
+                            job,
+                            code="provider_audio_checkpoint_failed",
+                            stage="provider_result_persistence",
+                            message=(
+                                "Provider audio could not be preserved locally "
+                                f"({type(error).__name__}); billing is uncertain."
+                            ),
+                            billing_uncertain=True,
+                            next_action="Check provider billing and local storage before authorizing any separate request.",
+                        )
+                        return
+                    journal["presets"][preset_id] = {
+                        "status": "audio_saved",
+                        "job_id": job_id,
+                        "request_count": job["request_count"],
+                        "max_requests": job["max_requests"],
+                    }
+                    try:
+                        self._save_journal(journal)
+                    except OSError as error:
+                        self._fail_job(
+                            job,
+                            code="generation_journal_write_failed",
+                            stage="recovery",
+                            message=(
+                                "The paid audio was preserved locally, but its "
+                                f"recovery journal could not be saved ({type(error).__name__})."
+                            ),
+                            billing_uncertain=False,
+                            next_action="Keep the pending audio in place and restore local storage before continuing; it will not be requested again.",
+                            status="recoverable",
+                        )
+                        return
+                elif preset_id not in pending_set:
+                    continue
+
+                with self._lock:
+                    item["status"] = "processing_saved_audio"
+                    job["stage"] = "telephone_conversion"
+                    self._write_report(job)
+                try:
+                    raw = self._pending_path(preset_id).read_bytes()
+                    normalized, quality = self._normalize_clip(
+                        preset_id, raw, preset
+                    )
+                    with self._lock:
+                        job["stage"] = "asset_storage"
+                        self._write_report(job)
+                    asset = self._save_asset(
+                        preset_id, normalized, preset, quality
+                    )
+                    self._pending_path(preset_id).unlink(missing_ok=True)
+                    journal["presets"].pop(preset_id, None)
+                    self._save_journal(journal)
+                except LyriaPresetError as error:
+                    if self._pending_path(preset_id).is_file():
+                        journal["presets"][preset_id] = {
+                            "status": "audio_saved",
+                            "job_id": job_id,
+                            "request_count": job["request_count"],
+                            "max_requests": job["max_requests"],
+                        }
+                        try:
+                            self._save_journal(journal)
+                        except OSError as journal_error:
+                            error = LyriaPresetError(
+                                "generation_journal_write_failed",
+                                "The paid clip is preserved but its recovery journal could not be saved.",
+                                status=503,
+                                stage="recovery",
+                                next_action="Preserve the pending audio and report; do not request the preset again.",
+                            )
+                            LOG.error(
+                                "Lyria recovery journal save failed operation=%s "
+                                "preset=%s error_type=%s.",
+                                job_id,
+                                preset_id,
+                                type(journal_error).__name__,
+                            )
+                    self._fail_job(
+                        job,
+                        code=error.code,
+                        stage=error.stage,
+                        message=str(error),
+                        billing_uncertain=False,
+                        next_action=error.next_action,
+                        status="recoverable" if self._pending_path(preset_id).is_file() else "failed",
+                    )
+                    return
+                with self._lock:
+                    item["status"] = "generated"
+                    item["revision"] = asset["revision"]
+                    job["completed_count"] += 1
+                    job["generated_count"] += 1
+                    self._write_report(job)
+            with self._lock:
+                job["status"] = "completed"
+                job["stage"] = "complete"
+                job["completed_count"] = job["total"]
+                self._write_report(job)
+        except Exception as error:
+            with self._lock:
+                current = self._jobs.get(job_id)
+                if current is not None and current["status"] in {"queued", "running"}:
+                    self._fail_job(
+                        current,
+                        code="local_processing_failure",
+                        stage=current.get("stage", "local_processing"),
+                        message=f"Local processing failed ({type(error).__name__}).",
+                        billing_uncertain=False,
+                        next_action="Review the saved local report and preserved audio before continuing.",
+                        status="recoverable",
+                    )
+            LOG.error(
+                "Lyria preset operation failed operation=%s error_type=%s.",
+                job_id,
+                type(error).__name__,
+            )
+        finally:
+            with self._lock:
+                if self._active_job_id == job_id:
+                    self._active_job_id = None
+
+    def _fail_job(
+        self,
+        job,
+        *,
+        code,
+        stage,
+        message,
+        billing_uncertain,
+        next_action,
+        status="failed",
+    ):
+        with self._lock:
+            job["status"] = status
+            job["stage"] = stage
+            job["failure"] = {
+                "code": code,
+                "stage": stage,
+                "message": message,
+                "billing_uncertain": bool(billing_uncertain),
+                "next_action": next_action,
+            }
+            self._write_report(job)
+
+
 class AudioLibraryManagementServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -364,6 +1469,13 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
             self.batch_producer.execute_provider_factory = (
                 self._create_execute_provider
             )
+        self.lyria_presets = LyriaPresetGenerationManager(
+            library,
+            options,
+            data_root=getattr(engine, "BASE_DIR", library.root),
+            provider_factory=self._create_execute_provider,
+            batch_producer=self.batch_producer,
+        )
         self.mobile_application = (
             BooMyersApplication(
                 engine,
@@ -536,6 +1648,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         }
         if theme and theme not in valid_themes:
             raise ValueError("Theme filter is invalid.")
+        usage_counts = self.server.lyria_presets._usage_counts()
         results = []
         for asset in self.server.library.list_assets():
             if enabled_filter and asset["enabled"] is not (enabled_filter == "true"):
@@ -560,10 +1673,20 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             ).casefold()
             if search and search not in searchable:
                 continue
-            results.append(_jsonable_asset(asset))
+            results.append(self._recording_json(asset, usage_counts))
             if len(results) >= MAX_ASSET_COUNT:
                 break
         return results
+
+    @staticmethod
+    def _recording_json(asset, usage_counts=None):
+        result = _jsonable_asset(asset)
+        usage = (usage_counts or {}).get(asset["id"], {})
+        result["used_in_adventures"] = list(
+            usage.get("used_in_adventures", [])
+        )
+        result["usage_count"] = usage.get("usage_count", 0)
+        return result
 
     def _options(self):
         library = self.server.library
@@ -877,6 +2000,90 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     503,
                     "Prepared adventure state could not be read safely.",
                 )
+        if path == "/api/boomyers/ringtone.wav":
+            asset = self.server.library.get_asset(
+                "shared.ringtone.rotary_twin_bell"
+            )
+            technical = (
+                asset.get("technical_metadata", {}) if isinstance(asset, dict) else {}
+            )
+            quality = (
+                technical.get("quality", {})
+                if isinstance(technical, dict)
+                else {}
+            )
+            if (
+                not isinstance(asset, dict)
+                or asset.get("enabled") is not True
+                or technical.get("validation_status") != "valid"
+                or quality.get("status") != "valid"
+            ):
+                return self._send_error(404, "The approved local ringtone is not available.")
+            try:
+                content = self.server.library.read_audio(
+                    "shared.ringtone.rotary_twin_bell",
+                    kind="telephone",
+                    revision=asset["revision"],
+                )
+                with wave.open(io.BytesIO(content), "rb") as wav_file:
+                    if (
+                        wav_file.getnchannels() != 1
+                        or wav_file.getsampwidth() != 2
+                        or wav_file.getframerate() != 8000
+                        or wav_file.getcomptype() != "NONE"
+                        or wav_file.getnframes() <= 0
+                    ):
+                        return self._send_error(
+                            404, "The approved local ringtone is not available."
+                        )
+            except (AudioLibraryError, OSError, ValueError, wave.Error) as error:
+                LOG.warning(
+                    "Local ringtone unavailable stage=audio_validation error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    404, "The approved local ringtone is not available."
+                )
+            return self._send_bytes(200, content, "audio/wav")
+        if path == "/api/audio-library/lyria-presets":
+            try:
+                return self._send_json(200, self.server.lyria_presets.catalog())
+            except LyriaPresetError as error:
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            except prepared_adventures.PreparedAdventureError as error:
+                LOG.error(
+                    "Lyria preset catalog usage scan failed code=%s stage=%s.",
+                    error.code,
+                    error.stage,
+                )
+                return self._send_error(
+                    503,
+                    "Prepared-adventure audio usage could not be verified.",
+                )
+        preset_job_match = re.fullmatch(
+            r"/api/audio-library/generate-presets/jobs/([a-f0-9]{32})(?:/(report))?",
+            path,
+        )
+        if preset_job_match:
+            job_id, resource = preset_job_match.groups()
+            if resource == "report":
+                report = self.server.lyria_presets.report(job_id)
+                if report is None:
+                    return self._send_error(404, "No local preparation report is available.")
+                return self._send_download(
+                    report,
+                    "text/plain; charset=utf-8",
+                    f"lyria-presets-{job_id}-report.txt",
+                )
+            job = self.server.lyria_presets.get_job(job_id)
+            if job is None:
+                return self._send_error(404, "Lyria preset job not found.")
+            return self._send_json(200, job)
         if path == "/api/boomyers/christmas/readiness":
             application = self._mobile_application()
             if application is None:
@@ -1433,13 +2640,30 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if not job or job.get("kind") != "operator_speech":
                 return self._send_error(404, "Operator speech batch not found.")
             return self._send_json(200, job)
-        if path == "/api/assets":
+        if path in {"/api/assets", "/api/audio-library/recordings"}:
             try:
                 return self._send_json(200, self._filtered_assets())
+            except LyriaPresetError as error:
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
             except ValueError as error:
                 return self._send_error(400, str(error))
             except AudioLibraryError:
                 return self._send_error(503, "The audio catalogue is unavailable.")
+            except prepared_adventures.PreparedAdventureError as error:
+                LOG.error(
+                    "Audio usage scan failed code=%s stage=%s.",
+                    error.code,
+                    error.stage,
+                )
+                return self._send_error(
+                    503,
+                    "Prepared-adventure audio usage could not be verified.",
+                )
         match = re.fullmatch(
             r"/api/assets/([a-z0-9._-]{1,100})(?:/(master|telephone))?",
             path,
@@ -1450,7 +2674,30 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if not asset:
                 return self._send_error(404, "Recording not found.")
             if not audio_kind:
-                return self._send_json(200, _jsonable_asset(asset))
+                try:
+                    return self._send_json(
+                        200,
+                        self._recording_json(
+                            asset, self.server.lyria_presets._usage_counts()
+                        ),
+                    )
+                except LyriaPresetError as error:
+                    return self._send_json(error.status, {
+                        "error": str(error),
+                        "code": error.code,
+                        "stage": error.stage,
+                        "next_action": error.next_action,
+                    })
+                except prepared_adventures.PreparedAdventureError as error:
+                    LOG.error(
+                        "Audio detail usage scan failed code=%s stage=%s.",
+                        error.code,
+                        error.stage,
+                    )
+                    return self._send_error(
+                        503,
+                        "Prepared-adventure audio usage could not be verified.",
+                    )
             revision_text = self._query().get("revision", [str(asset["revision"])])[0]
             if not revision_text.isdigit():
                 return self._send_error(400, "Asset revision is invalid.")
@@ -1486,6 +2733,29 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         path = self._path()
         if self._serve_boomyers_post(path) is not False:
             return
+        if path == "/api/audio-library/generate-presets":
+            try:
+                body = self._json_body()
+                job = self.server.lyria_presets.start(body)
+            except ValueError as error:
+                status = getattr(error, "status", 400)
+                response = {"error": str(error)}
+                for field in ("code", "stage", "next_action"):
+                    value = getattr(error, field, None)
+                    if value is not None:
+                        response[field] = value
+                return self._send_json(status, response)
+            except (OSError, AudioLibraryError) as error:
+                LOG.error(
+                    "Lyria preset preparation could not start error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The local preparation operation could not start safely.",
+                )
+            status = 202 if job["status"] in {"queued", "running"} else 200
+            return self._send_json(status, job)
         if path == "/api/batch-production/plan":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")
