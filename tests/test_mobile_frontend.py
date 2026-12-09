@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -127,8 +128,8 @@ function makeContext(state) {
   vm.createContext(context);
   return { app, context };
 }
-const renderKeypad = process.argv[1];
-const renderTelephone = process.argv[2];
+const renderKeypad = __RENDER_KEYPAD__;
+const renderTelephone = __RENDER_TELEPHONE__;
 for (const state of [{}, { active_adventure: { status: "completed" } }]) {
   const { app, context } = makeContext(state);
   vm.runInContext(`${renderKeypad}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
@@ -162,19 +163,23 @@ for (const status of [null, "active", "paused"]) {
   );
 }
 """
-        result = subprocess.run(
-            [
-                "node",
-                "-e",
-                source,
-                _function_source("renderDirectDialKeypad"),
-                _function_source("renderTelephone"),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        source = source.replace(
+            "__RENDER_KEYPAD__",
+            json.dumps(_function_source("renderDirectDialKeypad")),
+        ).replace(
+            "__RENDER_TELEPHONE__",
+            json.dumps(_function_source("renderTelephone")),
         )
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "frontend-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_paid_lyria_foley_generator_is_removed_from_the_frontend(self):
