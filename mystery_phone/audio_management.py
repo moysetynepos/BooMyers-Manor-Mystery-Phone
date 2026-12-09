@@ -1517,7 +1517,8 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
 
     def _create_execute_provider(self):
         return GeminiAudioProvider(
-            api_key_provider=lambda: self.options.get("gemini_api_key")
+            api_key_provider=lambda: self.options.get("gemini_api_key"),
+            options=self.options,
         )
 
     def verify_request(self, request, client_address):

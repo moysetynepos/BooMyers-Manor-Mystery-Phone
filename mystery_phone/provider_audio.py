@@ -4,6 +4,8 @@ import base64
 import hashlib
 import http.client
 import json
+import math
+import os
 import socket
 import threading
 import urllib.error
@@ -27,6 +29,9 @@ LYRIA_MODELS = frozenset({
 })
 SUPPORTED_MODELS = TTS_MODELS | LYRIA_MODELS
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+MIN_REQUEST_TIMEOUT_SECONDS = 30
+MAX_REQUEST_TIMEOUT_SECONDS = 300
 
 
 class ProviderAudioError(RuntimeError):
@@ -152,14 +157,24 @@ class GeminiAudioProvider:
         self,
         provider_engine=None,
         opener=None,
-        timeout_seconds=45,
+        timeout_seconds=None,
         api_key_provider=None,
+        options=None,
     ):
         if api_key_provider is not None and not callable(api_key_provider):
             raise TypeError("The provider credential source must be callable.")
         self.engine = provider_engine or engine
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
-        self.timeout_seconds = min(180.0, max(1.0, float(timeout_seconds)))
+        configured_timeout = timeout_seconds
+        if configured_timeout is None:
+            configured_timeout = (
+                options.get("gemini_request_timeout_seconds")
+                if isinstance(options, dict)
+                else None
+            )
+        if configured_timeout is None:
+            configured_timeout = os.environ.get("GEMINI_REQUEST_TIMEOUT_SECONDS")
+        self.timeout_seconds = _request_timeout_seconds(configured_timeout)
         self.api_key_provider = api_key_provider
 
     def synthesize_speech(self, text, voice, direction="", model="gemini-3.8-flash-tts"):
@@ -395,9 +410,34 @@ def _mock_pcm(text, voice, direction, model, duration=1.2):
     return stream.getvalue()
 
 
+def _request_timeout_seconds(value):
+    if isinstance(value, bool):
+        return float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except (OverflowError, ValueError):
+            return float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    if not isinstance(value, (int, float)):
+        return float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    try:
+        value = float(value)
+    except OverflowError:
+        return float(MAX_REQUEST_TIMEOUT_SECONDS)
+    if not math.isfinite(value):
+        return float(DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    return float(
+        min(
+            MAX_REQUEST_TIMEOUT_SECONDS,
+            max(MIN_REQUEST_TIMEOUT_SECONDS, value),
+        )
+    )
+
+
 __all__ = [
     "AudioProviderClient",
     "BillingUncertainTimeoutError",
+    "DEFAULT_REQUEST_TIMEOUT_SECONDS",
     "GeminiAudioProvider",
     "LYRIA_MODELS",
     "MockAudioProvider",

@@ -53,6 +53,19 @@ in the prior `batch_production/jobs` and `batch_production/generation-recovery`
 locations are migrated when possible; plans, cache entries, packages, and
 human-readable reports remain under `<data-root>/batch_production`.
 
+The Gemini request timeout defaults to 180 seconds and is bounded to 30–300
+seconds. The add-on passes `gemini_request_timeout_seconds` to both TTS and
+Lyria HTTP requests. successfully generated speech is also retained in
+`batch_production/speech_cache`, keyed by a SHA-256 digest of voice, model,
+performance direction, and spoken text. The cache retains the normalized
+24 kHz source master and its 8 kHz mono 16-bit PCM telephone derivative; later
+plans reuse the original-quality master only when both hashes verify and the
+telephone WAV passes the existing quality checks. Reuse is counted as
+non-billable. The cache is verified again before rendering; an invalid entry
+is ignored and shown as billable in the plan. A
+billing-uncertain request remains non-retryable without fresh explicit owner
+approval.
+
 Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
 `transition`/`motif`/`sting` (1–4 seconds), `success_closing` (5–12 seconds),
 or `failure_closing` (3–10 seconds). The seven SFX anchors are

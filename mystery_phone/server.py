@@ -67,6 +67,12 @@ def load_options(options_path=OPTIONS_PATH):
     token = str(options.get("request_token", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", token):
         raise RuntimeError("Set a 32-to-128-character random alphanumeric request token in the add-on options.")
+    options.setdefault("gemini_request_timeout_seconds", 180)
+    request_timeout = options["gemini_request_timeout_seconds"]
+    if type(request_timeout) is not int or not 30 <= request_timeout <= 300:
+        raise ValueError(
+            "Gemini request timeout must be between 30 and 300 seconds."
+        )
     webhook_id = str(options.get("webhook_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", webhook_id):
         raise RuntimeError("Set a separate 32-to-128-character random alphanumeric webhook ID in the add-on options.")
@@ -202,6 +208,7 @@ def load_options(options_path=OPTIONS_PATH):
     ):
         raise RuntimeError("Audio background gain must be from -24 to 6 dB.")
     os.environ["GEMINI_API_KEY"] = str(options.get("gemini_api_key", "")).strip()
+    os.environ["GEMINI_REQUEST_TIMEOUT_SECONDS"] = str(request_timeout)
     os.environ["MYSTERY_GENERATION_PIPELINE"] = generation_pipeline
     os.environ["MYSTERY_EXPERIMENTAL_GENERATION_ENABLED"] = (
         "true" if options["experimental_generation_enabled"] else "false"

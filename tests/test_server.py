@@ -67,6 +67,7 @@ class MysteryPhoneServerTests(unittest.TestCase):
         self.assertEqual(
             server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 90
         )
+        self.assertEqual(os.environ["GEMINI_REQUEST_TIMEOUT_SECONDS"], "90")
 
         configured_options["gemini_request_timeout_seconds"] = 10
         self.options_path.write_text(
@@ -81,8 +82,10 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         server.configure(str(self.options_path))
         self.assertEqual(
-            server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 120
+            server.engine.GEMINI_TEXT_CONFIG.request_timeout_seconds, 180
         )
+        self.assertEqual(server.OPTIONS["gemini_request_timeout_seconds"], 180)
+        self.assertEqual(os.environ["GEMINI_REQUEST_TIMEOUT_SECONDS"], "180")
 
     def test_preparation_deadline_defaults_to_thirty_minutes_and_is_bounded(self):
         configured_options = json.loads(

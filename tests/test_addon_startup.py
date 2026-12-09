@@ -30,7 +30,12 @@ class AddonStartupTests(unittest.TestCase):
         self.assertTrue(enabled_service.is_file())
         self.assertEqual(
             service_run.read_text(encoding="utf-8"),
-            "#!/usr/bin/with-contenv bashio\nexec python3 /app/server.py\n",
+            (
+                """#!/usr/bin/with-contenv bashio
+export GEMINI_REQUEST_TIMEOUT_SECONDS="$(bashio::config 'gemini_request_timeout_seconds')"
+exec python3 /app/server.py
+"""
+            ),
         )
         if os.name == "nt":
             tracked_entry = subprocess.run(
