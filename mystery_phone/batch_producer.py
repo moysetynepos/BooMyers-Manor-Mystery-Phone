@@ -3358,8 +3358,9 @@ class BatchProducer:
                 outcome = "recoverable"
                 next_action = (
                     "The provider returned HTTP 429. No automatic retry was made. "
-                    "Wait for the quota window to reset, create a fresh plan, and "
-                    "explicitly approve only the remaining phrases."
+                    "Wait until 8:00 AM UK time / midnight Pacific Time, then create "
+                    "a fresh plan; saved phrases will be skipped automatically at £0.00. "
+                    "Explicitly approve only the remaining requests."
                 )
             elif error.billing_uncertain:
                 status = "billing_uncertain"

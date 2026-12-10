@@ -3880,13 +3880,10 @@
         statusRow("Default model", voicePhraseBatchPlan.selected_tts_model),
         node("p", "muted-copy", voicePhraseBatchPlan.summary),
         node("p", "muted-copy", `Plan hash: ${voicePhraseBatchPlan.plan_hash}`),
-        button(
+        downloadLink(
           "Download Phrase Plan Report",
-          "button-secondary button-wide",
-          () => downloadFile(
-            `api/batch-production/phrase-batches/plans/${voicePhraseBatchPlan.plan_hash}/report`,
-            `voice-phrase-plan-${voicePhraseBatchPlan.plan_hash.slice(0, 12)}.txt`,
-          ),
+          `api/batch-production/phrase-batches/plans/${voicePhraseBatchPlan.plan_hash}/report`,
+          `voice-phrase-plan-${voicePhraseBatchPlan.plan_hash.slice(0, 12)}.txt`,
         ),
       );
       const phraseList = node("ul", "selected-files");
@@ -4157,7 +4154,7 @@
     }
   }
 
-  async function loadLatestPhraseBatchJob() {
+  async function loadLatestVoicePhraseBatchJob() {
     if (voicePhraseBatchJobsLoaded) return;
     voicePhraseBatchJobsLoaded = true;
     voicePhraseBatchRestoreError = "";
