@@ -5411,7 +5411,6 @@ class BatchProducer:
                     )
             job["stage"] = "complete"
             job["in_flight"] = None
-            self._save_job(job)
             self._write_report(job, descriptor)
         except ProviderAudioError as error:
             rate_limited = (
