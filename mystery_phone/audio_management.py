@@ -1719,8 +1719,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             else:
                 next_action = (
-                    "Check the selected values, correct the highlighted item, and "
-                    "download the relevant report if the issue continues."
+                    "Check the selected values and correct the highlighted item "
+                    "using the validation details shown here before retrying."
                 )
         result = {"error": message, "next_action": next_action}
         if isinstance(code, str):
@@ -3173,8 +3173,28 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "details": error.details,
                     "next_action": error.next_action,
                 })
-            except (OSError, ValueError):
-                return self._send_error(400, "The batch plan could not be validated.")
+            except ValueError as error:
+                return self._send_json(400, {
+                    "error": str(error),
+                    "code": "plan_request_invalid",
+                    "stage": "request",
+                    "details": {"field": "request body"},
+                    "next_action": (
+                        "Correct the request JSON using this validation detail, "
+                        "then submit a fresh network-free plan."
+                    ),
+                })
+            except OSError:
+                return self._send_json(400, {
+                    "error": "The batch plan request body could not be read.",
+                    "code": "plan_request_unreadable",
+                    "stage": "request",
+                    "details": {"field": "request body"},
+                    "next_action": (
+                        "Reselect the JSON files and submit a fresh network-free "
+                        "plan after confirming the request can be read."
+                    ),
+                })
             return self._send_json(200, plan)
         if path == "/api/batch-production/phrase-batches/plan":
             producer = self.server.batch_producer

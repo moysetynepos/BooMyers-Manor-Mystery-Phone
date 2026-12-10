@@ -425,6 +425,56 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("plan_hash", plan)
         self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
 
+    def test_long_prepared_stage_dialogue_passes_network_free_preflight(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        stage = adventure["case"]["stages"][0]
+        stage.pop("dialogue_turns", None)
+        stage["caller_speech"] = "Long reviewed radio-drama dialogue. " * 180
+        speaker = next(
+            character
+            for character in adventure["characters"]
+            if character["role"] != "operator"
+        )
+        authored_stage_events = [
+            {"speaker": speaker["id"], "text": "Short recorded test line."}
+        ]
+        production = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    event_id: authored_stage_events
+                    for event_id in ("stage:1", "replay:1", "resume:1")
+                },
+            },
+        }
+
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("network call"),
+        ):
+            plan = self.producer.create_plan(adventure, production)
+
+        self.assertGreater(len(stage["caller_speech"]), 4000)
+        self.assertEqual(plan["provider_calls"], 0)
+        self.assertTrue(plan["network_free"])
+
+        schema = json.loads(
+            (
+                Path(__file__).parents[1]
+                / "schemas"
+                / "prepared-adventure-v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        schema_limit = schema["$defs"]["stage"]["properties"]["caller_speech"][
+            "maxLength"
+        ]
+        from mystery_phone import engine
+
+        self.assertEqual(
+            schema_limit,
+            engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS,
+        )
+
     def _add_core_foley(self, asset_id="core_foley.sfx.coastal_moorland_gale"):
         variant = audio_library.OFFLINE_FOLEY_BY_ID[asset_id]
         return self.library.add_recording(
@@ -622,6 +672,48 @@ class BatchProducerTests(unittest.TestCase):
             str(raised.exception),
             "The authored adventure source contains invalid JSON at line 1, column 2.",
         )
+
+    def test_production_validation_names_instruction_field_and_event(self):
+        unknown_event = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {"stage:99": []},
+            },
+        }
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(self.adventure, unknown_event)
+        self.assertEqual(raised.exception.code, "audio_script_invalid")
+        self.assertEqual(
+            raised.exception.details["field"],
+            "production.audio_script.events.stage:99",
+        )
+        self.assertEqual(raised.exception.details["event_id"], "stage:99")
+        self.assertIn("event ID 'stage:99'", str(raised.exception))
+        failure_reports = list(
+            self.producer.reports_root.glob("plan-failure-*.txt")
+        )
+        self.assertEqual(len(failure_reports), 1)
+        failure_report = failure_reports[0].read_text(encoding="utf-8")
+        self.assertIn("Field: production.audio_script.events.stage:99", failure_report)
+        self.assertIn("Event ID: stage:99", failure_report)
+        self.assertIn("What to do next:", failure_report)
+
+        invalid_music_cue = {
+            "music_cues": [{
+                "event_id": "stage:1",
+                "duration_seconds": 0,
+                "prompt": "Original instrumental suspense.",
+            }],
+        }
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(self.adventure, invalid_music_cue)
+        self.assertEqual(raised.exception.code, "music_timing_invalid")
+        self.assertEqual(
+            raised.exception.details["field"],
+            "production.music_cues[0]",
+        )
+        self.assertEqual(raised.exception.details["event_id"], "stage:1")
+        self.assertIn("Event ID: stage:1", str(raised.exception))
 
     def test_legacy_batch_checkpoints_migrate_into_data_root_locations(self):
         data_root = self.root / "data"

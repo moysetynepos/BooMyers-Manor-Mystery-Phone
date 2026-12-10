@@ -350,6 +350,35 @@
       ? body.error
       : "The request could not be completed.";
     let explanation = detail;
+    const processingStage = body && typeof body === "object" ? body.stage : null;
+    if (
+      typeof processingStage === "string"
+      && processingStage
+      && !explanation.includes(processingStage)
+    ) {
+      explanation += ` Validation stage: ${processingStage}.`;
+    }
+    const details = body && typeof body === "object" ? body.details : null;
+    if (details && typeof details === "object") {
+      for (const [label, key] of [
+        ["Field", "field"],
+        ["Event ID", "event_id"],
+        ["Expected", "expected"],
+        ["Actual", "actual"],
+      ]) {
+        const value = details[key];
+        if (typeof value === "string" && value && !explanation.includes(value)) {
+          explanation += ` ${label}: ${value}.`;
+        }
+      }
+      if (Array.isArray(details.issues)) {
+        for (const issue of details.issues) {
+          if (!issue || typeof issue !== "object") continue;
+          const issueText = `${issue.field || "Production input"}: ${issue.reason || "failed pre-flight"}.`;
+          if (!explanation.includes(issueText)) explanation += ` ${issueText}`;
+        }
+      }
+    }
     let nextAction = body && typeof body === "object" && body.next_action;
     if (
       status === 429
@@ -384,7 +413,7 @@
       nextAction = "Download the Support Report and check that the add-on is healthy. Do not repeat a provider request if it may already have been sent.";
     } else if (!nextAction) {
       nextAction = endpoint.startsWith("api/batch-production/")
-        ? "Correct the highlighted production input, then create a fresh plan and download its Spoiler-Free Report if the problem remains."
+        ? "Correct the field or rule shown here, then create a fresh network-free plan. Validation must pass before a plan can be created."
         : "Refresh the page, check the selected values, and download the Support Report if the problem continues.";
     }
     return `${explanation} What to do next: ${nextAction}`;
@@ -405,9 +434,9 @@
       return "Check the BooMyers add-on Configuration and its paid-production settings before authorizing another request.";
     }
     if (/json|package|plan|script/.test(text)) {
-      return "Correct the selected file, create a fresh network-free plan, and download the relevant report if the error continues.";
+      return "Correct the field or rule shown here and create a fresh network-free plan. Validation must pass before a plan can be created.";
     }
-    return "Check the highlighted values, keep saved work unchanged, and download the Support Report if the problem continues.";
+    return "Check the highlighted values, keep saved work unchanged, and correct the indicated issue before retrying.";
   }
 
   function formatErrorForDisplay(error, fallback = "The request could not be completed.") {
@@ -5023,7 +5052,7 @@
       } else {
         notify(
           hasPackageIssues
-            ? "Import finished with rejected or incomplete packages. Review each result and the report."
+            ? "Import finished with rejected or incomplete packages. Review the field-level reason shown for each package."
             : "Package checks completed. Review each package result.",
           hasPackageIssues ? "warning" : "success",
           true,
@@ -5059,12 +5088,22 @@
         node("p", "", `Import: ${item.import_operation_status} · Validation: ${item.validation_status} · Publication: ${item.publication_status} · Playback: ${item.playback_readiness}`),
       );
       if (item.failed_condition) {
+        const condition = item.failed_condition;
         outcome.append(
-          node("p", "", `Failed condition: ${item.failed_condition.code} · ${item.failed_condition.field}`),
-          node("p", "", `Expected: ${item.failed_condition.expected} · Actual: ${item.failed_condition.actual}`),
+          node(
+            "p",
+            "",
+            `Failure reason: ${condition.reason || "The package did not pass validation."}`,
+          ),
+          node(
+            "p",
+            "",
+            `Stage: ${condition.stage || "validation"} · Field: ${condition.field || "not identified"}`,
+          ),
+          node("p", "", `Expected: ${condition.expected || "not specified"} · Actual: ${condition.actual || "not specified"}`),
         );
       }
-      outcome.append(node("p", "", `Next action: ${item.next_action}`));
+      outcome.append(node("p", "", `What to do next: ${item.next_action}`));
       content.append(outcome);
     }
     setDialog({

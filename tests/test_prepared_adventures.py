@@ -146,6 +146,58 @@ class PreparedAdventurePackageTests(unittest.TestCase):
             self.failure_code(result), "invalid_puzzle_structure"
         )
 
+    def test_long_prepared_stage_dialogue_is_structurally_validated(self):
+        source = self.package(
+            "long-dialogue-source.zip",
+            adventure_id="long-dialogue-valid",
+        )
+        long_dialogue = "A complete, reviewed radio-drama line. " * 180
+        package = _rewrite_adventure(
+            source,
+            self.root / "long-dialogue.zip",
+            lambda adventure: adventure["case"]["stages"][0].update(
+                caller_speech=long_dialogue
+            ),
+        )
+
+        result = self.store.import_packages([package])[0]
+
+        self.assertEqual(result["validation_status"], "ready")
+        self.assertEqual(result["import_operation_status"], "imported")
+        schema = json.loads(
+            (
+                Path(__file__).parents[1]
+                / "schemas"
+                / "prepared-adventure-v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            schema["$defs"]["stage"]["properties"]["caller_speech"]["maxLength"],
+            engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS,
+        )
+
+        invalid_source = self.package(
+            "overlong-dialogue-source.zip",
+            adventure_id="long-dialogue-invalid",
+        )
+        overlong_package = _rewrite_adventure(
+            invalid_source,
+            self.root / "overlong-dialogue.zip",
+            lambda adventure: adventure["case"]["stages"][0].update(
+                caller_speech="x" * (
+                    engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS + 1
+                )
+            ),
+        )
+        failed = self.store.import_packages([overlong_package])[0]
+        condition = failed["failed_condition"]
+        self.assertEqual(condition["field"], "case.stages[0].caller_speech")
+        self.assertEqual(condition["stage"], "case_validation")
+        self.assertIn("exceeding the 16000-character limit", condition["reason"])
+        self.assertEqual(condition["actual"], "16001 characters")
+        self.assertIn("create a fresh network-free plan", failed["next_action"])
+        self.assertNotIn("download", failed["next_action"].lower())
+
     def test_archive_path_duplicate_hash_and_schema_versions_fail_closed(self):
         valid = self.package()
         files = _read_package_files(valid)

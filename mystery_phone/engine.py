@@ -98,6 +98,7 @@ DEFAULT_PREPARATION_DEADLINE_SECONDS = 1800
 MIN_PREPARATION_DEADLINE_SECONDS = 900
 MAX_PREPARATION_DEADLINE_SECONDS = 3600
 MAX_DIALOGUE_TURNS = 6
+MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS = 16000
 PRODUCTION_DIALOGUE_MIN_WORDS = 50
 PRODUCTION_DIALOGUE_MAX_WORDS = 200
 PRODUCTION_DIALOGUE_RECOMMENDED_MIN_WORDS = 70
@@ -6911,9 +6912,13 @@ def validate_case_data(
                 raise ValueError(f"stage {index} must use speaker-tagged dialogue")
             speech = stage.get("caller_speech")
         if prepared:
-            if not isinstance(speech, str) or not speech.strip() or len(speech) > 4000:
+            if not isinstance(speech, str) or not speech.strip():
+                raise ValueError(f"stage {index} dialogue must be non-empty text")
+            if len(speech) > MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS:
                 raise ValueError(
-                    f"stage {index} dialogue must be non-empty and at most 4000 characters"
+                    f"stage {index} dialogue has {len(speech)} characters, "
+                    "exceeding the "
+                    f"{MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS}-character limit"
                 )
         elif not isinstance(speech, str) or not (
             min_dialogue_words <= len(speech.split()) <= max_dialogue_words
