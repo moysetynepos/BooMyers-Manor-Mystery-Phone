@@ -6812,6 +6812,15 @@ def validate_case_data(
         answer = stage.get("answer")
         if not isinstance(answer, str) or not re.fullmatch(r"\d{4}", answer):
             raise ValueError(f"stage {index} answer must be a four-digit string")
+        mechanic_id = stage.get("puzzle_mechanic_id")
+        if "puzzle_mechanic_id" in stage and (
+            not isinstance(mechanic_id, str)
+            or len(mechanic_id) > 80
+            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", mechanic_id)
+        ):
+            raise ValueError(
+                f"stage {index} puzzle mechanic ID must be a lowercase slug up to 80 characters"
+            )
         if answer in RESERVED_CODES or answer.endswith(reserved_suffixes):
             raise ValueError(f"stage {index} answer uses a reserved telephone code")
         if answer in answers:
@@ -6925,6 +6934,11 @@ def validate_case_data(
         puzzle_style = stage.get("puzzle_style")
         if puzzle_style not in PUZZLE_STYLES:
             raise ValueError(f"stage {index} has an unsupported puzzle style")
+        recap = stage.get("recap")
+        if recap is not None and (
+            not isinstance(recap, str) or len(recap) > 600
+        ):
+            raise ValueError(f"stage {index} recap must be at most 600 characters")
         hints = stage.get("hints")
         if not isinstance(hints, list) or len(hints) != 3 or not all(
             isinstance(hint, str) and hint.strip() for hint in hints

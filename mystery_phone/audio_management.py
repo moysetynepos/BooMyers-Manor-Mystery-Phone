@@ -2666,6 +2666,47 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._send_json(200, self._options())
+        if path == "/api/prepared-adventures/history-export.json":
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                history = application.puzzle_history_export()
+                content = json.dumps(
+                    history,
+                    ensure_ascii=False,
+                    indent=2,
+                ).encode("utf-8")
+            except prepared_adventures.PreparedAdventureError as error:
+                LOG.error(
+                    "Puzzle history export failed code=%s stage=%s.",
+                    error.code,
+                    error.stage,
+                )
+                return self._send_error(
+                    503,
+                    "Spoiler-free puzzle history could not be verified.",
+                    code=error.code,
+                    next_action=error.next_action,
+                    stage=error.stage,
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "Puzzle history export failed stage=history_export error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Spoiler-free puzzle history could not be exported.",
+                    code="history_export_failed",
+                    next_action="Preserve the prepared library and support report, then retry after it is healthy.",
+                    stage="history_export",
+                )
+            return self._send_download(
+                content,
+                "application/json; charset=utf-8",
+                "boomyers-adventure-puzzle-history.json",
+            )
         if path == "/api/batch-production/latest":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")

@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.33
+
+- Support longer authored radio-drama scenes, inline sound beats, smoother music beds, and spoiler-free puzzle history export.
+- Improve mobile listening with a labeled telephone keypad, shorter ringtone pauses, and Android screen wake lock support.
+
 ## 0.1.32
 
 - Add reviewed reusable voice phrases, safe batch creation, and selectable phrase reuse for story production.

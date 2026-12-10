@@ -2544,6 +2544,60 @@ class PreparedAdventureStore:
             })
         return result
 
+    def public_puzzle_history(self):
+        """Return published puzzle metadata without answer or story material."""
+        registry = self._read_registry()
+        history = []
+        for item in self.public_adventures():
+            record = registry["adventures"].get(item["adventure_id"])
+            revision_info = (
+                record.get("revisions", {}).get(str(item["revision"]))
+                if isinstance(record, dict)
+                else None
+            )
+            if not isinstance(revision_info, dict):
+                raise PreparedAdventureError(
+                    "published_revision_missing",
+                    "A published adventure revision disappeared during history export.",
+                    adventure_id=item["adventure_id"],
+                    revision=item["revision"],
+                    stage="history_export",
+                    retry_possible=True,
+                    next_action="Refresh the export after the prepared library finishes updating.",
+                )
+            _, _, adventure = self._read_installed_adventure(
+                item["adventure_id"],
+                item["revision"],
+                revision_info,
+            )
+            case = adventure.get("case")
+            stages = case.get("stages") if isinstance(case, dict) else None
+            if not isinstance(stages, list):
+                raise PreparedAdventureError(
+                    "published_case_invalid",
+                    "A published adventure has no validated stage metadata.",
+                    adventure_id=item["adventure_id"],
+                    revision=item["revision"],
+                    stage="history_export",
+                    retry_possible=False,
+                    next_action="Preserve the revision and restore it from a validated package backup.",
+                )
+            history.append({
+                "adventure_id": item["adventure_id"],
+                "title": item["title"],
+                "theme_id": item["theme_id"],
+                "difficulty": item["difficulty"],
+                "played": item["played"],
+                "stages": [
+                    {
+                        "puzzle_style": stage.get("puzzle_style"),
+                        "puzzle_mechanic_id": stage.get("puzzle_mechanic_id"),
+                    }
+                    for stage in stages
+                ],
+            })
+        return history
+
     def public_adventure(self, adventure_id, revision=None, *, allow_pinned=False):
         """Read one published ordinary adventure without returning its case content."""
         if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):

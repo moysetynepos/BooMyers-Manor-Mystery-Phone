@@ -346,6 +346,11 @@
           "minLength": 1,
           "maxLength": 120
         },
+        "puzzle_mechanic_id": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
         "hints": {
           "type": "array",
           "minItems": 3,
@@ -367,7 +372,7 @@
         },
         "recap": {
           "type": "string",
-          "maxLength": 4000
+          "maxLength": 600
         },
         "success_transition": {
           "type": "array",

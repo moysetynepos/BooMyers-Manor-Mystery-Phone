@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.32"
+APPLICATION_VERSION = "0.1.33"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -357,6 +357,9 @@ class BooMyersApplication:
 
     def adventure(self, adventure_id, revision=None):
         return self._store().public_adventure(adventure_id, revision)
+
+    def puzzle_history_export(self):
+        return self._store().public_puzzle_history()
 
     def cover(self, adventure_id, revision=None):
         return self._store().read_public_cover(adventure_id, revision)
