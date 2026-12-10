@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.30"
+APPLICATION_VERSION = "0.1.31"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")

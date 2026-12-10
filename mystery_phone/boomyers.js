@@ -3339,19 +3339,22 @@
   }
 
   function ttsModelPicker(label, value, onChange, disabled = false) {
-    const field = node("label", "field-label", label);
-    const select = node("select", "text-field");
-    select.setAttribute("aria-label", label);
+    const field = node("div", "field-label");
+    field.append(node("span", "", label));
+    const segmented = node("div", "segmented-control tts-model-choices");
+    segmented.setAttribute("role", "group");
+    segmented.setAttribute("aria-label", label);
     for (const [model, name] of [
       ["gemini-3.8-flash-tts", "3.8 Flash"],
       ["gemini-3.8-flash-lite-tts", "3.8 Flash-Lite"],
     ]) {
-      select.add(new Option(name, model));
+      const option = button(name, "segment-button", () => onChange(model), {
+        disabled,
+      });
+      option.setAttribute("aria-pressed", String(value === model));
+      segmented.append(option);
     }
-    select.value = value;
-    select.disabled = disabled;
-    select.addEventListener("change", () => onChange(select.value));
-    field.append(select);
+    field.append(segmented);
     return field;
   }
 
