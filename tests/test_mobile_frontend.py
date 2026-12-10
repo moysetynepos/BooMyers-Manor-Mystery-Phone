@@ -56,12 +56,140 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn("border-radius: 18px", STYLESHEET)
         self.assertNotRegex(
             JAVASCRIPT,
-            r"document\.createElement\(\s*['\"]select['\"]\s*\)",
+            r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
         )
         self.assertNotRegex(
             JAVASCRIPT,
             r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
         )
+
+    def test_phrase_workflows_use_segmented_controls_and_no_native_selects(self):
+        self.assertIn('card("Create Reusable Voice Phrases"', JAVASCRIPT)
+        self.assertIn('"Pre-recorded only"', JAVASCRIPT)
+        self.assertIn('"Mix (recommended)"', JAVASCRIPT)
+        self.assertIn('"Newly created only"', JAVASCRIPT)
+        self.assertIn('"3.8 Flash-Lite"', JAVASCRIPT)
+        self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
+        self.assertIn("api/batch-production/phrase-batches/jobs", JAVASCRIPT)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_reusable_phrase_card_renders_and_loads_latest_job_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+}
+const app = new Element("main");
+const apiCalls = [];
+const downloadLinks = [];
+let productionRenders = 0;
+const context = {
+  app,
+  state: {
+    production_office: {
+      operator_tts_model: "gemini-3.8-flash-tts",
+      tts_request_interval_seconds: 6.5,
+    },
+  },
+  voicePhraseBatchModel: null,
+  voicePhraseBatchFile: null,
+  voicePhraseBatchPlan: {
+    phrase_count: 1,
+    request_count: 0,
+    skipped_count: 0,
+    selected_tts_model: "gemini-3.8-flash-tts",
+    summary: "One phrase is ready for use.",
+    plan_hash: "abcdef0123456789".repeat(4),
+    items: [],
+  },
+  voicePhraseBatchError: "",
+  voicePhraseBatchRestoreError: "",
+  voicePhraseBatchBusy: false,
+  voicePhraseBatchJobsLoaded: false,
+  voicePhraseBatchJob: null,
+  voicePhraseBatchRecentJobs: [],
+  window: { localStorage: { getItem: () => null } },
+  api: async (path) => {
+    apiCalls.push(path);
+    return [];
+  },
+  card: (title) => new Element("section", "surface-card", title),
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  statusRow: (label, value) => new Element("div", "status-row", `${label} ${value}`),
+  ttsModelPicker: () => new Element("div", "segmented-control"),
+  downloadLink: (label, path, filename) => {
+    const link = new Element("a", "download-link", label);
+    link.href = path;
+    link.download = filename;
+    downloadLinks.push(link);
+    return link;
+  },
+  createVoicePhrasePlan: () => {},
+  startVoicePhraseBatch: () => {},
+  formatErrorForDisplay: (error) => String(error),
+  renderProduction: () => { productionRenders += 1; },
+};
+vm.createContext(context);
+const renderCard = __RENDER_CARD__;
+const loadLatestJob = __LOAD_LATEST_JOB__;
+(async () => {
+  vm.runInContext(
+    `${renderCard}\n${loadLatestJob}\nrenderReusableVoicePhraseCard();`,
+    context,
+    { timeout: 1000 },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(apiCalls, ["api/batch-production/phrase-batches/jobs"]);
+  assert.equal(context.voicePhraseBatchJobsLoaded, true);
+  assert.equal(productionRenders, 1);
+  assert.ok(downloadLinks.some((link) =>
+    link.textContent === "Download Phrase Plan Report"
+    && link.href === `api/batch-production/phrase-batches/plans/${context.voicePhraseBatchPlan.plan_hash}/report`
+    && link.download === "voice-phrase-plan-abcdef012345.txt"
+  ));
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__RENDER_CARD__",
+            json.dumps(_function_source("renderReusableVoicePhraseCard")),
+        ).replace(
+            "__LOAD_LATEST_JOB__",
+            json.dumps(_function_source("loadLatestVoicePhraseBatchJob")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-phrase-render-test-") as directory:
+            script_path = Path(directory) / "phrase-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_direct_dial_and_telephone_render_with_mock_dom_in_node(self):
@@ -288,6 +416,7 @@ const context = {
   batchJob: failed,
   batchRecentJobs: [failed, review],
   batchMode: "mock",
+  voiceReuseMode: "mix",
   batchError: "",
   batchRestoreError: "",
   batchBusy: false,
@@ -332,8 +461,9 @@ context.renderProduction = () => {
 };
 vm.createContext(context);
 const ttsModelPicker = __TTS_MODEL_PICKER__;
+const voiceReuseModePicker = __VOICE_REUSE_MODE_PICKER__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${ttsModelPicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.equal(selectors[0].label, "Saved production job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Saved production job");
@@ -375,8 +505,8 @@ for (const [index, group] of modelGroups.entries()) {
     "3.8 Flash-Lite",
   ]);
   assert.deepEqual(group.children.map((option) => option.attributes["aria-pressed"]), [
-    index === 0 ? "true" : "false",
-    index === 0 ? "false" : "true",
+    "true",
+    "false",
   ]);
   assert.ok(group.children.every((option) => option.className === "segment-button"));
 }
@@ -402,6 +532,10 @@ assert.ok(modelGroups.every((group) =>
         source = source.replace(
             "__TTS_MODEL_PICKER__",
             json.dumps(_function_source("ttsModelPicker")),
+        )
+        source = source.replace(
+            "__VOICE_REUSE_MODE_PICKER__",
+            json.dumps(_function_source("voiceReuseModePicker")),
         )
         source = source.replace(
             "__RENDER_BATCH__",

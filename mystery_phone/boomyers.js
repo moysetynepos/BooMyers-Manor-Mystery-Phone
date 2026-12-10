@@ -122,11 +122,12 @@
   let batchJob = null;
   let batchRecentJobs = [];
   let batchMode = "mock";
+  let voiceReuseMode = "mix";
   let batchError = "";
   let batchRestoreError = "";
   let batchCharacterTtsModel = null;
   let batchOperatorTtsModel = null;
-  let operatorAuditionMode = "lite_only";
+  let operatorAuditionMode = "flash_only";
   let operatorAuditionConfirmed = false;
   let operatorAudition = null;
   let operatorAuditionError = "";
@@ -135,6 +136,16 @@
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
+  let voicePhraseBatchFile = null;
+  let voicePhraseBatchModel = null;
+  let voicePhraseBatchPlan = null;
+  let voicePhraseBatchJob = null;
+  let voicePhraseBatchRecentJobs = [];
+  let voicePhraseBatchError = "";
+  let voicePhraseBatchRestoreError = "";
+  let voicePhraseBatchBusy = false;
+  let voicePhraseBatchJobsLoaded = false;
+  let voicePhraseBatchPollingTimer = null;
   let busy = false;
   let currentPage = "dashboard";
   let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
@@ -3247,6 +3258,7 @@
     app.append(sectionHeading("package", "The Production Office", "Produce reviewed authored-script audio or import complete prepared adventures."));
     renderBatchProduction();
     renderOperatorAuditionCard();
+    renderReusableVoicePhraseCard();
     const registry = card("Prepared library", null);
     registry.append(
       statusRow("Ready adventures", String(state.library.ready)),
@@ -3358,13 +3370,34 @@
     return field;
   }
 
+  function voiceReuseModePicker(value, onChange, disabled = false) {
+    const field = node("div", "field-label");
+    field.append(node("span", "", "Reusable phrase mode"));
+    const segmented = node("div", "segmented-control voice-reuse-choices");
+    segmented.setAttribute("role", "group");
+    segmented.setAttribute("aria-label", "Reusable phrase mode");
+    for (const [mode, label] of [
+      ["pre_recorded_only", "Pre-recorded only"],
+      ["mix", "Mix (recommended)"],
+      ["newly_created_only", "Newly created only"],
+    ]) {
+      const option = button(label, "segment-button", () => onChange(mode), {
+        disabled,
+      });
+      option.setAttribute("aria-pressed", String(value === mode));
+      segmented.append(option);
+    }
+    field.append(segmented);
+    return field;
+  }
+
   function renderBatchProduction() {
     const info = state?.production_office || {};
     if (batchCharacterTtsModel === null) {
       batchCharacterTtsModel = info.character_tts_model || "gemini-3.8-flash-tts";
     }
     if (batchOperatorTtsModel === null) {
-      batchOperatorTtsModel = info.operator_tts_model || "gemini-3.8-flash-lite-tts";
+      batchOperatorTtsModel = info.operator_tts_model || "gemini-3.8-flash-tts";
     }
     const panel = card("Authored-Script Audio Production", null);
     panel.append(node(
@@ -3378,6 +3411,16 @@
         batchCharacterTtsModel,
         (model) => {
           batchCharacterTtsModel = model;
+          batchPlan = null;
+          batchError = "";
+          renderProduction();
+        },
+        batchJob?.status === "paused",
+      ),
+      voiceReuseModePicker(
+        voiceReuseMode,
+        (mode) => {
+          voiceReuseMode = mode;
           batchPlan = null;
           batchError = "";
           renderProduction();
@@ -3472,6 +3515,14 @@
         statusRow(
           "Operator speech",
           batchPlan.operator_tts_model || batchOperatorTtsModel,
+        ),
+        statusRow(
+          "Reusable phrase mode",
+          batchPlan.voice_reuse_mode || voiceReuseMode,
+        ),
+        statusRow(
+          "Reused Sound Archive phrases",
+          String(batchPlan.reusable_phrases?.length || 0),
         ),
         statusRow(
           "Known Lyria estimate",
@@ -3724,6 +3775,520 @@
     }
   }
 
+  function renderReusableVoicePhraseCard() {
+    const info = state?.production_office || {};
+    if (voicePhraseBatchModel === null) {
+      voicePhraseBatchModel = info.operator_tts_model || "gemini-3.8-flash-tts";
+    }
+    const panel = card("Create Reusable Voice Phrases", null);
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Upload a structured JSON batch of up to 40 phrases. Planning makes no network requests and skips enabled duplicates. Paid synthesis requires an exact-plan approval and a hard request ceiling; every validated recording is saved to the Sound Archive before the next request.",
+    ));
+    panel.append(
+      ttsModelPicker(
+        "Default phrase model",
+        voicePhraseBatchModel,
+        (model) => {
+          voicePhraseBatchModel = model;
+          voicePhraseBatchPlan = null;
+          voicePhraseBatchError = "";
+          renderProduction();
+        },
+        voicePhraseBatchBusy,
+      ),
+      node(
+        "p",
+        "muted-copy",
+        `Requests are paced by ${Number(info.tts_request_interval_seconds ?? 6.5)} seconds. Operator phrases use Kore with the default 1930s/1940s British GPO switchboard direction.`,
+      ),
+    );
+    const pickerLabel = node("label", "file-picker");
+    pickerLabel.append(
+      node("span", "", "Choose reusable phrase batch JSON"),
+      node("span", "muted-copy", "The JSON object must contain a phrases array."),
+    );
+    const picker = node("input");
+    picker.type = "file";
+    picker.accept = ".json,application/json,text/json,text/plain,application/octet-stream";
+    picker.disabled = voicePhraseBatchBusy
+      || ["queued", "running"].includes(voicePhraseBatchJob?.status);
+    picker.setAttribute("aria-label", "Choose reusable phrase batch JSON");
+    picker.addEventListener("change", () => {
+      voicePhraseBatchFile = picker.files?.[0] || null;
+      voicePhraseBatchPlan = null;
+      voicePhraseBatchError = "";
+      renderProduction();
+    });
+    pickerLabel.append(picker);
+    pickerLabel.append(node(
+      "span",
+      "selected-file-name",
+      voicePhraseBatchFile?.name || "No file selected",
+    ));
+    panel.append(pickerLabel);
+    panel.append(button(
+      voicePhraseBatchBusy ? "Planning phrases…" : "Create Network-Free Phrase Plan",
+      "button-primary button-wide",
+      createVoicePhrasePlan,
+      { disabled: voicePhraseBatchBusy || !voicePhraseBatchFile },
+    ));
+    if (voicePhraseBatchError) {
+      panel.append(node(
+        "p",
+        "error-message",
+        formatErrorForDisplay(
+          voicePhraseBatchError,
+          "The reusable phrase operation failed.",
+        ),
+      ));
+    }
+    if (voicePhraseBatchRestoreError) {
+      panel.append(
+        node(
+          "p",
+          "error-message",
+          formatErrorForDisplay(
+            voicePhraseBatchRestoreError,
+            "Saved reusable phrase progress is unavailable.",
+          ),
+        ),
+        button(
+          "Retry loading saved phrase batch",
+          "button-secondary button-wide",
+          () => {
+            voicePhraseBatchJobsLoaded = false;
+            voicePhraseBatchRestoreError = "";
+            renderProduction();
+          },
+        ),
+      );
+    }
+    if (voicePhraseBatchPlan) {
+      panel.append(
+        node("h3", "section-heading", "Reviewed phrase plan"),
+        statusRow("Phrases", String(voicePhraseBatchPlan.phrase_count)),
+        statusRow(
+          "Billable requests",
+          String(voicePhraseBatchPlan.request_count),
+        ),
+        statusRow(
+          "Duplicate entries skipped",
+          String(voicePhraseBatchPlan.skipped_count),
+        ),
+        statusRow("Default model", voicePhraseBatchPlan.selected_tts_model),
+        node("p", "muted-copy", voicePhraseBatchPlan.summary),
+        node("p", "muted-copy", `Plan hash: ${voicePhraseBatchPlan.plan_hash}`),
+        downloadLink(
+          "Download Phrase Plan Report",
+          `api/batch-production/phrase-batches/plans/${voicePhraseBatchPlan.plan_hash}/report`,
+          `voice-phrase-plan-${voicePhraseBatchPlan.plan_hash.slice(0, 12)}.txt`,
+        ),
+      );
+      const phraseList = node("ul", "selected-files");
+      phraseList.setAttribute("aria-label", "Planned reusable phrases");
+      for (const item of voicePhraseBatchPlan.items || []) {
+        const row = node("li");
+        row.append(node(
+          "span",
+          "selected-file-name",
+          `${item.title} · ${item.status} · ${item.asset_id}`,
+        ));
+        if (item.skip_reason) {
+          row.append(node("span", "muted-copy", item.skip_reason));
+        }
+        phraseList.append(row);
+      }
+      panel.append(phraseList);
+      if (voicePhraseBatchPlan.request_count > 0) {
+        const approvalLabel = node("label", "checkbox-row");
+        const approval = node("input");
+        approval.type = "checkbox";
+        approval.id = "voice-phrase-paid-approval";
+        approvalLabel.append(
+          approval,
+          node(
+            "span",
+            "",
+            `I explicitly approve up to ${voicePhraseBatchPlan.request_count} paid phrase requests for this exact plan.`,
+          ),
+        );
+        const maxRequests = node("input", "form-input");
+        maxRequests.type = "number";
+        maxRequests.min = String(voicePhraseBatchPlan.request_count);
+        maxRequests.max = "40";
+        maxRequests.step = "1";
+        maxRequests.value = String(voicePhraseBatchPlan.request_count);
+        maxRequests.id = "voice-phrase-max-requests";
+        maxRequests.setAttribute(
+          "aria-label",
+          "Maximum provider requests for this phrase batch",
+        );
+        const maxLabel = node("label", "field-label", "Hard request ceiling");
+        maxLabel.append(maxRequests);
+        const startButton = button(
+          voicePhraseBatchBusy ? "Starting phrase batch…" : "Start Approved Phrase Batch",
+          "button-primary button-wide",
+          startVoicePhraseBatch,
+          { disabled: true },
+        );
+        const refreshStartState = () => {
+          const maximum = Number(maxRequests.value);
+          startButton.disabled = voicePhraseBatchBusy
+            || info.provider_execution_enabled !== true
+            || !approval.checked
+            || !Number.isInteger(maximum)
+            || maximum < voicePhraseBatchPlan.request_count
+            || maximum > 40;
+        };
+        approval.addEventListener("change", refreshStartState);
+        maxRequests.addEventListener("input", refreshStartState);
+        panel.append(approvalLabel, maxLabel, startButton);
+        if (info.provider_execution_enabled !== true) {
+          panel.append(node(
+            "p",
+            "availability-note",
+            "Phrase synthesis is disabled. To enable it, turn on Audio production and Batch audio execution in BooMyers add-on Configuration, configure the provider key, then save and restart.",
+          ));
+        }
+      } else {
+        panel.append(node(
+          "p",
+          "availability-note",
+          "No paid requests are needed; every phrase in this plan is already available in the Sound Archive.",
+        ));
+      }
+    }
+    if (voicePhraseBatchJob?.job_id) {
+      const job = voicePhraseBatchJob;
+      panel.append(
+        node("h3", "section-heading", "Phrase batch progress"),
+        statusRow("Status", String(job.status || "unknown")),
+        statusRow("Stage", String(job.stage || "queued")),
+        statusRow(
+          "Completed or skipped",
+          `${job.completed_items || 0} / ${job.total_items || 0}`,
+        ),
+        statusRow(
+          "Provider requests counted",
+          `${job.requests_counted || 0} / ${job.hard_request_limit || 0}`,
+        ),
+        node(
+          "p",
+          "muted-copy",
+          job.next_action ? `What to do next: ${job.next_action}` : "",
+        ),
+      );
+      if (job.report_available) {
+        panel.append(downloadLink(
+          "Download Plain-English Batch Report",
+          job.report_endpoint
+            || `api/batch-production/phrase-batches/jobs/${job.job_id}/report`,
+          `voice-phrase-batch-${job.job_id}-report.txt`,
+        ));
+      }
+      for (const item of job.items || []) {
+        const result = node("div", "audition-recording");
+        result.append(node(
+          "p",
+          "body-copy",
+          `${item.title} · ${item.status} · ${item.asset_id || "not saved"}`,
+        ));
+        if (item.approval_status) {
+          result.append(node(
+            "p",
+            "muted-copy",
+            `Archive approval: ${item.approval_status}${item.quality?.status ? ` · quality: ${item.quality.status}` : ""}`,
+          ));
+        }
+        if (item.audio_endpoint) {
+          const player = node("audio", "operator-audition-player");
+          player.controls = true;
+          player.preload = "none";
+          player.src = item.audio_endpoint;
+          player.setAttribute("aria-label", `Play reusable phrase ${item.title}`);
+          result.append(player);
+        }
+        if (item.enabled === true && item.disable_endpoint) {
+          result.append(button(
+            "Disable Sound Archive phrase",
+            "button-quiet",
+            () => disableVoicePhrase(item),
+            { disabled: voicePhraseBatchBusy },
+          ));
+        }
+        if (item.skip_reason) {
+          result.append(node("p", "muted-copy", item.skip_reason));
+        }
+        panel.append(result);
+      }
+      if (["queued", "running"].includes(job.status)) {
+        panel.append(button(
+          "Cancel Phrase Batch Safely",
+          "button-secondary button-wide",
+          cancelVoicePhraseBatch,
+          { disabled: voicePhraseBatchBusy },
+        ));
+      }
+      if ((job.items || []).some(
+        (item) => item.status === "audio_ready_for_recovery",
+      )) {
+        panel.append(button(
+          "Retry Local Save (No New Provider Request)",
+          "button-secondary button-wide",
+          recoverVoicePhraseBatch,
+          { disabled: voicePhraseBatchBusy },
+        ));
+      }
+    }
+    app.append(panel);
+    if (!voicePhraseBatchJobsLoaded) loadLatestVoicePhraseBatchJob();
+    if (
+      voicePhraseBatchJob
+      && ["queued", "running"].includes(voicePhraseBatchJob.status)
+    ) {
+      scheduleVoicePhraseBatchProgress();
+    }
+  }
+
+  function rememberVoicePhraseBatchJob(job) {
+    if (!job || !job.job_id) return;
+    voicePhraseBatchJob = job;
+    voicePhraseBatchRecentJobs = [
+      job,
+      ...voicePhraseBatchRecentJobs.filter(
+        (previous) => previous.job_id !== job.job_id,
+      ),
+    ].slice(0, 10);
+    try {
+      window.localStorage.setItem(
+        "boomyers.voicePhraseBatchId",
+        job.job_id,
+      );
+    } catch (_error) {
+      // The current page retains the job ID when browser storage is unavailable.
+    }
+  }
+
+  async function createVoicePhrasePlan() {
+    if (voicePhraseBatchBusy || !voicePhraseBatchFile) return;
+    voicePhraseBatchBusy = true;
+    voicePhraseBatchPlan = null;
+    voicePhraseBatchError = "";
+    renderProduction();
+    try {
+      const batch = await readBatchJson(voicePhraseBatchFile);
+      if (Object.keys(batch).some((key) => key !== "phrases")) {
+        throw new Error("The phrase batch JSON must contain only a phrases array.");
+      }
+      if (!Array.isArray(batch.phrases) || batch.phrases.length === 0) {
+        throw new Error("The phrase batch JSON must contain one or more entries in its phrases array.");
+      }
+      if (batch.phrases.length > 40) {
+        throw new Error("A batch can contain no more than 40 phrases. Split the JSON into smaller batches.");
+      }
+      voicePhraseBatchPlan = await api(
+        "api/batch-production/phrase-batches/plan",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            phrases: batch.phrases,
+            tts_model: voicePhraseBatchModel || "gemini-3.8-flash-tts",
+          }),
+        },
+      );
+      voicePhraseBatchJob = null;
+    } catch (error) {
+      voicePhraseBatchError = formatErrorForDisplay(
+        error,
+        "The network-free phrase plan could not be created.",
+      );
+    } finally {
+      voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function startVoicePhraseBatch() {
+    if (voicePhraseBatchBusy || !voicePhraseBatchPlan) return;
+    const approve = document.getElementById(
+      "voice-phrase-paid-approval",
+    )?.checked === true;
+    const maxRequests = Number(
+      document.getElementById("voice-phrase-max-requests")?.value,
+    );
+    if (
+      !approve
+      || !Number.isInteger(maxRequests)
+      || maxRequests < voicePhraseBatchPlan.request_count
+      || maxRequests > 40
+    ) {
+      voicePhraseBatchError = "Paid phrase production needs explicit approval for this exact plan and a hard request ceiling from the planned count through 40.";
+      renderProduction();
+      return;
+    }
+    voicePhraseBatchBusy = true;
+    voicePhraseBatchError = "";
+    renderProduction();
+    try {
+      rememberVoicePhraseBatchJob(await api(
+        "api/batch-production/phrase-batches/jobs",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            plan_hash: voicePhraseBatchPlan.plan_hash,
+            approve_paid_spend: true,
+            max_provider_requests: maxRequests,
+          }),
+        },
+      ));
+    } catch (error) {
+      voicePhraseBatchError = formatErrorForDisplay(
+        error,
+        "The explicitly approved phrase batch could not be started.",
+      );
+    } finally {
+      voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function loadLatestVoicePhraseBatchJob() {
+    if (voicePhraseBatchJobsLoaded) return;
+    voicePhraseBatchJobsLoaded = true;
+    voicePhraseBatchRestoreError = "";
+    try {
+      const jobs = await api(
+        "api/batch-production/phrase-batches/jobs",
+      );
+      voicePhraseBatchRecentJobs = Array.isArray(jobs) ? jobs : [];
+      let savedId = "";
+      try {
+        savedId = window.localStorage.getItem(
+          "boomyers.voicePhraseBatchId",
+        ) || "";
+      } catch (_error) {
+        savedId = "";
+      }
+      const saved = voicePhraseBatchRecentJobs.find(
+        (job) => job.job_id === savedId,
+      );
+      if (saved) {
+        voicePhraseBatchJob = saved;
+      } else if (voicePhraseBatchRecentJobs.length) {
+        voicePhraseBatchJob = voicePhraseBatchRecentJobs[0];
+      }
+      renderProduction();
+    } catch (error) {
+      voicePhraseBatchRestoreError = formatErrorForDisplay(
+        error,
+        "Saved phrase batch progress could not be loaded.",
+      );
+      renderProduction();
+    }
+  }
+
+  function scheduleVoicePhraseBatchProgress() {
+    if (
+      !voicePhraseBatchJob?.job_id
+      || currentPage !== "production"
+      || !["queued", "running"].includes(voicePhraseBatchJob.status)
+    ) return;
+    clearTimeout(voicePhraseBatchPollingTimer);
+    voicePhraseBatchPollingTimer = setTimeout(async () => {
+      const jobId = voicePhraseBatchJob?.job_id;
+      if (!jobId) return;
+      try {
+        rememberVoicePhraseBatchJob(await api(
+          `api/batch-production/phrase-batches/jobs/${jobId}`,
+        ));
+        voicePhraseBatchError = "";
+      } catch (error) {
+        voicePhraseBatchError = formatErrorForDisplay(
+          error,
+          "Phrase batch progress could not be refreshed.",
+        );
+      }
+      renderProduction();
+    }, 1500);
+  }
+
+  async function cancelVoicePhraseBatch() {
+    if (!voicePhraseBatchJob?.job_id || voicePhraseBatchBusy) return;
+    voicePhraseBatchBusy = true;
+    voicePhraseBatchError = "";
+    renderProduction();
+    try {
+      rememberVoicePhraseBatchJob(await api(
+        `api/batch-production/phrase-batches/jobs/${voicePhraseBatchJob.job_id}/cancel`,
+        { method: "POST", body: "{}" },
+      ));
+    } catch (error) {
+      voicePhraseBatchError = formatErrorForDisplay(
+        error,
+        "The phrase batch could not be cancelled safely.",
+      );
+    } finally {
+      voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function recoverVoicePhraseBatch() {
+    if (!voicePhraseBatchJob?.job_id || voicePhraseBatchBusy) return;
+    voicePhraseBatchBusy = true;
+    voicePhraseBatchError = "";
+    renderProduction();
+    try {
+      rememberVoicePhraseBatchJob(await api(
+        `api/batch-production/phrase-batches/jobs/${voicePhraseBatchJob.job_id}/recover`,
+        { method: "POST", body: "{}" },
+      ));
+    } catch (error) {
+      voicePhraseBatchError = formatErrorForDisplay(
+        error,
+        "Saved provider audio could not be recovered locally.",
+      );
+    } finally {
+      voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function disableVoicePhrase(item) {
+    if (
+      voicePhraseBatchBusy
+      || !item?.disable_endpoint
+      || !Number.isInteger(item.metadata_revision)
+    ) return;
+    voicePhraseBatchBusy = true;
+    voicePhraseBatchError = "";
+    renderProduction();
+    try {
+      const disabled = await api(item.disable_endpoint, {
+        method: "POST",
+        body: "{}",
+        headers: {
+          "If-Match": `"${item.metadata_revision}"`,
+        },
+      });
+      item.enabled = disabled.enabled === true;
+      item.metadata_revision = disabled.metadata_revision;
+      if (item.enabled) {
+        throw new Error("The Sound Archive did not confirm that the phrase was disabled.");
+      }
+    } catch (error) {
+      voicePhraseBatchError = formatErrorForDisplay(
+        error,
+        "The reusable phrase could not be disabled.",
+      );
+    } finally {
+      voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
   function renderOperatorAuditionCard() {
     const info = state?.production_office || {};
     const panel = card("Audition Operator Voice", null);
@@ -3745,6 +4310,7 @@
     choices.setAttribute("role", "group");
     choices.setAttribute("aria-label", "Operator voice audition mode");
     for (const [mode, label] of [
+      ["flash_only", "3.8 Flash only (3 requests)"],
       ["lite_only", "3.8 Flash-Lite only (3 requests)"],
       ["side_by_side", "Side-by-side: Flash-Lite vs Flash (6 requests)"],
     ]) {
@@ -3778,7 +4344,7 @@
       confirmation,
       node("span", "", "I explicitly approve the paid requests shown above."),
     );
-    const requestCount = operatorAuditionMode === "lite_only" ? 3 : 6;
+    const requestCount = operatorAuditionMode === "side_by_side" ? 6 : 3;
     const startButton = button(
       operatorAuditionBusy ? "Starting audition…" : "Audition Operator Voice",
       "button-primary button-wide",
@@ -4089,7 +4655,8 @@
       production.character_tts_model = batchCharacterTtsModel
         || "gemini-3.8-flash-tts";
       production.operator_tts_model = batchOperatorTtsModel
-        || "gemini-3.8-flash-lite-tts";
+        || "gemini-3.8-flash-tts";
+      production.voice_reuse_mode = voiceReuseMode || "mix";
       if (batchAudioScriptFile) {
         if (production.audio_script) {
           throw new Error("Provide the authored audio script in one file only.");

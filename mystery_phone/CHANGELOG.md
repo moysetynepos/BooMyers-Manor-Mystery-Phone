@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.32
+
+- Add reviewed reusable voice phrases, safe batch creation, and selectable phrase reuse for story production.
+- Default Operator speech to 3.8 Flash with clearer vintage British switchboard direction.
+
 ## 0.1.31
 
 - Choose speech models from inline BooMyers buttons in The Production Office.

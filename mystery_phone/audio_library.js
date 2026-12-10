@@ -429,6 +429,28 @@ function appendTechnical(container, technical) {
   }
 }
 
+function appendPhraseMetadata(container, asset) {
+  container.replaceChildren();
+  const entries = [
+    ["Phrase slot", asset.phrase_slot],
+    ["Theme scope", asset.theme_scope],
+    ["Role", asset.role],
+    ["Character", asset.character_id],
+    ["Voice", asset.voice_id],
+    ["TTS model", asset.tts_model],
+    ["Spoken wording", asset.spoken_text],
+    ["Performance direction", asset.performance_direction],
+  ].filter(([, value]) => value);
+  container.hidden = entries.length === 0;
+  for (const [label, value] of entries) {
+    const cell = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = `${label}: `;
+    cell.append(strong, document.createTextNode(String(value)));
+    container.append(cell);
+  }
+}
+
 function appendProvenance(container, asset) {
   container.replaceChildren();
   const relevance = asset.source_relevance || {};
@@ -535,6 +557,7 @@ function populateMetadata(asset) {
   fillSelectValues(byId("themes"), asset.themes);
   fillSelectValues(byId("characters"), asset.characters);
   appendTechnical(byId("technical"), asset.technical_metadata || {});
+  appendPhraseMetadata(byId("phrase-metadata"), asset);
   appendProvenance(byId("provenance"), asset);
   const prefix = `api/assets/${encodeURIComponent(asset.id)}`;
   byId("original-preview").src = ingressUrl(`${prefix}/master?revision=${asset.revision}`);

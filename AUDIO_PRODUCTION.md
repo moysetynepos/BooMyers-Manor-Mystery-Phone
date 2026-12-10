@@ -84,6 +84,71 @@ playback or between-dialogue-only playback in gaps longer than 600 ms.
 `sources/production-review-report.json` records per-event mixed cue status,
 asset revision, placement, and gain before the prepared package is imported.
 
+### Reusable voice phrases
+
+The Production Office can create reusable speech assets from an authored JSON
+batch containing a `phrases` array. Each entry supplies `slug`, Title Case
+`title`, `phrase_slot`, `theme_scope` (`generic` or an active canonical theme
+ID), `role`, `character_id`, `voice_id`, and `spoken_text`; optional
+`performance_direction` and `tts_model` override the safe defaults. Operator
+entries use `character_id: "operator"` and `voice_id: "Kore"` exclusively.
+The stable IDs are `operator.<slot>.<scope>.<slug>` or
+`character.<character_id>.<slot>.<scope>.<slug>`. Supported slots are
+`opening`, `directory`, `stage_transition`, `wrong_answer`, `hint_lead_in`,
+`recap_lead_in`, `pause`, `resume`, `give_up`, `ending_success_outro`, and
+`ending_failure_outro`.
+
+The network-free plan endpoint is
+`POST api/batch-production/phrase-batches/plan`; batches are limited to 40
+entries and enabled Sound Archive duplicates are marked to skip. The default
+model is `gemini-3.8-flash-tts`; the Production Office offers Flash-Lite as an
+explicit segmented-button option. Operator recordings receive a default
+1930s/1940s British GPO switchboard Received Pronunciation direction. Validated
+telephone recordings are saved to the Sound Archive immediately after each
+request. Paid jobs use `POST api/batch-production/phrase-batches/jobs`, require
+the add-on execution gates, explicit approval for that exact plan, and a hard
+ceiling no greater than 40 requests; requests follow
+`tts_request_interval_seconds`. Status, cancellation, report download, and
+local recovery use the corresponding `phrase-batches/jobs/{job_id}` routes.
+An HTTP 429 or cancellation does not repeat a request; completed clips remain
+saved, and a fresh plan skips enabled duplicates. Clips failing telephone
+quality checks are saved disabled with `needs_review` approval status.
+
+Story production offers `pre_recorded_only`, `mix` (the default), and
+`newly_created_only` modes. Add `production.phrase_slots` to map an event ID
+or an event-and-turn selector such as `stage:1@0` to a slot request:
+
+```json
+{
+  "phrase_slots": {
+    "opening": {
+      "slot": "opening",
+      "role": "operator",
+      "prefer_theme": true
+    },
+    "stage:1@0": {
+      "slot": "stage_transition",
+      "role": "character",
+      "character_id": "mara_vale",
+      "prefer_theme": true
+    }
+  }
+}
+```
+
+`pre_recorded_only` requires every dialogue turn to resolve to an approved,
+enabled Sound Archive phrase before execution. `mix` uses eligible phrases
+for slotted turns and synthesizes bespoke or unavailable turns. Both prefer
+unused theme-specific clips, fall back to unused generic clips, then select
+the least-used eligible recording with deterministic tie-breaking; character
+phrases must match a character in the adventure. A phrase asset is not reused
+twice within one adventure while another eligible clip exists. `newly_created_only`
+bypasses phrase slots but still reuses an exact, hash-verified speech-cache
+match without another request. Selected phrase IDs and pinned revisions are
+included in `shared_assets` and the production review report so imports record
+usage once per distinct adventure. Public job statuses and reports omit the
+spoken wording and performance directions.
+
 The reviewed source may carry these instructions in a root-level `production`
 object. Calling `create_plan(adventure)` or submitting that adventure directly
 to the Production Office uses its embedded `music_cues` and `sfx_anchors`;

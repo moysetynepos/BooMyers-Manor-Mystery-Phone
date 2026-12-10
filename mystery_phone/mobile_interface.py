@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.31"
+APPLICATION_VERSION = "0.1.32"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -1192,7 +1192,7 @@ class BooMyersApplication:
         if not isinstance(character_model, str) or character_model not in allowed_models:
             character_model = "gemini-3.8-flash-tts"
         if not isinstance(operator_model, str) or operator_model not in allowed_models:
-            operator_model = "gemini-3.8-flash-lite-tts"
+            operator_model = "gemini-3.8-flash-tts"
         if (
             isinstance(interval, bool)
             or not isinstance(interval, (int, float))
@@ -1209,6 +1209,24 @@ class BooMyersApplication:
                 "api/batch-production/jobs/{job_id}/production-review-report"
             ),
             "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
+            "phrase_batch_plan_endpoint": (
+                "api/batch-production/phrase-batches/plan"
+            ),
+            "phrase_batch_jobs_endpoint": (
+                "api/batch-production/phrase-batches/jobs"
+            ),
+            "phrase_batch_job_endpoint": (
+                "api/batch-production/phrase-batches/jobs/{job_id}"
+            ),
+            "phrase_batch_report_endpoint": (
+                "api/batch-production/phrase-batches/jobs/{job_id}/report"
+            ),
+            "phrase_batch_maximum": 40,
+            "voice_reuse_modes": [
+                "pre_recorded_only",
+                "mix",
+                "newly_created_only",
+            ],
             "operator_audition_endpoint": (
                 "api/batch-production/operator-auditions"
             ),

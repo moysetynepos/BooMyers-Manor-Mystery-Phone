@@ -5,6 +5,10 @@ import zlib
 from pathlib import Path
 
 from mystery_phone.mobile_interface import APPLICATION_VERSION
+from mystery_phone.batch_producer import (
+    DEFAULT_CHARACTER_TTS_MODEL,
+    DEFAULT_OPERATOR_TTS_MODEL,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,9 +69,9 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.31"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.31")
-        for version in ("0.1.31", "0.1.30", "0.1.29"):
+        self.assertRegex(config, r'(?m)^version: "0\.1\.32"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.32")
+        for version in ("0.1.32", "0.1.31", "0.1.30"):
             with self.subTest(version=version):
                 section = re.search(
                     rf"(?s)## {re.escape(version)}\n.*?(?=\n## |\Z)",
@@ -75,3 +79,41 @@ class ReleaseAssetTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(section)
                 self.assertRegex(section.group(0), r"(?m)^- ")
+
+    def test_tts_defaults_are_flash_with_flash_lite_explicitly_available(self):
+        config = (ROOT / "mystery_phone" / "config.yaml").read_text(
+            encoding="utf-8"
+        )
+        server = (ROOT / "mystery_phone" / "server.py").read_text(
+            encoding="utf-8"
+        )
+        producer = (ROOT / "mystery_phone" / "batch_producer.py").read_text(
+            encoding="utf-8"
+        )
+        mobile = (ROOT / "mystery_phone" / "mobile_interface.py").read_text(
+            encoding="utf-8"
+        )
+        frontend = (ROOT / "mystery_phone" / "boomyers.js").read_text(
+            encoding="utf-8"
+        )
+        flash = "gemini-3.8-flash-tts"
+        lite = "gemini-3.8-flash-lite-tts"
+
+        self.assertEqual(DEFAULT_CHARACTER_TTS_MODEL, flash)
+        self.assertEqual(DEFAULT_OPERATOR_TTS_MODEL, flash)
+        self.assertRegex(config, rf"(?m)^\s+character_tts_model: {re.escape(flash)}$")
+        self.assertRegex(config, rf"(?m)^\s+operator_tts_model: {re.escape(flash)}$")
+        self.assertRegex(server, rf'\("character_tts_model", "{re.escape(flash)}"\)')
+        self.assertRegex(server, rf'\("operator_tts_model", "{re.escape(flash)}"\)')
+        self.assertRegex(
+            mobile,
+            rf'character_model = "{re.escape(flash)}"',
+        )
+        self.assertRegex(
+            mobile,
+            rf'operator_model = "{re.escape(flash)}"',
+        )
+        self.assertIn(f'info.character_tts_model || "{flash}"', frontend)
+        self.assertIn(f'info.operator_tts_model || "{flash}"', frontend)
+        self.assertIn(f'["{flash}", "3.8 Flash"]', frontend)
+        self.assertIn(f'["{lite}", "3.8 Flash-Lite"]', frontend)
