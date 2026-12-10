@@ -198,6 +198,9 @@
   let ringtonePlaybackMode = null;
   let ringtoneStartingGeneration = null;
   let ringtonePlaybackGeneration = 0;
+  let storyWakeLock = null;
+  let storyWakeLockRequest = null;
+  let storyWakeLockGeneration = 0;
 
   const node = (tag, className, text) => {
     const element = document.createElement(tag);
@@ -644,6 +647,7 @@
     if (currentPage === "player" && page !== "player" && page !== "keypad") {
       pauseForNavigation();
     }
+    if (page !== "player" && page !== "keypad") releaseStoryWakeLock();
     currentPage = page;
     if (page !== "adventure") selectedAdventure = options.adventure || selectedAdventure;
     const hash = page === "adventure" && selectedAdventure
@@ -893,7 +897,7 @@
       ringtonePlaybackMode = "synthetic";
       ringtoneMessage = "Local offline ringtone is playing on this device.";
       playRingtoneCycle();
-      if (repeat) ringtoneTimer = window.setInterval(playRingtoneCycle, 3000);
+      if (repeat) ringtoneTimer = window.setInterval(playRingtoneCycle, 2700);
       if (currentPage === "incoming") render();
     }).catch(showBlocked);
   }
@@ -910,7 +914,9 @@
     source.addEventListener("ended", () => {
       ringtoneSources = ringtoneSources.filter((item) => item !== source);
       source.disconnect();
-      if (!repeat || generation !== ringtonePlaybackGeneration) return;
+    }, { once: true });
+    source.start();
+    if (repeat) {
       ringtoneTimer = window.setTimeout(() => {
         ringtoneTimer = null;
         if (generation !== ringtonePlaybackGeneration) return;
@@ -920,9 +926,8 @@
           ringtoneMessage = "The buffered ringtone stopped. Use the on-screen controls.";
           if (currentPage === "incoming") render();
         }
-      }, 2000);
-    }, { once: true });
-    source.start();
+      }, Math.max(1000, Math.round((buffer.duration - 0.3) * 1000)));
+    }
     ringtoneStartingGeneration = null;
     ringtonePlaybackMode = "recorded";
     ringtoneMessage = repeat
@@ -1078,6 +1083,76 @@
     }
     ringtoneOscillators = [];
     if (clearMessage) ringtoneMessage = "";
+  }
+
+  function releaseStoryWakeLock() {
+    storyWakeLockGeneration += 1;
+    storyWakeLockRequest = null;
+    const lock = storyWakeLock;
+    storyWakeLock = null;
+    if (lock) {
+      try {
+        Promise.resolve(lock.release()).catch(() => {});
+      } catch {
+        return;
+      }
+    }
+  }
+
+  function requestStoryWakeLock() {
+    if (
+      typeof navigator === "undefined"
+      || !navigator.wakeLock?.request
+      || audio.paused
+      || audio.ended
+    ) return Promise.resolve();
+    if (storyWakeLock && storyWakeLock.released !== true) {
+      return Promise.resolve(storyWakeLock);
+    }
+    if (storyWakeLockRequest) return storyWakeLockRequest;
+    const generation = storyWakeLockGeneration;
+    let request;
+    try {
+      request = navigator.wakeLock.request("screen").then((lock) => {
+        if (
+          generation !== storyWakeLockGeneration
+          || audio.paused
+          || audio.ended
+        ) {
+          return Promise.resolve(lock.release()).catch(() => {});
+        }
+        storyWakeLock = lock;
+        lock.addEventListener("release", () => {
+          if (storyWakeLock === lock) storyWakeLock = null;
+        }, { once: true });
+        return lock;
+      }).catch(() => {}).finally(() => {
+        if (storyWakeLockRequest === request) storyWakeLockRequest = null;
+      });
+      storyWakeLockRequest = request;
+    } catch {
+      storyWakeLockRequest = null;
+      return Promise.resolve();
+    }
+    return storyWakeLockRequest;
+  }
+
+  function updateStoryMediaSession() {
+    if (typeof navigator === "undefined" || !navigator.mediaSession) return;
+    try {
+      if (typeof MediaMetadata === "function") {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: "BooMyers Mystery Phone",
+          artist: "Active Telephone Call",
+        });
+      }
+      navigator.mediaSession.setActionHandler("play", () => {
+        void audio.play().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+    } catch {
+      return;
+    }
   }
 
   function stopDeliveryPolling() {
@@ -1303,6 +1378,11 @@
   }
 
   audio.addEventListener("play", () => {
+    void requestStoryWakeLock();
+    updateStoryMediaSession();
+    try {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+    } catch {}
     if (state?.silent_test_mode) {
       audio.pause();
       return;
@@ -1318,6 +1398,7 @@
     }
   });
   audio.addEventListener("playing", () => {
+    void requestStoryWakeLock();
     playbackMessage = "Playing";
     const status = document.getElementById("transmission-status");
     if (status) status.textContent = playbackMessage;
@@ -1329,6 +1410,10 @@
     if (status) status.textContent = playbackMessage;
   });
   audio.addEventListener("pause", () => {
+    releaseStoryWakeLock();
+    try {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
+    } catch {}
     const control = document.getElementById("playback-toggle");
     if (control && !audio.ended) {
       control.replaceChildren(svgIcon("play", 30));
@@ -1348,6 +1433,10 @@
     }
   });
   audio.addEventListener("ended", () => {
+    releaseStoryWakeLock();
+    try {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "none";
+    } catch {}
     playbackMessage = playbackSeeked
       ? "Recording ended after seeking"
       : "Recording complete";
@@ -1361,6 +1450,10 @@
     recordPlaybackEvent(playbackSeeked ? "interrupted" : "completed");
   });
   audio.addEventListener("error", () => {
+    releaseStoryWakeLock();
+    try {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "none";
+    } catch {}
     playbackMessage = "Playback unavailable";
     playbackErrorMessage = "The local recording could not be played. Your adventure is safe; use Replay Scene or export a support report.";
     const status = document.getElementById("transmission-status");
@@ -1380,8 +1473,11 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && !audio.paused && !audio.ended) {
       audio.dataset.interrupted = "true";
+    } else if (!document.hidden && !audio.paused && !audio.ended) {
+      void requestStoryWakeLock();
     }
   });
+  window.addEventListener("pagehide", releaseStoryWakeLock);
 
   function updatePlaybackPosition() {
     const slider = document.getElementById("playback-position");
@@ -2934,6 +3030,28 @@
     })[status] || "Adventure state";
   }
 
+  function appendTelephoneLetters(control, key, ariaLabel) {
+    const letters = {
+      "2": "ABC",
+      "3": "DEF",
+      "4": "GHI",
+      "5": "JKL",
+      "6": "MNO",
+      "7": "PQRS",
+      "8": "TUV",
+      "9": "WXYZ",
+    }[key] || "";
+    control.replaceChildren(
+      node("span", "keypad-digit", key),
+      node(
+        "span",
+        letters ? "keypad-letters" : "keypad-letter-spacer",
+        letters || "\u00a0",
+      ),
+    );
+    control.setAttribute("aria-label", ariaLabel);
+  }
+
   function renderAnswerKeypad() {
     app.replaceChildren();
     const adventure = state?.active_adventure;
@@ -2969,7 +3087,16 @@
         keypadDraft += key;
         renderAnswerKeypad();
       }, { disabled: !supported || keypadDraft.length >= 4 || submissionLocked });
-      control.setAttribute("aria-label", supported ? `Enter ${key}` : `${key === "*" ? "Star" : "Hash"} not used for puzzle answers`);
+      appendTelephoneLetters(
+        control,
+        key,
+        supported
+          ? `Enter ${key}${({
+            "2": ", ABC", "3": ", DEF", "4": ", GHI", "5": ", JKL",
+            "6": ", MNO", "7": ", PQRS", "8": ", TUV", "9": ", WXYZ",
+          })[key] || ""}`
+          : `${key === "*" ? "Star" : "Hash"} not used for puzzle answers`,
+      );
       grid.append(control);
     }
     panel.append(grid);
@@ -3112,9 +3239,15 @@
       }, {
         disabled: !supported || directDialDraft.length >= 4 || directDialRecoveryRequired || busy,
       });
-      control.setAttribute(
-        "aria-label",
-        supported ? `Enter ${key}` : `${key === "*" ? "Star" : "Hash"} not used for test codes`,
+      appendTelephoneLetters(
+        control,
+        key,
+        supported
+          ? `Enter ${key}${({
+            "2": ", ABC", "3": ", DEF", "4": ", GHI", "5": ", JKL",
+            "6": ", MNO", "7": ", PQRS", "8": ", TUV", "9": ", WXYZ",
+          })[key] || ""}`
+          : `${key === "*" ? "Star" : "Hash"} not used for test codes`,
       );
       grid.append(control);
     }
@@ -3256,6 +3389,20 @@
   function renderProduction() {
     app.replaceChildren();
     app.append(sectionHeading("package", "The Production Office", "Produce reviewed authored-script audio or import complete prepared adventures."));
+    const historyExport = card("Adventure & Puzzle History", null);
+    historyExport.append(
+      node(
+        "p",
+        "body-copy",
+        "Download spoiler-free adventure and puzzle-style history. Answers, hints, proofs, and story text are never included.",
+      ),
+      downloadLink(
+        "Export Adventure & Puzzle History (JSON)",
+        "api/prepared-adventures/history-export.json",
+        "boomyers-adventure-puzzle-history.json",
+      ),
+    );
+    app.append(historyExport);
     renderBatchProduction();
     renderOperatorAuditionCard();
     renderReusableVoicePhraseCard();

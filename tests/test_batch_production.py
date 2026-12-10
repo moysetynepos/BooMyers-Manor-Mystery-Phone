@@ -787,6 +787,28 @@ class BatchProducerTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "essential_sfx_missing")
 
+    def test_underscore_plan_caps_synthesis_but_covers_up_to_six_minutes(self):
+        plan = self.producer.create_plan(
+            self.adventure,
+            {"music_cues": [{
+                "event_id": "stage:1",
+                "cue_type": "underscore",
+                "duration_seconds": 360,
+                "cover_scene": True,
+                "loop": True,
+                "prompt": "A restrained original atmospheric instrumental bed.",
+            }]},
+        )
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        cue = descriptor["music"][0]
+        self.assertEqual(cue["duration_seconds"], 360)
+        self.assertEqual(cue["synthesis_duration_seconds"], 180)
+        self.assertTrue(cue["cover_scene"])
+
     def test_sfx_countable_groups_must_match_their_validated_playback_event(self):
         adventure = json.loads(json.dumps(self.adventure))
         adventure["case"]["stages"][0]["countable_audio_clue"] = {
@@ -1140,6 +1162,104 @@ class BatchProducerTests(unittest.TestCase):
                         self.assertEqual(wav.getframerate(), 8000)
                         self.assertEqual(wav.getnchannels(), 1)
                         self.assertEqual(wav.getsampwidth(), 2)
+
+    def test_inline_script_sfx_is_pinned_registered_mixed_and_reported(self):
+        asset = self._add_core_foley()
+        adventure = json.loads(json.dumps(self.adventure))
+        operator = next(
+            character
+            for character in adventure["characters"]
+            if character["role"] == "operator"
+        )
+        callers = [
+            character
+            for character in adventure["characters"]
+            if character["role"] != "operator"
+        ]
+        caller = callers[0]
+        second_caller = callers[1] if len(callers) > 1 else caller
+        production = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "correct:1": [
+                        {"speaker": caller["id"], "text": "The evidence is clear."},
+                        {
+                            "type": "sfx",
+                            "asset_id": asset["id"],
+                            "revision": 1,
+                            "gain_db": -8,
+                            "overlap_mode": "insert_beat",
+                            "pause_before_ms": 20,
+                            "pause_after_ms": 30,
+                            "essential": True,
+                        },
+                        {"speaker": second_caller["id"], "text": "Listen, the next room is open."},
+                    ],
+                    "ending:failure:1": [
+                        {"speaker": caller["id"], "text": "The storm closed the road."},
+                        {"speaker": second_caller["id"], "text": "Then we must use the river path."},
+                    ],
+                },
+            },
+        }
+        broken = json.loads(json.dumps(production))
+        broken["audio_script"]["events"]["correct:1"][1]["revision"] = 88
+        with self.assertRaises(BatchProductionError) as rejected:
+            self.producer.create_plan(adventure, broken)
+        self.assertEqual(rejected.exception.code, "sound_archive_preflight_failed")
+
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        correct_script = descriptor["script"]["correct:1"]
+        self.assertEqual(
+            [turn.get("speaker_id") for turn in correct_script if turn.get("type") != "sfx"],
+            [caller["id"], second_caller["id"]],
+        )
+        self.assertNotIn(operator["id"], [
+            turn.get("speaker_id")
+            for turn in correct_script
+            if turn.get("type") != "sfx"
+        ])
+        self.assertEqual(correct_script[1]["type"], "sfx")
+        self.assertEqual(len(descriptor["script"]["ending:failure:1"]), 2)
+        self.assertIn(
+            (asset["id"], 1),
+            {
+                (item["asset_id"], item["revision"])
+                for item in descriptor["adventure"]["shared_assets"]
+            },
+        )
+        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+        job = self._wait(queued["job_id"])
+        self.assertEqual(job["status"], "completed")
+        with zipfile.ZipFile(io.BytesIO(self.producer.get_package(job["job_id"]))) as archive:
+            package_adventure = json.loads(archive.read("adventure.json"))
+            report = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+        self.assertIn(
+            (asset["id"], 1),
+            {
+                (item["asset_id"], item["revision"])
+                for item in package_adventure["shared_assets"]
+            },
+        )
+        inline = [
+            cue for cue in report["mixed_cues"]["correct:1"]
+            if cue.get("asset_id") == asset["id"]
+        ]
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0]["status"], "inserted_beat")
+        self.assertEqual(inline[0]["overlap_mode"], "insert_beat")
+        self.assertEqual(
+            self.store.asset_usage_counts()[asset["id"]]["usage_count"],
+            1,
+        )
 
     def test_operator_reuse_is_limited_to_manifest_and_verified_text(self):
         phrase = audio_collections.operator_phrase_manifest()[0]
@@ -3167,6 +3287,19 @@ class BatchProducerTests(unittest.TestCase):
         api_store = prepared_adventures.PreparedAdventureStore(
             server_root / "prepared"
         )
+        history_fixture = build_fixture_package(
+            server_root / "history-fixture.zip",
+            adventure_id="management-history-fixture",
+        )
+        api_store.import_packages([history_fixture])
+
+        class EngineStub:
+            BASE_DIR = str(server_root)
+
+            @staticmethod
+            def _prepared_store(shared_asset_resolver=None):
+                return api_store
+
         producer = BatchProducer(
             api_library,
             server_root / "batch",
@@ -3178,7 +3311,7 @@ class BatchProducerTests(unittest.TestCase):
         server = create_server(
             ("127.0.0.1", 0),
             api_library,
-            type("EngineStub", (), {})(),
+            EngineStub(),
             {
                 "audio_library_management_enabled": True,
                 "audio_production_enabled": True,
@@ -3232,6 +3365,23 @@ class BatchProducerTests(unittest.TestCase):
             status, body = request("api/batch-production/latest")
             self.assertEqual(status, 200)
             self.assertIsNone(json.loads(body)["job"])
+            status, _ = request(
+                "api/prepared-adventures/history-export.json",
+                authenticated=False,
+            )
+            self.assertEqual(status, 403)
+            status, body = request("api/prepared-adventures/history-export.json")
+            self.assertEqual(status, 200)
+            history = json.loads(body)
+            fixture = next(
+                item for item in history
+                if item["adventure_id"] == "management-history-fixture"
+            )
+            self.assertEqual(
+                set(fixture),
+                {"adventure_id", "title", "theme_id", "difficulty", "played", "stages"},
+            )
+            self.assertNotIn("answer", body.decode("utf-8"))
             status, _ = request(
                 "api/batch-production/jobs/not-a-job/import",
                 "POST",

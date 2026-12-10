@@ -88,8 +88,10 @@ class Element {
     this.textContent = text;
     this.children = [];
     this.attributes = {};
+    this.dataset = {};
   }
   append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener() {}
 }
@@ -256,11 +258,12 @@ function makeContext(state) {
   vm.createContext(context);
   return { app, context };
 }
+const labelTelephoneKeys = __LABEL_KEYS__;
 const renderKeypad = __RENDER_KEYPAD__;
 const renderTelephone = __RENDER_TELEPHONE__;
 for (const state of [{}, { active_adventure: { status: "completed" } }]) {
   const { app, context } = makeContext(state);
-  vm.runInContext(`${renderKeypad}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
+  vm.runInContext(`${labelTelephoneKeys}\n${renderKeypad}\n${renderTelephone}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
   const elements = walk(app);
   const keypadIndex = elements.findIndex((item) => item.className.includes("telephone-keypad"));
   assert.notEqual(keypadIndex, -1, "the keypad panel must mount");
@@ -294,6 +297,9 @@ for (const status of [null, "active", "paused"]) {
         source = source.replace(
             "__RENDER_KEYPAD__",
             json.dumps(_function_source("renderDirectDialKeypad")),
+        ).replace(
+            "__LABEL_KEYS__",
+            json.dumps(_function_source("appendTelephoneLetters")),
         ).replace(
             "__RENDER_TELEPHONE__",
             json.dumps(_function_source("renderTelephone")),
@@ -373,6 +379,7 @@ class Element {
     this.textContent = text;
     this.children = [];
     this.attributes = {};
+    this.dataset = {};
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
@@ -577,7 +584,8 @@ assert.ok(modelGroups.every((group) =>
         self.assertIn("createGain()", bell)
         self.assertNotRegex(bell, r"\bfetch\s*\(|\bnew Audio\s*\(")
         self.assertIn("playRingtoneBell(now + 0.6)", cycle)
-        self.assertIn("window.setInterval(playRingtoneCycle, 3000)", JAVASCRIPT)
+        self.assertIn("window.setInterval(playRingtoneCycle, 2700)", JAVASCRIPT)
+        self.assertNotRegex(_function_source("playBufferedRingtone"), r"2000")
         self.assertIn("state?.silent_test_mode", _function_source("startRingtone"))
         self.assertIn("silent_test_mode", _function_source("testRingtone"))
         self.assertIn(
@@ -696,7 +704,7 @@ async function test() {
   assert.equal(ringtonePlaybackMode, "recorded");
   calls.sources[0].listeners.ended();
   assert.equal(timers.length, 1);
-  assert.equal(timers[0].delay, 2000);
+  assert.equal(timers[0].delay, 2700);
   failNextSource = true;
   timers[0].callback();
   assert.equal(calls.sources.length, 1);
@@ -722,6 +730,204 @@ test().catch((error) => {
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_answer_keypad_letters_render_with_accessible_labels_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const app = new Element("main");
+const appendLetters = __LABEL_KEYS__;
+const renderKeypad = __RENDER_KEYPAD__;
+const context = {
+  app,
+  state: {
+    active_adventure: { status: "active", title: "Test adventure" },
+    transport: "home_assistant",
+  },
+  keypadDraft: "",
+  busy: false,
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  sectionHeading: () => new Element("header"),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.disabled = Boolean(options.disabled);
+    element.action = action;
+    return element;
+  },
+  prependIcon: () => {},
+  goto: () => {},
+  performAction: () => Promise.resolve(),
+};
+vm.createContext(context);
+vm.runInContext(`${appendLetters}\n${renderKeypad}\nrenderAnswerKeypad();`, context);
+const keys = walk(app).filter((element) => element.className === "keypad-key");
+const labels = Object.fromEntries(keys.map((key) => [
+  key.children[0].textContent,
+  { letters: key.children[1].textContent.trim(), aria: key.attributes["aria-label"] },
+]));
+assert.deepEqual(
+  Object.fromEntries(Object.entries(labels).filter(([key]) => /^[2-9]$/.test(key))
+    .map(([key, value]) => [key, value.letters])),
+  { "2": "ABC", "3": "DEF", "4": "GHI", "5": "JKL", "6": "MNO", "7": "PQRS", "8": "TUV", "9": "WXYZ" },
+);
+assert.equal(labels["1"].letters, "");
+assert.match(labels["2"].aria, /ABC/);
+"""
+        source = source.replace(
+            "__LABEL_KEYS__",
+            json.dumps(_function_source("appendTelephoneLetters")),
+        ).replace(
+            "__RENDER_KEYPAD__",
+            json.dumps(_function_source("renderAnswerKeypad")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-keypad-test-") as directory:
+            script_path = Path(directory) / "keypad-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for wake-lock tests.")
+    def test_story_wake_lock_acquisition_release_and_media_session_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+let releaseCount = 0;
+const handlers = {};
+const lock = {
+  released: false,
+  addEventListener(name, callback) { handlers[name] = callback; },
+  release() {
+    releaseCount += 1;
+    this.released = true;
+    handlers.release?.();
+    return Promise.resolve();
+  },
+};
+const mediaSession = {
+  setActionHandler(name, callback) { handlers[`media:${name}`] = callback; },
+};
+const audio = {
+  paused: false,
+  ended: false,
+  play: () => Promise.resolve(),
+  pause() { this.paused = true; },
+};
+const navigator = {
+  wakeLock: { request: async (kind) => {
+    assert.equal(kind, "screen");
+    return lock;
+  } },
+  mediaSession,
+};
+class MediaMetadata {
+  constructor(value) { Object.assign(this, value); }
+}
+const context = {
+  audio, navigator, MediaMetadata, Promise,
+  storyWakeLock: null,
+  storyWakeLockRequest: null,
+  storyWakeLockGeneration: 0,
+};
+vm.createContext(context);
+const releaseFunction = __RELEASE__;
+const requestFunction = __REQUEST__;
+const mediaFunction = __MEDIA__;
+vm.runInContext(`${releaseFunction}\n${requestFunction}\n${mediaFunction}`, context);
+(async () => {
+  await context.requestStoryWakeLock();
+  assert.strictEqual(context.storyWakeLock, lock);
+  context.updateStoryMediaSession();
+  assert.equal(mediaSession.metadata.title, "BooMyers Mystery Phone");
+  assert.equal(mediaSession.metadata.artist, "Active Telephone Call");
+  assert.equal(typeof handlers["media:play"], "function");
+  assert.equal(typeof handlers["media:pause"], "function");
+  context.releaseStoryWakeLock();
+  await Promise.resolve();
+  assert.equal(releaseCount, 1);
+  assert.equal(context.storyWakeLock, null);
+  audio.paused = true;
+  await context.requestStoryWakeLock();
+  assert.equal(releaseCount, 1, "paused playback must not reacquire the lock");
+  let requestCount = 0;
+  const resumedLock = {
+    released: false,
+    addEventListener(name, callback) { handlers.resumedRelease = callback; },
+    release() {
+      this.released = true;
+      return Promise.resolve();
+    },
+  };
+  navigator.wakeLock.request = async () => {
+    requestCount += 1;
+    return requestCount === 1 ? lock : resumedLock;
+  };
+  audio.paused = false;
+  const staleRequest = context.requestStoryWakeLock();
+  audio.paused = true;
+  context.releaseStoryWakeLock();
+  audio.paused = false;
+  const resumedRequest = context.requestStoryWakeLock();
+  assert.equal(requestCount, 2, "resume must not reuse a pending stale request");
+  await Promise.all([staleRequest, resumedRequest]);
+  assert.strictEqual(context.storyWakeLock, resumedLock);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__RELEASE__",
+            json.dumps(_function_source("releaseStoryWakeLock")),
+        ).replace(
+            "__REQUEST__",
+            json.dumps(_function_source("requestStoryWakeLock")),
+        ).replace(
+            "__MEDIA__",
+            json.dumps(_function_source("updateStoryMediaSession")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-wake-lock-test-") as directory:
+            script_path = Path(directory) / "wake-lock-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("document.addEventListener(\"visibilitychange\"", JAVASCRIPT)
+        self.assertIn("window.addEventListener(\"pagehide\", releaseStoryWakeLock)", JAVASCRIPT)
+
+    def test_production_office_exposes_spoiler_free_puzzle_history_download(self):
+        production = _function_source("renderProduction")
+        self.assertIn("Export Adventure & Puzzle History (JSON)", production)
+        self.assertIn("api/prepared-adventures/history-export.json", production)
+        self.assertIn("boomyers-adventure-puzzle-history.json", production)
+        self.assertIn("Answers, hints, proofs, and story text are never included", production)
 
     def test_answer_and_audio_url_changes_stop_previous_playback(self):
         perform_action = _function_source("performAction")

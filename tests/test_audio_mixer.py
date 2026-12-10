@@ -29,6 +29,17 @@ def _wav(seconds=0.1, *, rate=MASTER_SAMPLE_RATE, frequency=440, amplitude=1200)
     return stream.getvalue()
 
 
+def _silence_wav(seconds):
+    frames = round(seconds * MASTER_SAMPLE_RATE)
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(MASTER_SAMPLE_RATE)
+        target.writeframes(b"\0" * (frames * 2))
+    return stream.getvalue()
+
+
 def _read_samples(content):
     with wave.open(io.BytesIO(content), "rb") as rendered:
         frames = rendered.readframes(rendered.getnframes())
@@ -40,6 +51,31 @@ def _rms(samples):
 
 
 class AuthoredScriptMixerTests(unittest.TestCase):
+    def test_two_speaker_scene_and_looped_underscore_cover_six_minutes(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [
+                {"audio": _silence_wav(179.85), "speaker_id": "mara"},
+                {"audio": _silence_wav(179.85), "speaker_id": "operator"},
+            ],
+            music_cues=[{
+                "audio": _wav(0.2),
+                "anchor_id": "underscore",
+                "duration_seconds": 360,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+        with wave.open(io.BytesIO(output), "rb") as rendered:
+            self.assertEqual(rendered.getnframes(), 360 * MASTER_SAMPLE_RATE)
+        underscore = next(
+            cue for cue in diagnostics["cues"] if cue["kind"] == "music"
+        )
+        self.assertTrue(underscore["looped"], underscore)
+        self.assertEqual(underscore["fade_in_seconds"], 0.15)
+        self.assertEqual(underscore["fade_out_seconds"], 0.65)
+        self.assertEqual(underscore["crossfade_ms"], 400)
+
     def test_default_and_configured_turn_pauses_keep_speaker_directions(self):
         diagnostics = {}
         output = mix_authored_script(
@@ -341,6 +377,90 @@ class AuthoredScriptMixerTests(unittest.TestCase):
                     "speech_overlap_behavior": "never_overlap_dialogue",
                 }],
             )
+
+    def test_inline_sfx_inserts_audible_beat_and_under_next_turn_is_ducked(self):
+        diagnostics = {}
+        inserted = mix_authored_script(
+            [
+                {"audio": _wav(0.1, amplitude=500)},
+                {
+                    "type": "sfx",
+                    "asset_id": "core_foley.sfx.heavy_oak_door_slam",
+                    "revision": 1,
+                    "audio": _wav(0.05, frequency=880, amplitude=12000),
+                    "overlap_mode": "insert_beat",
+                    "pause_before_ms": 20,
+                    "pause_after_ms": 30,
+                    "essential": True,
+                },
+                {"audio": _wav(0.1, amplitude=500)},
+            ],
+            diagnostics=diagnostics,
+        )
+        with wave.open(io.BytesIO(inserted), "rb") as rendered:
+            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 0.3, places=3)
+        beat = next(cue for cue in diagnostics["cues"] if cue.get("type") == "sfx")
+        self.assertEqual(beat["status"], "inserted_beat")
+        self.assertAlmostEqual(beat["start_seconds"], 0.12, places=3)
+        self.assertAlmostEqual(beat["duration_seconds"], 0.05, places=3)
+
+        diagnostics = {}
+        under = mix_authored_script(
+            [
+                {"audio": _wav(0.1, amplitude=500)},
+                {
+                    "type": "sfx",
+                    "asset_id": "core_foley.sfx.heavy_oak_door_slam",
+                    "revision": 1,
+                    "audio": _wav(0.05, frequency=880, amplitude=12000),
+                    "overlap_mode": "under_next_turn",
+                    "essential": True,
+                },
+                {"audio": _wav(0.1, amplitude=500)},
+            ],
+            turn_gap_ms=0,
+            diagnostics=diagnostics,
+        )
+        cue = next(
+            item for item in diagnostics["cues"]
+            if item.get("overlap_mode") == "under_next_turn"
+        )
+        self.assertEqual(cue["status"], "mixed")
+        self.assertEqual(cue["duck_db_under_speech"], -8.0)
+        self.assertEqual(cue["effective_gain_db_under_speech"], -18.0)
+        self.assertEqual(cue["start_seconds"], 0.1)
+        self.assertGreater(_rms(_read_samples(under)), 0)
+
+    def test_underscore_loops_to_scene_length_with_smooth_music_fades(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _wav(1.0, amplitude=0)}],
+            music_cues=[{
+                "audio": _wav(0.2, frequency=880, amplitude=12000),
+                "asset_id": "test.music.short_underscore",
+                "revision": 1,
+                "anchor_id": "underscore",
+                "duration_seconds": 1.0,
+                "loop": True,
+                "cover_scene": True,
+                "crossfade_ms": 100,
+                "fade_in_seconds": 0.15,
+                "fade_out_seconds": 0.2,
+                "gain_db": 0.0,
+                "duck_db": 0.0,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+        samples = _read_samples(output)
+        cue = diagnostics["cues"][0]
+        self.assertTrue(cue["looped"])
+        self.assertEqual(cue["crossfade_ms"], 100)
+        self.assertEqual(cue["fade_in_seconds"], 0.15)
+        self.assertEqual(cue["fade_out_seconds"], 0.2)
+        self.assertAlmostEqual(cue["duration_seconds"], 1.0, places=3)
+        self.assertLess(_rms(samples[:240]), _rms(samples[4800:5280]))
+        self.assertLess(_rms(samples[-240:]), _rms(samples[18000:18480]))
 
     def test_underscore_music_ducks_to_minus_18_db_and_swells_in_pauses(self):
         turns = [

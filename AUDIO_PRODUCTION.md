@@ -68,7 +68,13 @@ approval.
 
 Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
 `transition`/`motif`/`sting` (1–4 seconds), `success_closing` (5–12 seconds),
-`failure_closing` (3–10 seconds), or `underscore` (1–180 seconds). The seven
+`failure_closing` (3–10 seconds), or `underscore` (1–360 seconds). Scene
+mixing supports up to 360 seconds; underscore generation is capped at 180
+seconds and can be looped locally for longer coverage. Music cues fade in over
+0.15 seconds and fade out over 0.65 seconds by default; `fade_in_seconds` and
+`fade_out_seconds` can override those envelopes. An underscore can use
+`loop: true` or `cover_scene: true` with a 400 ms equal-power crossfade.
+The seven
 SFX anchors are `scene_opening`, `before_dialogue`, `between_segments`,
 `character_arrival`, `after_dialogue`, `scene_ending`, and
 `dramatic_interruption`. Dialogue pauses default to 300 ms and are
@@ -76,6 +82,12 @@ configurable. Keep object-based `sfx_anchors` for the existing seven slots;
 `production.sfx_cues` can add multiple timed cues using
 `{event_id, asset_id, revision, start_seconds, gain_db, essential}` and an
 optional `duration_seconds`. Each cue is pinned to its library revision.
+Authored event turn lists may also place `{type: "sfx", asset_id, revision}`
+between speech turns. `overlap_mode: "insert_beat"` (the default) inserts a
+non-overlapping effect with optional `pause_before_ms` and `pause_after_ms`;
+`"under_next_turn"` layers it under the following speech at `duck_db` (default
+-8 dB). These references are checked against the pinned Sound Archive before
+production and become adventure `shared_assets` on import.
 Default sound-effect gain is -10 dB. Conventional music defaults to -16 dB
 with a -2 dB speech duck; an `underscore` defaults to -14 dB with a -4 dB
 duck, for an effective -18 dB under dialogue. Looped ambience uses an

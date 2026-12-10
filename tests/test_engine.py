@@ -1071,6 +1071,34 @@ class MysteryEngineTests(unittest.TestCase):
         case = valid_case()
         self.assertIs(engine.validate_case_data(case, max_lives=5), case)
 
+    def test_prepared_story_limits_allow_long_text_and_reused_mechanic_ids(self):
+        case = valid_case()
+        for stage in case["stages"]:
+            stage["puzzle_mechanic_id"] = "counted-details"
+            stage["recap"] = "r" * 600
+        first = case["stages"][0]
+        first.pop("dialogue_turns")
+        first["caller_speech"] = "s" * 4000
+        self.assertIs(
+            engine.validate_case_data(case, max_lives=5, prepared=True),
+            case,
+        )
+
+        first["caller_speech"] += "s"
+        with self.assertRaisesRegex(ValueError, "at most 4000 characters"):
+            engine.validate_case_data(case, max_lives=5, prepared=True)
+        first["caller_speech"] = "s" * 4000
+        case["stages"][1]["recap"] += "r"
+        with self.assertRaisesRegex(ValueError, "recap must be at most 600"):
+            engine.validate_case_data(case, max_lives=5, prepared=True)
+        case["stages"][1]["recap"] = "r" * 600
+        case["stages"][1]["puzzle_mechanic_id"] = "Not-a-slug"
+        with self.assertRaisesRegex(ValueError, "lowercase slug"):
+            engine.validate_case_data(case, max_lives=5, prepared=True)
+        case["stages"][1]["puzzle_mechanic_id"] = None
+        with self.assertRaisesRegex(ValueError, "lowercase slug"):
+            engine.validate_case_data(case, max_lives=5, prepared=True)
+
     def test_expanded_dialogue_turn_limit_is_opt_in_for_modular_generation(self):
         case = valid_case()
         extra_turns = [

@@ -731,6 +731,21 @@ def _equal_power_loop(samples, target_frames, crossfade_frames):
     ))
 
 
+def _fade_music(samples, fade_in_seconds, fade_out_seconds):
+    faded = array("h", samples)
+    total = len(faded)
+    fade_in = min(total, max(0, round(fade_in_seconds * MASTER_SAMPLE_RATE)))
+    fade_out = min(total, max(0, round(fade_out_seconds * MASTER_SAMPLE_RATE)))
+    for index in range(fade_in):
+        envelope = math.sin((index + 1) / max(1, fade_in) * math.pi / 2)
+        faded[index] = round(faded[index] * envelope)
+    for index in range(fade_out):
+        envelope = math.cos((index + 1) / max(1, fade_out) * math.pi / 2)
+        sample_index = total - fade_out + index
+        faded[sample_index] = round(faded[sample_index] * envelope)
+    return faded
+
+
 def mix_authored_script(
     turns,
     *,
@@ -773,13 +788,136 @@ def mix_authored_script(
     samples = array("h")
     dialogue_intervals = []
     speaker_trace = []
+    cue_statuses = []
+    inline_overlays = []
     gap_frames = round(turn_gap_ms * MASTER_SAMPLE_RATE / 1000)
-    for index, turn in enumerate(turns):
-        if not isinstance(turn, dict) or not isinstance(turn.get("audio"), bytes):
-            raise AudioMixError("Every authored turn must include its local audio.")
+    gap_required = False
+    has_spoken = False
+    pending_underlays = []
+    for turn in turns:
+        if not isinstance(turn, dict):
+            raise AudioMixError("Every authored turn must be an object.")
+        if turn.get("type") == "sfx":
+            mode = turn.get("overlap_mode", "insert_beat")
+            audio = turn.get("audio")
+            essential = turn.get("essential") is True
+            pause_before = turn.get("pause_before_ms", 0)
+            pause_after = turn.get("pause_after_ms", 0)
+            gain_db = turn.get("gain_db", -10.0)
+            duck_db = turn.get("duck_db", -8.0)
+            if (
+                not isinstance(mode, str)
+                or mode not in {"insert_beat", "under_next_turn"}
+                or type(pause_before) is not int
+                or not 0 <= pause_before <= 5000
+                or type(pause_after) is not int
+                or not 0 <= pause_after <= 5000
+                or isinstance(gain_db, bool)
+                or not isinstance(gain_db, (int, float))
+                or not math.isfinite(gain_db)
+                or not -60 <= gain_db <= 24
+                or isinstance(duck_db, bool)
+                or not isinstance(duck_db, (int, float))
+                or not math.isfinite(duck_db)
+                or not -24 <= duck_db <= 0
+            ):
+                raise AudioMixError("An inline sound-effect beat is invalid.")
+            if not isinstance(audio, bytes):
+                if essential:
+                    raise EssentialSFXError("A required inline sound effect is unavailable.")
+                cue_statuses.append({
+                    "kind": "sound_effect",
+                    "type": "sfx",
+                    "asset_id": turn.get("asset_id"),
+                    "revision": turn.get("revision"),
+                    "status": "optional_missing",
+                    "overlap_mode": mode,
+                })
+                continue
+            try:
+                effect = _read_master_wav(audio)
+            except AudioMixError:
+                if essential:
+                    raise EssentialSFXError("A required inline sound effect is corrupt.") from None
+                cue_statuses.append({
+                    "kind": "sound_effect",
+                    "type": "sfx",
+                    "asset_id": turn.get("asset_id"),
+                    "revision": turn.get("revision"),
+                    "status": "optional_corrupt",
+                    "overlap_mode": mode,
+                })
+                continue
+            if not effect:
+                if essential:
+                    raise EssentialSFXError("A required inline sound effect is empty.")
+                continue
+            peak = max((abs(sample) for sample in effect), default=0)
+            rms = math.sqrt(
+                sum(sample * sample for sample in effect) / max(1, len(effect))
+            )
+            if peak < 64 or rms < 16:
+                if essential:
+                    raise EssentialSFXError("A required inline sound effect is silent.")
+                cue_statuses.append({
+                    "kind": "sound_effect",
+                    "type": "sfx",
+                    "asset_id": turn.get("asset_id"),
+                    "revision": turn.get("revision"),
+                    "status": "optional_silent",
+                    "overlap_mode": mode,
+                })
+                continue
+            if mode == "insert_beat":
+                gap_required = False
+                pause_before_frames = round(
+                    pause_before * MASTER_SAMPLE_RATE / 1000
+                )
+                if (
+                    len(samples) + pause_before_frames + len(effect)
+                    + round(pause_after * MASTER_SAMPLE_RATE / 1000)
+                    > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+                ):
+                    raise AudioMixError("The authored event exceeds the duration limit.")
+                samples.extend([0] * pause_before_frames)
+                start = len(samples)
+                gain = gain_from_db(gain_db)
+                samples.extend(
+                    max(-32768, min(32767, round(sample * gain)))
+                    for sample in effect
+                )
+                samples.extend([0] * round(pause_after * MASTER_SAMPLE_RATE / 1000))
+                cue_statuses.append({
+                    "kind": "sound_effect",
+                    "type": "sfx",
+                    "asset_id": turn.get("asset_id"),
+                    "revision": turn.get("revision"),
+                    "status": "inserted_beat",
+                    "overlap_mode": mode,
+                    "start_frame": start,
+                    "duration_seconds": round(len(effect) / MASTER_SAMPLE_RATE, 3),
+                    "gain_db": round(float(gain_db), 2),
+                    "essential": essential,
+                })
+            else:
+                pending_underlays.append((turn, pause_before))
+                gap_required = has_spoken
+            continue
+        if not isinstance(turn.get("audio"), bytes):
+            raise AudioMixError("Every authored speech turn must include its local audio.")
+        if gap_required:
+            samples.extend([0] * gap_frames)
+        if pending_underlays:
+            pause_before = max(
+                (pause for _, pause in pending_underlays),
+                default=0,
+            )
+            samples.extend([0] * round(pause_before * MASTER_SAMPLE_RATE / 1000))
         rendered = _read_master_wav(turn["audio"])
         if not rendered:
             raise AudioMixError("An authored speech turn is empty.")
+        if len(samples) + len(rendered) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
+            raise AudioMixError("The authored event exceeds the duration limit.")
         start = len(samples)
         samples.extend(rendered)
         dialogue_intervals.append((start, len(samples)))
@@ -789,8 +927,36 @@ def mix_authored_script(
             "voice_id": str(turn.get("voice_id", ""))[:80],
             "performance_direction": str(turn.get("performance_direction", ""))[:500],
         })
-        if index + 1 < len(turns):
-            samples.extend([0] * gap_frames)
+        if pending_underlays:
+            for item, _ in pending_underlays:
+                inline_overlays.append({
+                    "audio": item["audio"],
+                    "asset_id": item.get("asset_id"),
+                    "revision": item.get("revision"),
+                    "anchor_id": "between_segments",
+                    "start_seconds": start / MASTER_SAMPLE_RATE,
+                    "gain_db": item.get("gain_db", -10.0),
+                    "duck_db": item.get("duck_db", -8.0),
+                    "speech_overlap_behavior": "duck_under_dialogue",
+                    "essential": item.get("essential") is True,
+                    "overlap_mode": "under_next_turn",
+                })
+            pause_after = max(
+                (item.get("pause_after_ms", 0) for item, _ in pending_underlays),
+                default=0,
+            )
+            if pause_after:
+                if (
+                    len(samples) + round(pause_after * MASTER_SAMPLE_RATE / 1000)
+                    > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+                ):
+                    raise AudioMixError("The authored event exceeds the duration limit.")
+                samples.extend([0] * round(pause_after * MASTER_SAMPLE_RATE / 1000))
+        pending_underlays = []
+        gap_required = True
+        has_spoken = True
+    if pending_underlays:
+        raise AudioMixError("An inline under-next sound effect has no following speech turn.")
     if len(samples) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
         raise AudioMixError("The authored event exceeds the duration limit.")
     pre_dialogue_anchors = {
@@ -880,6 +1046,12 @@ def mix_authored_script(
         > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
     ):
         raise AudioMixError("The authored event exceeds the duration limit.")
+    for cue_status in cue_statuses:
+        if isinstance(cue_status.get("start_frame"), int):
+            cue_status["start_frame"] += pre_dialogue_frames
+            cue_status["start_seconds"] = round(
+                cue_status["start_frame"] / MASTER_SAMPLE_RATE, 3
+            )
     dialogue_intervals = [
         (start + pre_dialogue_frames, end + pre_dialogue_frames)
         for start, end in dialogue_intervals
@@ -887,7 +1059,6 @@ def mix_authored_script(
     mixed = array("d", [0.0]) * pre_dialogue_frames
     mixed.extend(float(sample) for sample in samples)
     mixed.extend([0.0] * post_dialogue_frames)
-    cue_statuses = []
     if ambience is not None:
         ambience_essential = (
             isinstance(ambience, dict) and ambience.get("essential") is True
@@ -1156,9 +1327,64 @@ def mix_authored_script(
                 start += post_sfx_start_offset
         else:
             start = pre_dialogue_frames + anchor_start
-        count = len(cue_samples)
-        if duration is not None:
-            count = min(count, round(float(duration) * MASTER_SAMPLE_RATE))
+        raw_cue_frames = len(cue_samples)
+        requested_frames = (
+            round(float(duration) * MASTER_SAMPLE_RATE)
+            if duration is not None
+            else raw_cue_frames
+        )
+        looped = False
+        fade_in_seconds = 0.15
+        fade_out_seconds = 0.65
+        crossfade_ms = 400
+        if kind == "music":
+            fade_in_seconds = cue.get("fade_in_seconds", 0.15)
+            fade_out_seconds = cue.get("fade_out_seconds", 0.65)
+            crossfade_ms = cue.get("crossfade_ms", 400)
+            if (
+                isinstance(fade_in_seconds, bool)
+                or not isinstance(fade_in_seconds, (int, float))
+                or not math.isfinite(fade_in_seconds)
+                or not 0 <= fade_in_seconds <= 10
+                or isinstance(fade_out_seconds, bool)
+                or not isinstance(fade_out_seconds, (int, float))
+                or not math.isfinite(fade_out_seconds)
+                or not 0 <= fade_out_seconds <= 10
+                or type(crossfade_ms) is not int
+                or not 0 <= crossfade_ms <= 2000
+                or type(cue.get("loop", False)) is not bool
+                or type(cue.get("cover_scene", False)) is not bool
+            ):
+                raise AudioMixError("Music fade and loop settings are invalid.")
+            is_underscore = anchor == "underscore"
+            cover_scene = cue.get("cover_scene") is True
+            should_loop = is_underscore and (
+                cue.get("loop") is True
+                or cover_scene
+                or requested_frames > len(cue_samples)
+            )
+            available_frames = max(0, len(mixed) - start)
+            if (cover_scene or (cue.get("loop") is True and duration is None)):
+                requested_frames = available_frames
+            count = min(requested_frames, available_frames)
+            if should_loop and count > 0:
+                cue_samples = _equal_power_loop(
+                    cue_samples,
+                    count,
+                    round(crossfade_ms * MASTER_SAMPLE_RATE / 1000),
+                )
+                looped = count > raw_cue_frames
+            else:
+                cue_samples = cue_samples[:count]
+            cue_samples = _fade_music(
+                cue_samples,
+                float(fade_in_seconds),
+                float(fade_out_seconds),
+            )
+            count = len(cue_samples)
+        else:
+            count = min(len(cue_samples), requested_frames)
+            cue_samples = cue_samples[:count]
         end = start + count
         overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
         requested_start = start
@@ -1309,8 +1535,10 @@ def mix_authored_script(
             mixed[sample_index] += cue_samples[offset_index] * gain * scale
         cue_statuses.append({
             "kind": kind,
+            "type": "sfx" if kind == "sound_effect" and cue.get("overlap_mode") else None,
             "anchor": anchor[:80],
             "status": "mixed",
+            "overlap_mode": cue.get("overlap_mode"),
             "asset_id": cue.get("asset_id"),
             "revision": cue.get("revision"),
             "gain_db": round(gain_db, 2),
@@ -1329,8 +1557,19 @@ def mix_authored_script(
             ),
             "start_seconds": round(start / MASTER_SAMPLE_RATE, 3),
             "duration_seconds": round(count / MASTER_SAMPLE_RATE, 3),
+            "fade_in_seconds": (
+                round(float(fade_in_seconds), 3) if kind == "music" else None
+            ),
+            "fade_out_seconds": (
+                round(float(fade_out_seconds), 3) if kind == "music" else None
+            ),
+            "looped": looped,
+            "crossfade_ms": crossfade_ms if looped else None,
         })
 
+    sound_effects = [*sound_effects, *inline_overlays]
+    if len(sound_effects) > MAX_AUTHORED_CUES + MAX_AUTHORED_TURNS:
+        raise AudioMixError("An authored event contains too many audio cues.")
     for cue in sound_effects:
         place_cue(cue, "sound_effect")
     for cue in music_cues:

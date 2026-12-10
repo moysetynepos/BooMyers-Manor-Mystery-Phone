@@ -69,6 +69,59 @@ class MobilePublicAccessTests(unittest.TestCase):
             )
         )
 
+    def test_puzzle_history_export_is_optional_and_spoiler_free(self):
+        source = build_fixture_package(
+            self.root / "history-source.zip",
+            adventure_id="history-mechanic-reuse",
+        )
+        with zipfile.ZipFile(source, "r") as archive:
+            files = {
+                entry.filename: archive.read(entry)
+                for entry in archive.infolist()
+                if not entry.is_dir()
+            }
+        adventure = json.loads(files["adventure.json"])
+        for stage in adventure["case"]["stages"]:
+            stage["puzzle_mechanic_id"] = "counted-details"
+        files["adventure.json"] = json.dumps(
+            adventure, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        manifest = json.loads(files["manifest.json"])
+        manifest["files"] = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in sorted(files.items())
+            if name != "manifest.json"
+        }
+        files["manifest.json"] = json.dumps(
+            manifest, sort_keys=True, indent=2
+        ).encode("utf-8")
+        package = self.root / "history-with-mechanics.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name, content in sorted(files.items()):
+                archive.writestr(name, content)
+
+        imported = self.store.import_packages([package])[0]
+        self.assertEqual(imported["import_operation_status"], "imported")
+        history = self.store.public_puzzle_history()
+        exported = next(
+            item for item in history
+            if item["adventure_id"] == "history-mechanic-reuse"
+        )
+        self.assertEqual(
+            set(exported),
+            {"adventure_id", "title", "theme_id", "difficulty", "played", "stages"},
+        )
+        self.assertTrue(all(
+            stage == {
+                "puzzle_style": stage["puzzle_style"],
+                "puzzle_mechanic_id": "counted-details",
+            }
+            for stage in exported["stages"]
+        ))
+        serialized = json.dumps(exported)
+        for spoiler in ("answer", "hint", "proof", "caller_speech", "text"):
+            self.assertNotIn(spoiler, serialized)
+
     def test_safe_import_result_preserves_exact_playback_event_error_code(self):
         result = BooMyersApplication._safe_result({
             "package_index": 1,

@@ -115,7 +115,7 @@ MUSIC_DURATION_RANGES = {
     "transition": (1.0, 4.0),
     "motif": (1.0, 4.0),
     "sting": (1.0, 4.0),
-    "underscore": (1.0, 180.0),
+    "underscore": (1.0, 360.0),
     "success_closing": (5.0, 12.0),
     "failure_closing": (3.0, 10.0),
 }
@@ -541,6 +541,64 @@ def _case_script(adventure, production, required_events):
             "text": text.strip(),
         }
 
+    def inline_sfx(item):
+        allowed = {
+            "type",
+            "asset_id",
+            "revision",
+            "gain_db",
+            "overlap_mode",
+            "pause_before_ms",
+            "pause_after_ms",
+            "essential",
+            "duck_db",
+        }
+        asset_id = item.get("asset_id")
+        revision = item.get("revision")
+        gain = item.get("gain_db", -10.0)
+        mode = item.get("overlap_mode", "insert_beat")
+        pause_before = item.get("pause_before_ms", 0)
+        pause_after = item.get("pause_after_ms", 0)
+        essential = item.get("essential", False)
+        duck = item.get("duck_db", -8.0)
+        if (
+            set(item) - allowed
+            or not isinstance(asset_id, str)
+            or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+            or type(revision) is not int
+            or revision < 1
+            or isinstance(gain, bool)
+            or not isinstance(gain, (int, float))
+            or not math.isfinite(gain)
+            or not -60 <= gain <= 24
+            or not isinstance(mode, str)
+            or mode not in {"insert_beat", "under_next_turn"}
+            or type(pause_before) is not int
+            or not 0 <= pause_before <= 5000
+            or type(pause_after) is not int
+            or not 0 <= pause_after <= 5000
+            or type(essential) is not bool
+            or isinstance(duck, bool)
+            or not isinstance(duck, (int, float))
+            or not math.isfinite(duck)
+            or not -24 <= duck <= 0
+        ):
+            raise BatchProductionError(
+                "inline_sfx_invalid",
+                "An inline sound-effect beat has an invalid asset, revision, timing, gain, or overlap mode.",
+            )
+        return {
+            "type": "sfx",
+            "asset_id": asset_id,
+            "revision": revision,
+            "gain_db": float(gain),
+            "overlap_mode": mode,
+            "pause_before_ms": pause_before,
+            "pause_after_ms": pause_after,
+            "essential": essential,
+            "duck_db": float(duck),
+        }
+
     def stage_lines(stage, caller_line):
         dialogue_turns = stage.get("dialogue_turns")
         if isinstance(dialogue_turns, list) and dialogue_turns:
@@ -566,15 +624,20 @@ def _case_script(adventure, production, required_events):
                     "event_script_invalid",
                     "Each authored event requires between 1 and 128 dialogue turns.",
                 )
-            scripts[event_id] = [
-                turn(item.get("speaker"), item.get("text"))
-                for item in custom_turns
-                if isinstance(item, dict) and set(item) == {"speaker", "text"}
-            ]
+            scripts[event_id] = []
+            for item in custom_turns:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "sfx":
+                    scripts[event_id].append(inline_sfx(item))
+                elif set(item) == {"speaker", "text"}:
+                    scripts[event_id].append(
+                        turn(item.get("speaker"), item.get("text"))
+                    )
             if len(scripts[event_id]) != len(custom_turns):
                 raise BatchProductionError(
                     "event_script_invalid",
-                    "Each authored dialogue turn must identify a speaker and text.",
+                    "Each authored turn must identify a speaker and text or a valid inline sound effect.",
                 )
             continue
         operator_line = operator
@@ -995,6 +1058,25 @@ def _sound_archive_reference_issues(library, adventure, production):
                     cue.get("asset_id"),
                     cue.get("revision"),
                 )
+    for script_name in ("audio_script", "event_scripts"):
+        authored = production.get(script_name)
+        events = (
+            authored.get("events")
+            if script_name == "audio_script" and isinstance(authored, dict)
+            else authored
+        )
+        if not isinstance(events, dict):
+            continue
+        for event_id, turns in events.items():
+            if not isinstance(turns, list):
+                continue
+            for index, turn in enumerate(turns):
+                if isinstance(turn, dict) and turn.get("type") == "sfx":
+                    inspect_reference(
+                        f"production.{script_name}.{event_id}[{index}]",
+                        turn.get("asset_id"),
+                        turn.get("revision"),
+                    )
     return issues
 
 
@@ -1317,7 +1399,6 @@ class BatchProducer:
                 str(error),
                 stage="phrase_selection",
             ) from error
-
     @staticmethod
     def _select_voice_phrase(
         assets,
@@ -1572,15 +1653,19 @@ class BatchProducer:
                 "Newly created only cannot use offline_assets; remove that map to synthesize every line freshly.",
             )
         for event_id, turns in scripts.items():
+            speech_turns = [turn for turn in turns if turn.get("type") != "sfx"]
             supplied = offline_assets.get(event_id)
             if supplied is not None and (
-                not isinstance(supplied, list) or len(supplied) != len(turns)
+                not isinstance(supplied, list) or len(supplied) != len(speech_turns)
             ):
                 raise BatchProductionError(
                     "offline_asset_map_invalid",
                     "Each offline event must map one approved local recording per turn.",
                 )
+            speech_index = 0
             for turn_index, turn in enumerate(turns):
+                if turn.get("type") == "sfx":
+                    continue
                 if any(answer and answer in turn["text"] for answer in answers):
                     raise BatchProductionError(
                         "spoken_answer_blocked",
@@ -1648,7 +1733,7 @@ class BatchProducer:
                 if supplied is not None and not slot_request and (
                     voice_reuse_mode != "newly_created_only"
                 ):
-                    candidate_id = supplied[turn_index]
+                    candidate_id = supplied[speech_index]
                     candidate = _safe_asset_audio(
                         self.library,
                         candidate_id,
@@ -1728,6 +1813,7 @@ class BatchProducer:
                     "reuse" if asset_id or turn_key in speech_cache_by_turn
                     else "billable"
                 ] += 1
+                speech_index += 1
         if len(scripts) != len(required):
             raise BatchProductionError(
                 "required_events_invalid",
@@ -1768,6 +1854,59 @@ class BatchProducer:
             existing_shared_assets.extend(
                 item
                 for item in shared_phrase_assets
+                if (item["asset_id"], item["revision"]) not in existing_pairs
+            )
+            try:
+                prepared_adventures._validate_shared_assets(
+                    source,
+                    self.library.is_revision_available,
+                    adventure_id,
+                    adventure_revision,
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                raise BatchProductionError(
+                    error.code,
+                    str(error),
+                    stage=error.stage,
+                ) from error
+        inline_shared_assets = []
+        inline_shared_pairs = set()
+        authored_script_inputs = (
+            production.get("audio_script"),
+            production.get("event_scripts"),
+        )
+        for authored in authored_script_inputs:
+            events = (
+                authored.get("events")
+                if isinstance(authored, dict) and "events" in authored
+                else authored
+            )
+            if not isinstance(events, dict):
+                continue
+            for event_id, turns in events.items():
+                if not isinstance(turns, list):
+                    continue
+                for turn in turns:
+                    if not isinstance(turn, dict) or turn.get("type") != "sfx":
+                        continue
+                    pair = (turn.get("asset_id"), turn.get("revision"))
+                    if pair in inline_shared_pairs:
+                        continue
+                    inline_shared_pairs.add(pair)
+                    inline_shared_assets.append({
+                        "asset_id": pair[0],
+                        "revision": pair[1],
+                        "purpose": f"Inline sound effect for {event_id}",
+                    })
+        if inline_shared_assets:
+            existing_shared_assets = source.setdefault("shared_assets", [])
+            existing_pairs = {
+                (item.get("asset_id"), item.get("revision"))
+                for item in existing_shared_assets
+                if isinstance(item, dict)
+            }
+            existing_shared_assets.extend(
+                item for item in inline_shared_assets
                 if (item["asset_id"], item["revision"]) not in existing_pairs
             )
             try:
@@ -2122,6 +2261,11 @@ class BatchProducer:
                 "essential",
                 "gain_db",
                 "duck_db",
+                "fade_in_seconds",
+                "fade_out_seconds",
+                "loop",
+                "cover_scene",
+                "crossfade_ms",
             }:
                 raise BatchProductionError(
                     "music_cue_invalid",
@@ -2160,13 +2304,37 @@ class BatchProducer:
                 or isinstance(duration, bool)
                 or not isinstance(duration, (int, float))
                 or not math.isfinite(duration)
-                or not 1 <= duration <= 180
+                or not 1 <= duration <= 360
                 or duration_range is None
                 or not duration_range[0] <= duration <= duration_range[1]
             ):
                 raise BatchProductionError(
                     "music_timing_invalid",
                     "Music timing must match the selected cue type's exact duration range.",
+                )
+            fade_in = cue.get("fade_in_seconds", 0.15)
+            fade_out = cue.get("fade_out_seconds", 0.65)
+            loop = cue.get("loop", False)
+            cover_scene = cue.get("cover_scene", False)
+            crossfade_ms = cue.get("crossfade_ms", 400)
+            if (
+                isinstance(fade_in, bool)
+                or not isinstance(fade_in, (int, float))
+                or not math.isfinite(fade_in)
+                or not 0 <= fade_in <= 10
+                or isinstance(fade_out, bool)
+                or not isinstance(fade_out, (int, float))
+                or not math.isfinite(fade_out)
+                or not 0 <= fade_out <= 10
+                or type(loop) is not bool
+                or type(cover_scene) is not bool
+                or type(crossfade_ms) is not int
+                or not 0 <= crossfade_ms <= 2000
+                or ((loop or cover_scene) and cue_type != "underscore")
+            ):
+                raise BatchProductionError(
+                    "music_cue_invalid",
+                    "Music fades, loop settings, and scene coverage must be within supported limits.",
                 )
             if "essential" in cue and type(cue["essential"]) is not bool:
                 raise BatchProductionError(
@@ -2202,6 +2370,11 @@ class BatchProducer:
                     "music_cue_invalid",
                     "Music ducking must be between -18 and 0 dB.",
                 )
+            synthesis_duration = (
+                min(float(duration), 180.0)
+                if cue_type == "underscore"
+                else float(duration)
+            )
             asset = _safe_asset_audio(
                 self.library,
                 cue.get("asset_id"),
@@ -2230,6 +2403,11 @@ class BatchProducer:
                     "essential": cue.get("essential") is True,
                     "gain_db": gain,
                     "duck_db": duck_db,
+                    "fade_in_seconds": float(fade_in),
+                    "fade_out_seconds": float(fade_out),
+                    "loop": loop,
+                    "cover_scene": cover_scene,
+                    "crossfade_ms": crossfade_ms,
                 })
                 continue
             if cue.get("asset_id"):
@@ -2251,9 +2429,12 @@ class BatchProducer:
                 seasonal_music=seasonal_music,
             )
             model = audio_collections.select_lyria_model(
-                duration, model_override=cue.get("model")
+                synthesis_duration, model_override=cue.get("model")
             )
-            if model == audio_collections.LYRIA_3_CLIP_MODEL and duration > 30:
+            if (
+                model == audio_collections.LYRIA_3_CLIP_MODEL
+                and synthesis_duration > 30
+            ):
                 raise BatchProductionError(
                     "music_duration_invalid",
                     "Lyria Clip Preview supports no more than 30 seconds.",
@@ -2263,6 +2444,7 @@ class BatchProducer:
                 "event_id": event_id,
                 "start_seconds": float(start),
                 "duration_seconds": float(duration),
+                "synthesis_duration_seconds": synthesis_duration,
                 "cue_type": cue_type,
                 "model": model,
                 "prompt": prompt,
@@ -2270,6 +2452,11 @@ class BatchProducer:
                 "essential": cue.get("essential") is True,
                 "gain_db": gain,
                 "duck_db": duck_db,
+                "fade_in_seconds": float(fade_in),
+                "fade_out_seconds": float(fade_out),
+                "loop": loop,
+                "cover_scene": cover_scene,
+                "crossfade_ms": crossfade_ms,
             })
         billable = sum(item["billable"] for item in counts.values())
         if billable > MAX_PROVIDER_REQUESTS:
@@ -2285,6 +2472,8 @@ class BatchProducer:
         flash_tts_audio_tokens = 0
         for event_id, turns in scripts.items():
             for turn_index, turn in enumerate(turns):
+                if turn.get("type") == "sfx":
+                    continue
                 turn_key = f"{event_id}\0{turn_index}"
                 if (
                     tts_models_by_turn[turn_key] == "gemini-3.8-flash-tts"
@@ -3964,7 +4153,7 @@ class BatchProducer:
     @staticmethod
     def _item_count(descriptor):
         return sum(
-            len(turns)
+            sum(turn.get("type") != "sfx" for turn in turns)
             for turns in descriptor["script"].values()
         ) + sum(not cue.get("reuse") for cue in descriptor["music"])
 
@@ -5750,7 +5939,10 @@ class BatchProducer:
                     cue.get("model"),
                     cue.get("prompt"),
                     None,
-                    duration=cue.get("duration_seconds"),
+                    duration=cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    ),
                     job_provider=job_provider,
                 )
                 if (
@@ -5787,6 +5979,11 @@ class BatchProducer:
                 "duck_db": cue.get("duck_db", -2.0),
                 "speech_overlap_behavior": "duck_under_dialogue",
                 "essential": cue.get("essential") is True,
+                "fade_in_seconds": cue.get("fade_in_seconds", 0.15),
+                "fade_out_seconds": cue.get("fade_out_seconds", 0.65),
+                "loop": cue.get("loop", False),
+                "cover_scene": cue.get("cover_scene", False),
+                "crossfade_ms": cue.get("crossfade_ms", 400),
             })
             if not cue.get("reuse"):
                 self._mark_item_complete(
@@ -5802,6 +5999,28 @@ class BatchProducer:
             for turn_index, turn in enumerate(scripts[event_id]):
                 if self._pause_or_cancel(job):
                     return products
+                if turn.get("type") == "sfx":
+                    resolved = _safe_asset_audio(
+                        self.library,
+                        turn["asset_id"],
+                        theme_id,
+                        revision=turn["revision"],
+                    )
+                    if not resolved:
+                        if turn.get("essential") is True:
+                            raise BatchProductionError(
+                                "essential_sfx_missing",
+                                "A required inline sound effect is no longer available at its pinned revision.",
+                                stage="mix",
+                            )
+                        job["warning_codes"].append(
+                            f"optional_inline_sfx_missing:{turn['asset_id']}"
+                        )
+                    rendered_turns.append({
+                        **turn,
+                        "audio": resolved["audio"] if resolved else None,
+                    })
+                    continue
                 turn_key = f"{event_id}\0{turn_index}"
                 reusable_id = descriptor["reusable"].get(
                     turn_key
@@ -5923,16 +6142,22 @@ class BatchProducer:
                     key: cue.get(key)
                     for key in (
                         "kind",
+                        "type",
                         "asset_id",
                         "revision",
                         "anchor",
                         "status",
+                        "overlap_mode",
                         "gain_db",
                         "duck_db_under_speech",
                         "effective_gain_db_under_speech",
                         "requested_start_seconds",
                         "start_seconds",
                         "duration_seconds",
+                        "fade_in_seconds",
+                        "fade_out_seconds",
+                        "looped",
+                        "crossfade_ms",
                     )
                     if key in cue
                 }
