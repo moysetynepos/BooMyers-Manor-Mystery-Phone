@@ -47,10 +47,11 @@ else:
 
 MIN_FREE_DISK_BYTES = 2 * 1024**3
 MAX_PROVIDER_REQUESTS = 10000
+MAX_VOICE_PHRASES_PER_BATCH = 40
 DEFAULT_TTS_REQUEST_INTERVAL_SECONDS = 6.5
 TTS_PACING_CHECK_INTERVAL_SECONDS = 0.25
 DEFAULT_CHARACTER_TTS_MODEL = "gemini-3.8-flash-tts"
-DEFAULT_OPERATOR_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+DEFAULT_OPERATOR_TTS_MODEL = "gemini-3.8-flash-tts"
 MAX_OPERATOR_AUDITION_REQUESTS = 6
 OPERATOR_AUDITION_PHRASES = (
     ("opening_greeting", "Good evening. BooMyers Manor speaking. How may I connect your call?"),
@@ -60,6 +61,27 @@ OPERATOR_AUDITION_PHRASES = (
 TTS_PRICE_PER_MILLION_TEXT_TOKENS = 0.50
 TTS_PRICE_PER_MILLION_AUDIO_TOKENS = 9.00
 TTS_PRICING_SOURCE = "https://cloud.google.com/text-to-speech/pricing"
+DEFAULT_OPERATOR_PERFORMANCE_DIRECTION = (
+    "Authentic 1930s/1940s British GPO switchboard Received Pronunciation; "
+    "warm, composed, crisp diction, with a polite vintage switchboard cadence."
+)
+DEFAULT_CHARACTER_PHRASE_DIRECTION = (
+    "Clear, natural dialogue with crisp diction and pacing suited to an "
+    "8 kHz telephone line."
+)
+VOICE_REUSE_MODES = {
+    "pre_recorded_only",
+    "mix",
+    "newly_created_only",
+}
+PHRASE_BATCH_TERMINAL_STATES = {
+    "completed",
+    "needs_review",
+    "failed",
+    "billing_uncertain",
+    "rate_limited",
+    "cancelled",
+}
 MAX_EVENTS = 512
 MAX_SCRIPT_TURNS = 128
 MAX_MUSIC_CUES = 32
@@ -618,6 +640,177 @@ def _case_script(adventure, production, required_events):
     return scripts, characters, operator
 
 
+def _normalize_phrase_slot_requests(
+    requests,
+    required_events,
+    scripts,
+    character_ids,
+):
+    if requests is None:
+        return {}, []
+    if isinstance(requests, dict):
+        if len(requests) > MAX_EVENTS:
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "Phrase slot requests exceed the supported event limit.",
+            )
+        entries = []
+        for selector, specification in requests.items():
+            if not isinstance(selector, str):
+                raise BatchProductionError(
+                    "phrase_slots_invalid",
+                    "Phrase slot selectors must be event IDs or event IDs followed by @turn_index.",
+                )
+            event_id = selector
+            turn_index = None
+            if selector not in required_events and "@" in selector:
+                event_id, index_text = selector.rsplit("@", 1)
+                if not index_text.isdecimal():
+                    raise BatchProductionError(
+                        "phrase_slots_invalid",
+                        "A turn-specific phrase slot must end in @turn_index.",
+                    )
+                turn_index = int(index_text)
+            if (
+                isinstance(specification, dict)
+                and "event_id" in specification
+            ):
+                event_id = specification.get("event_id")
+                turn_index = specification.get("turn_index", turn_index)
+                specification = {
+                    key: value
+                    for key, value in specification.items()
+                    if key not in {"event_id", "turn_index"}
+                }
+            entries.append((event_id, turn_index, specification))
+    elif isinstance(requests, list) and len(requests) <= MAX_EVENTS:
+        entries = []
+        for specification in requests:
+            if not isinstance(specification, dict):
+                raise BatchProductionError(
+                    "phrase_slots_invalid",
+                    "Each phrase slot request must be a JSON object.",
+                )
+            event_id = specification.get("event_id")
+            turn_index = specification.get("turn_index")
+            entries.append((
+                event_id,
+                turn_index,
+                {
+                    key: value
+                    for key, value in specification.items()
+                    if key not in {"event_id", "turn_index"}
+                },
+            ))
+    else:
+        raise BatchProductionError(
+            "phrase_slots_invalid",
+            "phrase_slots must be an event mapping or a list of event/turn requests.",
+        )
+
+    resolved = {}
+    normalized = []
+    for event_id, turn_index, specification in entries:
+        if (
+            not isinstance(event_id, str)
+            or event_id not in required_events
+            or not isinstance(specification, dict)
+            or set(specification)
+            - {"slot", "role", "character_id", "prefer_theme"}
+        ):
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "A phrase slot request contains an unknown event or unsupported field.",
+            )
+        slot = specification.get("slot")
+        role = specification.get("role")
+        character_id = specification.get("character_id")
+        prefer_theme = specification.get("prefer_theme", True)
+        if (
+            not isinstance(slot, str)
+            or slot not in audio_library.VOICE_PHRASE_SLOTS
+            or not isinstance(role, str)
+            or role not in {"operator", "character"}
+            or type(prefer_theme) is not bool
+        ):
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "Phrase slot requests need a supported slot, role, and boolean prefer_theme value.",
+            )
+        if role == "operator":
+            if character_id is not None and character_id != "operator":
+                raise BatchProductionError(
+                    "phrase_slots_invalid",
+                    "Operator phrase slots may only name character_id operator.",
+                )
+        elif character_id is not None and (
+            not isinstance(character_id, str)
+            or character_id not in character_ids
+        ):
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "A character phrase slot must identify a character in this adventure.",
+            )
+        if turn_index is not None and (
+            type(turn_index) is not int
+            or turn_index < 0
+            or turn_index >= len(scripts[event_id])
+        ):
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "A turn-specific phrase slot refers to an unavailable dialogue turn.",
+            )
+        candidate_indices = (
+            [turn_index]
+            if turn_index is not None
+            else list(range(len(scripts[event_id])))
+        )
+        matching = []
+        for index in candidate_indices:
+            turn = scripts[event_id][index]
+            if turn.get("role") != role:
+                continue
+            if character_id and turn.get("speaker_id") != character_id:
+                continue
+            if role == "character" and turn.get("speaker_id") not in character_ids:
+                continue
+            matching.append(index)
+        if not matching:
+            raise BatchProductionError(
+                "phrase_slots_invalid",
+                "A phrase slot request does not match a speaker in its selected event.",
+            )
+        for index in matching:
+            key = f"{event_id}\0{index}"
+            if key in resolved:
+                raise BatchProductionError(
+                    "phrase_slots_ambiguous",
+                    "A dialogue turn has more than one reusable phrase slot request.",
+                )
+            turn = scripts[event_id][index]
+            item = {
+                "event_id": event_id,
+                "turn_index": index,
+                "slot": slot,
+                "role": role,
+                "character_id": (
+                    "operator"
+                    if role == "operator"
+                    else turn["speaker_id"]
+                ),
+                "prefer_theme": prefer_theme,
+            }
+            resolved[key] = item
+            normalized.append(item)
+    normalized.sort(
+        key=lambda item: (
+            required_events.index(item["event_id"]),
+            item["turn_index"],
+        )
+    )
+    return resolved, normalized
+
+
 def _eligible_reusable_phrase(library, turn, phrase_by_text):
     if turn["role"] != "operator" or turn["voice_id"] != "Kore":
         return None
@@ -955,6 +1148,9 @@ class BatchProducer:
         self.audition_reports_root = (
             self.root / "test-results" / "operator-auditions"
         )
+        self.phrase_plans_root = self.batch_root / "phrase-plans"
+        self.phrase_jobs_root = self.batch_root / "phrase-jobs"
+        self.phrase_reports_root = self.root / "test-results" / "voice-phrases"
         self.jobs_root = self.root / "preparation-progress"
         self.cache_root = self.batch_root / "cache"
         self.speech_cache_root = self.batch_root / "speech_cache"
@@ -966,6 +1162,9 @@ class BatchProducer:
             self.plans_root,
             self.auditions_root,
             self.audition_reports_root,
+            self.phrase_plans_root,
+            self.phrase_jobs_root,
+            self.phrase_reports_root,
             self.jobs_root,
             self.cache_root,
             self.speech_cache_root,
@@ -992,12 +1191,15 @@ class BatchProducer:
         self._worker = None
         self._audition_lock = threading.RLock()
         self._audition_worker = None
+        self._phrase_batch_lock = threading.RLock()
+        self._phrase_batch_worker = None
         self._process_lock_descriptor = None
         self._pause_requested = threading.Event()
         self._cancel_requested = threading.Event()
         self.configure_options(options or {})
         self._recover_orphans()
         self._recover_orphan_auditions()
+        self._recover_orphan_phrase_batches()
 
     def configure_options(self, options):
         if not isinstance(options, dict):
@@ -1065,6 +1267,147 @@ class BatchProducer:
         character_model, operator_model = self._selected_tts_models(production)
         return operator_model if turn.get("role") == "operator" else character_model
 
+    def _voice_phrase_candidates(self, story_character_ids):
+        assets = []
+        active_theme_ids = {
+            theme["id"]
+            for theme in self.library.available_themes()
+            if isinstance(theme, dict) and isinstance(theme.get("id"), str)
+        }
+        for asset in self.library.list_assets(include_disabled=True):
+            technical = asset.get("technical_metadata", {})
+            if (
+                asset.get("category") != "reusable_speech"
+                or asset.get("enabled") is not True
+                or technical.get("approval_status") != "approved"
+                or not self.library._has_valid_recording(asset)
+                or asset.get("phrase_slot")
+                not in audio_library.VOICE_PHRASE_SLOTS
+                or asset.get("theme_scope") != "generic"
+                and asset.get("theme_scope")
+                not in active_theme_ids
+                or asset.get("role") not in {"operator", "character"}
+                or not self.library.is_revision_available(
+                    asset["id"],
+                    asset.get("revision"),
+                )
+            ):
+                continue
+            if (
+                asset.get("role") == "character"
+                and asset.get("character_id") not in story_character_ids
+            ):
+                continue
+            assets.append(asset)
+        if not assets:
+            return assets, {}
+        if self.store is None or not callable(
+            getattr(self.store, "asset_usage_counts", None)
+        ):
+            raise BatchProductionError(
+                "asset_usage_unavailable",
+                "Prepared-adventure usage counts cannot be verified for reusable phrase selection.",
+                stage="phrase_selection",
+            )
+        try:
+            return assets, self.store.asset_usage_counts()
+        except prepared_adventures.PreparedAdventureError as error:
+            raise BatchProductionError(
+                error.code,
+                str(error),
+                stage="phrase_selection",
+            ) from error
+
+    @staticmethod
+    def _select_voice_phrase(
+        assets,
+        usage_counts,
+        slot_request,
+        turn,
+        theme_id,
+        adventure_id,
+        event_id,
+        already_selected,
+        answers,
+    ):
+        if not assets:
+            return None
+        character_id = (
+            "operator" if turn.get("role") == "operator" else turn["speaker_id"]
+        )
+        answer_text = [answer.casefold() for answer in answers if answer]
+        eligible = []
+        for asset in assets:
+            if (
+                asset.get("phrase_slot") != slot_request["slot"]
+                or asset.get("role") != slot_request["role"]
+                or asset.get("voice_id") != turn.get("voice_id")
+                or (
+                    slot_request["role"] == "character"
+                    and (
+                        asset.get("character_id") != character_id
+                        or character_id != slot_request["character_id"]
+                    )
+                )
+                or (
+                    slot_request["role"] == "operator"
+                    and (
+                        turn.get("voice_id") != "Kore"
+                        or asset.get("character_id") != "operator"
+                    )
+                )
+                or any(
+                    answer in str(asset.get("spoken_text", "")).casefold()
+                    for answer in answer_text
+                )
+            ):
+                continue
+            eligible.append(asset)
+        theme_specific = [
+            asset
+            for asset in eligible
+            if asset.get("theme_scope") == theme_id
+        ]
+        generic = [
+            asset
+            for asset in eligible
+            if asset.get("theme_scope") == "generic"
+        ]
+        unused_theme = [
+            asset for asset in theme_specific if asset["id"] not in already_selected
+        ]
+        unused_generic = [
+            asset for asset in generic if asset["id"] not in already_selected
+        ]
+        if slot_request["prefer_theme"]:
+            candidates = (
+                unused_theme
+                or unused_generic
+                or theme_specific
+                or generic
+            )
+        else:
+            candidates = (
+                unused_generic
+                or unused_theme
+                or generic
+                or theme_specific
+            )
+        if not candidates:
+            return None
+
+        def sort_key(asset):
+            usage = usage_counts.get(asset["id"], {})
+            count = usage.get("usage_count", 0)
+            if type(count) is not int or count < 0:
+                count = 0
+            tie_breaker = _sha256(
+                f"{adventure_id}{event_id}{asset['id']}".encode("utf-8")
+            )
+            return count, tie_breaker
+
+        return min(candidates, key=sort_key)
+
     def create_plan(self, adventure, production=None):
         try:
             result = self._create_plan(adventure, production)
@@ -1108,8 +1451,15 @@ class BatchProducer:
         character_tts_model, operator_tts_model = self._selected_tts_models(
             production
         )
+        voice_reuse_mode = production.get("voice_reuse_mode", "mix")
+        if not isinstance(voice_reuse_mode, str) or voice_reuse_mode not in VOICE_REUSE_MODES:
+            raise BatchProductionError(
+                "voice_reuse_mode_invalid",
+                "Choose pre-recorded only, mix, or newly created only for story voice production.",
+            )
         production["character_tts_model"] = character_tts_model
         production["operator_tts_model"] = operator_tts_model
+        production["voice_reuse_mode"] = voice_reuse_mode
         if _contains_guarded_story_material(source, production):
             raise BatchProductionError(
                 "guarded_special_content",
@@ -1117,15 +1467,25 @@ class BatchProducer:
             )
         _validate_sound_archive_references(self.library, source, production)
         try:
-            adventure_id, revision, _ = prepared_adventures._validate_metadata(source)
+            adventure_id, adventure_revision, _ = prepared_adventures._validate_metadata(
+                source
+            )
             prepared_adventures._validate_shared_assets(
                 source,
                 self.library.is_revision_available,
                 adventure_id,
-                revision,
+                adventure_revision,
             )
-            case = prepared_adventures._validate_case(source, adventure_id, revision)
-            prepared_adventures._validate_reviews(source, adventure_id, revision)
+            case = prepared_adventures._validate_case(
+                source,
+                adventure_id,
+                adventure_revision,
+            )
+            prepared_adventures._validate_reviews(
+                source,
+                adventure_id,
+                adventure_revision,
+            )
         except prepared_adventures.PreparedAdventureError as error:
             raise BatchProductionError(
                 error.code,
@@ -1160,6 +1520,13 @@ class BatchProducer:
                 "The case must contain the complete 7 + 10N playback event set.",
             )
         scripts, characters, operator = _case_script(source, production, required)
+        phrase_requests, normalized_phrase_slots = _normalize_phrase_slot_requests(
+            production.get("phrase_slots"),
+            required,
+            scripts,
+            set(characters),
+        )
+        production["phrase_slots"] = normalized_phrase_slots
         authored_audio_script = production.get("audio_script")
         legacy_event_scripts = production.get("event_scripts", {})
         if authored_audio_script is None and legacy_event_scripts:
@@ -1181,14 +1548,28 @@ class BatchProducer:
             for model in sorted(TTS_MODELS | LYRIA_MODELS)
         }
         reusable_by_turn = {}
+        reusable_revisions_by_turn = {}
         speech_cache_by_turn = {}
         tts_models_by_turn = {}
         invalid_speech_cache_found = False
+        missing_phrase_slots = []
+        selected_phrase_assets = []
+        already_selected_phrase_assets = set()
+        phrase_candidates, phrase_usage_counts = (
+            self._voice_phrase_candidates(set(characters))
+            if phrase_requests and voice_reuse_mode != "newly_created_only"
+            else ([], {})
+        )
         offline_assets = production.get("offline_assets", {})
         if not isinstance(offline_assets, dict) or set(offline_assets) - set(required):
             raise BatchProductionError(
                 "offline_asset_map_invalid",
                 "Offline recording references must use required playback events.",
+            )
+        if voice_reuse_mode == "newly_created_only" and offline_assets:
+            raise BatchProductionError(
+                "voice_reuse_mode_conflict",
+                "Newly created only cannot use offline_assets; remove that map to synthesize every line freshly.",
             )
         for event_id, turns in scripts.items():
             supplied = offline_assets.get(event_id)
@@ -1205,11 +1586,68 @@ class BatchProducer:
                         "spoken_answer_blocked",
                         "An authored playback line contains a puzzle answer and was blocked.",
                     )
-                reusable = _eligible_reusable_phrase(
-                    self.library, turn, phrase_by_text
-                )
-                asset_id = reusable["id"] if reusable else None
-                if supplied is not None:
+                turn_key = f"{event_id}\0{turn_index}"
+                slot_request = phrase_requests.get(turn_key)
+                selected_phrase = None
+                reusable = None
+                asset_id = None
+                revision = None
+                if (
+                    slot_request
+                    and voice_reuse_mode != "newly_created_only"
+                ):
+                    selected_phrase = self._select_voice_phrase(
+                        phrase_candidates,
+                        phrase_usage_counts,
+                        slot_request,
+                        turn,
+                        source["metadata"]["theme_id"],
+                        adventure_id,
+                        event_id,
+                        already_selected_phrase_assets,
+                        answers,
+                    )
+                    if selected_phrase is not None:
+                        resolved_phrase = _safe_asset_audio(
+                            self.library,
+                            selected_phrase["id"],
+                            source["metadata"]["theme_id"],
+                            expected_categories={"reusable_speech"},
+                            revision=selected_phrase["revision"],
+                        )
+                        if resolved_phrase:
+                            selected_phrase = resolved_phrase["asset"]
+                            asset_id = selected_phrase["id"]
+                            revision = resolved_phrase["revision"]
+                            already_selected_phrase_assets.add(asset_id)
+                            selected_phrase_assets.append({
+                                "event_id": event_id,
+                                "turn_index": turn_index,
+                                "slot": slot_request["slot"],
+                                "theme_scope": selected_phrase["theme_scope"],
+                                "role": selected_phrase["role"],
+                                "character_id": selected_phrase["character_id"],
+                                "asset_id": asset_id,
+                                "revision": revision,
+                            })
+                        else:
+                            selected_phrase = None
+                    if selected_phrase is None and voice_reuse_mode == "pre_recorded_only":
+                        missing_phrase_slots.append({
+                            "slot": slot_request["slot"],
+                            "theme_scope": source["metadata"]["theme_id"],
+                            "character_id": slot_request["character_id"],
+                        })
+                elif voice_reuse_mode != "newly_created_only":
+                    reusable = _eligible_reusable_phrase(
+                        self.library, turn, phrase_by_text
+                    )
+                    if reusable is not None:
+                        asset_id = reusable["id"]
+                        revision = reusable["revision"]
+                if supplied is not None and not slot_request and (
+                    voice_reuse_mode != "newly_created_only"
+                ):
                     candidate_id = supplied[turn_index]
                     candidate = _safe_asset_audio(
                         self.library,
@@ -1223,7 +1661,10 @@ class BatchProducer:
                     if (
                         candidate
                         and candidate["asset"].get("speech_text_sha256") == expected_hash
-                        and candidate["asset"].get("speech_voice") == turn["voice_id"]
+                        and (
+                            candidate["asset"].get("speech_voice")
+                            or candidate["asset"].get("voice_id")
+                        ) == turn["voice_id"]
                         and (
                             turn["voice_id"] != "Kore"
                             or (
@@ -1233,15 +1674,34 @@ class BatchProducer:
                         )
                     ):
                         asset_id = candidate_id
-                reusable_by_turn[f"{event_id}\0{turn_index}"] = asset_id
-                turn_key = f"{event_id}\0{turn_index}"
+                        revision = candidate["revision"]
+                if (
+                    voice_reuse_mode == "pre_recorded_only"
+                    and asset_id is None
+                ):
+                    if not slot_request:
+                        missing_phrase_slots.append({
+                            "slot": "unslotted",
+                            "theme_scope": source["metadata"]["theme_id"],
+                            "character_id": (
+                                "operator"
+                                if turn["role"] == "operator"
+                                else turn["speaker_id"]
+                            ),
+                        })
+                reusable_by_turn[turn_key] = asset_id
+                if asset_id and type(revision) is int:
+                    reusable_revisions_by_turn[turn_key] = revision
                 tts_model = (
                     operator_tts_model
                     if turn["role"] == "operator"
                     else character_tts_model
                 )
                 tts_models_by_turn[turn_key] = tts_model
-                if not asset_id:
+                if (
+                    not asset_id
+                    and voice_reuse_mode != "pre_recorded_only"
+                ):
                     speech_cache_key = self._speech_cache_key(turn, tts_model)
                     speech_cache = self._read_speech_cache(speech_cache_key)
                     if speech_cache is not None:
@@ -1273,6 +1733,56 @@ class BatchProducer:
                 "required_events_invalid",
                 "The resolved authored script does not match all required playback events.",
             )
+        if missing_phrase_slots:
+            missing_lines = [
+                f"({item['slot']}, {item['theme_scope']}, {item['character_id']})"
+                for item in missing_phrase_slots
+            ]
+            raise BatchProductionError(
+                "pre_recorded_phrase_missing",
+                "Pre-recorded only needs approved, enabled Sound Archive phrases for: "
+                + ", ".join(missing_lines)
+                + ". No provider request was made.",
+                stage="phrase_selection",
+                details={"missing_phrase_slots": missing_phrase_slots},
+            )
+        shared_phrase_assets = []
+        shared_phrase_pairs = set()
+        for selected in selected_phrase_assets:
+            pair = (selected["asset_id"], selected["revision"])
+            if pair in shared_phrase_pairs:
+                continue
+            shared_phrase_pairs.add(pair)
+            shared_phrase_assets.append({
+                "asset_id": selected["asset_id"],
+                "revision": selected["revision"],
+                "purpose": f"Reusable phrase slot {selected['slot']}",
+            })
+        if shared_phrase_assets:
+            existing_shared_assets = source.setdefault("shared_assets", [])
+            existing_pairs = {
+                (item.get("asset_id"), item.get("revision"))
+                for item in existing_shared_assets
+                if isinstance(item, dict)
+            }
+            existing_shared_assets.extend(
+                item
+                for item in shared_phrase_assets
+                if (item["asset_id"], item["revision"]) not in existing_pairs
+            )
+            try:
+                prepared_adventures._validate_shared_assets(
+                    source,
+                    self.library.is_revision_available,
+                    adventure_id,
+                    adventure_revision,
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                raise BatchProductionError(
+                    error.code,
+                    str(error),
+                    stage=error.stage,
+                ) from error
         turn_gap_ms = production.get(
             "turn_pause_ms",
             production.get("turn_gap_ms", 300),
@@ -1807,6 +2317,9 @@ class BatchProducer:
             "script": scripts,
             "audio_script": authored_audio_script,
             "reusable": reusable_by_turn,
+            "reusable_revisions": reusable_revisions_by_turn,
+            "selected_reusable_phrases": selected_phrase_assets,
+            "shared_assets": shared_phrase_assets,
             "speech_cache": speech_cache_by_turn,
             "tts_models": tts_models_by_turn,
             "offline_assets": offline_assets,
@@ -1857,8 +2370,1448 @@ class BatchProducer:
             "report_available": True,
             "character_tts_model": character_tts_model,
             "operator_tts_model": operator_tts_model,
+            "voice_reuse_mode": voice_reuse_mode,
+            "reusable_phrases": [
+                {
+                    "event_id": item["event_id"],
+                    "turn_index": item["turn_index"],
+                    "slot": item["slot"],
+                    "theme_scope": item["theme_scope"],
+                    "role": item["role"],
+                    "character_id": item["character_id"],
+                    "asset_id": item["asset_id"],
+                    "revision": item["revision"],
+                }
+                for item in selected_phrase_assets
+            ],
         }
         return public
+
+    def create_phrase_plan(self, phrases, tts_model=None):
+        try:
+            descriptor, public = self._create_phrase_plan(phrases, tts_model)
+            plan_hash = public["plan_hash"]
+            _atomic_write(
+                self.phrase_plans_root / f"{plan_hash}.json",
+                _canonical_json(descriptor),
+            )
+            self._write_phrase_plan_report(public)
+            return public
+        except BatchProductionError as error:
+            self._write_phrase_batch_failure(error.code, error.stage)
+            raise
+        except Exception as error:
+            self._write_phrase_batch_failure(
+                "phrase_plan_local_failure",
+                "plan",
+                error_type=type(error).__name__,
+            )
+            raise BatchProductionError(
+                "phrase_plan_local_failure",
+                "The local phrase plan could not be validated or saved.",
+                stage="plan",
+            ) from None
+
+    def _create_phrase_plan(self, phrases, tts_model):
+        if not isinstance(phrases, list) or not phrases:
+            raise BatchProductionError(
+                "phrase_batch_invalid",
+                "Choose a JSON batch containing one or more voice phrases.",
+            )
+        if len(phrases) > MAX_VOICE_PHRASES_PER_BATCH:
+            raise BatchProductionError(
+                "phrase_batch_too_large",
+                "A batch can contain no more than 40 phrases. Split the JSON into smaller batches.",
+                details={"maximum_phrases": MAX_VOICE_PHRASES_PER_BATCH},
+            )
+        selected_model = (
+            self.operator_tts_model if tts_model is None else tts_model
+        )
+        if (
+            not isinstance(selected_model, str)
+            or selected_model not in audio_library.VOICE_PHRASE_MODELS
+        ):
+            raise BatchProductionError(
+                "phrase_tts_model_invalid",
+                "Choose 3.8 Flash or 3.8 Flash-Lite for reusable voice phrase production.",
+            )
+        active_themes = {
+            theme["id"]
+            for theme in self.library.available_themes()
+            if isinstance(theme, dict) and isinstance(theme.get("id"), str)
+        }
+        required_fields = {
+            "slug",
+            "title",
+            "phrase_slot",
+            "theme_scope",
+            "role",
+            "character_id",
+            "voice_id",
+            "spoken_text",
+        }
+        allowed_fields = required_fields | {
+            "performance_direction",
+            "tts_model",
+        }
+        normalized = []
+        for index, phrase in enumerate(phrases):
+            if not isinstance(phrase, dict) or required_fields - set(phrase):
+                raise BatchProductionError(
+                    "phrase_entry_invalid",
+                    f"Phrase {index + 1} is missing required structured fields.",
+                    details={"phrase_index": index},
+                )
+            if set(phrase) - allowed_fields:
+                raise BatchProductionError(
+                    "phrase_entry_invalid",
+                    f"Phrase {index + 1} contains unsupported fields.",
+                    details={"phrase_index": index},
+                )
+            slug = phrase.get("slug")
+            title = phrase.get("title")
+            slot = phrase.get("phrase_slot")
+            theme_scope = phrase.get("theme_scope")
+            role = phrase.get("role")
+            character_id = phrase.get("character_id")
+            voice_id = phrase.get("voice_id")
+            spoken_text = phrase.get("spoken_text")
+            if (
+                not isinstance(slug, str)
+                or not re.fullmatch(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", slug)
+                or not isinstance(title, str)
+                or not title.strip()
+                or len(title.strip()) > 120
+                or audio_library.title_case_display_name(title.strip()) != title.strip()
+            ):
+                raise BatchProductionError(
+                    "phrase_naming_invalid",
+                    f"Phrase {index + 1} needs a lowercase stable slug and a Title Case title.",
+                    details={"phrase_index": index},
+                )
+            if (
+                not isinstance(slot, str)
+                or slot not in audio_library.VOICE_PHRASE_SLOTS
+            ):
+                raise BatchProductionError(
+                    "phrase_slot_invalid",
+                    f"Phrase {index + 1} uses an unsupported phrase slot.",
+                    details={"phrase_index": index},
+                )
+            if (
+                not isinstance(theme_scope, str)
+                or (
+                    theme_scope != "generic"
+                    and theme_scope not in active_themes
+                )
+            ):
+                raise BatchProductionError(
+                    "phrase_theme_invalid",
+                    f"Phrase {index + 1} needs generic scope or an active canonical theme.",
+                    details={"phrase_index": index},
+                )
+            if not isinstance(role, str) or role not in {
+                "operator",
+                "character",
+            }:
+                raise BatchProductionError(
+                    "phrase_role_invalid",
+                    f"Phrase {index + 1} role must be operator or character.",
+                    details={"phrase_index": index},
+                )
+            if (
+                not isinstance(voice_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", voice_id)
+                or (role == "operator" and voice_id != "Kore")
+                or (role == "character" and voice_id == "Kore")
+            ):
+                raise BatchProductionError(
+                    "phrase_voice_invalid",
+                    (
+                        f"Phrase {index + 1} must use Kore for the Operator; "
+                        "Kore is reserved for that role."
+                    ),
+                    details={"phrase_index": index},
+                )
+            if role == "operator":
+                if character_id != "operator":
+                    raise BatchProductionError(
+                        "phrase_character_invalid",
+                        f"Phrase {index + 1} must use character_id operator for the Operator role.",
+                        details={"phrase_index": index},
+                    )
+            elif (
+                not isinstance(character_id, str)
+                or character_id == "operator"
+                or not re.fullmatch(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", character_id)
+            ):
+                raise BatchProductionError(
+                    "phrase_character_invalid",
+                    f"Phrase {index + 1} needs a stable character_id.",
+                    details={"phrase_index": index},
+                )
+            if (
+                not isinstance(spoken_text, str)
+                or not spoken_text.strip()
+                or len(spoken_text.strip()) > 800
+            ):
+                raise BatchProductionError(
+                    "phrase_text_invalid",
+                    f"Phrase {index + 1} spoken_text must contain 1 to 800 characters.",
+                    details={"phrase_index": index},
+                )
+            custom_direction = phrase.get("performance_direction", "")
+            if (
+                not isinstance(custom_direction, str)
+                or len(custom_direction.strip()) > 300
+            ):
+                raise BatchProductionError(
+                    "phrase_direction_invalid",
+                    f"Phrase {index + 1} performance_direction may contain no more than 300 characters.",
+                    details={"phrase_index": index},
+                )
+            model = phrase.get("tts_model", selected_model)
+            if (
+                not isinstance(model, str)
+                or model not in audio_library.VOICE_PHRASE_MODELS
+            ):
+                raise BatchProductionError(
+                    "phrase_tts_model_invalid",
+                    f"Phrase {index + 1} selects an unsupported Gemini 3.8 TTS model.",
+                    details={"phrase_index": index},
+                )
+            default_direction = (
+                DEFAULT_OPERATOR_PERFORMANCE_DIRECTION
+                if role == "operator"
+                else DEFAULT_CHARACTER_PHRASE_DIRECTION
+            )
+            direction = default_direction
+            if custom_direction.strip():
+                direction = f"{default_direction} {custom_direction.strip()}"
+            if len(direction) > 500:
+                raise BatchProductionError(
+                    "phrase_direction_invalid",
+                    f"Phrase {index + 1} performance direction exceeds 500 characters after applying the safe default.",
+                    details={"phrase_index": index},
+                )
+            scope_segment = "generic" if theme_scope == "generic" else theme_scope
+            asset_id = (
+                f"operator.{slot}.{scope_segment}.{slug}"
+                if role == "operator"
+                else (
+                    f"character.{character_id}.{slot}."
+                    f"{scope_segment}.{slug}"
+                )
+            )
+            if not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id):
+                raise BatchProductionError(
+                    "phrase_naming_invalid",
+                    f"Phrase {index + 1} does not produce a valid stable Sound Archive ID.",
+                    details={"phrase_index": index},
+                )
+            metadata = {
+                "display_name": title.strip(),
+                "category": "reusable_speech",
+                "themes": [theme_scope] if theme_scope != "generic" else [],
+                "characters": (
+                    [character_id] if role == "character" else []
+                ),
+                "description": (
+                    "Reusable, telephone-ready voice phrase prepared for "
+                    f"the {slot.replace('_', ' ')} slot."
+                ),
+                "intended_use": (
+                    "Use only for an explicitly selected matching story phrase slot."
+                ),
+                "speech_overlap_behavior": "never_overlap_dialogue",
+                "default_gain_db": -3.0,
+                "loop_suitable": False,
+                "enabled": True,
+                "source": f"Gemini {model} reusable voice phrase production",
+                "attribution": "Generated using the owner's explicitly approved TTS request.",
+                "licence": "Owner-managed generated recording; review applicable provider terms.",
+                "owner_supplied": False,
+                "phrase_slot": slot,
+                "theme_scope": theme_scope,
+                "role": role,
+                "character_id": character_id,
+                "voice_id": voice_id,
+                "tts_model": model,
+                "spoken_text": spoken_text.strip(),
+                "performance_direction": direction,
+            }
+            normalized.append({
+                "phrase_index": index,
+                "title": title.strip(),
+                "asset_id": asset_id,
+                "phrase_slot": slot,
+                "theme_scope": theme_scope,
+                "role": role,
+                "character_id": character_id,
+                "voice_id": voice_id,
+                "tts_model": model,
+                "spoken_text": spoken_text.strip(),
+                "performance_direction": direction,
+                "metadata": metadata,
+            })
+
+        all_assets = {
+            asset["id"]: asset
+            for asset in self.library.list_assets(include_disabled=True)
+        }
+        enabled_phrases = [
+            asset
+            for asset in all_assets.values()
+            if asset.get("enabled") is True
+            and asset.get("phrase_slot")
+            and asset.get("role") in {"operator", "character"}
+        ]
+        existing_by_tuple = {}
+        for asset in enabled_phrases:
+            key = (
+                asset.get("role"),
+                asset.get("character_id"),
+                asset.get("voice_id"),
+                asset.get("tts_model"),
+                asset.get("spoken_text"),
+            )
+            existing_by_tuple.setdefault(key, asset)
+        in_batch_ids = {}
+        in_batch_tuples = {}
+        items = []
+        for phrase in normalized:
+            tuple_key = (
+                phrase["role"],
+                phrase["character_id"],
+                phrase["voice_id"],
+                phrase["tts_model"],
+                phrase["spoken_text"],
+            )
+            existing = all_assets.get(phrase["asset_id"])
+            if existing and existing.get("phrase_slot") and existing.get("enabled"):
+                duplicate = existing
+                skip_reason = "This enabled Sound Archive phrase already uses the asset ID."
+            elif tuple_key in existing_by_tuple:
+                duplicate = existing_by_tuple[tuple_key]
+                skip_reason = "An enabled Sound Archive phrase already has the same role, voice, model, and wording."
+            elif phrase["asset_id"] in in_batch_ids:
+                prior = in_batch_ids[phrase["asset_id"]]
+                if (
+                    (
+                        prior["role"],
+                        prior["character_id"],
+                        prior["voice_id"],
+                        prior["tts_model"],
+                        prior["spoken_text"],
+                    )
+                    != tuple_key
+                ):
+                    raise BatchProductionError(
+                        "phrase_asset_id_conflict",
+                        "Two different phrases in this batch produce the same Sound Archive ID. Use distinct slugs.",
+                        details={
+                            "phrase_index": phrase["phrase_index"],
+                            "conflicting_phrase_index": prior["phrase_index"],
+                        },
+                    )
+                duplicate = None
+                skip_reason = "This asset ID is already present earlier in the batch."
+                phrase["duplicate_item_index"] = prior["phrase_index"]
+            elif tuple_key in in_batch_tuples:
+                prior = in_batch_tuples[tuple_key]
+                duplicate = None
+                skip_reason = "This wording is already present earlier in the batch."
+                phrase["duplicate_item_index"] = prior["phrase_index"]
+            else:
+                duplicate = None
+                skip_reason = None
+            if existing and not existing.get("phrase_slot") and duplicate is None:
+                raise BatchProductionError(
+                    "phrase_asset_id_conflict",
+                    "A phrase asset ID is already used by a different Sound Archive recording.",
+                    details={"phrase_index": phrase["phrase_index"]},
+                )
+            if duplicate is not None:
+                phrase["status"] = "skip_existing"
+                phrase["skip_reason"] = skip_reason
+                phrase["asset_id"] = duplicate["id"]
+                phrase["existing_revision"] = duplicate["revision"]
+                phrase["existing_metadata_revision"] = duplicate.get(
+                    "metadata_revision"
+                )
+                phrase["existing_enabled"] = duplicate.get("enabled") is True
+                phrase["existing_approval_status"] = (
+                    duplicate.get("technical_metadata", {}).get(
+                        "approval_status"
+                    )
+                )
+            elif phrase.get("duplicate_item_index") is not None:
+                phrase["status"] = "skip_existing"
+                phrase["skip_reason"] = skip_reason
+                phrase["asset_id"] = (
+                    normalized[phrase["duplicate_item_index"]]["asset_id"]
+                )
+                phrase["existing_revision"] = None
+            else:
+                phrase["status"] = "pending"
+                phrase["skip_reason"] = None
+                phrase["replace_existing"] = bool(
+                    existing and existing.get("phrase_slot")
+                )
+                phrase["existing_metadata_revision"] = (
+                    existing.get("metadata_revision") if existing else None
+                )
+                in_batch_ids[phrase["asset_id"]] = phrase
+                in_batch_tuples[tuple_key] = phrase
+            items.append(phrase)
+
+        request_count = sum(item["status"] == "pending" for item in items)
+        skipped_count = len(items) - request_count
+        descriptor = {
+            "schema_version": 1,
+            "selected_tts_model": selected_model,
+            "items": items,
+            "request_count": request_count,
+            "skipped_count": skipped_count,
+        }
+        plan_hash = _sha256(_canonical_json(descriptor))
+        descriptor["plan_hash"] = plan_hash
+        plan_hash = _sha256(_canonical_json({
+            key: value for key, value in descriptor.items() if key != "plan_hash"
+        }))
+        descriptor["plan_hash"] = plan_hash
+        public_items = [
+            {
+                "phrase_index": item["phrase_index"],
+                "title": item["title"],
+                "asset_id": item["asset_id"],
+                "phrase_slot": item["phrase_slot"],
+                "theme_scope": item["theme_scope"],
+                "role": item["role"],
+                "character_id": item["character_id"],
+                "voice_id": item["voice_id"],
+                "tts_model": item["tts_model"],
+                "status": item["status"],
+                "skip_reason": item["skip_reason"],
+                "revision": item.get("existing_revision"),
+            }
+            for item in items
+        ]
+        return descriptor, {
+            "status": "plan",
+            "plan_hash": plan_hash,
+            "phrase_count": len(items),
+            "request_count": request_count,
+            "skipped_count": skipped_count,
+            "selected_tts_model": selected_model,
+            "items": public_items,
+            "summary": (
+                f"{len(items)} phrase(s) planned: {request_count} paid request(s), "
+                f"{skipped_count} skipped because an enabled archive phrase or an earlier batch entry already provides it."
+            ),
+            "provider_calls": 0,
+            "network_free": True,
+            "report_available": True,
+        }
+
+    def _load_phrase_plan(self, plan_hash):
+        if not isinstance(plan_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_hash):
+            raise BatchProductionError(
+                "phrase_plan_hash_invalid",
+                "A valid reusable phrase plan hash is required.",
+            )
+        try:
+            descriptor = json.loads(
+                (self.phrase_plans_root / f"{plan_hash}.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "phrase_plan_unavailable",
+                "The saved reusable phrase plan is unavailable; create a fresh plan.",
+            ) from None
+        expected_hash = _sha256(_canonical_json({
+            key: value for key, value in descriptor.items() if key != "plan_hash"
+        }))
+        if descriptor.get("plan_hash") != plan_hash or expected_hash != plan_hash:
+            raise BatchProductionError(
+                "phrase_plan_hash_mismatch",
+                "The saved reusable phrase plan failed its integrity check.",
+            )
+        return descriptor
+
+    def get_phrase_plan_report(self, plan_hash):
+        if not isinstance(plan_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_hash):
+            return None
+        try:
+            return (self.phrase_reports_root / f"plan-{plan_hash}.txt").read_bytes()
+        except OSError:
+            return None
+
+    def start_phrase_batch_job(
+        self,
+        plan_hash,
+        *,
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        descriptor = self._load_phrase_plan(plan_hash)
+        request_count = descriptor["request_count"]
+        if self.options.get("batch_audio_execution_enabled") is not True:
+            raise BatchProductionError(
+                "provider_execution_disabled",
+                "Reusable phrase generation is off. Enable Batch audio execution in add-on Configuration.",
+                stage="preflight",
+            )
+        if not self._provider_execution_available():
+            raise BatchProductionError(
+                "provider_unavailable",
+                "Paid reusable phrase generation needs enabled audio production and a configured provider key.",
+                stage="preflight",
+            )
+        if (
+            confirm_spend is not True
+            or approved_plan_hash != plan_hash
+            or type(hard_request_limit) is not int
+            or not request_count <= hard_request_limit <= MAX_VOICE_PHRASES_PER_BATCH
+        ):
+            raise BatchProductionError(
+                "spend_approval_required",
+                "Phrase generation requires explicit approval for this exact plan and a hard request ceiling from the planned count through 40.",
+                stage="preflight",
+            )
+        with self._phrase_batch_lock:
+            if self._phrase_batch_worker and self._phrase_batch_worker.is_alive():
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another reusable phrase batch is already running.",
+                    stage="job_start",
+                )
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another audio production task is already running.",
+                    stage="job_start",
+                )
+            job_id = uuid.uuid4().hex
+            job = {
+                "job_id": job_id,
+                "plan_hash": plan_hash,
+                "status": "queued",
+                "stage": "queued",
+                "request_count": request_count,
+                "requests_started": 0,
+                "requests_counted": 0,
+                "hard_request_limit": hard_request_limit,
+                "approved_plan_hash": plan_hash,
+                "completed_items": 0,
+                "total_items": len(descriptor["items"]),
+                "items": [
+                    {
+                        "phrase_index": item["phrase_index"],
+                        "title": item["title"],
+                        "asset_id": item["asset_id"],
+                        "phrase_slot": item["phrase_slot"],
+                        "theme_scope": item["theme_scope"],
+                        "role": item["role"],
+                        "character_id": item["character_id"],
+                        "tts_model": item["tts_model"],
+                        "status": item["status"],
+                        "skip_reason": item.get("skip_reason"),
+                        "revision": item.get("existing_revision"),
+                        "metadata_revision": item.get(
+                            "existing_metadata_revision"
+                        ),
+                        "enabled": item.get("existing_enabled"),
+                        "approval_status": item.get(
+                            "existing_approval_status"
+                        ),
+                        "duplicate_item_index": item.get("duplicate_item_index"),
+                    }
+                    for item in descriptor["items"]
+                ],
+                "in_flight": None,
+                "cancel_requested": False,
+                "failures": [],
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "outcome": None,
+                "next_action": "The approved phrase batch is queued.",
+            }
+            self._save_phrase_batch_job(job)
+            self._write_phrase_batch_report(job, descriptor)
+            try:
+                self._phrase_batch_worker = threading.Thread(
+                    target=self._run_phrase_batch_job,
+                    args=(job_id, descriptor),
+                    name=f"voice-phrases-{job_id[:8]}",
+                    daemon=True,
+                )
+                self._phrase_batch_worker.start()
+            except Exception:
+                job.update({
+                    "status": "failed",
+                    "stage": "job_start",
+                    "outcome": "recoverable",
+                    "next_action": (
+                        "No provider request was started. Check local storage and "
+                        "start a new explicitly approved phrase batch."
+                    ),
+                })
+                self._save_phrase_batch_job(job)
+                self._write_phrase_batch_report(job, descriptor)
+                _WORKER_GUARD.release()
+                raise BatchProductionError(
+                    "phrase_job_start_failed",
+                    "The phrase batch could not be started locally; no provider request was started.",
+                    stage="job_start",
+                ) from None
+        return self.get_phrase_batch_job(job_id)
+
+    def _phrase_job_path(self, job_id):
+        return self.phrase_jobs_root / f"{job_id}.json"
+
+    def _load_phrase_batch_job(self, job_id):
+        if not re_full_job_id(job_id):
+            raise BatchProductionError(
+                "phrase_job_id_invalid",
+                "The reusable phrase job identifier is invalid.",
+            )
+        try:
+            job = json.loads(self._phrase_job_path(job_id).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "phrase_job_unavailable",
+                "The saved reusable phrase job is unavailable.",
+            ) from None
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            raise BatchProductionError(
+                "phrase_job_unavailable",
+                "The saved reusable phrase job is unavailable.",
+            )
+        return job
+
+    def _save_phrase_batch_job(self, job):
+        job["updated_at"] = time.time()
+        _atomic_write(self._phrase_job_path(job["job_id"]), _canonical_json(job))
+
+    def _public_phrase_batch_job(self, job):
+        public_fields = (
+            "job_id",
+            "plan_hash",
+            "status",
+            "stage",
+            "request_count",
+            "requests_started",
+            "requests_counted",
+            "hard_request_limit",
+            "completed_items",
+            "total_items",
+            "started_at",
+            "updated_at",
+            "outcome",
+            "next_action",
+        )
+        result = {
+            field: copy.deepcopy(job.get(field))
+            for field in public_fields
+            if field in job
+        }
+        result["items"] = [
+            {
+                key: copy.deepcopy(item[key])
+                for key in (
+                    "phrase_index",
+                    "title",
+                    "asset_id",
+                    "phrase_slot",
+                    "theme_scope",
+                    "role",
+                    "character_id",
+                    "tts_model",
+                    "status",
+                    "skip_reason",
+                    "revision",
+                    "metadata_revision",
+                    "enabled",
+                    "approval_status",
+                    "quality",
+                    "error_code",
+                )
+                if key in item
+            }
+            for item in job.get("items", [])
+        ]
+        for item in result["items"]:
+            asset_id = item.get("asset_id")
+            asset = (
+                self.library.get_asset(asset_id)
+                if isinstance(asset_id, str) and asset_id
+                else None
+            )
+            if asset and asset.get("category") == "reusable_speech":
+                item["enabled"] = asset.get("enabled") is True
+                item["metadata_revision"] = asset.get("metadata_revision")
+                item["approval_status"] = asset.get(
+                    "technical_metadata", {}
+                ).get("approval_status")
+            if item.get("asset_id") and type(item.get("revision")) is int:
+                item["audio_endpoint"] = (
+                    f"api/assets/{item['asset_id']}/telephone"
+                    f"?revision={item['revision']}"
+                )
+                item["disable_endpoint"] = (
+                    f"api/assets/{item['asset_id']}/disable"
+                )
+        report_path = None
+        try:
+            report_path = Path(job.get("report_path", ""))
+        except (TypeError, ValueError):
+            pass
+        result["report_available"] = bool(report_path and report_path.is_file())
+        if result["report_available"]:
+            result["report_endpoint"] = (
+                f"api/batch-production/phrase-batches/jobs/"
+                f"{job['job_id']}/report"
+            )
+        result["billing_uncertain"] = job.get("status") == "billing_uncertain"
+        return result
+
+    def get_phrase_batch_job(self, job_id):
+        try:
+            job = self._load_phrase_batch_job(job_id)
+        except BatchProductionError:
+            return None
+        return self._public_phrase_batch_job(job)
+
+    def list_phrase_batch_jobs(self, limit=10):
+        jobs = []
+        paths = sorted(
+            self.phrase_jobs_root.glob("*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for path in paths[:limit]:
+            job = self.get_phrase_batch_job(path.stem)
+            if job:
+                jobs.append(job)
+        return jobs
+
+    def get_phrase_batch_report(self, job_id):
+        if not re_full_job_id(job_id):
+            return None
+        try:
+            return (self.phrase_reports_root / f"{job_id}.txt").read_bytes()
+        except OSError:
+            return None
+
+    def cancel_phrase_batch_job(self, job_id):
+        job = self._load_phrase_batch_job(job_id)
+        if job.get("status") not in {"queued", "running"}:
+            raise BatchProductionError(
+                "phrase_job_not_cancellable",
+                "Only a queued or running phrase batch can be cancelled.",
+                stage="cancel",
+            )
+        job["cancel_requested"] = True
+        job["stage"] = "cancel_requested"
+        job["next_action"] = (
+            "The batch will stop safely between requests; completed phrases remain saved."
+        )
+        self._save_phrase_batch_job(job)
+        descriptor = self._load_phrase_plan(job["plan_hash"])
+        self._write_phrase_batch_report(job, descriptor)
+        return self._public_phrase_batch_job(job)
+
+    def recover_phrase_batch_job(self, job_id):
+        job = self._load_phrase_batch_job(job_id)
+        descriptor = self._load_phrase_plan(job.get("plan_hash"))
+        recoverable = [
+            item
+            for item in job.get("items", [])
+            if item.get("status") == "audio_ready_for_recovery"
+        ]
+        if not recoverable:
+            raise BatchProductionError(
+                "phrase_audio_not_recoverable",
+                "This phrase batch has no safely saved provider audio to recover locally.",
+                stage="recovery",
+            )
+        if not _WORKER_GUARD.acquire(blocking=False):
+            raise BatchProductionError(
+                "worker_busy",
+                "Wait for the other audio production task before recovering saved phrase audio.",
+                stage="recovery",
+            )
+        job["status"] = "running"
+        job["stage"] = "local_audio_recovery"
+        job["next_action"] = "Saved provider audio is being validated and added to the Sound Archive."
+        self._save_phrase_batch_job(job)
+        try:
+            for item in recoverable:
+                try:
+                    self._recover_phrase_item_audio(job, descriptor, item)
+                except BatchProductionError as error:
+                    self._record_phrase_local_failure(job, item, error.code, error.stage)
+                    job["status"] = "failed"
+                    job["outcome"] = "recoverable"
+                    job["next_action"] = (
+                        "The original provider audio is preserved. Correct the local "
+                        "audio-library or storage issue, then retry local recovery."
+                    )
+                    self._save_phrase_batch_job(job)
+                    self._write_phrase_batch_report(job, descriptor)
+                    return self._public_phrase_batch_job(job)
+            remaining = any(
+                item.get("status") == "pending"
+                for item in job.get("items", [])
+            )
+            job["status"] = "completed" if not remaining else "failed"
+            job["outcome"] = "local_audio_recovered"
+            job["stage"] = "recovery_complete"
+            job["next_action"] = (
+                "Saved phrase audio was added locally. Create a fresh plan to skip "
+                "completed phrases and explicitly approve any remaining requests."
+            )
+            self._save_phrase_batch_job(job)
+            self._write_phrase_batch_report(job, descriptor)
+            return self._public_phrase_batch_job(job)
+        finally:
+            _WORKER_GUARD.release()
+
+    def _run_phrase_batch_job(self, job_id, descriptor):
+        acquired = False
+        try:
+            if not self._acquire_process_lock():
+                raise BatchProductionError(
+                    "worker_lock",
+                    "Another audio production process holds the local worker lock.",
+                    stage="worker_lock",
+                )
+            acquired = True
+            provider = self._resolve_execute_provider()
+            job = self._load_phrase_batch_job(job_id)
+            job["status"] = "running"
+            job["stage"] = "provider_setup"
+            job["next_action"] = "The approved voice phrases are being generated and saved one at a time."
+            self._save_phrase_batch_job(job)
+            client = AudioProviderClient(
+                provider,
+                max_requests=job["hard_request_limit"],
+                on_request_start=lambda count: self._checkpoint_phrase_request(
+                    job_id,
+                    count,
+                ),
+            )
+            for item in descriptor["items"]:
+                job = self._load_phrase_batch_job(job_id)
+                current = job["items"][item["phrase_index"]]
+                if current.get("status") == "skip_existing":
+                    duplicate_index = current.get("duplicate_item_index")
+                    if (
+                        type(duplicate_index) is int
+                        and 0 <= duplicate_index < len(job["items"])
+                    ):
+                        earlier = job["items"][duplicate_index]
+                        current["asset_id"] = earlier.get("asset_id")
+                        current["revision"] = earlier.get("revision")
+                        current["metadata_revision"] = earlier.get(
+                            "metadata_revision"
+                        )
+                        current["enabled"] = earlier.get("enabled")
+                        current["approval_status"] = earlier.get(
+                            "approval_status"
+                        )
+                    self._mark_phrase_item_complete(job, current)
+                    self._save_phrase_batch_job(job)
+                    continue
+                if current.get("status") in {
+                    "completed",
+                    "needs_review",
+                    "audio_ready_for_recovery",
+                }:
+                    continue
+                if self._phrase_batch_cancel_requested(job_id):
+                    self._finish_phrase_batch(
+                        job_id,
+                        descriptor,
+                        "cancelled",
+                        "cancelled",
+                        "The batch was cancelled safely; all saved phrases remain in the Sound Archive.",
+                    )
+                    return
+                duplicate = self._find_enabled_phrase_duplicate(item)
+                if duplicate:
+                    current.update({
+                        "status": "skip_existing",
+                        "asset_id": duplicate["id"],
+                        "revision": duplicate["revision"],
+                        "metadata_revision": duplicate.get(
+                            "metadata_revision"
+                        ),
+                        "enabled": True,
+                        "approval_status": duplicate.get(
+                            "technical_metadata", {}
+                        ).get("approval_status"),
+                        "skip_reason": "An enabled duplicate was saved after this plan was created.",
+                    })
+                    self._mark_phrase_item_complete(job, current)
+                    self._save_phrase_batch_job(job)
+                    self._write_phrase_batch_report(job, descriptor)
+                    continue
+                if not self._wait_for_phrase_batch_slot(job_id):
+                    self._finish_phrase_batch(
+                        job_id,
+                        descriptor,
+                        "cancelled",
+                        "cancelled",
+                        "The batch was cancelled while waiting; saved phrases remain available.",
+                    )
+                    return
+                current["status"] = "in_progress"
+                job["stage"] = f"synthesis:{item['phrase_index'] + 1}"
+                self._save_phrase_batch_job(job)
+                try:
+                    audio = client.synthesize_speech(
+                        item["spoken_text"],
+                        item["voice_id"],
+                        direction=item["performance_direction"],
+                        model=item["tts_model"],
+                    )
+                except ProviderAudioError:
+                    raise
+                except Exception:
+                    raise BillingUncertainTimeoutError(
+                        "The provider adapter failed after a request may have been sent.",
+                        code="provider_error",
+                    ) from None
+                if not isinstance(audio, bytes) or not audio:
+                    raise BillingUncertainTimeoutError(
+                        "The provider returned no complete voice recording.",
+                        code="incomplete_stream",
+                    )
+                job = self._load_phrase_batch_job(job_id)
+                current = job["items"][item["phrase_index"]]
+                self._save_returned_phrase_audio(job_id, current, audio)
+                job["in_flight"] = None
+                current["status"] = "audio_ready_for_recovery"
+                job["stage"] = f"audio_validation:{item['phrase_index'] + 1}"
+                self._save_phrase_batch_job(job)
+                self._write_phrase_batch_report(job, descriptor)
+                try:
+                    self._recover_phrase_item_audio(job, descriptor, current)
+                except BatchProductionError as error:
+                    self._record_phrase_local_failure(
+                        job,
+                        current,
+                        error.code,
+                        error.stage,
+                    )
+                    job["status"] = "failed"
+                    job["outcome"] = "recoverable"
+                    job["stage"] = error.stage
+                    job["next_action"] = (
+                        "The returned provider audio was preserved locally. Fix the "
+                        "audio-library or storage issue, then use Retry local save; "
+                        "do not pay to synthesize this phrase again."
+                    )
+                    self._save_phrase_batch_job(job)
+                    self._write_phrase_batch_report(job, descriptor)
+                    return
+                job = self._load_phrase_batch_job(job_id)
+                if self._phrase_batch_cancel_requested(job_id):
+                    self._finish_phrase_batch(
+                        job_id,
+                        descriptor,
+                        "cancelled",
+                        "cancelled",
+                        "The batch was cancelled safely; the phrase just saved remains in the Sound Archive.",
+                    )
+                    return
+            job = self._load_phrase_batch_job(job_id)
+            has_review = any(
+                item.get("status") == "needs_review"
+                for item in job.get("items", [])
+            )
+            self._finish_phrase_batch(
+                job_id,
+                descriptor,
+                "needs_review" if has_review else "completed",
+                "needs_review" if has_review else "completed",
+                (
+                    "Some phrases were saved disabled for quality review. Open their "
+                    "Sound Archive previews before enabling them."
+                    if has_review
+                    else "All generated phrases are saved in the Sound Archive."
+                ),
+            )
+        except ProviderAudioError as error:
+            job = self._load_phrase_batch_job(job_id)
+            if error.code == "phrase_batch_cancelled":
+                status = "cancelled"
+                outcome = "cancelled"
+                next_action = "The batch was cancelled safely; completed phrases remain saved."
+            elif error.code == "rate_limited" and error.status_code == 429:
+                status = "rate_limited"
+                outcome = "recoverable"
+                next_action = (
+                    "The provider returned HTTP 429. No automatic retry was made. "
+                    "Wait for the quota window to reset, create a fresh plan, and "
+                    "explicitly approve only the remaining phrases."
+                )
+            elif error.billing_uncertain:
+                status = "billing_uncertain"
+                outcome = "permanent_failure"
+                next_action = (
+                    "Do not repeat this uncertain request. Review the report and "
+                    "preserve all previously saved phrases."
+                )
+            else:
+                status = "failed"
+                outcome = "recoverable"
+                next_action = (
+                    "Review the report and correct the provider configuration before "
+                    "creating a fresh explicitly approved batch."
+                )
+            self._record_phrase_provider_failure(job, error, descriptor)
+            job["status"] = status
+            job["outcome"] = outcome
+            job["stage"] = "provider_request"
+            job["in_flight"] = None
+            job["next_action"] = next_action
+            self._save_phrase_batch_job(job)
+            self._write_phrase_batch_report(job, descriptor)
+        except BatchProductionError as error:
+            try:
+                job = self._load_phrase_batch_job(job_id)
+                job["status"] = "failed"
+                job["outcome"] = "recoverable"
+                job["stage"] = error.stage
+                job["in_flight"] = None
+                job["failures"].append({
+                    "code": error.code,
+                    "stage": error.stage,
+                    "error_type": type(error).__name__,
+                    "message": str(error)[:300],
+                })
+                job["next_action"] = error.next_action
+                self._save_phrase_batch_job(job)
+                self._write_phrase_batch_report(job, descriptor)
+            except (BatchProductionError, OSError):
+                pass
+        except Exception as error:
+            try:
+                job = self._load_phrase_batch_job(job_id)
+                in_flight = job.get("in_flight") is not None
+                job["status"] = "billing_uncertain" if in_flight else "failed"
+                job["outcome"] = "permanent_failure" if in_flight else "recoverable"
+                job["stage"] = "local_processing"
+                job["failures"].append({
+                    "code": "local_phrase_batch_failure",
+                    "stage": "local_processing",
+                    "error_type": type(error).__name__,
+                    "billing_uncertain": in_flight,
+                })
+                job["next_action"] = (
+                    "Do not repeat the in-flight provider request. Download the "
+                    "report and preserve all completed phrases."
+                    if in_flight
+                    else "Download the report and check local storage before trying again."
+                )
+                self._save_phrase_batch_job(job)
+                self._write_phrase_batch_report(job, descriptor)
+            except (BatchProductionError, OSError):
+                pass
+        finally:
+            if acquired:
+                self._release_process_lock()
+            with self._phrase_batch_lock:
+                self._phrase_batch_worker = None
+            _WORKER_GUARD.release()
+
+    def _checkpoint_phrase_request(self, job_id, request_count):
+        job = self._load_phrase_batch_job(job_id)
+        if job.get("cancel_requested") is True:
+            raise ProviderAudioError(
+                "phrase_batch_cancelled",
+                "The phrase batch was cancelled before another request started.",
+            )
+        item = next(
+            (
+                value
+                for value in job["items"]
+                if value.get("status") == "in_progress"
+            ),
+            None,
+        )
+        if item is None or request_count > job["hard_request_limit"]:
+            raise ProviderAudioError(
+                "phrase_request_limit_invalid",
+                "The approved phrase request ceiling was reached.",
+            )
+        job["requests_started"] = request_count
+        job["requests_counted"] = request_count
+        job["in_flight"] = {
+            "phrase_index": item["phrase_index"],
+            "started_at": time.time(),
+        }
+        job["last_request_at"] = time.time()
+        job["stage"] = f"provider_request:{item['phrase_index'] + 1}"
+        self._save_phrase_batch_job(job)
+
+    def _phrase_batch_cancel_requested(self, job_id):
+        try:
+            return self._load_phrase_batch_job(job_id).get("cancel_requested") is True
+        except BatchProductionError:
+            return True
+
+    def _wait_for_phrase_batch_slot(self, job_id):
+        while True:
+            if self._phrase_batch_cancel_requested(job_id):
+                return False
+            job = self._load_phrase_batch_job(job_id)
+            last_request_at = job.get("last_request_at")
+            if type(last_request_at) not in {int, float}:
+                return True
+            remaining = max(
+                0.0,
+                self.tts_request_interval_seconds
+                - max(0.0, time.time() - last_request_at),
+            )
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, TTS_PACING_CHECK_INTERVAL_SECONDS))
+
+    def _save_returned_phrase_audio(self, job_id, item, content):
+        directory = self.phrase_jobs_root / job_id / "returned-audio"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"{item['phrase_index']:02d}.audio"
+        _atomic_write(path, content)
+        item["returned_audio_sha256"] = _sha256(content)
+
+    def _recover_phrase_item_audio(self, job, descriptor, item):
+        plan_item = descriptor["items"][item["phrase_index"]]
+        path = (
+            self.phrase_jobs_root
+            / job["job_id"]
+            / "returned-audio"
+            / f"{item['phrase_index']:02d}.audio"
+        )
+        try:
+            content = path.read_bytes()
+        except OSError:
+            raise BatchProductionError(
+                "phrase_audio_unavailable",
+                "The returned phrase audio could not be read for local recovery.",
+                stage="audio_recovery",
+            ) from None
+        if (
+            not isinstance(item.get("returned_audio_sha256"), str)
+            or _sha256(content) != item["returned_audio_sha256"]
+        ):
+            raise BatchProductionError(
+                "phrase_audio_hash_mismatch",
+                "The returned phrase audio failed its integrity check.",
+                stage="audio_recovery",
+            )
+        try:
+            master = (
+                audio_mixer._master_wav_bytes(
+                    audio_mixer._read_master_wav(content)
+                )
+                if content.startswith(b"RIFF")
+                else _pcm_to_wav(content)
+            )
+        except (OSError, ValueError, audio_mixer.AudioMixError):
+            raise BatchProductionError(
+                "phrase_audio_invalid",
+                "The returned phrase audio could not be decoded as telephone speech.",
+                stage="audio_validation",
+            ) from None
+        if not self._valid_cached_master_wav(master):
+            raise BatchProductionError(
+                "phrase_audio_invalid",
+                "The returned phrase audio failed local master validation.",
+                stage="audio_validation",
+            )
+        existing = self.library.get_asset(plan_item["asset_id"])
+        try:
+            if existing is not None:
+                if (
+                    existing.get("category") != "reusable_speech"
+                    or not existing.get("phrase_slot")
+                    or existing.get("enabled") is True
+                ):
+                    raise BatchProductionError(
+                        "phrase_asset_conflict",
+                        "The phrase ID now belongs to an enabled or incompatible Sound Archive recording.",
+                        stage="audio_library_save",
+                    )
+                saved = self.library.replace_reusable_voice_phrase(
+                    plan_item["asset_id"],
+                    master,
+                    f"{plan_item['asset_id']}.wav",
+                    existing["metadata_revision"],
+                    plan_item["metadata"],
+                )
+            else:
+                saved = self.library.add_reusable_voice_phrase(
+                    plan_item["asset_id"],
+                    master,
+                    f"{plan_item['asset_id']}.wav",
+                    plan_item["metadata"],
+                )
+        except BatchProductionError:
+            raise
+        except (audio_library.AudioLibraryError, OSError) as error:
+            raise BatchProductionError(
+                "phrase_archive_save_failed",
+                "The phrase audio is intact, but it could not be saved to the Sound Archive.",
+                stage="audio_library_save",
+                details={"error_type": type(error).__name__},
+            ) from None
+        technical = saved.get("technical_metadata", {})
+        quality = technical.get("quality", {})
+        item.update({
+            "asset_id": saved["id"],
+            "revision": saved["revision"],
+            "metadata_revision": saved.get("metadata_revision"),
+            "enabled": saved.get("enabled") is True,
+            "approval_status": technical.get("approval_status"),
+            "quality": {
+                key: quality.get(key)
+                for key in (
+                    "status",
+                    "peak_dbfs",
+                    "rms_dbfs",
+                    "clipped_fraction",
+                )
+            },
+            "status": (
+                "completed"
+                if technical.get("approval_status") == "approved"
+                else "needs_review"
+            ),
+        })
+        self._mark_phrase_item_complete(job, item)
+        self._save_phrase_batch_job(job)
+        try:
+            path.unlink()
+        except OSError:
+            item["raw_cleanup_warning"] = True
+            self._save_phrase_batch_job(job)
+
+    def _mark_phrase_item_complete(self, job, item):
+        if item.get("status") == "skip_existing":
+            item["approval_status"] = "approved"
+        completed = {
+            "completed",
+            "needs_review",
+            "skip_existing",
+        }
+        job["completed_items"] = sum(
+            value.get("status") in completed
+            for value in job.get("items", [])
+        )
+
+    def _find_enabled_phrase_duplicate(self, plan_item):
+        tuple_key = (
+            plan_item["role"],
+            plan_item["character_id"],
+            plan_item["voice_id"],
+            plan_item["tts_model"],
+            plan_item["spoken_text"],
+        )
+        for asset in self.library.list_assets(include_disabled=True):
+            if (
+                asset.get("enabled") is True
+                and asset.get("phrase_slot")
+                and asset.get("id") == plan_item["asset_id"]
+            ):
+                return asset
+            if (
+                asset.get("enabled") is True
+                and asset.get("phrase_slot")
+                and (
+                    asset.get("role"),
+                    asset.get("character_id"),
+                    asset.get("voice_id"),
+                    asset.get("tts_model"),
+                    asset.get("spoken_text"),
+                ) == tuple_key
+            ):
+                return asset
+        return None
+
+    def _record_phrase_provider_failure(self, job, error, descriptor):
+        item_index = (
+            job.get("in_flight", {}).get("phrase_index")
+            if isinstance(job.get("in_flight"), dict)
+            else None
+        )
+        if type(item_index) is int and 0 <= item_index < len(job.get("items", [])):
+            job["items"][item_index]["status"] = (
+                "billing_uncertain"
+                if error.billing_uncertain
+                else "rate_limited"
+                if error.code == "rate_limited"
+                else "failed"
+            )
+            job["items"][item_index]["error_code"] = error.code
+        message = str(error).replace(
+            str(self.options.get("gemini_api_key", "")),
+            "[REDACTED]",
+        )
+        for phrase in descriptor.get("items", []):
+            for protected_text in (
+                phrase.get("spoken_text"),
+                phrase.get("performance_direction"),
+            ):
+                if isinstance(protected_text, str) and protected_text:
+                    message = message.replace(
+                        protected_text,
+                        "[REDACTED AUTHORED PHRASE]",
+                    )
+        job["failures"].append({
+            "code": str(error.code)[:80],
+            "stage": "provider_request",
+            "error_type": type(error).__name__,
+            "provider_http_status": error.status_code,
+            "billing_uncertain": error.billing_uncertain,
+            "message": message[:300],
+        })
+
+    def _record_phrase_local_failure(self, job, item, code, stage):
+        item["status"] = "audio_ready_for_recovery"
+        item["error_code"] = code
+        job["failures"].append({
+            "code": code,
+            "stage": stage,
+            "error_type": "local_processing_failure",
+            "billing_uncertain": False,
+        })
+
+    def _finish_phrase_batch(
+        self,
+        job_id,
+        descriptor,
+        status,
+        outcome,
+        next_action,
+    ):
+        job = self._load_phrase_batch_job(job_id)
+        job["status"] = status
+        job["outcome"] = outcome
+        job["stage"] = status
+        job["in_flight"] = None
+        job["next_action"] = next_action
+        self._save_phrase_batch_job(job)
+        self._write_phrase_batch_report(job, descriptor)
+
+    def _write_phrase_plan_report(self, plan):
+        lines = [
+            "Outcome: REUSABLE PHRASE PLAN READY",
+            f"Plan SHA-256: {plan['plan_hash']}",
+            f"Phrases in batch: {plan['phrase_count']}",
+            f"Billable requests planned: {plan['request_count']}",
+            f"Duplicate phrases skipped: {plan['skipped_count']}",
+            f"Selected model: {plan['selected_tts_model']}",
+            "Network requests made: 0",
+            plan["summary"],
+            "Spoken wording and performance directions: excluded.",
+            "Next action: Review the count, then use the explicit approval checkbox before paid execution.",
+            "",
+        ]
+        _atomic_write(
+            self.phrase_reports_root / f"plan-{plan['plan_hash']}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _write_phrase_batch_failure(self, code, stage, *, error_type=None):
+        lines = [
+            "Outcome: REUSABLE PHRASE PLAN FAILED",
+            f"Stage: {stage}",
+            f"Failure code: {code}",
+            *([f"Local error type: {error_type}"] if error_type else []),
+            "Spoken wording and performance directions: excluded.",
+            "Next action: Correct the indicated JSON fields, then create a fresh network-free plan.",
+            "",
+        ]
+        _atomic_write(
+            self.phrase_reports_root
+            / f"plan-failure-{uuid.uuid4().hex}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _write_phrase_batch_report(self, job, descriptor):
+        lines = [
+            f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
+            f"Job: {job['job_id']}",
+            f"Status: {job.get('status')}",
+            f"Stage: {job.get('stage')}",
+            f"Plan SHA-256: {job.get('plan_hash')}",
+            f"Planned provider requests: {job.get('request_count', 0)}",
+            f"Provider requests started: {job.get('requests_started', 0)}",
+            f"Hard request ceiling: {job.get('hard_request_limit', 0)}",
+            f"Completed or skipped items: {job.get('completed_items', 0)} / {job.get('total_items', 0)}",
+            f"TTS model default: {descriptor.get('selected_tts_model')}",
+            "Telephone format: 8 kHz mono 16-bit PCM WAV; filtered to the telephone speech band.",
+            "Spoken wording and performance directions: excluded.",
+            "Phrase results:",
+        ]
+        for item in job.get("items", []):
+            quality = item.get("quality", {})
+            lines.append(
+                f"  {item.get('title', 'Untitled')}: {item.get('status')}; "
+                f"{item.get('asset_id') or 'no asset'}"
+                + (
+                    f" revision {item['revision']}"
+                    if type(item.get("revision")) is int
+                    else ""
+                )
+                + (
+                    f"; approval={item['approval_status']}"
+                    if item.get("approval_status")
+                    else ""
+                )
+                + (
+                    f"; quality={quality['status']}"
+                    if quality.get("status")
+                    else ""
+                )
+                + (
+                    f"; failure={item['error_code']}"
+                    if item.get("error_code")
+                    else ""
+                )
+            )
+        if job.get("failures"):
+            lines.append("Failures:")
+            for failure in job["failures"]:
+                lines.append(
+                    "  "
+                    + f"{failure.get('stage')}:{failure.get('code')}"
+                    + (
+                        f" (HTTP {failure['provider_http_status']})"
+                        if type(failure.get("provider_http_status")) is int
+                        else ""
+                    )
+                    + (
+                        f": {failure['message']}"
+                        if failure.get("message")
+                        else ""
+                    )
+                )
+        lines.extend([
+            f"Next action: {job.get('next_action') or 'Review saved Sound Archive phrases.'}",
+            "",
+        ])
+        report_path = self.phrase_reports_root / f"{job['job_id']}.txt"
+        _atomic_write(report_path, "\n".join(lines).encode("utf-8"))
+        job["report_path"] = str(report_path)
+        self._save_phrase_batch_job(job)
 
     def start_job(
         self,
@@ -2154,11 +4107,11 @@ class BatchProducer:
             )
         if (
             not isinstance(mode, str)
-            or mode not in {"lite_only", "side_by_side"}
+            or mode not in {"flash_only", "lite_only", "side_by_side"}
         ):
             raise BatchProductionError(
                 "audition_mode_invalid",
-                "Choose Flash-Lite only or a side-by-side voice comparison.",
+                "Choose Flash, Flash-Lite, or a side-by-side voice comparison.",
                 stage="validation",
             )
         if not callable(self.execute_provider_factory) and self.provider is None:
@@ -2167,9 +4120,14 @@ class BatchProducer:
                 "The approved speech provider is not available.",
                 stage="preflight",
             )
+        audition_model = (
+            "gemini-3.8-flash-tts"
+            if mode == "flash_only"
+            else "gemini-3.8-flash-lite-tts"
+        )
         request_models = (
-            ["gemini-3.8-flash-lite-tts"] * len(OPERATOR_AUDITION_PHRASES)
-            if mode == "lite_only"
+            [audition_model] * len(OPERATOR_AUDITION_PHRASES)
+            if mode != "side_by_side"
             else [
                 model
                 for _phrase_id, _text in OPERATOR_AUDITION_PHRASES
@@ -2197,8 +4155,8 @@ class BatchProducer:
         for index, (phrase_id, _text) in enumerate(OPERATOR_AUDITION_PHRASES):
             label = phrase_id.replace("_", " ").capitalize()
             models = (
-                ("gemini-3.8-flash-lite-tts",)
-                if mode == "lite_only"
+                (audition_model,)
+                if mode != "side_by_side"
                 else (
                     "gemini-3.8-flash-lite-tts",
                     "gemini-3.8-flash-tts",
@@ -2409,8 +4367,8 @@ class BatchProducer:
                     if phrase_id == item["phrase_id"]
                 )
                 direction = (
-                    "1940s British GPO switchboard operator; composed, clear, "
-                    "warm and unhurried; short telephone announcement."
+                    f"{DEFAULT_OPERATOR_PERFORMANCE_DIRECTION} "
+                    "Deliver the short switchboard line naturally, without theatrical exaggeration."
                 )
                 try:
                     audio = client.synthesize_speech(
@@ -2756,7 +4714,8 @@ class BatchProducer:
             not isinstance(state, dict)
             or state.get("schema_version") != 1
             or state.get("audition_id") != audition_id
-            or state.get("mode") not in {"lite_only", "side_by_side"}
+            or state.get("mode")
+            not in {"flash_only", "lite_only", "side_by_side"}
             or not isinstance(state.get("items"), list)
             or len(state["items"]) not in {3, 6}
         ):
@@ -2847,6 +4806,56 @@ class BatchProducer:
             )
             self._save_operator_audition(state)
             self._write_operator_audition_report(state)
+
+    def _recover_orphan_phrase_batches(self):
+        for path in self.phrase_jobs_root.glob("*.json"):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(job, dict)
+                or not re_full_job_id(job.get("job_id"))
+                or job.get("status") not in {"queued", "running"}
+            ):
+                continue
+            in_flight = job.get("in_flight")
+            uncertain = isinstance(in_flight, dict)
+            job["status"] = (
+                "billing_uncertain"
+                if uncertain
+                else "cancelled"
+                if job.get("cancel_requested") is True
+                else "failed"
+            )
+            job["outcome"] = "permanent_failure" if uncertain else job["status"]
+            job["stage"] = "restart_recovery"
+            job["in_flight"] = None
+            job["failures"].append({
+                "code": (
+                    "billing_uncertain_after_restart"
+                    if uncertain
+                    else "phrase_batch_interrupted_by_restart"
+                ),
+                "stage": "restart_recovery",
+                "error_type": "process_restart",
+                "billing_uncertain": uncertain,
+            })
+            job["next_action"] = (
+                "Do not repeat the possibly billed request. Download the report; "
+                "all previously saved phrases are preserved."
+                if uncertain
+                else (
+                    "The interrupted batch started no uncertain request. Create a "
+                    "fresh plan; saved phrases will be skipped automatically."
+                )
+            )
+            self._save_phrase_batch_job(job)
+            try:
+                descriptor = self._load_phrase_plan(job.get("plan_hash"))
+            except BatchProductionError:
+                descriptor = {"selected_tts_model": "unknown"}
+            self._write_phrase_batch_report(job, descriptor)
 
     def pause_job(self, job_id):
         job = self._load_job(job_id)
@@ -3798,15 +5807,24 @@ class BatchProducer:
                     turn_key
                 )
                 if reusable_id:
-                    asset = self.library.get_asset(reusable_id)
-                    master = self.library.read_audio(reusable_id, kind="master")
-                    if not asset or not self.library._has_valid_recording(asset):
+                    pinned_revision = descriptor.get(
+                        "reusable_revisions", {}
+                    ).get(turn_key)
+                    resolved = _safe_asset_audio(
+                        self.library,
+                        reusable_id,
+                        theme_id,
+                        expected_categories={"reusable_speech"},
+                        revision=pinned_revision,
+                    )
+                    if not resolved:
                         reusable_id = None
                     else:
-                        audio = master
+                        audio = resolved["audio"]
                         products["turn_assets"][f"{event_id}:{turn_index}"] = {
                             "reuse": True,
                             "asset_id": reusable_id,
+                            "revision": resolved["revision"],
                         }
                 if not reusable_id:
                     speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
@@ -4801,6 +6819,11 @@ class BatchProducer:
             ),
             "quality_measurements": products["quality"],
             "mixed_cues": products.get("mix_cues", {}),
+            "shared_assets": descriptor.get("shared_assets", []),
+            "selected_reusable_phrases": descriptor.get(
+                "selected_reusable_phrases",
+                [],
+            ),
             "expected_telephone_quality": {
                 "peak_dbfs": "at least -54.19 and below -0.46",
                 "rms_dbfs": "at least -66.23 and below -6.23",

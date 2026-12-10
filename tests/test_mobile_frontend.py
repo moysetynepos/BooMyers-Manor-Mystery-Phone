@@ -56,11 +56,24 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn("border-radius: 18px", STYLESHEET)
         self.assertNotRegex(
             JAVASCRIPT,
-            r"document\.createElement\(\s*['\"]select['\"]\s*\)",
+            r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
         )
         self.assertNotRegex(
             JAVASCRIPT,
             r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
+        )
+
+    def test_phrase_workflows_use_segmented_controls_and_no_native_selects(self):
+        self.assertIn('card("Create Reusable Voice Phrases"', JAVASCRIPT)
+        self.assertIn('"Pre-recorded only"', JAVASCRIPT)
+        self.assertIn('"Mix (recommended)"', JAVASCRIPT)
+        self.assertIn('"Newly created only"', JAVASCRIPT)
+        self.assertIn('"3.8 Flash-Lite"', JAVASCRIPT)
+        self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
+        self.assertIn("api/batch-production/phrase-batches/jobs", JAVASCRIPT)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
         )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
@@ -288,6 +301,7 @@ const context = {
   batchJob: failed,
   batchRecentJobs: [failed, review],
   batchMode: "mock",
+  voiceReuseMode: "mix",
   batchError: "",
   batchRestoreError: "",
   batchBusy: false,
@@ -332,8 +346,9 @@ context.renderProduction = () => {
 };
 vm.createContext(context);
 const ttsModelPicker = __TTS_MODEL_PICKER__;
+const voiceReuseModePicker = __VOICE_REUSE_MODE_PICKER__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${ttsModelPicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.equal(selectors[0].label, "Saved production job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Saved production job");
@@ -375,8 +390,8 @@ for (const [index, group] of modelGroups.entries()) {
     "3.8 Flash-Lite",
   ]);
   assert.deepEqual(group.children.map((option) => option.attributes["aria-pressed"]), [
-    index === 0 ? "true" : "false",
-    index === 0 ? "false" : "true",
+    "true",
+    "false",
   ]);
   assert.ok(group.children.every((option) => option.className === "segment-button"));
 }
@@ -402,6 +417,10 @@ assert.ok(modelGroups.every((group) =>
         source = source.replace(
             "__TTS_MODEL_PICKER__",
             json.dumps(_function_source("ttsModelPicker")),
+        )
+        source = source.replace(
+            "__VOICE_REUSE_MODE_PICKER__",
+            json.dumps(_function_source("voiceReuseModePicker")),
         )
         source = source.replace(
             "__RENDER_BATCH__",

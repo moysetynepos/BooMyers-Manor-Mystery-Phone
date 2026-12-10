@@ -54,7 +54,12 @@ if __package__:
         reusable_speech_text_sha256,
     )
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
-    from .batch_producer import BatchProducer, BatchProductionError, _atomic_replace
+    from .batch_producer import (
+        MAX_VOICE_PHRASES_PER_BATCH,
+        BatchProducer,
+        BatchProductionError,
+        _atomic_replace,
+    )
     from .provider_audio import (
         AudioProviderClient,
         BillingUncertainTimeoutError,
@@ -93,7 +98,12 @@ else:
         reusable_speech_text_sha256,
     )
     from audio_preparation import AudioPreparationError, AudioPreparationManager
-    from batch_producer import BatchProducer, BatchProductionError, _atomic_replace
+    from batch_producer import (
+        MAX_VOICE_PHRASES_PER_BATCH,
+        BatchProducer,
+        BatchProductionError,
+        _atomic_replace,
+    )
     from provider_audio import (
         AudioProviderClient,
         BillingUncertainTimeoutError,
@@ -108,6 +118,7 @@ INGRESS_PATH_PATTERN = re.compile(
 )
 MAX_FORM_BYTES_OVERHEAD = 64 * 1024
 MAX_JSON_BYTES = 64 * 1024
+MAX_VOICE_PHRASE_BATCH_BYTES = 256 * 1024
 MAX_SEARCH_LENGTH = 120
 MAX_CONCURRENT_MANAGEMENT_REQUESTS = 16
 MANAGEMENT_SOCKET_TIMEOUT_SECONDS = 30
@@ -1825,6 +1836,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     asset["description"],
                     asset["intended_use"],
                     " ".join(asset["prohibited_uses"]),
+                    asset.get("phrase_slot", ""),
+                    asset.get("theme_scope", ""),
+                    asset.get("role", ""),
+                    asset.get("character_id", ""),
+                    asset.get("voice_id", ""),
+                    asset.get("spoken_text", ""),
                 ]
             ).casefold()
             if search and search not in searchable:
@@ -1871,6 +1888,16 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "default_gain_db": asset.get("default_gain_db"),
                 "speech_overlap_behavior": asset.get(
                     "speech_overlap_behavior"
+                ),
+                "phrase_slot": asset.get("phrase_slot", ""),
+                "theme_scope": asset.get("theme_scope", ""),
+                "role": asset.get("role", ""),
+                "character_id": asset.get("character_id", ""),
+                "voice_id": asset.get("voice_id", ""),
+                "tts_model": asset.get("tts_model", ""),
+                "spoken_text": asset.get("spoken_text", ""),
+                "performance_direction": asset.get(
+                    "performance_direction", ""
                 ),
                 "alternative_group": asset.get("alternative_group", ""),
                 "overrides_asset_ids": list(asset.get("overrides", [])),
@@ -2649,6 +2676,65 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "recent_jobs": self.server.batch_producer.recent_jobs(limit=10),
                 },
             )
+        if path == "/api/batch-production/phrase-batches/jobs":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            return self._send_json(200, producer.list_phrase_batch_jobs())
+        phrase_batch_report = re.fullmatch(
+            r"/api/batch-production/phrase-batches/jobs/([a-f0-9]{32})/report",
+            path,
+        )
+        if phrase_batch_report:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = producer.get_phrase_batch_report(
+                phrase_batch_report.group(1)
+            )
+            if report is None:
+                return self._send_error(
+                    404,
+                    "No reusable phrase batch report is available.",
+                )
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"voice-phrase-batch-{phrase_batch_report.group(1)}-report.txt",
+            )
+        phrase_plan_report = re.fullmatch(
+            r"/api/batch-production/phrase-batches/plans/([a-f0-9]{64})/report",
+            path,
+        )
+        if phrase_plan_report:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = producer.get_phrase_plan_report(
+                phrase_plan_report.group(1)
+            )
+            if report is None:
+                return self._send_error(
+                    404,
+                    "No reusable phrase plan report is available.",
+                )
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"voice-phrase-plan-{phrase_plan_report.group(1)[:12]}.txt",
+            )
+        phrase_batch_status = re.fullmatch(
+            r"/api/batch-production/phrase-batches/jobs/([a-f0-9]{32})",
+            path,
+        )
+        if phrase_batch_status:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job = producer.get_phrase_batch_job(phrase_batch_status.group(1))
+            if job is None:
+                return self._send_error(404, "Reusable phrase batch not found.")
+            return self._send_json(200, job)
         audition_audio = re.fullmatch(
             r"/api/batch-production/operator-auditions/"
             r"([a-f0-9]{32})/audio/([0-5])",
@@ -3049,6 +3135,133 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 return self._send_error(400, "The batch plan could not be validated.")
             return self._send_json(200, plan)
+        if path == "/api/batch-production/phrase-batches/plan":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(
+                    maximum=MAX_VOICE_PHRASE_BATCH_BYTES
+                )
+                if set(body) - {"phrases", "tts_model"}:
+                    raise BatchProductionError(
+                        "phrase_batch_request_invalid",
+                        "The phrase plan request contains unsupported fields.",
+                    )
+                plan = producer.create_phrase_plan(
+                    body.get("phrases"),
+                    body.get("tts_model"),
+                )
+            except BatchProductionError as error:
+                return self._send_json(400, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    400,
+                    "The reusable phrase plan could not be validated.",
+                )
+            return self._send_json(200, plan)
+        if path == "/api/batch-production/phrase-batches/jobs":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(maximum=16 * 1024)
+                if set(body) != {
+                    "plan_hash",
+                    "approve_paid_spend",
+                    "max_provider_requests",
+                }:
+                    raise BatchProductionError(
+                        "phrase_job_request_invalid",
+                        "The phrase batch needs an exact plan hash, spend approval, and request ceiling.",
+                    )
+                if not provider_execution_enabled(self.server.options):
+                    raise BatchProductionError(
+                        "provider_execution_disabled",
+                        "Live phrase generation is disabled in this installation.",
+                        stage="preflight",
+                    )
+                job = producer.start_phrase_batch_job(
+                    body.get("plan_hash"),
+                    confirm_spend=body.get("approve_paid_spend"),
+                    approved_plan_hash=body.get("plan_hash"),
+                    hard_request_limit=body.get("max_provider_requests"),
+                )
+            except BatchProductionError as error:
+                status = (
+                    409
+                    if error.code
+                    in {
+                        "worker_busy",
+                        "spend_approval_required",
+                        "provider_execution_disabled",
+                        "provider_unavailable",
+                    }
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    400,
+                    "The reusable phrase batch could not be started.",
+                )
+            return self._send_json(202, job)
+        phrase_batch_action = re.fullmatch(
+            r"/api/batch-production/phrase-batches/jobs/([a-f0-9]{32})/(cancel|recover)",
+            path,
+        )
+        if phrase_batch_action:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job_id, action = phrase_batch_action.groups()
+            try:
+                result = (
+                    producer.cancel_phrase_batch_job(job_id)
+                    if action == "cancel"
+                    else producer.recover_phrase_batch_job(job_id)
+                )
+            except BatchProductionError as error:
+                status = (
+                    404
+                    if error.code in {
+                        "phrase_job_id_invalid",
+                        "phrase_job_unavailable",
+                    }
+                    else 409
+                    if error.code
+                    in {
+                        "worker_busy",
+                        "phrase_job_not_cancellable",
+                        "phrase_audio_not_recoverable",
+                    }
+                    else 503
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except OSError:
+                return self._send_error(
+                    503,
+                    "The phrase batch action could not be completed safely.",
+                )
+            return self._send_json(202, result)
         if path == "/api/batch-production/operator-auditions":
             producer = self.server.batch_producer
             if producer is None:

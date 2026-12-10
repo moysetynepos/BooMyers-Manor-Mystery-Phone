@@ -56,6 +56,23 @@ TELEPHONE_FORMAT = {
 }
 SUPPORTED_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
 ASSET_ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+VOICE_PHRASE_SLOTS = frozenset({
+    "opening",
+    "directory",
+    "stage_transition",
+    "wrong_answer",
+    "hint_lead_in",
+    "recap_lead_in",
+    "pause",
+    "resume",
+    "give_up",
+    "ending_success_outro",
+    "ending_failure_outro",
+})
+VOICE_PHRASE_MODELS = frozenset({
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+})
 CUSTOM_ASSET_ID_PATTERN = re.compile(
     r"custom\.(?:sfx|music|speech)\.[a-z0-9]+(?:_[a-z0-9]+)*\Z"
 )
@@ -1043,7 +1060,7 @@ class AudioLibrary:
             raise AudioLibraryError("The audio catalogue has inconsistent asset revisions.")
         if not isinstance(asset.get("enabled"), bool):
             raise AudioLibraryError("The audio catalogue has an invalid enabled state.")
-        self._validate_editable_metadata(asset, asset)
+        self._validate_editable_metadata(asset, asset, asset["id"])
 
     def _safe_path(self, reference):
         if (
@@ -1532,8 +1549,9 @@ class AudioLibrary:
                     except FileNotFoundError:
                         pass
 
-    def _validate_editable_metadata(self, metadata, previous=None):
+    def _validate_editable_metadata(self, metadata, previous=None, asset_id=None):
         previous = previous or {}
+        asset_id = asset_id or previous.get("id") or metadata.get("id")
         if not isinstance(metadata, dict):
             raise AudioLibraryError("Asset metadata must be an object.")
         display_name = _bounded_text(
@@ -1692,7 +1710,13 @@ class AudioLibrary:
             "Reusable speech voice",
             40,
         )
-        if category == "reusable_speech":
+        phrase_metadata = self._validate_voice_phrase_metadata(
+            metadata,
+            previous,
+            category,
+            asset_id,
+        )
+        if category == "reusable_speech" and phrase_metadata is None:
             expected_speech_hash = reusable_speech_text_sha256(speech_text)
             if (
                 not isinstance(speech_key, str)
@@ -1704,6 +1728,11 @@ class AudioLibrary:
                 raise AudioLibraryError(
                     "Reusable speech needs its exact wording, a supported message key, and Kore voice."
                 )
+        elif phrase_metadata is not None:
+            speech_key = ""
+            speech_text_sha256 = ""
+            speech_text = ""
+            speech_voice = ""
         else:
             speech_key = ""
             speech_text_sha256 = ""
@@ -1999,6 +2028,115 @@ class AudioLibrary:
             "speech_text_sha256": speech_text_sha256,
             "speech_text": speech_text,
             "speech_voice": speech_voice,
+            **(
+                phrase_metadata
+                if phrase_metadata is not None
+                else {
+                    "phrase_slot": "",
+                    "theme_scope": "",
+                    "role": "",
+                    "character_id": "",
+                    "voice_id": "",
+                    "tts_model": "",
+                    "spoken_text": "",
+                    "performance_direction": "",
+                }
+            ),
+        }
+
+    @staticmethod
+    def _validate_voice_phrase_metadata(metadata, previous, category, asset_id):
+        phrase_fields = {
+            "phrase_slot",
+            "theme_scope",
+            "role",
+            "character_id",
+            "voice_id",
+            "tts_model",
+            "spoken_text",
+            "performance_direction",
+        }
+        values = {
+            key: metadata.get(key, previous.get(key, ""))
+            for key in phrase_fields
+        }
+        if not any(value is not None and value != "" for value in values.values()):
+            return None
+        if category != "reusable_speech":
+            raise AudioLibraryError(
+                "Structured voice phrase metadata requires the reusable_speech category."
+            )
+        phrase_slot = _bounded_text(values["phrase_slot"], "Phrase slot", 40, required=True)
+        theme_scope = _bounded_text(values["theme_scope"], "Phrase theme scope", 80, required=True)
+        role = _bounded_text(values["role"], "Phrase role", 20, required=True)
+        character_id = _bounded_text(
+            values["character_id"], "Phrase character ID", 80, required=True
+        )
+        voice_id = _bounded_text(values["voice_id"], "Phrase voice ID", 120, required=True)
+        tts_model = _bounded_text(values["tts_model"], "Phrase TTS model", 80, required=True)
+        spoken_text = _bounded_text(
+            values["spoken_text"], "Phrase spoken text", 800, required=True
+        )
+        performance_direction = _bounded_text(
+            values["performance_direction"],
+            "Phrase performance direction",
+            500,
+            required=True,
+        )
+        if phrase_slot not in VOICE_PHRASE_SLOTS:
+            raise AudioLibraryError("Choose a supported reusable voice phrase slot.")
+        active_themes = {
+            theme_id
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if isinstance(profile, dict) and profile.get("selectable") is True
+        }
+        if theme_scope != "generic" and theme_scope not in active_themes:
+            raise AudioLibraryError(
+                "Choose generic scope or an active canonical theme."
+            )
+        if role not in {"operator", "character"}:
+            raise AudioLibraryError("Phrase role must be operator or character.")
+        if tts_model not in VOICE_PHRASE_MODELS:
+            raise AudioLibraryError("Choose one of the supported Gemini 3.8 TTS models.")
+        if role == "operator":
+            if character_id != "operator" or voice_id != "Kore":
+                raise AudioLibraryError(
+                    "Operator phrases require character_id operator and Kore voice."
+                )
+        elif (
+            character_id == "operator"
+            or not re.fullmatch(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", character_id)
+            or voice_id == "Kore"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", voice_id)
+        ):
+            raise AudioLibraryError(
+                "Character phrases require a stable character ID and a non-Kore voice."
+            )
+        slug = str(asset_id or "").rsplit(".", 1)[-1]
+        if not re.fullmatch(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", slug):
+            raise AudioLibraryError("The reusable phrase asset ID has an invalid slug.")
+        scope_segment = "generic" if theme_scope == "generic" else theme_scope
+        expected_asset_id = (
+            f"operator.{phrase_slot}.{scope_segment}.{slug}"
+            if role == "operator"
+            else (
+                f"character.{character_id}.{phrase_slot}."
+                f"{scope_segment}.{slug}"
+            )
+        )
+        if asset_id != expected_asset_id:
+            raise AudioLibraryError(
+                "The reusable phrase asset ID does not match its structured naming convention."
+            )
+        return {
+            "phrase_slot": phrase_slot,
+            "theme_scope": theme_scope,
+            "role": role,
+            "character_id": character_id,
+            "voice_id": voice_id,
+            "tts_model": tts_model,
+            "spoken_text": spoken_text,
+            "performance_direction": performance_direction,
         }
 
     def _seed_starters(self):
@@ -2271,11 +2409,20 @@ class AudioLibrary:
         metadata,
         telephone_gain_db=0.0,
         approval_status=None,
+        _automatic_phrase_approval=False,
     ):
         if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
             raise AudioLibraryError("Asset ID must use lowercase letters, numbers, dots, underscores, or hyphens.")
         if approval_status not in {None, "approved"}:
             raise AudioLibraryError("Generated recordings can only be explicitly approved.")
+        if _automatic_phrase_approval and (
+            approval_status is not None
+            or not isinstance(metadata, dict)
+            or not metadata.get("phrase_slot")
+        ):
+            raise AudioLibraryError(
+                "Automatic phrase approval requires structured reusable voice metadata."
+            )
         with self._lock:
             catalog = self._catalog()
             if any(asset["id"] == asset_id for asset in catalog["assets"]):
@@ -2286,12 +2433,27 @@ class AudioLibrary:
                 content, filename, telephone_gain_db
             )
             quality = technical.get("quality", {})
-            if approval_status == "approved" and quality.get("status") != "valid":
+            if (
+                not _automatic_phrase_approval
+                and approval_status == "approved"
+                and quality.get("status") != "valid"
+            ):
                 raise AudioQualityError(
                     "The generated recording did not meet the approved telephone quality envelope.",
                     diagnostics=quality,
                 )
-            if quality.get("status") not in {None, "valid"}:
+            if _automatic_phrase_approval:
+                if quality.get("status") == "valid":
+                    technical["approval_status"] = "approved"
+                else:
+                    metadata = dict(metadata)
+                    metadata["enabled"] = False
+                    technical["approval_status"] = "needs_review"
+                    technical["quality_review_reason"] = (
+                        "Generated phrase failed telephone quality checks: "
+                        f"{quality.get('status', 'unknown')}."
+                    )
+            elif quality.get("status") not in {None, "valid"}:
                 metadata = dict(metadata)
                 metadata["enabled"] = False
                 technical["approval_status"] = "needs_review"
@@ -2304,7 +2466,10 @@ class AudioLibrary:
                 )
             elif approval_status == "approved":
                 technical["approval_status"] = "approved"
-            editable = self._validate_editable_metadata(metadata)
+            editable = self._validate_editable_metadata(
+                metadata,
+                asset_id=asset_id,
+            )
             if editable["suggested_duration_limits"]["maximum_seconds"] < technical["duration_seconds"]:
                 raise AudioLibraryError("The recording exceeds its suggested duration limit.")
             revision = {
@@ -2333,6 +2498,15 @@ class AudioLibrary:
             self._write_catalog(catalog)
             return json.loads(json.dumps(asset))
 
+    def add_reusable_voice_phrase(self, asset_id, content, filename, metadata):
+        return self.add_recording(
+            asset_id,
+            content,
+            filename,
+            metadata,
+            _automatic_phrase_approval=True,
+        )
+
     def replace_recording(
         self,
         asset_id,
@@ -2343,9 +2517,18 @@ class AudioLibrary:
         telephone_gain_db=0.0,
         approval_status=None,
         replacement_metadata=None,
+        _automatic_phrase_approval=False,
     ):
         if approval_status not in {None, "approved"}:
             raise AudioLibraryError("Generated recordings can only be explicitly approved.")
+        if _automatic_phrase_approval and (
+            approval_status is not None
+            or not isinstance(replacement_metadata, dict)
+            or not replacement_metadata.get("phrase_slot")
+        ):
+            raise AudioLibraryError(
+                "Automatic phrase approval requires structured reusable voice metadata."
+            )
         with self._lock:
             catalog = self._catalog()
             index = next(
@@ -2366,7 +2549,11 @@ class AudioLibrary:
                 content, filename, telephone_gain_db
             )
             quality = technical.get("quality", {})
-            if approval_status == "approved" and quality.get("status") != "valid":
+            if (
+                not _automatic_phrase_approval
+                and approval_status == "approved"
+                and quality.get("status") != "valid"
+            ):
                 raise AudioQualityError(
                     "The generated recording did not meet the approved telephone quality envelope.",
                     diagnostics=quality,
@@ -2427,7 +2614,17 @@ class AudioLibrary:
                     replacement_metadata, old_asset
                 )
                 updated_metadata.update(editable)
-                if quality.get("status") not in {None, "valid"}:
+                if _automatic_phrase_approval and quality.get("status") == "valid":
+                    updated_metadata["enabled"] = True
+                    technical["approval_status"] = "approved"
+                elif _automatic_phrase_approval:
+                    updated_metadata["enabled"] = False
+                    technical["approval_status"] = "needs_review"
+                    technical["quality_review_reason"] = (
+                        "Generated phrase failed telephone quality checks: "
+                        f"{quality.get('status', 'unknown')}."
+                    )
+                elif quality.get("status") not in {None, "valid"}:
                     updated_metadata["enabled"] = False
                     technical["approval_status"] = "needs_review"
                     technical["quality_review_reason"] = (
@@ -2446,6 +2643,18 @@ class AudioLibrary:
             catalog["assets"][index] = updated
             self._write_catalog(catalog)
             return json.loads(json.dumps(updated))
+
+    def replace_reusable_voice_phrase(
+        self, asset_id, content, filename, expected_metadata_revision, metadata
+    ):
+        return self.replace_recording(
+            asset_id,
+            content,
+            filename,
+            expected_metadata_revision=expected_metadata_revision,
+            replacement_metadata=metadata,
+            _automatic_phrase_approval=True,
+        )
 
     def update_metadata(
         self, asset_id, metadata, expected_metadata_revision=None

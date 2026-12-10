@@ -131,7 +131,7 @@ def load_options(options_path=OPTIONS_PATH):
     }
     for name, default in (
         ("character_tts_model", "gemini-3.8-flash-tts"),
-        ("operator_tts_model", "gemini-3.8-flash-lite-tts"),
+        ("operator_tts_model", "gemini-3.8-flash-tts"),
     ):
         options.setdefault(name, default)
         if not isinstance(options[name], str) or options[name] not in supported_tts_models:

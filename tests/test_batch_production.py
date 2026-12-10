@@ -272,6 +272,72 @@ class BatchProducerTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("Batch producer worker did not reach a stable state.")
 
+    def _phrase_spec(
+        self,
+        slug="operator-greeting",
+        title="Operator Greeting",
+        *,
+        phrase_slot="opening",
+        theme_scope="generic",
+        role="operator",
+        character_id="operator",
+        voice_id="Kore",
+        spoken_text="Good evening. Please hold the line.",
+        tts_model=None,
+    ):
+        phrase = {
+            "slug": slug,
+            "title": title,
+            "phrase_slot": phrase_slot,
+            "theme_scope": theme_scope,
+            "role": role,
+            "character_id": character_id,
+            "voice_id": voice_id,
+            "spoken_text": spoken_text,
+        }
+        if tts_model is not None:
+            phrase["tts_model"] = tts_model
+        return phrase
+
+    def _add_reusable_phrase(self, **phrase_options):
+        phrase = self._phrase_spec(**phrase_options)
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (self.producer.phrase_plans_root / f"{plan['plan_hash']}.json")
+            .read_text(encoding="utf-8")
+        )
+        item = descriptor["items"][0]
+        return self.library.add_reusable_voice_phrase(
+            item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{item['asset_id']}.wav",
+            item["metadata"],
+        )
+
+    def _wait_phrase_batch(self, job_id, timeout=30, producer=None):
+        producer = producer or self.producer
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            job = producer.get_phrase_batch_job(job_id)
+            worker = producer._phrase_batch_worker
+            if (
+                job
+                and job["status"]
+                in {
+                    "completed",
+                    "needs_review",
+                    "failed",
+                    "rate_limited",
+                    "billing_uncertain",
+                    "cancelled",
+                }
+                and job.get("report_available")
+                and (worker is None or not worker.is_alive())
+            ):
+                return job
+            time.sleep(0.05)
+        self.fail("Phrase batch worker did not reach a stable state.")
+
     def _write_recent_job(
         self,
         producer,
@@ -1127,16 +1193,16 @@ class BatchProducerTests(unittest.TestCase):
         self.library._write_catalog(catalog)
         plan = self.producer.create_plan(adventure, production)
         self.assertEqual(
-            plan["model_counts"]["gemini-3.8-flash-lite-tts"]["reuse"],
+            plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
             1,
         )
         self.assertEqual(
             plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
-            16,
+            27,
         )
         self.assertEqual(
             plan["model_counts"]["gemini-3.8-flash-lite-tts"]["billable"],
-            11,
+            0,
         )
 
     def test_local_layer_assets_require_explicit_approval(self):
@@ -3127,8 +3193,14 @@ class BatchProducerTests(unittest.TestCase):
         ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
         base = f"http://127.0.0.1:{server.server_port}{ingress}"
 
-        def request(path, method="GET", body=None, authenticated=True):
-            headers = {}
+        def request(
+            path,
+            method="GET",
+            body=None,
+            authenticated=True,
+            extra_headers=None,
+        ):
+            headers = dict(extra_headers or {})
             if authenticated:
                 headers["X-Ingress-Path"] = ingress
             if body is not None:
@@ -3267,6 +3339,100 @@ class BatchProducerTests(unittest.TestCase):
                 json.loads(review_report)["outcome"],
                 "ready_for_import",
             )
+            phrase = self._phrase_spec(
+                slug="api-greeting",
+                title="Api Greeting",
+                spoken_text="Good evening. I will connect your call.",
+            )
+            status, phrase_plan_body = request(
+                "api/batch-production/phrase-batches/plan",
+                "POST",
+                json.dumps({"phrases": [phrase]}).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, phrase_plan_body.decode("utf-8"))
+            phrase_plan = json.loads(phrase_plan_body)
+            self.assertEqual(phrase_plan["request_count"], 1)
+            self.assertTrue(phrase_plan["network_free"])
+            status, phrase_plan_report = request(
+                "api/batch-production/phrase-batches/plans/"
+                f"{phrase_plan['plan_hash']}/report"
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(b"Network requests made: 0", phrase_plan_report)
+
+            phrase_job_request = json.dumps({
+                "plan_hash": phrase_plan["plan_hash"],
+                "approve_paid_spend": True,
+                "max_provider_requests": 1,
+            }).encode("utf-8")
+            server.options["batch_audio_execution_enabled"] = False
+            status, disabled_body = request(
+                "api/batch-production/phrase-batches/jobs",
+                "POST",
+                phrase_job_request,
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                json.loads(disabled_body)["code"],
+                "provider_execution_disabled",
+            )
+            server.options["batch_audio_execution_enabled"] = True
+            phrase_provider = GeminiAudioProvider()
+            producer.execute_provider_factory = lambda: phrase_provider
+            with patch.object(
+                phrase_provider,
+                "synthesize_speech",
+                return_value=_test_speech_pcm(),
+            ):
+                status, phrase_job_body = request(
+                    "api/batch-production/phrase-batches/jobs",
+                    "POST",
+                    phrase_job_request,
+                )
+                self.assertEqual(status, 202)
+                phrase_job = self._wait_phrase_batch(
+                    json.loads(phrase_job_body)["job_id"],
+                    producer=producer,
+                )
+            status, phrase_status_body = request(
+                "api/batch-production/phrase-batches/jobs/"
+                f"{phrase_job['job_id']}"
+            )
+            self.assertEqual(status, 200)
+            phrase_status = json.loads(phrase_status_body)
+            self.assertEqual(phrase_status["status"], "completed")
+            self.assertEqual(len(phrase_status["items"]), 1)
+            phrase_item = phrase_status["items"][0]
+            self.assertTrue(phrase_item["audio_endpoint"])
+            self.assertTrue(phrase_item["disable_endpoint"])
+            status, phrase_audio = request(phrase_item["audio_endpoint"])
+            self.assertEqual(status, 200)
+            self.assertTrue(phrase_audio.startswith(b"RIFF"))
+            status, phrase_report = request(phrase_status["report_endpoint"])
+            self.assertEqual(status, 200)
+            self.assertIn(b"Outcome: COMPLETED", phrase_report)
+            status, phrase_jobs_body = request(
+                "api/batch-production/phrase-batches/jobs"
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(any(
+                saved["job_id"] == phrase_job["job_id"]
+                for saved in json.loads(phrase_jobs_body)
+            ))
+            status, disabled_phrase = request(
+                phrase_item["disable_endpoint"],
+                "POST",
+                b"{}",
+                extra_headers={
+                    "If-Match": f'"{phrase_item["metadata_revision"]}"',
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(disabled_phrase)["enabled"])
+            refreshed_phrase_job = producer.get_phrase_batch_job(
+                phrase_job["job_id"]
+            )
+            self.assertFalse(refreshed_phrase_job["items"][0]["enabled"])
             status, import_report = request(
                 f"api/batch-production/jobs/{job['job_id']}/import-report"
             )
@@ -3453,6 +3619,399 @@ class BatchProducerTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_structured_voice_phrase_metadata_exports_and_skips_enabled_duplicates(self):
+        phrase = self._phrase_spec(
+            slug="staff-opening",
+            title="Staff Opening",
+            spoken_text="Good evening. Please hold the line.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        self.assertTrue(plan["network_free"])
+        self.assertEqual(plan["provider_calls"], 0)
+        self.assertEqual(plan["request_count"], 1)
+        descriptor = json.loads(
+            (self.producer.phrase_plans_root / f"{plan['plan_hash']}.json")
+            .read_text(encoding="utf-8")
+        )
+        item = descriptor["items"][0]
+        self.assertEqual(item["asset_id"], "operator.opening.generic.staff-opening")
+        self.assertEqual(item["tts_model"], "gemini-3.8-flash-tts")
+        self.assertIn("1930s/1940s British GPO", item["performance_direction"])
+
+        saved = self.library.add_reusable_voice_phrase(
+            item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{item['asset_id']}.wav",
+            item["metadata"],
+        )
+        self.assertEqual(saved["phrase_slot"], "opening")
+        self.assertEqual(saved["theme_scope"], "generic")
+        self.assertEqual(saved["role"], "operator")
+        self.assertEqual(saved["character_id"], "operator")
+        self.assertEqual(saved["voice_id"], "Kore")
+        self.assertEqual(saved["spoken_text"], phrase["spoken_text"])
+        self.assertEqual(
+            saved["technical_metadata"]["approval_status"],
+            "approved",
+        )
+        self.assertTrue(saved["enabled"])
+
+        review_phrase = self._phrase_spec(
+            slug="over-level-greeting",
+            title="Over Level Greeting",
+            spoken_text="Please lower the receiver before the next connection.",
+        )
+        review_plan = self.producer.create_phrase_plan([review_phrase])
+        review_descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{review_plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        review_item = review_descriptor["items"][0]
+        needs_review = self.library.add_reusable_voice_phrase(
+            review_item["asset_id"],
+            _test_wav(amplitude=32700),
+            f"{review_item['asset_id']}.wav",
+            review_item["metadata"],
+        )
+        self.assertEqual(
+            needs_review["technical_metadata"]["approval_status"],
+            "needs_review",
+        )
+        self.assertFalse(needs_review["enabled"])
+
+        duplicate = self.producer.create_phrase_plan([phrase])
+        self.assertEqual(duplicate["request_count"], 0)
+        self.assertEqual(duplicate["skipped_count"], 1)
+        self.assertEqual(duplicate["items"][0]["status"], "skip_existing")
+
+        archive_server = SimpleNamespace(
+            library=self.library,
+            lyria_presets=SimpleNamespace(_usage_counts=lambda: {}),
+        )
+        archive_handler = SimpleNamespace(server=archive_server)
+        catalogue = json.loads(
+            AudioLibraryManagementHandler._catalogue_export(
+                archive_handler
+            )
+        )
+        exported = next(
+            item
+            for item in catalogue["recordings"]
+            if item["asset_id"] == saved["id"]
+        )
+        for field in (
+            "phrase_slot",
+            "theme_scope",
+            "role",
+            "character_id",
+            "voice_id",
+            "tts_model",
+            "spoken_text",
+            "performance_direction",
+        ):
+            self.assertEqual(exported[field], saved[field])
+        plan_report = self.producer.get_phrase_plan_report(
+            plan["plan_hash"]
+        ).decode("utf-8")
+        self.assertNotIn(phrase["spoken_text"], plan_report)
+
+    def test_phrase_plan_enforces_kore_exclusivity_and_forty_item_cap(self):
+        operator_phrase = self._phrase_spec(voice_id="fixture_voice")
+        with self.assertRaises(BatchProductionError) as wrong_operator_voice:
+            self.producer.create_phrase_plan([operator_phrase])
+        self.assertEqual(
+            wrong_operator_voice.exception.code,
+            "phrase_voice_invalid",
+        )
+
+        character_phrase = self._phrase_spec(
+            slug="mara-greeting",
+            title="Mara Greeting",
+            role="character",
+            character_id="mara_vale",
+            voice_id="Kore",
+            spoken_text="I found the lantern by the gate.",
+        )
+        with self.assertRaises(BatchProductionError) as character_kore:
+            self.producer.create_phrase_plan([character_phrase])
+        self.assertEqual(character_kore.exception.code, "phrase_voice_invalid")
+
+        valid = self._phrase_spec()
+        with self.assertRaises(BatchProductionError) as too_many:
+            self.producer.create_phrase_plan([valid] * 41)
+        self.assertEqual(too_many.exception.code, "phrase_batch_too_large")
+        self.assertIn("no more than 40", str(too_many.exception))
+
+    def test_phrase_batch_execution_is_gated_and_saves_each_item_before_429(self):
+        phrases = [
+            self._phrase_spec(
+                slug="opening-line",
+                title="Opening Line",
+                spoken_text="Good evening. The manor is on the line.",
+            ),
+            self._phrase_spec(
+                slug="directory-line",
+                title="Directory Line",
+                phrase_slot="directory",
+                spoken_text="I will check the directory for you.",
+            ),
+        ]
+        plan = self.producer.create_phrase_plan(phrases)
+        with self.assertRaises(BatchProductionError) as disabled:
+            self.producer.start_phrase_batch_job(
+                plan["plan_hash"],
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=2,
+            )
+        self.assertEqual(disabled.exception.code, "provider_execution_disabled")
+
+        self.producer.configure_options({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": True,
+            "gemini_api_key": "unit-test-key",
+            "tts_request_interval_seconds": 0,
+        })
+        with self.assertRaises(BatchProductionError) as unapproved:
+            self.producer.start_phrase_batch_job(
+                plan["plan_hash"],
+                hard_request_limit=2,
+            )
+        self.assertEqual(unapproved.exception.code, "spend_approval_required")
+
+        provider = GeminiAudioProvider()
+        calls = []
+
+        def synthesize(text, voice, direction="", model=None):
+            calls.append(text)
+            if len(calls) == 2:
+                raise ProviderAudioError(
+                    "rate_limited",
+                    "The provider returned HTTP 429.",
+                    status_code=429,
+                )
+            return _test_speech_pcm()
+
+        provider.synthesize_speech = synthesize
+        self.producer.execute_provider_factory = lambda: provider
+        queued = self.producer.start_phrase_batch_job(
+            plan["plan_hash"],
+            confirm_spend=True,
+            approved_plan_hash=plan["plan_hash"],
+            hard_request_limit=2,
+        )
+        job = self._wait_phrase_batch(queued["job_id"])
+        self.assertEqual(job["status"], "rate_limited")
+        self.assertEqual(job["requests_started"], 2)
+        self.assertEqual(job["completed_items"], 1)
+        self.assertEqual(job["items"][0]["status"], "completed")
+        self.assertEqual(job["items"][1]["status"], "rate_limited")
+        first_asset = self.library.get_asset(job["items"][0]["asset_id"])
+        self.assertTrue(first_asset["enabled"])
+        self.assertEqual(first_asset["revision"], 1)
+        self.assertEqual(len(calls), 2)
+        report = self.producer.get_phrase_batch_report(
+            queued["job_id"]
+        ).decode("utf-8")
+        self.assertIn("HTTP 429", report)
+        self.assertNotIn(phrases[0]["spoken_text"], report)
+
+        fresh_plan = self.producer.create_phrase_plan(phrases)
+        self.assertEqual(fresh_plan["request_count"], 1)
+        self.assertEqual(fresh_plan["skipped_count"], 1)
+        self.assertEqual(fresh_plan["items"][0]["status"], "skip_existing")
+
+    def test_story_phrase_modes_select_least_used_theme_then_generic_and_import_usage(self):
+        theme_id = self.adventure["metadata"]["theme_id"]
+        theme_phrase_a = self._add_reusable_phrase(
+            slug="theme-greeting-a",
+            title="Theme Greeting A",
+            phrase_slot="opening",
+            theme_scope=theme_id,
+            spoken_text="A quiet switchboard greeting for this manor.",
+        )
+        theme_phrase_b = self._add_reusable_phrase(
+            slug="theme-greeting-b",
+            title="Theme Greeting B",
+            phrase_slot="opening",
+            theme_scope=theme_id,
+            spoken_text="The manor line is ready for your call.",
+        )
+        generic_phrase = self._add_reusable_phrase(
+            slug="generic-greeting",
+            title="Generic Greeting",
+            phrase_slot="opening",
+            spoken_text="Please hold while I connect your call.",
+        )
+        foreign_character = self._add_reusable_phrase(
+            slug="foreign-character-greeting",
+            title="Foreign Character Greeting",
+            phrase_slot="opening",
+            role="character",
+            character_id="not_in_this_story",
+            voice_id="fixture_voice",
+            spoken_text="I am not part of this adventure.",
+        )
+        self.assertNotIn(
+            foreign_character["id"],
+            [
+                asset["id"]
+                for asset in self.producer._voice_phrase_candidates(
+                    {"mara_vale"}
+                )[0]
+            ],
+        )
+
+        phrase_slots = {
+            event: {"slot": "opening", "role": "operator"}
+            for event in ("opening", "directory", "pause")
+        }
+        production = {"phrase_slots": phrase_slots}
+        usage_counts = {
+            theme_phrase_a["id"]: {"usage_count": 2},
+            theme_phrase_b["id"]: {"usage_count": 1},
+            generic_phrase["id"]: {"usage_count": 0},
+            foreign_character["id"]: {"usage_count": 0},
+        }
+        with patch.object(
+            self.store,
+            "asset_usage_counts",
+            return_value=usage_counts,
+        ):
+            plan = self.producer.create_plan(self.adventure, production)
+            repeated_plan = self.producer.create_plan(self.adventure, production)
+        self.assertEqual(plan["voice_reuse_mode"], "mix")
+        chosen = plan["reusable_phrases"]
+        self.assertEqual(
+            [item["asset_id"] for item in chosen],
+            [
+                theme_phrase_b["id"],
+                theme_phrase_a["id"],
+                generic_phrase["id"],
+            ],
+        )
+        self.assertEqual(chosen, repeated_plan["reusable_phrases"])
+        self.assertEqual(len({item["asset_id"] for item in chosen}), 3)
+        descriptor = json.loads(
+            (self.producer.plans_root / f"{plan['plan_hash']}.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            descriptor["reusable_revisions"]["opening\0" + "0"],
+            theme_phrase_a["revision"],
+        )
+        self.assertEqual(
+            len(descriptor["shared_assets"]),
+            3,
+        )
+
+        self.producer.configure_options({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": True,
+            "gemini_api_key": "unit-test-key",
+            "tts_request_interval_seconds": 0,
+        })
+        provider = GeminiAudioProvider()
+        self.producer.execute_provider_factory = lambda: provider
+        with patch.object(
+            provider,
+            "synthesize_speech",
+            return_value=_test_speech_pcm(),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            job = self._wait(queued["job_id"])
+        self.assertEqual(
+            job["status"],
+            "completed",
+            (self.producer.get_report(job["job_id"]) or b"").decode("utf-8"),
+        )
+        with zipfile.ZipFile(
+            io.BytesIO(self.producer.get_package(job["job_id"]))
+        ) as archive:
+            package_adventure = json.loads(archive.read("adventure.json"))
+            review = json.loads(
+                archive.read("sources/production-review-report.json")
+            )
+        self.assertEqual(
+            {
+                (item["asset_id"], item["revision"])
+                for item in package_adventure["shared_assets"]
+            },
+            {(item["asset_id"], item["revision"]) for item in chosen},
+        )
+        self.assertEqual(
+            review["selected_reusable_phrases"],
+            chosen,
+        )
+        counts = self.store.asset_usage_counts()
+        for phrase_asset in (theme_phrase_a, theme_phrase_b, generic_phrase):
+            self.assertEqual(counts[phrase_asset["id"]]["usage_count"], 1)
+        catalogue_handler = SimpleNamespace(
+            server=SimpleNamespace(
+                library=self.library,
+                lyria_presets=SimpleNamespace(
+                    _usage_counts=self.store.asset_usage_counts,
+                ),
+            )
+        )
+        exported_catalogue = json.loads(
+            AudioLibraryManagementHandler._catalogue_export(
+                catalogue_handler
+            )
+        )
+        for phrase_asset in (theme_phrase_a, theme_phrase_b, generic_phrase):
+            exported = next(
+                item
+                for item in exported_catalogue["recordings"]
+                if item["asset_id"] == phrase_asset["id"]
+            )
+            self.assertEqual(exported["usage_count"], 1)
+
+        newly_created = self.producer.create_plan(
+            self.adventure,
+            {
+                **production,
+                "voice_reuse_mode": "newly_created_only",
+            },
+        )
+        self.assertEqual(newly_created["reusable_phrases"], [])
+        self.assertEqual(newly_created["voice_reuse_mode"], "newly_created_only")
+        self.assertEqual(newly_created["request_count"], 3)
+
+        pre_recorded_production = {
+            **production,
+            "voice_reuse_mode": "pre_recorded_only",
+            "phrase_slots": {
+                **phrase_slots,
+                "stage:1": {
+                    "slot": "opening",
+                    "role": "character",
+                },
+            },
+        }
+        with self.assertRaises(BatchProductionError) as missing:
+            self.producer.create_plan(
+                self.adventure,
+                pre_recorded_production,
+            )
+        self.assertEqual(
+            missing.exception.code,
+            "pre_recorded_phrase_missing",
+        )
+        self.assertTrue(any(
+            item["slot"] == "opening"
+            and item["character_id"] == "mara_vale"
+            for item in missing.exception.details["missing_phrase_slots"]
+        ))
 
     def test_production_office_ui_exposes_authenticated_relative_batch_flow(self):
         frontend = (
