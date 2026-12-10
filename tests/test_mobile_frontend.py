@@ -282,6 +282,8 @@ const context = {
   batchAdventureFile: null,
   batchProductionFile: null,
   batchAudioScriptFile: null,
+  batchCharacterTtsModel: null,
+  batchOperatorTtsModel: null,
   batchPlan: null,
   batchJob: failed,
   batchRecentJobs: [failed, review],
@@ -296,6 +298,7 @@ const context = {
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   card: (title) => new Element("section", "surface-card", title),
   batchJsonPicker: (title) => new Element("label", "file-picker", title),
+  ttsModelPicker: (title) => new Element("label", "tts-picker", title),
   button: (label, className, action, options = {}) => {
     const element = new Element("button", className, label);
     element.action = action;

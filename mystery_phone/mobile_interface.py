@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.29"
+APPLICATION_VERSION = "0.1.30"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -103,8 +103,49 @@ class MobileInterfaceError(ValueError):
         super().__init__(message)
         self.code = code
         self.status = status
-        self.next_action = next_action
+        self.next_action = next_action or self._default_next_action(code)
         self.details = details or {}
+
+    @staticmethod
+    def _default_next_action(code):
+        if code in {
+            "provider_execution_disabled",
+            "provider_unavailable",
+        }:
+            return (
+                "In Home Assistant, open the BooMyers add-on Configuration and "
+                "check Audio production and Batch audio execution. Confirm the "
+                "provider key is configured, save, and restart the add-on."
+            )
+        if code in {
+            "rate_limited",
+            "provider_rate_limited",
+            "provider_daily_limit",
+        }:
+            return (
+                "Google AI Studio daily limits reset at 8:00 AM UK time / midnight "
+                "Pacific Time. Resume the saved plan after then; completed clips "
+                "stay cached and reuse costs £0.00."
+            )
+        if any(word in code for word in ("adventure", "paused", "pending_action")):
+            return (
+                "Keep the saved adventure unchanged. Use Resume or Replay Scene "
+                "when available; download the Support Report if recovery is still blocked."
+            )
+        if any(word in code for word in ("asset", "audio", "recording", "sound")):
+            return (
+                "Open the Sound Archive, refresh the recording, and enable a valid "
+                "approved asset or choose a replacement."
+            )
+        if "package" in code or "import" in code:
+            return (
+                "Keep the existing adventure unchanged, correct the package, and "
+                "download the Package Import Report before trying again."
+            )
+        return (
+            "Keep the saved game unchanged, check the selected values, and download "
+            "the Support Report if the problem continues."
+        )
 
 
 class BooMyersApplication:
@@ -1141,6 +1182,23 @@ class BooMyersApplication:
 
     def production_office(self):
         """Return spoiler-free links and safeguards for authenticated batch tools."""
+        allowed_models = {
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts",
+        }
+        character_model = self.options.get("character_tts_model")
+        operator_model = self.options.get("operator_tts_model")
+        interval = self.options.get("tts_request_interval_seconds", 6.5)
+        if not isinstance(character_model, str) or character_model not in allowed_models:
+            character_model = "gemini-3.8-flash-tts"
+        if not isinstance(operator_model, str) or operator_model not in allowed_models:
+            operator_model = "gemini-3.8-flash-lite-tts"
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not 0 <= interval <= 30
+        ):
+            interval = 6.5
         return {
             "plan_endpoint": "api/batch-production/plan",
             "jobs_endpoint": "api/batch-production/jobs",
@@ -1151,6 +1209,13 @@ class BooMyersApplication:
                 "api/batch-production/jobs/{job_id}/production-review-report"
             ),
             "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
+            "operator_audition_endpoint": (
+                "api/batch-production/operator-auditions"
+            ),
+            "operator_audition_report_endpoint": (
+                "api/batch-production/operator-auditions/"
+                "{audition_id}/report"
+            ),
             "provider_execution_enabled": provider_execution_enabled(self.options),
             "provider_execution_requires_approval": True,
             "approve_paid_spend_required": True,
@@ -1161,6 +1226,9 @@ class BooMyersApplication:
             "spoiler_free_reports": True,
             "ordinary_gameplay_provider_access": False,
             "special_events_automatically_activated": False,
+            "character_tts_model": character_model,
+            "operator_tts_model": operator_model,
+            "tts_request_interval_seconds": interval,
         }
 
     def _silent_test_fixture(self):

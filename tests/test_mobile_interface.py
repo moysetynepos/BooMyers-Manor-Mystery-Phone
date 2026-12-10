@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mystery_phone import (
@@ -23,7 +24,7 @@ from mystery_phone import (
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
 from mystery_phone.delivery import DeliveryJournal
-from mystery_phone.batch_producer import BatchProducer
+from mystery_phone.batch_producer import BatchProducer, _batch_next_action
 
 
 def _read_wav(path):
@@ -92,6 +93,59 @@ class MobilePublicAccessTests(unittest.TestCase):
         )
         self.assertEqual(
             result["failed_condition"]["field"], "playback_events.stage:2"
+        )
+
+    def test_gameplay_archive_and_production_errors_include_recovery_steps(self):
+        rate_limit = MobileInterfaceError(
+            "provider_rate_limited",
+            "Google AI Studio rejected the speech request.",
+            status=429,
+        )
+        self.assertIn("8:00 AM UK time", rate_limit.next_action)
+        self.assertIn("midnight Pacific Time", rate_limit.next_action)
+        self.assertIn("Resume the saved plan", rate_limit.next_action)
+        self.assertIn(
+            "8:00 AM UK time",
+            _batch_next_action("provider_rate_limited"),
+        )
+        self.assertIn(
+            "Replay Scene",
+            MobileInterfaceError(
+                "paused_adventure_conflict",
+                "The saved adventure is paused.",
+                status=409,
+            ).next_action,
+        )
+
+        response = {}
+        handler = SimpleNamespace(
+            _path=lambda: "/api/audio-library/recordings",
+            _send_json=lambda status, body: response.update(
+                status=status,
+                body=body,
+            ),
+        )
+        audio_management.AudioLibraryManagementHandler._send_error(
+            handler,
+            429,
+            "The speech request was rate limited.",
+            code="provider_rate_limited",
+        )
+        self.assertEqual(response["status"], 429)
+        self.assertIn(
+            "8:00 AM UK time",
+            response["body"]["next_action"],
+        )
+
+        audio_management.AudioLibraryManagementHandler._send_error(
+            handler,
+            404,
+            "The approved recording asset is missing.",
+            code="recording_asset_missing",
+        )
+        self.assertIn(
+            "Open the Sound Archive",
+            response["body"]["next_action"],
         )
 
 

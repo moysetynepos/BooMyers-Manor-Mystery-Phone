@@ -125,6 +125,30 @@ def load_options(options_path=OPTIONS_PATH):
         options.setdefault(name, default)
         if type(options[name]) is not bool:
             raise RuntimeError(f"{name} must be enabled or disabled.")
+    supported_tts_models = {
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
+    }
+    for name, default in (
+        ("character_tts_model", "gemini-3.8-flash-tts"),
+        ("operator_tts_model", "gemini-3.8-flash-lite-tts"),
+    ):
+        options.setdefault(name, default)
+        if not isinstance(options[name], str) or options[name] not in supported_tts_models:
+            raise RuntimeError(
+                f"{name} must be one of the supported Gemini 3.8 speech models."
+            )
+    options.setdefault("tts_request_interval_seconds", 6.5)
+    tts_interval = options["tts_request_interval_seconds"]
+    if (
+        isinstance(tts_interval, bool)
+        or not isinstance(tts_interval, (int, float))
+        or not math.isfinite(tts_interval)
+        or not 0 <= tts_interval <= 30
+    ):
+        raise RuntimeError(
+            "Speech request interval must be from 0 to 30 seconds."
+        )
     options["silent_test_mode"] = False
     for name in (
         "owner_mobile_notification_service",

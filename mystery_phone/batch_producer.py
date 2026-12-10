@@ -47,8 +47,16 @@ else:
 
 MIN_FREE_DISK_BYTES = 2 * 1024**3
 MAX_PROVIDER_REQUESTS = 10000
-MIN_TTS_REQUEST_INTERVAL_SECONDS = 6.5
+DEFAULT_TTS_REQUEST_INTERVAL_SECONDS = 6.5
 TTS_PACING_CHECK_INTERVAL_SECONDS = 0.25
+DEFAULT_CHARACTER_TTS_MODEL = "gemini-3.8-flash-tts"
+DEFAULT_OPERATOR_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+MAX_OPERATOR_AUDITION_REQUESTS = 6
+OPERATOR_AUDITION_PHRASES = (
+    ("opening_greeting", "Good evening. BooMyers Manor speaking. How may I connect your call?"),
+    ("calm_hint", "Take your time, please. The clue is often nearer than it first appears."),
+    ("stage_connection", "I am putting you through now. Please hold the line."),
+)
 TTS_PRICE_PER_MILLION_TEXT_TOKENS = 0.50
 TTS_PRICE_PER_MILLION_AUDIO_TOKENS = 9.00
 TTS_PRICING_SOURCE = "https://cloud.google.com/text-to-speech/pricing"
@@ -92,6 +100,55 @@ MUSIC_DURATION_RANGES = {
 _WORKER_GUARD = threading.Lock()
 
 
+def _batch_next_action(code):
+    if code in {"provider_execution_disabled", "provider_unavailable"}:
+        return (
+            "In Home Assistant, open the BooMyers add-on Configuration and check "
+            "Audio production and Batch audio execution. Confirm the provider key "
+            "is configured, save, and restart the add-on."
+        )
+    if code in {"spend_approval_required", "audition_confirmation_required"}:
+        return (
+            "Review the request count, select the explicit paid-spend confirmation, "
+            "and start only if you approve the cost."
+        )
+    if code in {"rate_limited", "provider_rate_limited"}:
+        return (
+            "Google AI Studio daily limits reset at 8:00 AM UK time / midnight "
+            "Pacific Time. Resume the saved plan after then; completed clips stay "
+            "cached and reuse costs £0.00."
+        )
+    if code in {
+        "offline_asset_missing",
+        "essential_music_missing",
+        "essential_ambience_missing",
+        "sound_archive_asset_missing",
+    }:
+        return (
+            "Open the Sound Archive, refresh the recording, and enable a valid "
+            "approved asset or choose a replacement before creating a new plan."
+        )
+    if code in {
+        "active_adventure_conflict",
+        "adventure_in_progress",
+        "paused_adventure_conflict",
+        "pending_action_recovery_failed",
+    }:
+        return (
+            "Keep the saved adventure unchanged. Use Resume or Replay Scene when "
+            "available; download the Support Report if recovery is still blocked."
+        )
+    if code.endswith("_invalid") or code.endswith("_missing"):
+        return (
+            "Correct the highlighted authored input, then create a fresh network-free "
+            "plan and download its Spoiler-Free Report if the problem remains."
+        )
+    return (
+        "Keep saved work unchanged, download the relevant report, and follow its "
+        "next step before retrying."
+    )
+
+
 class BatchProductionError(ValueError):
     """A safe, actionable authored-script production error."""
 
@@ -100,6 +157,7 @@ class BatchProductionError(ValueError):
         self.code = code
         self.stage = stage
         self.details = details or {}
+        self.next_action = _batch_next_action(code)
 
 
 def _canonical_json(value):
@@ -887,11 +945,16 @@ class BatchProducer:
         execute_provider_factory=None,
         disk_usage=shutil.disk_usage,
         ffmpeg_path=None,
+        options=None,
     ):
         self.library = library
         self.root = Path(data_root).resolve()
         self.batch_root = self.root / "batch_production"
         self.plans_root = self.batch_root / "plans"
+        self.auditions_root = self.batch_root / "auditions"
+        self.audition_reports_root = (
+            self.root / "test-results" / "operator-auditions"
+        )
         self.jobs_root = self.root / "preparation-progress"
         self.cache_root = self.batch_root / "cache"
         self.speech_cache_root = self.batch_root / "speech_cache"
@@ -901,6 +964,8 @@ class BatchProducer:
         for directory in (
             self.batch_root,
             self.plans_root,
+            self.auditions_root,
+            self.audition_reports_root,
             self.jobs_root,
             self.cache_root,
             self.speech_cache_root,
@@ -925,10 +990,80 @@ class BatchProducer:
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
         self._lock = threading.RLock()
         self._worker = None
+        self._audition_lock = threading.RLock()
+        self._audition_worker = None
         self._process_lock_descriptor = None
         self._pause_requested = threading.Event()
         self._cancel_requested = threading.Event()
+        self.configure_options(options or {})
         self._recover_orphans()
+        self._recover_orphan_auditions()
+
+    def configure_options(self, options):
+        if not isinstance(options, dict):
+            raise ValueError("Add-on audio production options must be an object.")
+        character_model = options.get(
+            "character_tts_model",
+            DEFAULT_CHARACTER_TTS_MODEL,
+        )
+        operator_model = options.get(
+            "operator_tts_model",
+            DEFAULT_OPERATOR_TTS_MODEL,
+        )
+        if not isinstance(character_model, str) or character_model not in TTS_MODELS:
+            raise ValueError("The configured character speech model is unsupported.")
+        if not isinstance(operator_model, str) or operator_model not in TTS_MODELS:
+            raise ValueError("The configured Operator speech model is unsupported.")
+        interval = options.get(
+            "tts_request_interval_seconds",
+            DEFAULT_TTS_REQUEST_INTERVAL_SECONDS,
+        )
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, (int, float))
+            or not math.isfinite(interval)
+            or not 0 <= interval <= 30
+        ):
+            raise ValueError(
+                "The speech request interval must be from 0 to 30 seconds."
+            )
+        self.options = dict(options)
+        self.character_tts_model = character_model
+        self.operator_tts_model = operator_model
+        self.tts_request_interval_seconds = float(interval)
+
+    def _selected_tts_models(self, production):
+        legacy_model = production.get("tts_model")
+        if legacy_model is not None and (
+            not isinstance(legacy_model, str) or legacy_model not in TTS_MODELS
+        ):
+            raise BatchProductionError(
+                "tts_model_invalid",
+                "Choose one of the two supported 3.8 speech models.",
+            )
+        character_model = production.get(
+            "character_tts_model",
+            legacy_model or self.character_tts_model,
+        )
+        operator_model = production.get(
+            "operator_tts_model",
+            legacy_model or self.operator_tts_model,
+        )
+        if (
+            not isinstance(character_model, str)
+            or character_model not in TTS_MODELS
+            or not isinstance(operator_model, str)
+            or operator_model not in TTS_MODELS
+        ):
+            raise BatchProductionError(
+                "tts_model_invalid",
+                "Choose one of the two supported 3.8 speech models.",
+            )
+        return character_model, operator_model
+
+    def _tts_model_for_turn(self, turn, production):
+        character_model, operator_model = self._selected_tts_models(production)
+        return operator_model if turn.get("role") == "operator" else character_model
 
     def create_plan(self, adventure, production=None):
         try:
@@ -970,6 +1105,11 @@ class BatchProducer:
                 "production_script_invalid",
                 "Production instructions must be a JSON object.",
             )
+        character_tts_model, operator_tts_model = self._selected_tts_models(
+            production
+        )
+        production["character_tts_model"] = character_tts_model
+        production["operator_tts_model"] = operator_tts_model
         if _contains_guarded_story_material(source, production):
             raise BatchProductionError(
                 "guarded_special_content",
@@ -1042,18 +1182,13 @@ class BatchProducer:
         }
         reusable_by_turn = {}
         speech_cache_by_turn = {}
+        tts_models_by_turn = {}
         invalid_speech_cache_found = False
         offline_assets = production.get("offline_assets", {})
         if not isinstance(offline_assets, dict) or set(offline_assets) - set(required):
             raise BatchProductionError(
                 "offline_asset_map_invalid",
                 "Offline recording references must use required playback events.",
-            )
-        tts_model = production.get("tts_model", "gemini-3.8-flash-tts")
-        if tts_model not in TTS_MODELS:
-            raise BatchProductionError(
-                "tts_model_invalid",
-                "The selected speech model is unsupported.",
             )
         for event_id, turns in scripts.items():
             supplied = offline_assets.get(event_id)
@@ -1100,6 +1235,12 @@ class BatchProducer:
                         asset_id = candidate_id
                 reusable_by_turn[f"{event_id}\0{turn_index}"] = asset_id
                 turn_key = f"{event_id}\0{turn_index}"
+                tts_model = (
+                    operator_tts_model
+                    if turn["role"] == "operator"
+                    else character_tts_model
+                )
+                tts_models_by_turn[turn_key] = tts_model
                 if not asset_id:
                     speech_cache_key = self._speech_cache_key(turn, tts_model)
                     speech_cache = self._read_speech_cache(speech_cache_key)
@@ -1634,10 +1775,11 @@ class BatchProducer:
         flash_tts_audio_tokens = 0
         for event_id, turns in scripts.items():
             for turn_index, turn in enumerate(turns):
+                turn_key = f"{event_id}\0{turn_index}"
                 if (
-                    tts_model == "gemini-3.8-flash-tts"
-                    and not reusable_by_turn.get(f"{event_id}\0{turn_index}")
-                    and f"{event_id}\0{turn_index}" not in speech_cache_by_turn
+                    tts_models_by_turn[turn_key] == "gemini-3.8-flash-tts"
+                    and not reusable_by_turn.get(turn_key)
+                    and turn_key not in speech_cache_by_turn
                 ):
                     flash_tts_text_tokens += max(
                         1,
@@ -1666,6 +1808,7 @@ class BatchProducer:
             "audio_script": authored_audio_script,
             "reusable": reusable_by_turn,
             "speech_cache": speech_cache_by_turn,
+            "tts_models": tts_models_by_turn,
             "offline_assets": offline_assets,
             "music": music_plan,
             "model_counts": counts,
@@ -1712,6 +1855,8 @@ class BatchProducer:
             "provider_calls": 0,
             "network_free": True,
             "report_available": True,
+            "character_tts_model": character_tts_model,
+            "operator_tts_model": operator_tts_model,
         }
         return public
 
@@ -1993,6 +2138,715 @@ class BatchProducer:
     def latest_job(self):
         jobs = self.recent_jobs(limit=1)
         return jobs[0] if jobs else None
+
+    def start_operator_audition(self, mode, *, confirm_paid_spend=False):
+        if not self._provider_execution_available():
+            raise BatchProductionError(
+                "provider_execution_disabled",
+                "Paid audio production is turned off in this installation.",
+                stage="preflight",
+            )
+        if confirm_paid_spend is not True:
+            raise BatchProductionError(
+                "audition_confirmation_required",
+                "Confirm the paid voice audition before any provider request can start.",
+                stage="preflight",
+            )
+        if (
+            not isinstance(mode, str)
+            or mode not in {"lite_only", "side_by_side"}
+        ):
+            raise BatchProductionError(
+                "audition_mode_invalid",
+                "Choose Flash-Lite only or a side-by-side voice comparison.",
+                stage="validation",
+            )
+        if not callable(self.execute_provider_factory) and self.provider is None:
+            raise BatchProductionError(
+                "provider_unavailable",
+                "The approved speech provider is not available.",
+                stage="preflight",
+            )
+        request_models = (
+            ["gemini-3.8-flash-lite-tts"] * len(OPERATOR_AUDITION_PHRASES)
+            if mode == "lite_only"
+            else [
+                model
+                for _phrase_id, _text in OPERATOR_AUDITION_PHRASES
+                for model in (
+                    "gemini-3.8-flash-lite-tts",
+                    "gemini-3.8-flash-tts",
+                )
+            ]
+        )
+        if len(request_models) > MAX_OPERATOR_AUDITION_REQUESTS:
+            raise BatchProductionError(
+                "audition_request_limit_invalid",
+                "The voice audition exceeds its six-request safety limit.",
+                stage="preflight",
+            )
+        if not _WORKER_GUARD.acquire(blocking=False):
+            raise BatchProductionError(
+                "worker_busy",
+                "Another audio production task is already running.",
+                stage="preflight",
+            )
+
+        audition_id = uuid.uuid4().hex
+        items = []
+        for index, (phrase_id, _text) in enumerate(OPERATOR_AUDITION_PHRASES):
+            label = phrase_id.replace("_", " ").capitalize()
+            models = (
+                ("gemini-3.8-flash-lite-tts",)
+                if mode == "lite_only"
+                else (
+                    "gemini-3.8-flash-lite-tts",
+                    "gemini-3.8-flash-tts",
+                )
+            )
+            for model in models:
+                items.append({
+                    "index": len(items),
+                    "phrase_id": phrase_id,
+                    "label": label,
+                    "model": model,
+                    "status": "queued",
+                })
+        state = {
+            "schema_version": 1,
+            "audition_id": audition_id,
+            "mode": mode,
+            "status": "queued",
+            "stage": "queued",
+            "request_limit": len(request_models),
+            "requests_started": 0,
+            "requests_counted": 0,
+            "completed_items": 0,
+            "items": items,
+            "in_flight": None,
+            "cancel_requested": False,
+            "failure": None,
+            "next_action": "The paid Operator voice audition is queued.",
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+        try:
+            with self._audition_lock:
+                self._save_operator_audition(state)
+                self._write_operator_audition_report(state)
+                worker = threading.Thread(
+                    target=self._run_operator_audition,
+                    args=(audition_id,),
+                    name=f"operator-audition-{audition_id[:8]}",
+                    daemon=True,
+                )
+                self._audition_worker = worker
+                worker.start()
+        except Exception:
+            with self._audition_lock:
+                state["status"] = "failed"
+                state["stage"] = "job_start"
+                state["failure"] = {
+                    "code": "audition_job_start_failed",
+                    "error_type": "local_start_failure",
+                    "billing_uncertain": False,
+                }
+                state["next_action"] = (
+                    "No voice request was started. Download the audition report "
+                    "and check local storage before trying again."
+                )
+                state["updated_at"] = time.time()
+                try:
+                    self._save_operator_audition(state)
+                    self._write_operator_audition_report(state)
+                except OSError:
+                    pass
+            _WORKER_GUARD.release()
+            raise BatchProductionError(
+                "audition_job_start_failed",
+                "The voice audition could not be started locally.",
+                stage="job_start",
+            ) from None
+        return self.get_operator_audition(audition_id)
+
+    def _provider_execution_available(self):
+        api_key = self.options.get("gemini_api_key")
+        return (
+            self.options.get("audio_production_enabled") is True
+            and self.options.get("batch_audio_execution_enabled") is True
+            and isinstance(api_key, str)
+            and bool(api_key.strip())
+            and self.options.get("silent_test_mode") is not True
+        )
+
+    def get_operator_audition(self, audition_id):
+        state = self._load_operator_audition(audition_id)
+        if state is None:
+            return None
+        return self._public_operator_audition(state)
+
+    def get_operator_audition_audio(self, audition_id, item_index):
+        if (
+            not isinstance(audition_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", audition_id)
+            or type(item_index) is not int
+            or not 0 <= item_index < MAX_OPERATOR_AUDITION_REQUESTS
+        ):
+            return None
+        state = self._load_operator_audition(audition_id)
+        if state is None:
+            return None
+        item = next(
+            (
+                value for value in state.get("items", [])
+                if isinstance(value, dict)
+                and value.get("index") == item_index
+                and value.get("status") == "completed"
+                and value.get("model") in TTS_MODELS
+            ),
+            None,
+        )
+        if item is None:
+            return None
+        path = self.auditions_root / (
+            f"{audition_id}-{item_index}-{item['model']}-telephone.wav"
+        )
+        maximum_bytes = 8000 * self.library.max_duration_seconds * 2 + 64 * 1024
+        try:
+            with path.open("rb") as audio_file:
+                content = audio_file.read(maximum_bytes + 1)
+        except OSError:
+            return None
+        if (
+            len(content) > maximum_bytes
+            or not self._valid_cached_speech_wav(content)
+        ):
+            return None
+        return content
+
+    def get_operator_audition_report(self, audition_id):
+        if (
+            not isinstance(audition_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", audition_id)
+        ):
+            return None
+        state = self._load_operator_audition(audition_id)
+        if state is None:
+            return None
+        path = self.audition_reports_root / f"{audition_id}.txt"
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    def cancel_operator_audition(self, audition_id):
+        with self._audition_lock:
+            state = self._load_operator_audition(audition_id)
+            if state is None:
+                return None
+            if state.get("status") not in {"queued", "running"}:
+                raise BatchProductionError(
+                    "audition_not_cancellable",
+                    "This voice audition has already finished.",
+                    stage="cancel",
+                )
+            state["cancel_requested"] = True
+            state["stage"] = "cancel_requested"
+            state["next_action"] = (
+                "The audition will stop safely after any voice request already in progress."
+            )
+            state["updated_at"] = time.time()
+            self._save_operator_audition(state)
+            return self._public_operator_audition(state)
+
+    def _run_operator_audition(self, audition_id):
+        last_request_at = None
+        state = None
+        try:
+            with self._audition_lock:
+                state = self._load_operator_audition(audition_id)
+                if state is None:
+                    return
+                state["status"] = "running"
+                state["stage"] = "provider_setup"
+                state["next_action"] = (
+                    "The audition is preparing three fixed Operator phrases."
+                )
+                state["updated_at"] = time.time()
+                self._save_operator_audition(state)
+            provider = self._resolve_execute_provider()
+            client = AudioProviderClient(
+                provider,
+                max_requests=state["request_limit"],
+                on_request_start=lambda count: self._checkpoint_audition_request(
+                    audition_id,
+                    count,
+                ),
+            )
+            for item in state["items"]:
+                if self._audition_cancellation_requested(audition_id):
+                    self._finish_operator_audition(
+                        audition_id,
+                        "cancelled",
+                        "cancelled",
+                        "The audition was stopped safely; completed recordings remain available.",
+                    )
+                    return
+                if last_request_at is not None:
+                    if not self._wait_for_audition_tts_slot(
+                        audition_id,
+                        last_request_at,
+                    ):
+                        self._finish_operator_audition(
+                            audition_id,
+                            "cancelled",
+                            "cancelled",
+                            "The audition was stopped safely; completed recordings remain available.",
+                        )
+                        return
+                phrase = next(
+                    text for phrase_id, text in OPERATOR_AUDITION_PHRASES
+                    if phrase_id == item["phrase_id"]
+                )
+                direction = (
+                    "1940s British GPO switchboard operator; composed, clear, "
+                    "warm and unhurried; short telephone announcement."
+                )
+                try:
+                    audio = client.synthesize_speech(
+                        phrase,
+                        "Kore",
+                        direction=direction,
+                        model=item["model"],
+                    )
+                except ProviderAudioError:
+                    raise
+                except Exception:
+                    raise BillingUncertainTimeoutError(
+                        "The provider adapter failed after a request may have been sent.",
+                        code="provider_error",
+                    ) from None
+                if not isinstance(audio, bytes) or not audio:
+                    raise BillingUncertainTimeoutError(
+                        "The provider returned no complete voice recording.",
+                        code="incomplete_stream",
+                    )
+                with self._audition_lock:
+                    state = self._load_operator_audition(audition_id)
+                    if state is None:
+                        raise BatchProductionError(
+                            "audition_checkpoint_missing",
+                            "The audition checkpoint could not be found.",
+                            stage="checkpoint",
+                        )
+                    state["in_flight"] = None
+                    state["stage"] = "audio_conversion"
+                    state["updated_at"] = time.time()
+                    self._save_operator_audition(state)
+                master = (
+                    audio_mixer._master_wav_bytes(
+                        audio_mixer._read_master_wav(audio)
+                    )
+                    if audio.startswith(b"RIFF")
+                    else _pcm_to_wav(audio)
+                )
+                if not self._valid_cached_master_wav(master):
+                    raise BatchProductionError(
+                        "audition_audio_invalid",
+                        "The returned voice recording did not pass audio checks.",
+                        stage="audio_validation",
+                    )
+                master_path = self.auditions_root / (
+                    f"{audition_id}-{item['index']}-{item['model']}-master.wav"
+                )
+                _atomic_write(master_path, master)
+                telephone, quality = self._telephone_derivative(master)
+                if (
+                    not self._valid_cached_speech_wav(telephone)
+                    or quality.get("status") != "valid"
+                    or not self._quality_is_acceptable(quality)
+                ):
+                    raise BatchProductionError(
+                        "telephone_conversion_failed",
+                        "A telephone-quality recording could not be validated.",
+                        stage="telephone_conversion",
+                    )
+                telephone_path = self.auditions_root / (
+                    f"{audition_id}-{item['index']}-{item['model']}-telephone.wav"
+                )
+                _atomic_write(telephone_path, telephone)
+                with self._audition_lock:
+                    state = self._load_operator_audition(audition_id)
+                    if state is None:
+                        raise BatchProductionError(
+                            "audition_checkpoint_missing",
+                            "The audition checkpoint could not be found.",
+                            stage="checkpoint",
+                        )
+                    current_item = state["items"][item["index"]]
+                    current_item["status"] = "completed"
+                    current_item["quality"] = {
+                        "status": quality.get("status"),
+                        "peak_dbfs": quality.get("peak_dbfs"),
+                        "rms_dbfs": quality.get("rms_dbfs"),
+                    }
+                    state["completed_items"] += 1
+                    state["in_flight"] = None
+                    state["stage"] = "voice_audition"
+                    state["updated_at"] = time.time()
+                    self._save_operator_audition(state)
+                last_request_at = state.get("last_request_at")
+                if self._audition_cancellation_requested(audition_id):
+                    self._finish_operator_audition(
+                        audition_id,
+                        "cancelled",
+                        "cancelled",
+                        "The audition was stopped safely; completed recordings remain available.",
+                    )
+                    return
+            self._finish_operator_audition(
+                audition_id,
+                "completed",
+                "completed",
+                "Play the saved recordings below to compare the Operator voice.",
+            )
+        except ProviderAudioError as error:
+            if error.code == "audition_cancelled":
+                self._finish_operator_audition(
+                    audition_id,
+                    "cancelled",
+                    "cancelled",
+                    "The audition was stopped safely; completed recordings remain available.",
+                )
+                return
+            uncertain = error.billing_uncertain
+            rate_limited = error.code == "rate_limited" and error.status_code == 429
+            failure_code = (
+                "provider_rate_limited" if rate_limited else error.code
+            )
+            status = "rate_limited" if rate_limited else (
+                "billing_uncertain" if uncertain else "failed"
+            )
+            next_action = (
+                _batch_next_action("provider_rate_limited")
+                if rate_limited
+                else (
+                    "Do not repeat this uncertain voice request. Review the saved "
+                    "audition report; completed recordings are preserved."
+                    if uncertain
+                    else _batch_next_action(failure_code)
+                )
+            )
+            self._fail_operator_audition(
+                audition_id,
+                status,
+                failure_code,
+                "provider_request",
+                next_action,
+                error_type=type(error).__name__,
+                provider_http_status=error.status_code,
+                billing_uncertain=uncertain,
+            )
+        except BatchProductionError as error:
+            self._fail_operator_audition(
+                audition_id,
+                "failed",
+                error.code,
+                error.stage,
+                (
+                    "Review the saved audition report. Previously completed "
+                    "recordings and the returned master are preserved."
+                ),
+                error_type=type(error).__name__,
+                billing_uncertain=False,
+            )
+        except Exception as error:
+            state = self._load_operator_audition(audition_id)
+            uncertain = bool(state and state.get("in_flight") is not None)
+            self._fail_operator_audition(
+                audition_id,
+                "billing_uncertain" if uncertain else "failed",
+                "local_audition_failure",
+                "local_processing",
+                (
+                    "Do not repeat a possibly billed voice request. Download the "
+                    "audition report; completed recordings are preserved."
+                    if uncertain
+                    else "Download the audition report and check local storage before trying again."
+                ),
+                error_type=type(error).__name__,
+                billing_uncertain=uncertain,
+            )
+        finally:
+            with self._audition_lock:
+                self._audition_worker = None
+            _WORKER_GUARD.release()
+
+    def _checkpoint_audition_request(self, audition_id, request_count):
+        with self._audition_lock:
+            state = self._load_operator_audition(audition_id)
+            if state is None:
+                raise ValueError("The audition checkpoint is unavailable.")
+            if state.get("cancel_requested") is True:
+                raise ProviderAudioError(
+                    "audition_cancelled",
+                    "The audition was cancelled before another voice request started.",
+                )
+            item = next(
+                (
+                    value for value in state["items"]
+                    if value.get("status") == "queued"
+                ),
+                None,
+            )
+            if item is None or request_count > state["request_limit"]:
+                raise ProviderAudioError(
+                    "audition_request_limit_invalid",
+                    "The audition request ceiling was reached; no extra request was sent.",
+                )
+            started_at = time.time()
+            item["status"] = "in_progress"
+            state["requests_started"] = request_count
+            state["requests_counted"] = request_count
+            state["in_flight"] = {
+                "item_index": item["index"],
+                "started_at": started_at,
+            }
+            state["last_request_at"] = started_at
+            state["stage"] = "provider_request"
+            state["updated_at"] = started_at
+            self._save_operator_audition(state)
+
+    def _audition_cancellation_requested(self, audition_id):
+        with self._audition_lock:
+            state = self._load_operator_audition(audition_id)
+            return state is None or state.get("cancel_requested") is True
+
+    def _wait_for_audition_tts_slot(self, audition_id, last_request_at):
+        while True:
+            if self._audition_cancellation_requested(audition_id):
+                return False
+            elapsed = max(0.0, time.time() - last_request_at)
+            remaining = max(0.0, self.tts_request_interval_seconds - elapsed)
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, TTS_PACING_CHECK_INTERVAL_SECONDS))
+
+    def _finish_operator_audition(
+        self,
+        audition_id,
+        status,
+        outcome,
+        next_action,
+    ):
+        with self._audition_lock:
+            state = self._load_operator_audition(audition_id)
+            if state is None:
+                return
+            state["status"] = status
+            state["outcome"] = outcome
+            state["stage"] = status
+            state["in_flight"] = None
+            state["next_action"] = next_action
+            state["updated_at"] = time.time()
+            self._save_operator_audition(state)
+            self._write_operator_audition_report(state)
+
+    def _fail_operator_audition(
+        self,
+        audition_id,
+        status,
+        code,
+        stage,
+        next_action,
+        *,
+        error_type,
+        billing_uncertain,
+        provider_http_status=None,
+    ):
+        with self._audition_lock:
+            state = self._load_operator_audition(audition_id)
+            if state is None:
+                return
+            in_flight = state.get("in_flight")
+            state["status"] = status
+            state["outcome"] = status
+            state["stage"] = stage
+            state["failure"] = {
+                "code": code,
+                "stage": stage,
+                "error_type": error_type,
+                "billing_uncertain": billing_uncertain,
+                "provider_http_status": (
+                    provider_http_status
+                    if type(provider_http_status) is int
+                    else None
+                ),
+                "in_flight_item": (
+                    in_flight.get("item_index")
+                    if isinstance(in_flight, dict)
+                    and type(in_flight.get("item_index")) is int
+                    else None
+                ),
+            }
+            state["in_flight"] = None
+            state["next_action"] = next_action
+            state["updated_at"] = time.time()
+            self._save_operator_audition(state)
+            self._write_operator_audition_report(state)
+
+    def _public_operator_audition(self, state):
+        audition_id = state["audition_id"]
+        report_path = self.audition_reports_root / f"{audition_id}.txt"
+        items = []
+        for item in state.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            result = {
+                "index": item["index"],
+                "label": item["label"],
+                "model": item["model"],
+                "status": item["status"],
+            }
+            if item.get("status") == "completed":
+                result["audio_url"] = (
+                    f"api/batch-production/operator-auditions/"
+                    f"{audition_id}/audio/{item['index']}"
+                )
+            items.append(result)
+        return {
+            "audition_id": audition_id,
+            "mode": state.get("mode"),
+            "status": state.get("status"),
+            "stage": state.get("stage"),
+            "requests_started": state.get("requests_started", 0),
+            "requests_counted": state.get("requests_counted", 0),
+            "request_limit": state.get("request_limit", 0),
+            "completed_items": state.get("completed_items", 0),
+            "total_items": len(items),
+            "items": items,
+            "failure": copy.deepcopy(state.get("failure")),
+            "next_action": state.get("next_action"),
+            "report_available": report_path.is_file(),
+            "report_endpoint": (
+                f"api/batch-production/operator-auditions/"
+                f"{audition_id}/report"
+                if report_path.is_file()
+                else None
+            ),
+        }
+
+    def _save_operator_audition(self, state):
+        state["updated_at"] = time.time()
+        path = self.auditions_root / f"{state['audition_id']}.json"
+        _atomic_write(path, _canonical_json(state))
+
+    def _load_operator_audition(self, audition_id):
+        if (
+            not isinstance(audition_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", audition_id)
+        ):
+            return None
+        path = self.auditions_root / f"{audition_id}.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(state, dict)
+            or state.get("schema_version") != 1
+            or state.get("audition_id") != audition_id
+            or state.get("mode") not in {"lite_only", "side_by_side"}
+            or not isinstance(state.get("items"), list)
+            or len(state["items"]) not in {3, 6}
+        ):
+            return None
+        return state
+
+    def _write_operator_audition_report(self, state):
+        failure = state.get("failure")
+        lines = [
+            "BooMyers Operator Voice Audition",
+            f"Outcome: {str(state.get('outcome') or state.get('status')).upper()}",
+            f"Audition: {state.get('audition_id')}",
+            f"Mode: {state.get('mode')}",
+            f"Stage: {state.get('stage')}",
+            f"Requests planned: {state.get('request_limit', 0)}",
+            f"Requests started: {state.get('requests_started', 0)}",
+            f"Requests counted against the hard limit: {state.get('requests_counted', 0)}",
+            f"Completed recordings: {state.get('completed_items', 0)} / {len(state.get('items', []))}",
+            "Voice: Kore (Operator only)",
+            "Provider calls: only explicitly confirmed requests",
+        ]
+        for item in state.get("items", []):
+            if isinstance(item, dict):
+                lines.append(
+                    f"Recording {item.get('index')}: {item.get('label')} "
+                    f"model={item.get('model')} status={item.get('status')}"
+                )
+        if isinstance(failure, dict):
+            lines.extend([
+                f"Failure code: {failure.get('code', 'unknown')}",
+                f"Failure stage: {failure.get('stage', 'unknown')}",
+                f"Error type: {failure.get('error_type', 'unknown')}",
+                f"Billing uncertain: {failure.get('billing_uncertain') is True}",
+            ])
+            if type(failure.get("provider_http_status")) is int:
+                lines.append(
+                    f"Provider HTTP status: {failure['provider_http_status']}"
+                )
+        lines.extend([
+            "Puzzle answers and ordinary gameplay data: not used.",
+            f"What to do next: {state.get('next_action') or 'Review the saved recordings.'}",
+            "",
+        ])
+        _atomic_write(
+            self.audition_reports_root / f"{state['audition_id']}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _recover_orphan_auditions(self):
+        for path in self.auditions_root.glob("*.json"):
+            audition_id = path.stem
+            state = self._load_operator_audition(audition_id)
+            if state is None or state.get("status") not in {"queued", "running"}:
+                continue
+            in_flight = state.get("in_flight")
+            uncertain = isinstance(in_flight, dict)
+            state["status"] = (
+                "billing_uncertain"
+                if uncertain
+                else "cancelled"
+                if state.get("cancel_requested") is True
+                else "failed"
+            )
+            state["outcome"] = state["status"]
+            state["stage"] = "restart_recovery"
+            state["failure"] = {
+                "code": (
+                    "billing_uncertain_after_restart"
+                    if uncertain
+                    else "audition_interrupted_by_restart"
+                ),
+                "stage": "restart_recovery",
+                "error_type": "process_restart",
+                "billing_uncertain": uncertain,
+                "provider_http_status": None,
+                "in_flight_item": (
+                    in_flight.get("item_index")
+                    if isinstance(in_flight, dict)
+                    else None
+                ),
+            }
+            state["in_flight"] = None
+            state["next_action"] = (
+                "Do not repeat the possibly billed request. Download the audition "
+                "report; any completed recordings remain available."
+                if uncertain
+                else "The interrupted audition did not start another request. Review the report before starting a new one."
+            )
+            self._save_operator_audition(state)
+            self._write_operator_audition_report(state)
 
     def pause_job(self, job_id):
         job = self._load_job(job_id)
@@ -2593,11 +3447,10 @@ class BatchProducer:
                 job["stage"] = "rate_limited"
                 job["outcome"] = "rate_limited"
                 job["next_action"] = (
-                    "The provider rejected this request with HTTP 429. "
-                    "Wait for the rate-limit window to clear, then resume with "
-                    "fresh approval for this plan; completed audio is cached "
-                    "and the rejected request does not count against the "
-                    "approved request ceiling."
+                    "Google AI Studio daily limits reset at 8:00 AM UK time / "
+                    "midnight Pacific Time. Resume this saved plan after then "
+                    "with fresh approval; completed clips stay cached and reuse "
+                    "costs £0.00. A fresh plan also reuses matching cached clips."
                 )
             elif error.billing_uncertain:
                 job["status"] = "billing_uncertain"
@@ -2979,10 +3832,9 @@ class BatchProducer:
                             "speech_cache_key_sha256": speech_cache["key_sha256"],
                         }
                     else:
-                        model = production.get(
-                            "tts_model",
-                            "gemini-3.8-flash-tts",
-                        )
+                        model = descriptor.get("tts_models", {}).get(turn_key)
+                        if model not in TTS_MODELS:
+                            model = self._tts_model_for_turn(turn, production)
                         audio = self._get_or_create_audio(
                             job,
                             descriptor,
@@ -3140,7 +3992,10 @@ class BatchProducer:
         ):
             return True
         elapsed = max(0.0, time.time() - last_request_at)
-        remaining = max(0.0, MIN_TTS_REQUEST_INTERVAL_SECONDS - elapsed)
+        remaining = max(
+            0.0,
+            self.tts_request_interval_seconds - elapsed,
+        )
         while remaining > 0:
             if self._pause_or_cancel(job):
                 return False

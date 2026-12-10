@@ -29,6 +29,7 @@ from mystery_phone.batch_producer import (
     _case_script,
     _sha256,
     _safe_asset_audio,
+    _WORKER_GUARD,
 )
 from mystery_phone.prepared_fixture import build_fixture_package
 from mystery_phone.provider_audio import (
@@ -662,6 +663,8 @@ class BatchProducerTests(unittest.TestCase):
 
     def test_music_duration_model_cost_and_essential_sfx_guard(self):
         production = {
+            "character_tts_model": "gemini-3.8-flash-tts",
+            "operator_tts_model": "gemini-3.8-flash-tts",
             "music_cues": [
                 {
                     "event_id": "opening",
@@ -1123,8 +1126,18 @@ class BatchProducerTests(unittest.TestCase):
         stored["revisions"][-1]["technical_metadata"]["approval_status"] = "approved"
         self.library._write_catalog(catalog)
         plan = self.producer.create_plan(adventure, production)
-        self.assertEqual(plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"], 1)
-        self.assertEqual(plan["model_counts"]["gemini-3.8-flash-tts"]["billable"], 27)
+        self.assertEqual(
+            plan["model_counts"]["gemini-3.8-flash-lite-tts"]["reuse"],
+            1,
+        )
+        self.assertEqual(
+            plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
+            16,
+        )
+        self.assertEqual(
+            plan["model_counts"]["gemini-3.8-flash-lite-tts"]["billable"],
+            11,
+        )
 
     def test_local_layer_assets_require_explicit_approval(self):
         class FakeLibrary:
@@ -1316,7 +1329,7 @@ class BatchProducerTests(unittest.TestCase):
         with (
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
             patch.object(provider, "generate_music", return_value=_test_wav()),
-            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
         ):
             queued = self.producer.start_job(
                 plan["plan_hash"],
@@ -1360,10 +1373,7 @@ class BatchProducerTests(unittest.TestCase):
         with (
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
             patch.object(provider, "generate_music", return_value=_test_wav()),
-            patch(
-                "mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS",
-                0,
-            ),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
         ):
             queued = self.producer.start_job(
                 plan["plan_hash"],
@@ -1378,13 +1388,21 @@ class BatchProducerTests(unittest.TestCase):
             self.assertGreater(first_plan_calls, 0)
 
             next_plan = self.producer.create_plan(self.adventure)
+            for model in TTS_MODELS:
+                self.assertEqual(
+                    next_plan["model_counts"][model]["reuse"],
+                    plan["model_counts"][model]["billable"],
+                )
+                self.assertEqual(
+                    next_plan["model_counts"][model]["billable"],
+                    0,
+                )
             self.assertEqual(
-                next_plan["model_counts"]["gemini-3.8-flash-tts"]["reuse"],
+                sum(
+                    next_plan["model_counts"][model]["reuse"]
+                    for model in TTS_MODELS
+                ),
                 first_plan_calls,
-            )
-            self.assertEqual(
-                next_plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
-                0,
             )
             self.assertEqual(next_plan["request_count"], 0)
             descriptor = self.producer._load_plan(next_plan["plan_hash"])
@@ -1513,6 +1531,10 @@ class BatchProducerTests(unittest.TestCase):
                 self.assertEqual(provider.timeout_seconds, expected)
 
     def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
+        self.assertEqual(self.producer.tts_request_interval_seconds, 6.5)
+        self.producer.configure_options({
+            "tts_request_interval_seconds": 2.25,
+        })
         plan = self.producer.create_plan(self.adventure)
         provider = GeminiAudioProvider()
         speech_calls = 0
@@ -1587,7 +1609,7 @@ class BatchProducerTests(unittest.TestCase):
                 duration=3,
                 job_provider=client,
             )
-        self.assertAlmostEqual(sum(slept), 6.5, places=2)
+        self.assertAlmostEqual(sum(slept), 2.25, places=2)
         self.assertEqual(speech_calls, 2)
         self.assertEqual(music_calls, 1)
 
@@ -1665,6 +1687,292 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(job["status"], "paused")
         self.assertTrue(self.producer.get_report(job["job_id"]))
 
+    def test_operator_and_character_models_route_separately_and_scope_cache_keys(self):
+        flash = "gemini-3.8-flash-tts"
+        lite = "gemini-3.8-flash-lite-tts"
+        self.assertEqual(TTS_MODELS, {flash, lite})
+        plan = self.producer.create_plan(
+            self.adventure,
+            {
+                "character_tts_model": lite,
+                "operator_tts_model": flash,
+            },
+        )
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        roles = set()
+        turn_keys = {}
+        for event_id, turns in descriptor["script"].items():
+            for turn_index, turn in enumerate(turns):
+                turn_key = f"{event_id}\0{turn_index}"
+                roles.add(turn["role"])
+                turn_keys[turn["role"]] = (turn, turn_key)
+                expected_model = (
+                    flash if turn["role"] == "operator" else lite
+                )
+                self.assertEqual(
+                    descriptor["tts_models"][turn_key],
+                    expected_model,
+                )
+        self.assertIn("operator", roles)
+        self.assertTrue(roles - {"operator"})
+
+        operator_turn, _operator_key = turn_keys["operator"]
+        flash_cache_key = self.producer._speech_cache_key(operator_turn, flash)
+        lite_cache_key = self.producer._speech_cache_key(operator_turn, lite)
+        self.assertNotEqual(flash_cache_key, lite_cache_key)
+
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(
+                self.adventure,
+                {"operator_tts_model": "gemini-2.5-flash-tts"},
+            )
+        self.assertEqual(raised.exception.code, "tts_model_invalid")
+        with self.assertRaises(ValueError):
+            self.producer.configure_options({
+                "character_tts_model": "gemini-2.5-flash-tts",
+            })
+
+    def test_operator_audition_checkpoint_cancellation_is_clean_and_reported(self):
+        audition_id = "f" * 32
+        items = [{
+            "index": index,
+            "phrase_id": "opening_greeting",
+            "label": "Opening greeting",
+            "model": "gemini-3.8-flash-lite-tts",
+            "status": "queued",
+        } for index in range(3)]
+        self.producer.configure_options({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": True,
+            "gemini_api_key": "offline-test-only",
+            "tts_request_interval_seconds": 0,
+        })
+        self.producer._save_operator_audition({
+            "schema_version": 1,
+            "audition_id": audition_id,
+            "mode": "lite_only",
+            "status": "queued",
+            "stage": "queued",
+            "request_limit": 3,
+            "requests_started": 0,
+            "requests_counted": 0,
+            "completed_items": 0,
+            "items": items,
+            "in_flight": None,
+            "cancel_requested": True,
+            "failure": None,
+            "next_action": "The audition was cancelled before it began.",
+        })
+        provider = GeminiAudioProvider()
+        self.producer.execute_provider_factory = lambda: provider
+        with (
+            patch.object(provider, "synthesize_speech") as synthesize,
+            patch.object(
+                self.producer,
+                "_audition_cancellation_requested",
+                return_value=False,
+            ),
+            patch(
+                "mystery_phone.batch_producer._WORKER_GUARD",
+                _WORKER_GUARD,
+            ),
+        ):
+            _WORKER_GUARD.acquire()
+            self.producer._run_operator_audition(audition_id)
+        synthesize.assert_not_called()
+
+        saved = self.producer._load_operator_audition(audition_id)
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertEqual(saved["requests_started"], 0)
+        self.assertEqual(saved["requests_counted"], 0)
+        self.assertIsNone(saved["failure"])
+        report = self.producer.get_operator_audition_report(audition_id)
+        self.assertIn(b"Outcome: CANCELLED", report)
+
+    def test_operator_audition_requires_gates_and_serves_validated_ingress_audio(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": False,
+            "gemini_api_key": "offline-test-only",
+            "tts_request_interval_seconds": 0,
+        }
+        management_server = AudioLibraryManagementServer(
+            ("127.0.0.1", 0),
+            AudioLibraryManagementHandler,
+            self.library,
+            object(),
+            options,
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=self.producer,
+        )
+        provider_calls = []
+        provider = GeminiAudioProvider()
+
+        def synthesize(text, voice, direction="", model=None):
+            provider_calls.append((text, voice, model))
+            return _test_speech_pcm()
+
+        synthesize_patch = patch.object(
+            provider,
+            "synthesize_speech",
+            side_effect=synthesize,
+        )
+        synthesize_patch.start()
+        self.addCleanup(synthesize_patch.stop)
+        self.producer.execute_provider_factory = lambda: provider
+        server_thread = threading.Thread(
+            target=management_server.serve_forever,
+            daemon=True,
+        )
+        server_thread.start()
+        self.addCleanup(management_server.server_close)
+        self.addCleanup(server_thread.join, 3)
+        self.addCleanup(management_server.shutdown)
+        ingress_path = "/api/hassio_ingress/" + ("c" * 24)
+        base_url = (
+            f"http://127.0.0.1:{management_server.server_port}"
+            f"{ingress_path}"
+        )
+
+        def request(method, path, payload=None, *, authenticated=True):
+            headers = {}
+            if authenticated:
+                headers["X-Ingress-Path"] = ingress_path
+            data = None
+            if payload is not None:
+                headers.update({
+                    "Content-Type": "application/json",
+                    "X-BooMyers-Request": "same-origin",
+                })
+                data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                base_url + path,
+                data=data,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    return response.status, response.read(), response.headers
+            except urllib.error.HTTPError as error:
+                return error.code, error.read(), error.headers
+
+        route = "/api/batch-production/operator-auditions"
+        status, body, _headers = request(
+            "POST",
+            route,
+            {"mode": "lite_only", "confirm_paid_spend": True},
+            authenticated=False,
+        )
+        self.assertEqual(status, 403)
+
+        status, body, _headers = request(
+            "POST",
+            route,
+            {"mode": "lite_only", "confirm_paid_spend": True},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["code"], "provider_execution_disabled")
+        self.assertEqual(provider_calls, [])
+
+        options["batch_audio_execution_enabled"] = True
+        self.producer.configure_options(options)
+        status, body, _headers = request(
+            "POST",
+            route,
+            {"mode": [], "confirm_paid_spend": True},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(body)["code"], "audition_mode_invalid")
+        self.assertEqual(provider_calls, [])
+
+        status, body, _headers = request(
+            "POST",
+            route,
+            {"mode": "lite_only", "confirm_paid_spend": False},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(
+            json.loads(body)["code"],
+            "audition_confirmation_required",
+        )
+        self.assertEqual(provider_calls, [])
+
+        def run_audition(mode, expected_requests):
+            status, body, _headers = request(
+                "POST",
+                route,
+                {"mode": mode, "confirm_paid_spend": True},
+            )
+            self.assertEqual(status, 202, body)
+            audition = json.loads(body)
+            status_path = f"{route}/{audition['audition_id']}"
+            for _attempt in range(1000):
+                status, body, _headers = request("GET", status_path)
+                self.assertEqual(status, 200)
+                audition = json.loads(body)
+                if audition["status"] not in {"queued", "running"}:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(audition["status"], "completed", audition)
+            self.assertEqual(audition["requests_counted"], expected_requests)
+            self.assertEqual(audition["request_limit"], expected_requests)
+            self.assertEqual(audition["completed_items"], expected_requests)
+            for _attempt in range(1000):
+                if not _WORKER_GUARD.locked():
+                    break
+                time.sleep(0.01)
+            self.assertFalse(_WORKER_GUARD.locked())
+            return audition
+
+        lite = run_audition("lite_only", 3)
+        self.assertTrue(all(
+            model == "gemini-3.8-flash-lite-tts"
+            for _text, _voice, model in provider_calls[:3]
+        ))
+        comparison = run_audition("side_by_side", 6)
+        self.assertEqual(
+            [model for _text, _voice, model in provider_calls[3:]],
+            [
+                model
+                for _phrase in range(3)
+                for model in (
+                    "gemini-3.8-flash-lite-tts",
+                    "gemini-3.8-flash-tts",
+                )
+            ],
+        )
+        self.assertEqual(len(provider_calls), 9)
+
+        for audition in (lite, comparison):
+            self.assertTrue(audition["report_available"])
+            self.assertEqual(
+                len([item for item in audition["items"] if item["status"] == "completed"]),
+                audition["completed_items"],
+            )
+        audio_path = "/" + lite["items"][0]["audio_url"]
+        status, content, headers = request("GET", audio_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(int(headers["Content-Length"]), len(content))
+        self.assertIn("inline", headers["Content-Disposition"])
+        with wave.open(io.BytesIO(content), "rb") as wav_file:
+            self.assertEqual(wav_file.getnchannels(), 1)
+            self.assertEqual(wav_file.getsampwidth(), 2)
+            self.assertEqual(wav_file.getframerate(), 8000)
+            self.assertGreater(wav_file.getnframes(), 0)
+        self.assertTrue(
+            (self.root / "batch" / "batch_production" / "auditions").is_dir()
+        )
+        self.assertTrue(
+            (
+                self.root
+                / "batch"
+                / "test-results"
+                / "operator-auditions"
+            ).is_dir()
+        )
+
     def test_http_429_pauses_and_resumes_without_repeating_cached_audio(self):
         provider = GeminiAudioProvider()
         speech_calls = 0
@@ -1722,7 +2030,8 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(paused["requests_started"], 11)
             self.assertEqual(paused["completed_items"], 10)
             self.assertEqual(speech_calls + music_calls, 11)
-            self.assertIn("HTTP 429", paused["next_action"])
+            self.assertIn("8:00 AM UK time", paused["next_action"])
+            self.assertIn("midnight Pacific Time", paused["next_action"])
             self.assertFalse(
                 (
                     self.root
@@ -2167,7 +2476,7 @@ class BatchProducerTests(unittest.TestCase):
                 "mix_authored_script",
                 wraps=audio_mixer.mix_authored_script,
             ) as mixer,
-            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
         ):
             queued = self.producer.start_job(
                 plan["plan_hash"],
@@ -2186,7 +2495,10 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertEqual(
             calls,
-            plan["model_counts"]["gemini-3.8-flash-tts"]["billable"],
+            sum(
+                plan["model_counts"][model]["billable"]
+                for model in TTS_MODELS
+            ),
         )
         self.assertEqual(music.call_count, 2)
         self.assertEqual(
@@ -2399,18 +2711,21 @@ class BatchProducerTests(unittest.TestCase):
         )
         event_id = descriptor["events"][0]
         turn = descriptor["script"][event_id][0]
-        model = descriptor["production"].get(
-            "tts_model",
-            "gemini-3.8-flash-tts",
-        )
+        model = descriptor["tts_models"][f"{event_id}\0{0}"]
         speech_pcm = _test_speech_pcm()
 
-        def cache_signature(event_id, turn_index, turn, provider_kind):
+        def cache_signature(
+            event_id,
+            turn_index,
+            turn,
+            provider_kind,
+            selected_model,
+        ):
             return _sha256(_canonical_json({
                 "plan_hash": plan["plan_hash"],
                 "provider_kind": provider_kind,
                 "item_key": f"speech:{event_id}:{turn_index}",
-                "model": model,
+                "model": selected_model,
                 "text": turn["text"],
                 "voice": turn["voice_id"],
                 "direction": turn["performance_direction"],
@@ -2432,16 +2747,24 @@ class BatchProducerTests(unittest.TestCase):
             direction=turn["performance_direction"],
             model=model,
         )
-        legacy_signature = cache_signature(event_id, 0, turn, "provider")
+        legacy_signature = cache_signature(
+            event_id,
+            0,
+            turn,
+            "provider",
+            model,
+        )
         seed_cache(legacy_signature, mock_audio)
 
         reused_event_id = descriptor["events"][1]
         reused_turn = descriptor["script"][reused_event_id][0]
+        reused_model = descriptor["tts_models"][f"{reused_event_id}\0{0}"]
         reused_legacy_signature = cache_signature(
             reused_event_id,
             0,
             reused_turn,
             "provider",
+            reused_model,
         )
         seed_cache(reused_legacy_signature, speech_pcm)
 
@@ -2463,7 +2786,7 @@ class BatchProducerTests(unittest.TestCase):
         with (
             patch.object(provider, "synthesize_speech", side_effect=synthesize),
             patch.object(provider, "generate_music", side_effect=generate_music),
-            patch("mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS", 0),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
         ):
             executed = self.producer.start_job(
                 plan["plan_hash"],
@@ -2496,7 +2819,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIs(self.producer.provider, mock_provider)
         self.assertEqual(
             self.producer._read_cache(
-                cache_signature(event_id, 0, turn, "gemini-v1")
+                cache_signature(event_id, 0, turn, "gemini-v1", model)
             ),
             speech_pcm,
         )
@@ -2506,7 +2829,7 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertEqual(
             self.producer._read_cache(
-                cache_signature(event_id, 0, turn, "mock")
+                cache_signature(event_id, 0, turn, "mock", model)
             ),
             _pcm_to_wav(mock_audio),
         )
@@ -3072,10 +3395,7 @@ class BatchProducerTests(unittest.TestCase):
                     return_value=_test_speech_pcm(),
                 ),
                 patch.object(provider, "generate_music", return_value=_test_wav()),
-                patch(
-                    "mystery_phone.batch_producer.MIN_TTS_REQUEST_INTERVAL_SECONDS",
-                    0,
-                ),
+                patch.object(producer, "tts_request_interval_seconds", 0),
             ):
                 producer.execute_provider_factory = lambda: provider
                 status, body = request(
@@ -3157,9 +3477,10 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("function resumeBatchJob", frontend)
         self.assertIn("Requests counted against approved limit", frontend)
         self.assertIn(
-            "The provider rejected the last request with HTTP 429.",
+            "Google AI Studio has reached its current speech-request limit.",
             frontend,
         )
+        self.assertIn("8:00 AM UK time / midnight Pacific Time", frontend)
         self.assertIn("approve_paid_spend", frontend)
         self.assertIn("max_requests", frontend)
         self.assertIn("max_provider_requests", frontend)
