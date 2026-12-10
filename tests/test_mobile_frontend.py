@@ -298,7 +298,6 @@ const context = {
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   card: (title) => new Element("section", "surface-card", title),
   batchJsonPicker: (title) => new Element("label", "file-picker", title),
-  ttsModelPicker: (title) => new Element("label", "tts-picker", title),
   button: (label, className, action, options = {}) => {
     const element = new Element("button", className, label);
     element.action = action;
@@ -323,6 +322,7 @@ const context = {
     links.push(link);
     return link;
   },
+  resumeBatchJob: () => {},
   createBatchPlan: () => {},
   clearTimeout: () => {},
 };
@@ -331,8 +331,9 @@ context.renderProduction = () => {
   vm.runInContext("renderBatchProduction();", context, { timeout: 1000 });
 };
 vm.createContext(context);
+const ttsModelPicker = __TTS_MODEL_PICKER__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${ttsModelPicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.equal(selectors[0].label, "Saved production job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Saved production job");
@@ -360,7 +361,48 @@ assert.ok(links.some((link) =>
   link.textContent === "Download Prepared Package"
   && link.href === review.package_endpoint
 ));
+let modelGroups = walk(app).filter((element) =>
+  element.className === "segmented-control tts-model-choices"
+);
+assert.deepEqual(
+  modelGroups.map((group) => group.attributes["aria-label"]),
+  ["Story character speech model", "Operator (Kore) speech model"],
+);
+for (const [index, group] of modelGroups.entries()) {
+  assert.equal(group.attributes.role, "group");
+  assert.deepEqual(group.children.map((option) => option.textContent), [
+    "3.8 Flash",
+    "3.8 Flash-Lite",
+  ]);
+  assert.deepEqual(group.children.map((option) => option.attributes["aria-pressed"]), [
+    index === 0 ? "true" : "false",
+    index === 0 ? "false" : "true",
+  ]);
+  assert.ok(group.children.every((option) => option.className === "segment-button"));
+}
+context.batchPlan = { plan_hash: "stale" };
+context.batchError = "stale error";
+modelGroups[0].children[1].action();
+assert.equal(context.batchCharacterTtsModel, "gemini-3.8-flash-lite-tts");
+assert.equal(context.batchPlan, null);
+assert.equal(context.batchError, "");
+modelGroups = walk(app).filter((element) =>
+  element.className === "segmented-control tts-model-choices"
+);
+assert.equal(modelGroups[0].children[1].attributes["aria-pressed"], "true");
+context.batchJob = { ...failed, status: "paused" };
+context.renderProduction();
+modelGroups = walk(app).filter((element) =>
+  element.className === "segmented-control tts-model-choices"
+);
+assert.ok(modelGroups.every((group) =>
+  group.children.every((option) => option.disabled)
+));
 """
+        source = source.replace(
+            "__TTS_MODEL_PICKER__",
+            json.dumps(_function_source("ttsModelPicker")),
+        )
         source = source.replace(
             "__RENDER_BATCH__",
             json.dumps(_function_source("renderBatchProduction")),
@@ -376,6 +418,19 @@ assert.ok(links.some((link) =>
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_speech_model_picker_has_no_native_select_element(self):
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"(?:node|document\.createElement)\(\s*['\"]select['\"]",
+        )
+        self.assertNotRegex(JAVASCRIPT, r"<select\b|\bnew Option\s*\(")
+        picker = _function_source("ttsModelPicker")
+        self.assertIn('"segmented-control tts-model-choices"', picker)
+        self.assertIn('"segment-button"', picker)
+        self.assertIn('"aria-pressed"', picker)
+        self.assertIn('"3.8 Flash"', picker)
+        self.assertIn('"3.8 Flash-Lite"', picker)
 
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")

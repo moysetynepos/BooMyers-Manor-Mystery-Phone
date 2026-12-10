@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.31
+
+- Choose speech models from inline BooMyers buttons in The Production Office.
+
 ## 0.1.30
 
 - Choose separate speech models for the Operator and story characters.
