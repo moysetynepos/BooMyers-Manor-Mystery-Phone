@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.29"
+version: "0.1.30"
 slug: boomyers_mystery_phone
 description: Queued mystery game engine and audio return service for the BooMyers Manor telephone
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -35,6 +35,9 @@ options:
   linphone_extension: ""
   audio_production_enabled: true
   batch_audio_execution_enabled: false
+  character_tts_model: gemini-3.8-flash-tts
+  operator_tts_model: gemini-3.8-flash-lite-tts
+  tts_request_interval_seconds: 6.5
   audio_music_enabled: true
   audio_ambience_enabled: true
   audio_sound_effects_enabled: true
@@ -65,6 +68,9 @@ schema:
   linphone_extension: str
   audio_production_enabled: bool
   batch_audio_execution_enabled: bool
+  character_tts_model: list(gemini-3.8-flash-tts|gemini-3.8-flash-lite-tts)
+  operator_tts_model: list(gemini-3.8-flash-lite-tts|gemini-3.8-flash-tts)
+  tts_request_interval_seconds: float(0,30)
   audio_music_enabled: bool
   audio_ambience_enabled: bool
   audio_sound_effects_enabled: bool

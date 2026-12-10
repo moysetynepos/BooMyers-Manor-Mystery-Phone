@@ -124,6 +124,14 @@
   let batchMode = "mock";
   let batchError = "";
   let batchRestoreError = "";
+  let batchCharacterTtsModel = null;
+  let batchOperatorTtsModel = null;
+  let operatorAuditionMode = "lite_only";
+  let operatorAuditionConfirmed = false;
+  let operatorAudition = null;
+  let operatorAuditionError = "";
+  let operatorAuditionBusy = false;
+  let operatorAuditionPollingTimer = null;
   let batchBusy = false;
   let batchJobsLoaded = false;
   let batchPollingTimer = null;
@@ -323,25 +331,80 @@
 
   function apiFailureMessage(path, status, body) {
     const endpoint = path.split("?")[0];
-    const operation = endpoint === "api/batch-production/plan"
-      ? "Inspect the authored production/adventure JSON"
-      : endpoint.startsWith("api/batch-production/")
-        ? "Run or inspect the authored-script production job"
-        : endpoint.startsWith("api/boomyers/import")
-          ? "Import prepared adventure packages"
-          : `Complete the request to ${endpoint}`;
-    const detail = body && typeof body === "object" && body.error
+    const code = body && typeof body === "object" ? body.code : "";
+    const detail = body && typeof body === "object" && typeof body.error === "string"
       ? body.error
-      : `HTTP ${status}`;
-    const nextAction = body && typeof body === "object" && body.next_action
-      ? ` Next action: ${body.next_action}`
-      : status >= 500
-        ? " Check that the add-on is running and retry through Home Assistant ingress."
-        : " Review the selected values and retry.";
-    const stage = body && typeof body === "object" && body.stage
-      ? ` Stage: ${body.stage}.`
-      : "";
-    return `${operation} (${endpoint}) failed with HTTP ${status}: ${detail}.${stage}${nextAction}`;
+      : "The request could not be completed.";
+    let explanation = detail;
+    let nextAction = body && typeof body === "object" && body.next_action;
+    if (
+      status === 429
+      || code === "rate_limited"
+      || code === "provider_rate_limited"
+    ) {
+      explanation = "Google AI Studio has reached its current speech-request limit. No automatic retry was made.";
+      nextAction = "Wait until 8:00 AM UK time / midnight Pacific Time, then resume the saved plan. Completed clips remain cached and reuse costs £0.00.";
+    } else if (code === "provider_execution_disabled") {
+      explanation = "Paid audio production is turned off in this add-on.";
+      nextAction = "In Home Assistant, open Settings > Add-ons > BooMyers > Configuration. Check Audio production and Batch audio execution, confirm the provider key, save, and restart.";
+    } else if (code === "spend_approval_required" || code === "audition_confirmation_required") {
+      explanation = "The paid request was not started because explicit spend approval is missing.";
+      nextAction = "Review the displayed request limit and select the paid-spend confirmation before starting.";
+    } else if (
+      code === "offline_asset_missing"
+      || code === "essential_music_missing"
+      || code === "essential_ambience_missing"
+      || code === "sound_archive_asset_missing"
+    ) {
+      explanation = "A required approved recording is missing or disabled.";
+      nextAction = "Open the Sound Archive, refresh the recording, and enable a valid approved asset or choose a replacement before creating a new plan.";
+    } else if (
+      code === "active_adventure_conflict"
+      || code === "adventure_in_progress"
+      || code === "pending_action_recovery_failed"
+    ) {
+      explanation = "The saved adventure is still active, paused, or recovering; it has not been replaced.";
+      nextAction = "Use Resume or Replay Scene when available. If recovery is still blocked, download the Support Report before taking another action.";
+    } else if (status >= 500) {
+      explanation = "BooMyers could not safely finish this request.";
+      nextAction = "Download the Support Report and check that the add-on is healthy. Do not repeat a provider request if it may already have been sent.";
+    } else if (!nextAction) {
+      nextAction = endpoint.startsWith("api/batch-production/")
+        ? "Correct the highlighted production input, then create a fresh plan and download its Spoiler-Free Report if the problem remains."
+        : "Refresh the page, check the selected values, and download the Support Report if the problem continues.";
+    }
+    return `${explanation} What to do next: ${nextAction}`;
+  }
+
+  function inferredNextAction(message) {
+    const text = String(message || "").toLowerCase();
+    if (/8:00 am|midnight pacific|reset.*limit/.test(text)) {
+      return "Wait until 8:00 AM UK time / midnight Pacific Time, then resume the saved plan; cached clips are reused for £0.00.";
+    }
+    if (/sound archive|recording|asset|audio file/.test(text)) {
+      return "Open the Sound Archive, refresh the recording, and enable a valid asset or choose a replacement.";
+    }
+    if (/paused|active adventure|saved adventure|game state|gameplay/.test(text)) {
+      return "Keep the saved adventure unchanged and use Resume or Replay Scene when available; download the Support Report if recovery is blocked.";
+    }
+    if (/provider|paid|speech|voice|quota|rate limit/.test(text)) {
+      return "Check the BooMyers add-on Configuration and its paid-production settings before authorizing another request.";
+    }
+    if (/json|package|plan|script/.test(text)) {
+      return "Correct the selected file, create a fresh network-free plan, and download the relevant report if the error continues.";
+    }
+    return "Check the highlighted values, keep saved work unchanged, and download the Support Report if the problem continues.";
+  }
+
+  function formatErrorForDisplay(error, fallback = "The request could not be completed.") {
+    const message = typeof error === "string"
+      ? error
+      : (error && typeof error.message === "string" ? error.message : fallback);
+    if (message.includes("What to do next:")) return message;
+    const nextAction = error && typeof error.nextAction === "string" && error.nextAction
+      ? error.nextAction
+      : inferredNextAction(message);
+    return `${message} What to do next: ${nextAction}`;
   }
 
   async function api(path, options = {}) {
@@ -402,6 +465,7 @@
 
   function notify(message, type = "info", persistent = false) {
     if (!["warning", "error"].includes(type)) return;
+    if (type === "error") message = formatErrorForDisplay(message);
     notification.className = `notification ${type}`;
     const notificationIcons = {
       warning: "warning",
@@ -427,7 +491,7 @@
     const section = node("section", "empty-state");
     section.append(
       node("h2", "", "The manor exchange is unavailable"),
-      node("p", "", message),
+      node("p", "", formatErrorForDisplay(message)),
       button("Retry", "button-primary", retry),
     );
     app.replaceChildren(section);
@@ -490,11 +554,7 @@
               if (dialog.open) dialog.close();
             } catch (error) {
               if (event?.currentTarget) event.currentTarget.disabled = false;
-              showDialogError(
-                error.nextAction
-                  ? `${error.message} ${error.nextAction}`
-                  : error.message,
-              );
+              showDialogError(formatErrorForDisplay(error));
             }
           },
         },
@@ -1121,7 +1181,7 @@
       return result;
     } catch (error) {
       stopRingtone();
-      const reason = error.nextAction ? `${error.message} ${error.nextAction}` : error.message;
+      const reason = formatErrorForDisplay(error);
       if (dialog.open) showDialogError(reason);
       else notify(reason, "error", true);
       if (error.code === "replay_confirmation_required" && extra.adventure_id) {
@@ -1505,7 +1565,11 @@
       const errorCard = node("section", "empty-state");
       errorCard.append(
         node("h2", "", "Library information unavailable"),
-        node("p", "", `${error.message} Adventure data was not changed.`),
+        node(
+          "p",
+          "",
+          `${formatErrorForDisplay(error)} Adventure data was not changed.`,
+        ),
         button("Retry", "button-secondary", () => renderLibrary()),
       );
       app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."), errorCard);
@@ -1790,7 +1854,11 @@
       const failed = node("section", "empty-state");
       failed.append(
         node("h2", "", "Theme information unavailable"),
-        node("p", "", `${error.message} No adventure was started or changed.`),
+        node(
+          "p",
+          "",
+          `${formatErrorForDisplay(error)} No adventure was started or changed.`,
+        ),
         button("Back to Adventure Library", "button-primary", () => goto("library")),
       );
       app.replaceChildren(heading, failed);
@@ -1840,7 +1908,11 @@
       const missing = node("section", "empty-state");
       missing.append(
         node("h2", "", "Adventure information unavailable"),
-        node("p", "", `${error.message} Unpublished and protected adventures are not shown here.`),
+        node(
+          "p",
+          "",
+          `${formatErrorForDisplay(error)} Unpublished and protected adventures are not shown here.`,
+        ),
         button("Back to Adventure Library", "button-secondary", () => goto("library")),
       );
       app.replaceChildren(sectionHeading("library", "Adventure Library", "A spoiler-free adventure card from the prepared library."), missing);
@@ -2021,7 +2093,11 @@
         randomCatalog = result;
       } catch (error) {
         if (requestId !== randomCatalogRequestId || !dialog.open) return;
-        const content = node("p", "body-copy", `${error.message} No adventure was started.`);
+        const content = node(
+          "p",
+          "body-copy",
+          `${formatErrorForDisplay(error)} No adventure was started.`,
+        );
         setDialog({
           icon: "warning",
           title: "Eligible adventures unavailable",
@@ -2167,6 +2243,7 @@
       render();
       return result;
     } catch (error) {
+      const reason = formatErrorForDisplay(error);
       if (error.code === "active_adventure_conflict") {
         openActiveAdventureConflict(extra);
         return null;
@@ -2184,7 +2261,6 @@
           // Keep the current screen and surface the original stale-action outcome.
         }
       }
-      const reason = error.nextAction ? `${error.message} ${error.nextAction}` : error.message;
       notify(reason, "error", true);
       if (options.throwOnError) throw error;
       return null;
@@ -2963,10 +3039,7 @@
         directDialActionId = "";
         directDialRecoveryRequired = false;
       }
-      const reason = error.nextAction
-        ? `${error.message} ${error.nextAction}`
-        : error.message;
-      notify(reason, "error", true);
+      notify(formatErrorForDisplay(error), "error", true);
     } finally {
       busy = false;
       if (control?.isConnected) {
@@ -3173,6 +3246,7 @@
     app.replaceChildren();
     app.append(sectionHeading("package", "The Production Office", "Produce reviewed authored-script audio or import complete prepared adventures."));
     renderBatchProduction();
+    renderOperatorAuditionCard();
     const registry = card("Prepared library", null);
     registry.append(
       statusRow("Ready adventures", String(state.library.ready)),
@@ -3264,14 +3338,66 @@
     return label;
   }
 
+  function ttsModelPicker(label, value, onChange, disabled = false) {
+    const field = node("label", "field-label", label);
+    const select = node("select", "text-field");
+    select.setAttribute("aria-label", label);
+    for (const [model, name] of [
+      ["gemini-3.8-flash-tts", "3.8 Flash"],
+      ["gemini-3.8-flash-lite-tts", "3.8 Flash-Lite"],
+    ]) {
+      select.add(new Option(name, model));
+    }
+    select.value = value;
+    select.disabled = disabled;
+    select.addEventListener("change", () => onChange(select.value));
+    field.append(select);
+    return field;
+  }
+
   function renderBatchProduction() {
     const info = state?.production_office || {};
+    if (batchCharacterTtsModel === null) {
+      batchCharacterTtsModel = info.character_tts_model || "gemini-3.8-flash-tts";
+    }
+    if (batchOperatorTtsModel === null) {
+      batchOperatorTtsModel = info.operator_tts_model || "gemini-3.8-flash-lite-tts";
+    }
     const panel = card("Authored-Script Audio Production", null);
     panel.append(node(
       "p",
       "body-copy",
       "Planning is network-free. Mock and approved local-asset runs make no provider requests. Paid advance production is disabled unless this installation explicitly enables it; gameplay never calls a provider.",
     ));
+    panel.append(
+      ttsModelPicker(
+        "Story character speech model",
+        batchCharacterTtsModel,
+        (model) => {
+          batchCharacterTtsModel = model;
+          batchPlan = null;
+          batchError = "";
+          renderProduction();
+        },
+        batchJob?.status === "paused",
+      ),
+      ttsModelPicker(
+        "Operator (Kore) speech model",
+        batchOperatorTtsModel,
+        (model) => {
+          batchOperatorTtsModel = model;
+          batchPlan = null;
+          batchError = "";
+          renderProduction();
+        },
+        batchJob?.status === "paused",
+      ),
+      node(
+        "p",
+        "muted-copy",
+        `TTS requests are spaced by ${Number(info.tts_request_interval_seconds ?? 6.5)} seconds from add-on Configuration.`,
+      ),
+    );
     panel.append(
       batchJsonPicker(
         "Choose reviewed adventure JSON",
@@ -3312,14 +3438,17 @@
     );
     panel.append(planButton);
     if (batchError) {
-      panel.append(node("p", "error-message", batchError));
+      panel.append(node("p", "error-message", formatErrorForDisplay(batchError)));
     }
     if (batchRestoreError) {
       panel.append(
         node(
           "p",
           "error-message",
-          `Saved production progress could not be restored: ${batchRestoreError}`,
+          formatErrorForDisplay(
+            batchRestoreError,
+            "Saved production progress is unavailable.",
+          ),
         ),
         button("Retry loading saved job", "button-secondary button-wide", () => {
           batchJobsLoaded = false;
@@ -3333,6 +3462,14 @@
         node("h3", "section-heading", "Reviewed plan"),
         statusRow("Playback events", String(batchPlan.event_count)),
         statusRow("Planned provider requests", String(batchPlan.request_count)),
+        statusRow(
+          "Story character speech",
+          batchPlan.character_tts_model || batchCharacterTtsModel,
+        ),
+        statusRow(
+          "Operator speech",
+          batchPlan.operator_tts_model || batchOperatorTtsModel,
+        ),
         statusRow(
           "Known Lyria estimate",
           `$${Number(batchPlan.estimated_cost_usd?.known_lyria_usd || 0).toFixed(2)}`,
@@ -3494,7 +3631,13 @@
           "Requests counted against approved limit",
           String(batchJob.requests_counted ?? batchJob.requests_started ?? 0),
         ),
-        node("p", "muted-copy", batchJob.next_action || ""),
+        node(
+          "p",
+          "muted-copy",
+          batchJob.next_action
+            ? `What to do next: ${batchJob.next_action}`
+            : "",
+        ),
       );
       if (
         batchJob.package_available
@@ -3526,7 +3669,7 @@
           panel.append(node(
             "p",
             "availability-note",
-            "The provider rejected the last request with HTTP 429. No automatic retry was made. Wait for the rate-limit window to clear, then resume; completed audio remains cached and the rejected request does not count against the approved request ceiling.",
+            "Google AI Studio has reached its current speech-request limit. No automatic retry was made. What to do next: wait until 8:00 AM UK time / midnight Pacific Time, then resume this saved plan. Completed clips remain cached and reuse costs £0.00; starting a fresh plan also reuses matching cached clips.",
           ));
         }
         panel.append(node(
@@ -3578,6 +3721,290 @@
     }
   }
 
+  function renderOperatorAuditionCard() {
+    const info = state?.production_office || {};
+    const panel = card("Audition Operator Voice", null);
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Hear three short 1940s British switchboard lines in Kore's voice without producing an adventure. Each audition is manual, paid, capped at six requests, and saved as telephone-quality audio.",
+    ));
+    const phrases = node("ul", "body-copy");
+    for (const phrase of [
+      "Opening greeting: “Good evening. BooMyers Manor speaking. How may I connect your call?”",
+      "Calm hint: “Take your time, please. The clue is often nearer than it first appears.”",
+      "Stage connection: “I am putting you through now. Please hold the line.”",
+    ]) {
+      phrases.append(node("li", "", phrase));
+    }
+    panel.append(phrases);
+    const choices = node("div", "segmented-control operator-audition-choices");
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", "Operator voice audition mode");
+    for (const [mode, label] of [
+      ["lite_only", "3.8 Flash-Lite only (3 requests)"],
+      ["side_by_side", "Side-by-side: Flash-Lite vs Flash (6 requests)"],
+    ]) {
+      const option = button(label, "segment-button", () => {
+        operatorAuditionMode = mode;
+        operatorAuditionConfirmed = false;
+        renderProduction();
+      }, {
+        disabled: operatorAuditionBusy
+          || ["queued", "running"].includes(operatorAudition?.status),
+      });
+      option.setAttribute("aria-pressed", String(operatorAuditionMode === mode));
+      choices.append(option);
+    }
+    const confirmationLabel = node("label", "checkbox-row");
+    const confirmation = node("input");
+    confirmation.type = "checkbox";
+    confirmation.checked = operatorAuditionConfirmed;
+    confirmation.disabled = operatorAuditionBusy
+      || ["queued", "running"].includes(operatorAudition?.status);
+    confirmation.addEventListener("change", () => {
+      operatorAuditionConfirmed = confirmation.checked;
+      startButton.disabled = (
+        info.provider_execution_enabled !== true
+        || !operatorAuditionConfirmed
+        || operatorAuditionBusy
+        || ["queued", "running"].includes(operatorAudition?.status)
+      );
+    });
+    confirmationLabel.append(
+      confirmation,
+      node("span", "", "I explicitly approve the paid requests shown above."),
+    );
+    const requestCount = operatorAuditionMode === "lite_only" ? 3 : 6;
+    const startButton = button(
+      operatorAuditionBusy ? "Starting audition…" : "Audition Operator Voice",
+      "button-primary button-wide",
+      startOperatorAudition,
+      {
+        disabled: (
+          info.provider_execution_enabled !== true
+          || !operatorAuditionConfirmed
+          || operatorAuditionBusy
+          || ["queued", "running"].includes(operatorAudition?.status)
+        ),
+      },
+    );
+    panel.append(
+      node(
+        "p",
+        "muted-copy",
+        `Selected audition: ${requestCount} paid speech request${requestCount === 1 ? "" : "s"}.`,
+      ),
+      choices,
+      confirmationLabel,
+      startButton,
+    );
+    if (info.provider_execution_enabled !== true) {
+      panel.append(node(
+        "p",
+        "availability-note",
+        "Auditioning is off. To enable it, open Home Assistant Settings > Add-ons > BooMyers > Configuration, turn on Audio production and Batch audio execution, configure the provider key, then save and restart.",
+      ));
+    }
+    if (operatorAuditionError) {
+      panel.append(node(
+        "p",
+        "error-message",
+        formatErrorForDisplay(operatorAuditionError),
+      ));
+    }
+    if (!operatorAudition) {
+      let savedId = "";
+      try {
+        savedId = window.localStorage.getItem("boomyers.operatorAuditionId") || "";
+      } catch (_error) {
+        savedId = "";
+      }
+      if (savedId) {
+        panel.append(button(
+          "Restore saved audition",
+          "button-secondary button-wide",
+          restoreOperatorAudition,
+          { disabled: operatorAuditionBusy },
+        ));
+      }
+    } else {
+      panel.append(
+        node("h3", "section-heading", "Audition progress"),
+        statusRow(
+          "Status",
+          String(operatorAudition.status || "unknown"),
+        ),
+        statusRow(
+          "Completed recordings",
+          `${operatorAudition.completed_items || 0} / ${operatorAudition.total_items || 0}`,
+        ),
+        statusRow(
+          "Requests counted",
+          `${operatorAudition.requests_counted || 0} / ${operatorAudition.request_limit || 0}`,
+        ),
+        node(
+          "p",
+          "muted-copy",
+          operatorAudition.next_action
+            ? `What to do next: ${operatorAudition.next_action}`
+            : "",
+        ),
+      );
+      for (const item of operatorAudition.items || []) {
+        const result = node("div", "audition-recording");
+        result.append(node(
+          "p",
+          "body-copy",
+          `${item.label} · ${item.model === "gemini-3.8-flash-lite-tts" ? "3.8 Flash-Lite" : "3.8 Flash"}`,
+        ));
+        if (item.status === "completed" && item.audio_url) {
+          const player = node("audio", "operator-audition-player");
+          player.controls = true;
+          player.preload = "none";
+          player.src = item.audio_url;
+          player.setAttribute("aria-label", `Play ${item.label} in ${item.model}`);
+          result.append(player);
+        } else {
+          result.append(node("p", "muted-copy", item.status || "Waiting"));
+        }
+        panel.append(result);
+      }
+      if (["queued", "running"].includes(operatorAudition.status)) {
+        panel.append(button(
+          "Cancel safely",
+          "button-secondary button-wide",
+          cancelOperatorAudition,
+          { disabled: operatorAuditionBusy },
+        ));
+      }
+      if (operatorAudition.report_available) {
+        panel.append(downloadLink(
+          "Download Audition Report",
+          operatorAudition.report_endpoint,
+          `operator-audition-${operatorAudition.audition_id}-report.txt`,
+        ));
+      }
+    }
+    app.append(panel);
+    if (operatorAudition && ["queued", "running"].includes(operatorAudition.status)) {
+      scheduleOperatorAuditionProgress();
+    }
+  }
+
+  async function startOperatorAudition() {
+    if (operatorAuditionBusy || !operatorAuditionConfirmed) return;
+    operatorAuditionBusy = true;
+    operatorAuditionConfirmed = false;
+    operatorAuditionError = "";
+    renderProduction();
+    try {
+      operatorAudition = await api(
+        "api/batch-production/operator-auditions",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            mode: operatorAuditionMode,
+            confirm_paid_spend: true,
+          }),
+        },
+      );
+      try {
+        window.localStorage.setItem(
+          "boomyers.operatorAuditionId",
+          operatorAudition.audition_id,
+        );
+      } catch (_error) {
+        // The current page retains the audition ID when storage is unavailable.
+      }
+    } catch (error) {
+      operatorAuditionError = formatErrorForDisplay(
+        error,
+        "The Operator voice audition could not be started.",
+      );
+    } finally {
+      operatorAuditionBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function restoreOperatorAudition() {
+    let auditionId = "";
+    try {
+      auditionId = window.localStorage.getItem("boomyers.operatorAuditionId") || "";
+    } catch (_error) {
+      operatorAuditionError = "Saved audition details are unavailable in this browser. What to do next: start a new audition only after checking its request count and selecting paid-spend confirmation.";
+      renderProduction();
+      return;
+    }
+    if (!/^[a-f0-9]{32}$/.test(auditionId)) {
+      operatorAuditionError = "The saved audition reference is invalid. What to do next: start a new audition only after checking its request count and selecting paid-spend confirmation.";
+      renderProduction();
+      return;
+    }
+    operatorAuditionBusy = true;
+    operatorAuditionError = "";
+    renderProduction();
+    try {
+      operatorAudition = await api(
+        `api/batch-production/operator-auditions/${auditionId}`,
+      );
+    } catch (error) {
+      operatorAuditionError = formatErrorForDisplay(
+        error,
+        "The saved audition could not be restored.",
+      );
+    } finally {
+      operatorAuditionBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function cancelOperatorAudition() {
+    if (operatorAuditionBusy || !operatorAudition?.audition_id) return;
+    operatorAuditionBusy = true;
+    operatorAuditionError = "";
+    renderProduction();
+    try {
+      operatorAudition = await api(
+        `api/batch-production/operator-auditions/${operatorAudition.audition_id}/cancel`,
+        { method: "POST", body: "{}" },
+      );
+    } catch (error) {
+      operatorAuditionError = formatErrorForDisplay(
+        error,
+        "The audition could not be cancelled safely.",
+      );
+    } finally {
+      operatorAuditionBusy = false;
+      renderProduction();
+    }
+  }
+
+  function scheduleOperatorAuditionProgress() {
+    if (
+      !operatorAudition?.audition_id
+      || currentPage !== "production"
+      || !["queued", "running"].includes(operatorAudition.status)
+    ) return;
+    clearTimeout(operatorAuditionPollingTimer);
+    operatorAuditionPollingTimer = setTimeout(async () => {
+      const auditionId = operatorAudition?.audition_id;
+      if (!auditionId || currentPage !== "production") return;
+      try {
+        operatorAudition = await api(
+          `api/batch-production/operator-auditions/${auditionId}`,
+        );
+      } catch (error) {
+        operatorAuditionError = formatErrorForDisplay(
+          error,
+          "Audition progress is temporarily unavailable.",
+        );
+      }
+      if (currentPage === "production") renderProduction();
+    }, 1400);
+  }
+
   async function importSavedPackage() {
     if (
       batchBusy
@@ -3595,7 +4022,10 @@
       );
       rememberBatchJob(response.job);
     } catch (error) {
-      batchError = error.message || "The saved package could not be imported.";
+      batchError = formatErrorForDisplay(
+        error,
+        "The saved package could not be imported.",
+      );
     } finally {
       batchBusy = false;
       renderProduction();
@@ -3632,7 +4062,9 @@
       value = JSON.parse(text);
     } catch (error) {
       if (error instanceof SyntaxError) {
-        throw new Error(`The selected JSON file contains invalid JSON: ${error.message}`);
+        throw new Error(
+          "The selected file is not valid JSON. Correct its punctuation or structure and choose it again.",
+        );
       }
       throw error;
     }
@@ -3651,6 +4083,10 @@
     try {
       const adventure = await readBatchJson(batchAdventureFile);
       const production = await readBatchJson(batchProductionFile) || {};
+      production.character_tts_model = batchCharacterTtsModel
+        || "gemini-3.8-flash-tts";
+      production.operator_tts_model = batchOperatorTtsModel
+        || "gemini-3.8-flash-lite-tts";
       if (batchAudioScriptFile) {
         if (production.audio_script) {
           throw new Error("Provide the authored audio script in one file only.");
@@ -3663,7 +4099,10 @@
       });
       batchJob = null;
     } catch (error) {
-      batchError = error.message || "The network-free plan could not be created.";
+      batchError = formatErrorForDisplay(
+        error,
+        "The network-free plan could not be created.",
+      );
     } finally {
       batchBusy = false;
       renderProduction();
@@ -3699,7 +4138,7 @@
       }));
       scheduleBatchProgress();
     } catch (error) {
-      batchError = error.message || "The batch could not be started.";
+      batchError = formatErrorForDisplay(error, "The batch could not be started.");
     } finally {
       batchBusy = false;
       renderProduction();
@@ -3730,7 +4169,10 @@
       }));
       scheduleBatchProgress();
     } catch (error) {
-      batchError = error.message || "The paused batch could not be resumed.";
+      batchError = formatErrorForDisplay(
+        error,
+        "The paused batch could not be resumed.",
+      );
     } finally {
       batchBusy = false;
       renderProduction();
@@ -3747,7 +4189,10 @@
         { method: "POST" },
       ));
     } catch (error) {
-      batchError = error.message || `The batch could not be ${action}ed.`;
+      batchError = formatErrorForDisplay(
+        error,
+        `The batch could not be ${action}ed.`,
+      );
     } finally {
       batchBusy = false;
       renderProduction();
@@ -3789,7 +4234,10 @@
         : [];
       if (!batchJob && response.job) rememberBatchJob(response.job);
     } catch (error) {
-      batchRestoreError = error.message || "The latest saved job is unavailable.";
+      batchRestoreError = formatErrorForDisplay(
+        error,
+        "The latest saved job is unavailable.",
+      );
     }
     if (currentPage === "production") renderProduction();
   }
@@ -3806,7 +4254,10 @@
         rememberBatchJob(progress);
         if (currentPage === "production") renderProduction();
       } catch (error) {
-        batchError = error.message || "Batch progress is temporarily unavailable.";
+        batchError = formatErrorForDisplay(
+          error,
+          "Batch progress is temporarily unavailable.",
+        );
         if (currentPage === "production") renderProduction();
       }
     }, 1000);
@@ -3872,7 +4323,7 @@
           true,
         );
       } else {
-        notify(error.nextAction ? `${error.message} ${error.nextAction}` : error.message, "error", true);
+        notify(formatErrorForDisplay(error), "error", true);
       }
     } finally {
       busy = false;
@@ -4056,7 +4507,7 @@
       );
     } catch (error) {
       notify(
-        error.nextAction ? `${error.message} ${error.nextAction}` : error.message,
+        formatErrorForDisplay(error),
         "error",
         true,
       );
@@ -4673,7 +5124,7 @@
       );
     } catch (error) {
       pendingDelivery = null;
-      incomingNotificationError = `${error.message} No adventure was started.`;
+      incomingNotificationError = `${formatErrorForDisplay(error)} No adventure was started.`;
       notify(incomingNotificationError, "warning", true);
     }
     render();

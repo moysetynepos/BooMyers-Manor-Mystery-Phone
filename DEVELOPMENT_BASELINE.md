@@ -541,6 +541,9 @@ selective music/effects; local remixing; targeted correction; safe restart
 recovery; independent item processing; resource limits; and optional completion
 or failure notifications.
 
+Every add-on version bump must include a concise, plain-English entry for the
+same version in `mystery_phone/CHANGELOG.md`.
+
 Batch audio assessment and exception-based owner review are approved; do not
 require individual listening approval for every ordinary recording. Technical
 validation remains mandatory. Ordinary adventures may publish automatically

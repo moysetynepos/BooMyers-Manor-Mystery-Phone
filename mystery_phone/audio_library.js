@@ -17,9 +17,57 @@ function ingressUrl(path) {
 
 function showStatus(message, isError = false) {
   const element = byId("status");
-  element.textContent = message;
+  element.textContent = isError ? formatErrorForDisplay(message) : message;
   element.classList.toggle("archive-status-error", isError);
   element.setAttribute("role", isError ? "alert" : "status");
+}
+
+function archiveNextAction(message, status = 0, code = "") {
+  const text = String(message || "").toLowerCase();
+  if (
+    status === 429
+    || code.includes("rate_limit")
+    || /daily limit|quota/.test(text)
+  ) {
+    return "Google AI Studio daily limits reset at 8:00 AM UK time / midnight Pacific Time. Resume the saved plan after then; completed clips stay cached and reuse costs £0.00.";
+  }
+  if (/asset|recording|sound archive|audio file/.test(text) || code.includes("asset")) {
+    return "Open the Sound Archive, refresh the recording, and enable a valid approved asset or choose a replacement.";
+  }
+  if (/disk|storage|space/.test(text) || status === 507) {
+    return "Free space in the add-on data storage or archive, then check the Support Report before trying again.";
+  }
+  if (/playback|browser|play the/.test(text)) {
+    return "Tap Play again after allowing audio in the Home Assistant Companion App, and keep the saved recording unchanged.";
+  }
+  if (/provider|paid|speech|voice/.test(text) || code === "provider_execution_disabled") {
+    return "Check Home Assistant Settings > Add-ons > BooMyers > Configuration. Confirm Audio production, Batch audio execution, and the provider key before approving another request.";
+  }
+  if (status === 401 || status === 403) {
+    return "Open the Sound Archive through the authenticated Home Assistant ingress panel and check that archive management is enabled in add-on Configuration.";
+  }
+  if (status === 409) {
+    return "Refresh the recording before saving again; existing files and revision history are unchanged.";
+  }
+  if (status >= 500) {
+    return "Download the Support Report and check that the add-on is healthy. Do not repeat a provider request if it may already have been sent.";
+  }
+  return "Refresh the Sound Archive, check the selected values, and download the Support Report if the problem continues.";
+}
+
+function formatErrorForDisplay(error, fallback = "The Sound Archive could not complete this action.") {
+  const message = typeof error === "string"
+    ? error
+    : (error && typeof error.message === "string" ? error.message : fallback);
+  if (message.includes("What to do next:")) return message;
+  const action = error && typeof error.nextAction === "string" && error.nextAction
+    ? error.nextAction
+    : archiveNextAction(
+      message,
+      error && Number.isInteger(error.status) ? error.status : 0,
+      error && typeof error.code === "string" ? error.code : "",
+    );
+  return `${message} What to do next: ${action}`;
 }
 
 function requestOperation(path) {
@@ -35,7 +83,7 @@ function requestOperation(path) {
   };
   return {
     endpoint,
-    label: operations[endpoint] || `Sound Archive request ${endpoint}`,
+    label: operations[endpoint] || "Complete the Sound Archive request",
   };
 }
 
@@ -50,7 +98,7 @@ async function request(path, options = {}) {
     });
   } catch (error) {
     throw new Error(
-      `${label} (${endpoint}) could not reach the API. Check Home Assistant ingress connectivity and retry.`,
+      `${label} could not reach BooMyers through Home Assistant ingress.`,
     );
   }
   const type = response.headers.get("content-type") || "";
@@ -61,24 +109,34 @@ async function request(path, options = {}) {
       : await response.text();
   } catch (_error) {
     throw new Error(
-      `${label} (${endpoint}) returned an unreadable response. Retry after confirming the add-on is healthy.`,
+      `${label} returned an unreadable response.`,
     );
   }
   if (!response.ok) {
     const detail = body && typeof body === "object" && body.error
       ? body.error
-      : `HTTP ${response.status}`;
-    const nextAction = body && typeof body === "object" && body.next_action
-      ? ` Next action: ${body.next_action}`
-      : response.status >= 500
-        ? " Check that the add-on is running and retry through Home Assistant ingress."
-        : " Review the selected values and retry.";
-    const stage = body && typeof body === "object" && body.stage
-      ? ` Stage: ${body.stage}.`
+      : "The request could not be completed.";
+    const code = body && typeof body === "object" && typeof body.code === "string"
+      ? body.code
       : "";
-    throw new Error(
-      `${label} (${endpoint}) failed with HTTP ${response.status}: ${detail}.${stage}${nextAction}`,
-    );
+    let message = detail;
+    let nextAction = body && typeof body === "object" && typeof body.next_action === "string"
+      ? body.next_action
+      : "";
+    if (response.status === 429 || code.includes("rate_limit")) {
+      message = "Google AI Studio has reached its current speech-request limit. No automatic retry was made.";
+      nextAction = archiveNextAction(message, response.status, code);
+    } else if (code === "provider_execution_disabled") {
+      message = "Paid audio production is turned off in this add-on.";
+      nextAction = archiveNextAction(message, response.status, code);
+    } else if (!nextAction) {
+      nextAction = archiveNextAction(detail, response.status, code);
+    }
+    const failure = new Error(`${message} What to do next: ${nextAction}`);
+    failure.code = code;
+    failure.status = response.status;
+    failure.nextAction = nextAction;
+    throw failure;
   }
   return body;
 }
@@ -153,7 +211,12 @@ function installCustomAudioPlayer(audio, label) {
       if (audio.paused) await audio.play();
       else audio.pause();
     } catch (error) {
-      showStatus(`${label} could not be played: ${error.message}`, true);
+      showStatus(
+        error?.name === "NotAllowedError"
+          ? `${label} could not be played because the browser has not allowed audio yet.`
+          : `${label} could not be played.`,
+        true,
+      );
     }
   });
   progress.addEventListener("input", () => {
@@ -324,7 +387,7 @@ function confirmArchiveAction({ title, message, confirm = "Confirm", danger = fa
       const notice = document.createElement("p");
       notice.className = "dialog-error";
       notice.setAttribute("role", "alert");
-      notice.textContent = error.message;
+      notice.textContent = formatErrorForDisplay(error);
       byId("archive-dialog-content").append(notice);
     }
   });

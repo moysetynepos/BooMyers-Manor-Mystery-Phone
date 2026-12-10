@@ -1498,11 +1498,13 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                     else None
                 ),
                 execute_provider_factory=self._create_execute_provider,
+                options=options,
             )
         elif isinstance(self.batch_producer, BatchProducer):
             self.batch_producer.execute_provider_factory = (
                 self._create_execute_provider
             )
+            self.batch_producer.configure_options(options)
             if isinstance(
                 self.batch_producer.store,
                 prepared_adventures.PreparedAdventureStore,
@@ -1657,8 +1659,64 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         content = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, content, "application/json; charset=utf-8")
 
-    def _send_error(self, status, message):
-        self._send_json(status, {"error": message})
+    def _send_error(
+        self,
+        status,
+        message,
+        *,
+        code=None,
+        next_action=None,
+        stage=None,
+    ):
+        lowered = f"{self._path()} {message}".casefold()
+        if next_action is None:
+            if status == 429:
+                next_action = (
+                    "Google AI Studio daily limits reset at 8:00 AM UK time / "
+                    "midnight Pacific Time. Resume a saved production plan after "
+                    "then; completed clips stay cached and reuse costs £0.00."
+                )
+            elif any(term in lowered for term in ("asset", "recording", "audio file")):
+                next_action = (
+                    "Open the Sound Archive, refresh the recording, and enable a "
+                    "valid approved asset or choose a replacement."
+                )
+            elif status in {401, 403}:
+                next_action = (
+                    "Open BooMyers through the authenticated Home Assistant ingress "
+                    "panel and check the matching add-on Configuration setting."
+                )
+            elif status == 404:
+                next_action = (
+                    "Refresh the page and select a recording or saved job that is "
+                    "still available."
+                )
+            elif status == 409:
+                next_action = (
+                    "Refresh the page and review the saved state before trying again; "
+                    "existing recordings and adventures are unchanged."
+                )
+            elif status == 507:
+                next_action = (
+                    "Free space in the add-on data storage or archive, then retry "
+                    "only after checking the relevant report."
+                )
+            elif status >= 500:
+                next_action = (
+                    "Download the Support Report and check that the add-on is healthy. "
+                    "Do not repeat a provider request if it may already have been sent."
+                )
+            else:
+                next_action = (
+                    "Check the selected values, correct the highlighted item, and "
+                    "download the relevant report if the issue continues."
+                )
+        result = {"error": message, "next_action": next_action}
+        if isinstance(code, str):
+            result["code"] = code
+        if isinstance(stage, str):
+            result["stage"] = stage
+        self._send_json(status, result)
 
     def _authorize(self):
         if len(self.path) > 2048:
@@ -2591,6 +2649,74 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "recent_jobs": self.server.batch_producer.recent_jobs(limit=10),
                 },
             )
+        audition_audio = re.fullmatch(
+            r"/api/batch-production/operator-auditions/"
+            r"([a-f0-9]{32})/audio/([0-5])",
+            path,
+        )
+        if audition_audio:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            content = producer.get_operator_audition_audio(
+                audition_audio.group(1),
+                int(audition_audio.group(2)),
+            )
+            if content is None:
+                return self._send_error(
+                    404,
+                    "The validated Operator audition recording is not available.",
+                    code="audition_audio_unavailable",
+                )
+            self.send_response(200)
+            self._headers("audio/wav", len(content))
+            self.send_header(
+                "Content-Disposition",
+                'inline; filename="operator-audition.wav"',
+            )
+            self.end_headers()
+            return self._write_response_body(content)
+        audition_report = re.fullmatch(
+            r"/api/batch-production/operator-auditions/"
+            r"([a-f0-9]{32})/report",
+            path,
+        )
+        if audition_report:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = producer.get_operator_audition_report(
+                audition_report.group(1)
+            )
+            if report is None:
+                return self._send_error(
+                    404,
+                    "No Operator audition report is available.",
+                    code="audition_report_unavailable",
+                )
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"operator-audition-{audition_report.group(1)}-report.txt",
+            )
+        audition_status = re.fullmatch(
+            r"/api/batch-production/operator-auditions/([a-f0-9]{32})",
+            path,
+        )
+        if audition_status:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            audition = producer.get_operator_audition(
+                audition_status.group(1)
+            )
+            if audition is None:
+                return self._send_error(
+                    404,
+                    "The saved Operator audition could not be found.",
+                    code="audition_unavailable",
+                )
+            return self._send_json(200, audition)
         batch_plan_report = re.fullmatch(
             r"/api/batch-production/plans/([a-f0-9]{64})/report",
             path,
@@ -2918,10 +3044,55 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "code": error.code,
                     "stage": error.stage,
                     "details": error.details,
+                    "next_action": error.next_action,
                 })
             except (OSError, ValueError):
                 return self._send_error(400, "The batch plan could not be validated.")
             return self._send_json(200, plan)
+        if path == "/api/batch-production/operator-auditions":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(maximum=16 * 1024)
+                if set(body) != {"mode", "confirm_paid_spend"}:
+                    raise BatchProductionError(
+                        "audition_request_invalid",
+                        "Choose an audition mode and confirm paid spend.",
+                    )
+                if not provider_execution_enabled(self.server.options):
+                    raise BatchProductionError(
+                        "provider_execution_disabled",
+                        "Paid audio production is turned off in this installation.",
+                        stage="preflight",
+                    )
+                audition = producer.start_operator_audition(
+                    body.get("mode"),
+                    confirm_paid_spend=body.get("confirm_paid_spend"),
+                )
+            except BatchProductionError as error:
+                status = (
+                    409
+                    if error.code in {
+                        "worker_busy",
+                        "provider_execution_disabled",
+                        "audition_confirmation_required",
+                    }
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    400,
+                    "The Operator voice audition could not be prepared.",
+                    code="audition_request_invalid",
+                )
+            return self._send_json(202, audition)
         if path == "/api/batch-production/jobs":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")
@@ -2974,6 +3145,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "error": str(error),
                     "code": error.code,
                     "stage": error.stage,
+                    "next_action": error.next_action,
                 })
             except (OSError, ValueError):
                 return self._send_error(400, "The batch job could not be started.")
@@ -3003,6 +3175,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "error": str(error),
                     "code": error.code,
                     "stage": error.stage,
+                    "next_action": error.next_action,
                 })
             except OSError:
                 return self._send_error(
@@ -3012,6 +3185,33 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if job is None:
                 return self._send_error(404, "Batch production job not found.")
             return self._send_json(200, {"job": job})
+        audition_cancel = re.fullmatch(
+            r"/api/batch-production/operator-auditions/"
+            r"([a-f0-9]{32})/cancel",
+            path,
+        )
+        if audition_cancel:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                audition = producer.cancel_operator_audition(
+                    audition_cancel.group(1)
+                )
+            except BatchProductionError as error:
+                return self._send_json(409, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "next_action": error.next_action,
+                })
+            if audition is None:
+                return self._send_error(
+                    404,
+                    "The saved Operator audition could not be found.",
+                    code="audition_unavailable",
+                )
+            return self._send_json(202, audition)
         batch_action_match = re.fullmatch(
             r"/api/batch-production/jobs/([a-f0-9]{32})/(pause|resume|cancel)",
             path,
@@ -3073,6 +3273,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "error": str(error),
                     "code": error.code,
                     "stage": error.stage,
+                    "next_action": error.next_action,
                 })
             except (OSError, ValueError):
                 return self._send_error(503, "The batch action could not be completed safely.")

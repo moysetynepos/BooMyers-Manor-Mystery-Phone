@@ -207,6 +207,13 @@ a { color: var(--brass-highlight); }
 }
 
 .surface-card + .surface-card { margin-top: 12px; }
+.audition-recording {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.operator-audition-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.operator-audition-player { display: block; width: 100%; margin-top: 8px; }
 
 .button {
   display: inline-flex;

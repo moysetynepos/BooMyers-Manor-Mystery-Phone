@@ -105,6 +105,8 @@ class AudioProviderClient:
             if self.on_request_start is not None:
                 try:
                     self.on_request_start(next_count)
+                except ProviderAudioError:
+                    raise
                 except Exception:
                     raise ProviderAudioError(
                         "request_checkpoint_failed",
