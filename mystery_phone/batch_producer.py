@@ -1488,6 +1488,7 @@ class BatchProducer:
         self.jobs_root = self.root / "preparation-progress"
         self.cache_root = self.batch_root / "cache"
         self.speech_cache_root = self.batch_root / "speech_cache"
+        self.music_cache_root = self.batch_root / "music_cache"
         self.packages_root = self.batch_root / "packages"
         self.reports_root = self.batch_root / "reports"
         self.recovery_root = self.root / "generation-recovery"
@@ -1502,6 +1503,7 @@ class BatchProducer:
             self.jobs_root,
             self.cache_root,
             self.speech_cache_root,
+            self.music_cache_root,
             self.packages_root,
             self.reports_root,
             self.recovery_root,
@@ -1904,6 +1906,7 @@ class BatchProducer:
         speech_cache_by_turn = {}
         tts_models_by_turn = {}
         invalid_speech_cache_found = False
+        invalid_music_cache_found = False
         missing_phrase_slots = []
         selected_phrase_assets = []
         already_selected_phrase_assets = set()
@@ -2534,6 +2537,7 @@ class BatchProducer:
             )
 
         music_plan = []
+        music_cache_by_cue = {}
         for cue_index, cue in enumerate(music):
             if not isinstance(cue, dict) or set(cue) - {
                 "event_id",
@@ -2766,7 +2770,30 @@ class BatchProducer:
                     "music_duration_invalid",
                     "Lyria Clip Preview supports no more than 30 seconds.",
                 )
-            counts[model]["billable"] += 1
+            cache_key = self._music_cache_key(
+                model,
+                prompt,
+                synthesis_duration,
+            )
+            cached_music = self._read_music_cache(
+                cache_key,
+                model=model,
+                prompt=prompt,
+                duration=synthesis_duration,
+            )
+            if cached_music is not None:
+                counts[model]["reuse"] += 1
+                music_cache_by_cue[str(cue_index)] = {
+                    "key_sha256": cache_key,
+                    "content_sha256": cached_music["content_sha256"],
+                }
+            else:
+                counts[model]["billable"] += 1
+                if (
+                    (self.music_cache_root / f"{cache_key}.json").exists()
+                    or (self.music_cache_root / f"{cache_key}.wav").exists()
+                ):
+                    invalid_music_cache_found = True
             music_plan.append({
                 "event_id": event_id,
                 "start_seconds": float(start),
@@ -2784,7 +2811,14 @@ class BatchProducer:
                 "loop": loop,
                 "cover_scene": cover_scene,
                 "crossfade_ms": crossfade_ms,
+                **(
+                    {"music_cache": music_cache_by_cue[str(cue_index)]}
+                    if str(cue_index) in music_cache_by_cue
+                    else {}
+                ),
             })
+        if invalid_music_cache_found:
+            warnings.append("invalid_music_cache_ignored")
         billable = sum(item["billable"] for item in counts.values())
         if billable > MAX_PROVIDER_REQUESTS:
             raise BatchProductionError(
@@ -2837,6 +2871,7 @@ class BatchProducer:
             "selected_reusable_phrases": selected_phrase_assets,
             "shared_assets": shared_phrase_assets,
             "speech_cache": speech_cache_by_turn,
+            "music_cache_by_cue": music_cache_by_cue,
             "tts_models": tts_models_by_turn,
             "offline_assets": offline_assets,
             "music": music_plan,
@@ -4477,6 +4512,9 @@ class BatchProducer:
                         bool(item) for item in descriptor["reusable"].values()
                     ) + sum(
                         1 for item in descriptor["music"] if item.get("reuse")
+                    ) + sum(
+                        1 for item in descriptor["music"]
+                        if item.get("music_cache")
                     ),
                     "warnings": len(descriptor.get("warnings", [])),
                     "started_at": time.time(),
@@ -4674,6 +4712,26 @@ class BatchProducer:
             item_key = f"music:{cue_index}"
             if completed_item(item_key):
                 continue
+            music_cache = cue.get("music_cache")
+            if isinstance(music_cache, dict):
+                    duration = cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    )
+                    locally_available = self._read_music_cache(
+                        music_cache.get("key_sha256"),
+                        model=cue.get("model"),
+                        prompt=cue.get("prompt"),
+                        duration=duration,
+                        expected_content_sha256=music_cache.get(
+                            "content_sha256"
+                        ),
+                    ) is not None
+                    if locally_available:
+                        cached_items += 1
+                    else:
+                        remaining_music += 1
+                    continue
             if has_generated_cache(
                 item_key,
                 cue.get("model"),
@@ -5622,14 +5680,41 @@ class BatchProducer:
                 confirm_spend is not True
                 or approved_plan_hash != job["plan_hash"]
                 or type(hard_request_limit) is not int
-                or hard_request_limit != job.get("hard_request_limit")
             ):
                 raise BatchProductionError(
                     "spend_approval_required",
-                    "Resume requires renewed explicit approval for the same plan and hard request limit.",
+                    "Resume requires renewed explicit approval for the same plan and a cumulative request limit.",
                     stage="resume",
                 )
         descriptor = self._load_plan(job["plan_hash"])
+        if job.get("mode") == "execute":
+            used_requests = job.get(
+                "requests_counted",
+                job.get("requests_started", 0),
+            )
+            if type(used_requests) is not int or used_requests < 0:
+                raise BatchProductionError(
+                    "job_progress_invalid",
+                    "The saved provider request count is invalid; the job was not resumed.",
+                    stage="resume",
+                    next_action="Keep the saved job unchanged and download its production report for review.",
+                )
+            remaining_requests = self._job_work_summary(
+                job,
+                descriptor,
+            )["remaining_items"]
+            minimum_request_limit = used_requests + remaining_requests
+            if not minimum_request_limit <= hard_request_limit <= MAX_PROVIDER_REQUESTS:
+                raise BatchProductionError(
+                    "spend_approval_required",
+                    (
+                        f"Resume needs a cumulative request limit of at least "
+                        f"{used_requests} already used + {remaining_requests} remaining "
+                        f"= {minimum_request_limit} to finish, and no more than "
+                        f"{MAX_PROVIDER_REQUESTS}."
+                    ),
+                    stage="resume",
+                )
         try:
             _validate_sound_archive_references(
                 self.library,
@@ -5660,6 +5745,8 @@ class BatchProducer:
                 )
             self._pause_requested.clear()
             self._cancel_requested.clear()
+            if job.get("mode") == "execute":
+                job["hard_request_limit"] = hard_request_limit
             job["status"] = "queued"
             job["stage"] = "resuming"
             job["updated_at"] = time.time()
@@ -6146,12 +6233,78 @@ class BatchProducer:
                 error.code == "rate_limited"
                 and error.status_code == 429
             )
-            if error.billing_uncertain:
+            primary_error = error
+            music_continuation_blocked = False
+            if rate_limited:
+                job["rate_limit_rejections"] = (
+                    int(job.get("rate_limit_rejections", 0)) + 1
+                )
+                job["requests_counted"] = max(
+                    0,
+                    int(job.get(
+                        "requests_started",
+                        job.get("requests_counted", 0),
+                    )) - job["rate_limit_rejections"],
+                )
+                job.setdefault("failures", []).append({
+                    "code": error.code,
+                    "stage": "provider_request",
+                    "message": str(error)[:240],
+                    "provider_http_status": error.status_code,
+                    "retry_possible": True,
+                })
+                if self._speech_request_in_flight(job, descriptor):
+                    job["in_flight"] = None
+                    self._save_job(job)
+                    try:
+                        self._continue_pending_music_after_speech_rate_limit(
+                            job,
+                            descriptor,
+                            job_provider,
+                        )
+                    except ProviderAudioError as continuation_error:
+                        if continuation_error.code == "hard_request_limit_reached":
+                            music_continuation_blocked = True
+                            job.setdefault("failures", []).append({
+                                "code": continuation_error.code,
+                                "stage": "music_continuation",
+                                "message": str(continuation_error)[:240],
+                                "retry_possible": True,
+                            })
+                        else:
+                            primary_error = continuation_error
+                            if (
+                                continuation_error.code == "rate_limited"
+                                and continuation_error.status_code == 429
+                            ):
+                                music_continuation_blocked = True
+                                job["rate_limit_rejections"] = (
+                                    int(job.get("rate_limit_rejections", 0)) + 1
+                                )
+                                job["requests_counted"] = max(
+                                    0,
+                                    int(job.get(
+                                        "requests_started",
+                                        job.get("requests_counted", 0),
+                                    )) - job["rate_limit_rejections"],
+                                )
+                    except BatchProductionError as continuation_error:
+                        music_continuation_blocked = True
+                        job.setdefault("failures", []).append({
+                            "code": continuation_error.code,
+                            "stage": continuation_error.stage,
+                            "message": str(continuation_error)[:240],
+                            "retry_possible": True,
+                        })
+                    if job.get("status") in {"paused", "cancelled"}:
+                        self._write_report(job, descriptor)
+                        return
+            if primary_error.billing_uncertain:
                 try:
                     self._persist_generation_recovery(
                         job,
                         status="billing_uncertain",
-                        failure_code=error.code,
+                        failure_code=primary_error.code,
                         stage="provider_request",
                     )
                 except OSError:
@@ -6161,26 +6314,29 @@ class BatchProducer:
                         "error_type": "OSError",
                         "retry_possible": False,
                     })
-            if rate_limited:
+            job["in_flight"] = None
+            rate_rejections = int(job.get("rate_limit_rejections", 0))
+            if rate_rejections:
                 job["requests_counted"] = max(
                     0,
-                    int(job.get(
-                        "requests_counted",
-                        job.get("requests_started", 0),
-                    )) - 1,
+                    int(job.get("requests_started", 0)) - rate_rejections,
                 )
-                job["rate_limit_rejections"] = (
-                    int(job.get("rate_limit_rejections", 0)) + 1
-                )
-            job["in_flight"] = None
-            job.setdefault("failures", []).append({
-                "code": error.code,
-                "stage": "provider_request",
-                "message": str(error)[:240],
-                "provider_http_status": error.status_code,
-                "retry_possible": rate_limited,
-            })
-            if rate_limited:
+            if primary_error is not error:
+                job.setdefault("failures", []).append({
+                    "code": primary_error.code,
+                    "stage": "provider_request",
+                    "message": str(primary_error)[:240],
+                    "provider_http_status": primary_error.status_code,
+                    "retry_possible": (
+                        primary_error.code == "rate_limited"
+                        and primary_error.status_code == 429
+                    ),
+                })
+            final_rate_limited = (
+                primary_error.code == "rate_limited"
+                and primary_error.status_code == 429
+            )
+            if final_rate_limited:
                 job["status"] = "paused"
                 job["stage"] = "rate_limited"
                 job["outcome"] = "rate_limited"
@@ -6189,8 +6345,14 @@ class BatchProducer:
                     "midnight Pacific Time. Resume this saved plan after then "
                     "with fresh approval; completed clips stay cached and reuse "
                     "costs £0.00. A fresh plan also reuses matching cached clips."
+                    + (
+                        " Review the report for any music cues that could not be completed "
+                        "within this request limit."
+                        if music_continuation_blocked
+                        else ""
+                    )
                 )
-            elif error.billing_uncertain:
+            elif primary_error.billing_uncertain:
                 job["status"] = "billing_uncertain"
                 job["stage"] = "billing_uncertain"
                 job["outcome"] = "permanent_failure"
@@ -6334,6 +6496,90 @@ class BatchProducer:
                 stage="resources",
             )
 
+    @staticmethod
+    def _speech_request_in_flight(job, descriptor):
+        in_flight = job.get("in_flight")
+        key_sha256 = (
+            in_flight.get("item_key_sha256")
+            if isinstance(in_flight, dict)
+            else None
+        )
+        if not isinstance(key_sha256, str):
+            return False
+        for event_id, turns in descriptor.get("script", {}).items():
+            if not isinstance(turns, list):
+                continue
+            for turn_index, turn in enumerate(turns):
+                if (
+                    isinstance(turn, dict)
+                    and turn.get("type") != "sfx"
+                    and key_sha256 == _sha256(
+                        f"speech:{event_id}:{turn_index}".encode("utf-8")
+                    )
+                ):
+                    return True
+        return False
+
+    def _continue_pending_music_after_speech_rate_limit(
+        self,
+        job,
+        descriptor,
+        job_provider,
+    ):
+        completed_keys = job.get("completed_item_keys")
+        completed_keys = {
+            key for key in completed_keys
+            if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
+        } if isinstance(completed_keys, list) else set()
+        total_items = self._item_count(descriptor)
+        for cue_index, cue in enumerate(descriptor.get("music", [])):
+            if not isinstance(cue, dict) or cue.get("reuse"):
+                continue
+            item_key = f"music:{cue_index}"
+            if _sha256(item_key.encode("utf-8")) in completed_keys:
+                continue
+            if self._pause_or_cancel(job):
+                return False
+            if isinstance(cue.get("music_cache"), dict):
+                cache_ref = cue["music_cache"]
+                cached_music = self._read_music_cache(
+                    cache_ref.get("key_sha256"),
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
+                    duration=cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    ),
+                    expected_content_sha256=cache_ref.get(
+                        "content_sha256"
+                    ),
+                )
+                if cached_music is None:
+                    raise BatchProductionError(
+                        "music_cache_invalid",
+                        "A validated Lyria clip changed or became unavailable after this plan was created.",
+                        stage="audio_resolution",
+                    )
+                audio = cached_music["audio"]
+            else:
+                audio = self._get_or_create_audio(
+                    job,
+                    descriptor,
+                    item_key,
+                    cue.get("model"),
+                    cue.get("prompt"),
+                    None,
+                    duration=cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    ),
+                    job_provider=job_provider,
+                )
+            if audio:
+                self._mark_item_complete(job, item_key, total_items)
+                completed_keys.add(_sha256(item_key.encode("utf-8")))
+        return True
+
     def _render_all(self, job, descriptor, job_provider):
         adventure = descriptor["adventure"]
         production = descriptor["production"]
@@ -6471,6 +6717,28 @@ class BatchProducer:
                     expected_categories={"music", "musical_transition"},
                 )
                 audio = resolved["audio"] if resolved else None
+            elif isinstance(cue.get("music_cache"), dict):
+                cache_ref = cue["music_cache"]
+                cached_music = self._read_music_cache(
+                    cache_ref.get("key_sha256"),
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
+                    duration=cue.get(
+                        "synthesis_duration_seconds",
+                        cue.get("duration_seconds"),
+                    ),
+                    expected_content_sha256=cache_ref.get(
+                        "content_sha256"
+                    ),
+                )
+                if cached_music is None:
+                    raise BatchProductionError(
+                        "music_cache_invalid",
+                        "A validated Lyria clip changed or became unavailable after this plan was created.",
+                        stage="audio_resolution",
+                        next_action="Keep the plan and job unchanged; verify local storage and create a fresh network-free plan before approving any new provider requests.",
+                    )
+                audio = cached_music["audio"]
             else:
                 audio = self._get_or_create_audio(
                     job,
@@ -6842,7 +7110,15 @@ class BatchProducer:
                     direction,
                     cached,
                 )
-                return cached
+                normalized_music = self._cache_generated_music(
+                    job,
+                    item_key,
+                    model,
+                    text,
+                    duration,
+                    cached,
+                )
+                return normalized_music or cached
             self._warn_mock_cache_rejected(job)
         if provider_kind == "gemini-v1":
             legacy_signature = _sha256(_canonical_json({
@@ -6862,7 +7138,15 @@ class BatchProducer:
                         direction,
                         legacy_cached,
                     )
-                    return legacy_cached
+                    normalized_music = self._cache_generated_music(
+                        job,
+                        item_key,
+                        model,
+                        text,
+                        duration,
+                        legacy_cached,
+                    )
+                    return normalized_music or legacy_cached
         if job["mode"] == "offline-assets":
             raise BatchProductionError(
                 "offline_asset_missing",
@@ -6972,7 +7256,15 @@ class BatchProducer:
             direction,
             cache_key,
         )
-        return cache_key
+        normalized_music = self._cache_generated_music(
+            job,
+            item_key,
+            model,
+            text,
+            duration,
+            cache_key,
+        )
+        return normalized_music or cache_key
 
     @staticmethod
     def _mock_audio_for(model, text, voice, direction, duration):
@@ -7009,6 +7301,189 @@ class BatchProducer:
         except (OSError, KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         return content if _sha256(content) == digest else None
+
+    @staticmethod
+    def _music_cache_key(model, prompt, duration, provider_kind="gemini-v1"):
+        return _sha256(_canonical_json({
+            "provider_kind": provider_kind,
+            "model": model,
+            "prompt": prompt,
+            "synthesis_duration_seconds": duration,
+        }))
+
+    def _valid_cached_music_wav(self, content, duration):
+        if (
+            not isinstance(content, bytes)
+            or not content
+            or isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not math.isfinite(duration)
+            or not 1 <= duration <= 180
+        ):
+            return False
+        try:
+            with wave.open(io.BytesIO(content), "rb") as wav_file:
+                channels = wav_file.getnchannels()
+                sample_width = wav_file.getsampwidth()
+                sample_rate = wav_file.getframerate()
+                frames = wav_file.getnframes()
+                if (
+                    wav_file.getcomptype() != "NONE"
+                    or channels not in {1, 2}
+                    or sample_width != 2
+                    or not 8000 <= sample_rate <= 96000
+                    or frames <= 0
+                    or frames > sample_rate * (duration + 2)
+                    or len(content) > sample_rate * 2 * channels * (duration + 2) + 64 * 1024
+                    or len(wav_file.readframes(frames)) != frames * channels * sample_width
+                ):
+                    return False
+            audio_mixer._read_master_wav(content)
+        except (OSError, EOFError, wave.Error, audio_mixer.AudioMixError):
+            return False
+        return True
+
+    def _read_music_cache(
+        self,
+        key_sha256,
+        *,
+        model,
+        prompt,
+        duration,
+        provider_kind="gemini-v1",
+        expected_content_sha256=None,
+    ):
+        if (
+            not isinstance(key_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", key_sha256)
+            or model not in LYRIA_MODELS
+            or not isinstance(prompt, str)
+            or not isinstance(duration, (int, float))
+            or isinstance(duration, bool)
+            or not math.isfinite(duration)
+            or key_sha256 != self._music_cache_key(
+                model,
+                prompt,
+                duration,
+                provider_kind,
+            )
+        ):
+            return None
+        manifest_path = self.music_cache_root / f"{key_sha256}.json"
+        audio_path = self.music_cache_root / f"{key_sha256}.wav"
+        maximum_bytes = int(96000 * 2 * 2 * (duration + 2) + 64 * 1024)
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            digest = manifest.get("content_sha256")
+            if (
+                manifest.get("schema_version") != 1
+                or manifest.get("key_sha256") != key_sha256
+                or manifest.get("provider_kind") != provider_kind
+                or manifest.get("model") != model
+                or manifest.get("prompt") != prompt
+                or manifest.get("synthesis_duration_seconds") != duration
+                or manifest.get("filename") != audio_path.name
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or (
+                    expected_content_sha256 is not None
+                    and digest != expected_content_sha256
+                )
+                or audio_path.stat().st_size > maximum_bytes
+            ):
+                return None
+            content = audio_path.read_bytes()
+        except (
+            OSError,
+            AttributeError,
+            TypeError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ):
+            return None
+        if (
+            _sha256(content) != digest
+            or not self._valid_cached_music_wav(content, duration)
+        ):
+            return None
+        return {
+            "audio": content,
+            "key_sha256": key_sha256,
+            "content_sha256": digest,
+        }
+
+    def _write_music_cache(
+        self,
+        key_sha256,
+        content,
+        *,
+        model,
+        prompt,
+        duration,
+        provider_kind="gemini-v1",
+    ):
+        if (
+            key_sha256 != self._music_cache_key(
+                model,
+                prompt,
+                duration,
+                provider_kind,
+            )
+            or not self._valid_cached_music_wav(content, duration)
+        ):
+            raise ValueError("The normalized Lyria clip failed cache validation.")
+        audio_path = self.music_cache_root / f"{key_sha256}.wav"
+        digest = _sha256(content)
+        _atomic_write(audio_path, content)
+        _atomic_write(
+            self.music_cache_root / f"{key_sha256}.json",
+            _canonical_json({
+                "schema_version": 1,
+                "key_sha256": key_sha256,
+                "provider_kind": provider_kind,
+                "model": model,
+                "prompt": prompt,
+                "synthesis_duration_seconds": duration,
+                "content_sha256": digest,
+                "filename": audio_path.name,
+            }),
+        )
+        if self._read_music_cache(
+            key_sha256,
+            model=model,
+            prompt=prompt,
+            duration=duration,
+            provider_kind=provider_kind,
+            expected_content_sha256=digest,
+        ) is None:
+            raise OSError("The saved Lyria music cache failed verification.")
+
+    def _cache_generated_music(self, job, item_key, model, prompt, duration, audio):
+        if job.get("mode") != "execute" or model not in LYRIA_MODELS:
+            return None
+        try:
+            cue_index = int(item_key.rsplit(":", 1)[1])
+            normalized = self._normalize_music(audio, job["job_id"], cue_index)
+            key_sha256 = self._music_cache_key(model, prompt, duration)
+            self._write_music_cache(
+                key_sha256,
+                normalized,
+                model=model,
+                prompt=prompt,
+                duration=duration,
+            )
+            return normalized
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            BatchProductionError,
+            subprocess.TimeoutExpired,
+        ):
+            warning_codes = job.setdefault("warning_codes", [])
+            if "music_cache_write_failed" not in warning_codes:
+                warning_codes.append("music_cache_write_failed")
+            return None
 
     def _cache_content(self, content):
         digest = _sha256(content)

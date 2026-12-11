@@ -1871,6 +1871,93 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("invalid_speech_cache_ignored", damaged_plan["warnings"])
         self.assertEqual(calls, first_plan_calls)
 
+    def test_cross_plan_music_cache_reuses_verified_lyria_clips(self):
+        provider = GeminiAudioProvider()
+        speech_calls = 0
+        music_calls = 0
+        production = {
+            "music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 3,
+                "prompt": "An original, gentle orchestral opening.",
+            }],
+        }
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal speech_calls
+            speech_calls += 1
+            return _test_speech_pcm()
+
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
+
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure, production)
+        model = audio_collections.LYRIA_3_CLIP_MODEL
+        self.assertEqual(plan["model_counts"][model]["billable"], 1)
+        with (
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+            patch.object(self.producer, "tts_request_interval_seconds", 0),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            completed = self._wait(queued["job_id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(music_calls, 1)
+        self.assertGreater(speech_calls, 0)
+
+        next_plan = self.producer.create_plan(self.adventure, production)
+        self.assertNotEqual(next_plan["plan_hash"], plan["plan_hash"])
+        self.assertEqual(next_plan["model_counts"][model]["reuse"], 1)
+        self.assertEqual(next_plan["model_counts"][model]["billable"], 0)
+        self.assertEqual(next_plan["request_count"], 0)
+        descriptor = self.producer._load_plan(next_plan["plan_hash"])
+        cache_ref = descriptor["music"][0]["music_cache"]
+        cache_audio = self.producer.music_cache_root / (
+            f"{cache_ref['key_sha256']}.wav"
+        )
+        self.assertTrue(cache_audio.is_file())
+
+        with (
+            patch.object(
+                provider,
+                "synthesize_speech",
+                side_effect=AssertionError("cached speech must not be billed"),
+            ),
+            patch.object(
+                provider,
+                "generate_music",
+                side_effect=AssertionError("cached music must not be billed"),
+            ),
+        ):
+            queued = self.producer.start_job(
+                next_plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=next_plan["plan_hash"],
+                hard_request_limit=0,
+            )
+            reused = self._wait(queued["job_id"])
+        self.assertEqual(reused["status"], "completed")
+        self.assertEqual(music_calls, 1)
+        self.assertEqual(speech_calls, plan["request_count"] - 1)
+
+        cache_audio.write_bytes(b"tampered music cache")
+        damaged_plan = self.producer.create_plan(self.adventure, production)
+        self.assertEqual(damaged_plan["model_counts"][model]["reuse"], 0)
+        self.assertEqual(damaged_plan["model_counts"][model]["billable"], 1)
+        self.assertIn("invalid_music_cache_ignored", damaged_plan["warnings"])
+
     def test_configured_gemini_timeout_is_used_for_tts_and_lyria_requests(self):
         class FakeResponse:
             def __init__(self, url, body):
@@ -2498,6 +2585,168 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(
             speech_calls + music_calls,
             plan["request_count"] + 1,
+        )
+
+    def test_speech_http_429_completes_pending_music_within_approved_limit(self):
+        provider = GeminiAudioProvider()
+        music_calls = 0
+        speech_calls = 0
+        production = {
+            "music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 3,
+                "prompt": "An original, gentle orchestral opening.",
+            }],
+        }
+
+        def synthesize(*_args, **_kwargs):
+            nonlocal speech_calls
+            speech_calls += 1
+            if speech_calls == plan["request_count"]:
+                raise ProviderAudioError(
+                    "rate_limited",
+                    "The provider returned HTTP 429.",
+                    status_code=429,
+                )
+            return _test_speech_pcm()
+
+        def stop_at_speech_rate_limit(job, descriptor, _job_provider):
+            event_id, turns = next(iter(descriptor["script"].items()))
+            turn_index = next(
+                index for index, turn in enumerate(turns)
+                if turn.get("type") != "sfx"
+            )
+            item_key = f"speech:{event_id}:{turn_index}"
+            for _ in range(_job_provider.max_requests - 1):
+                job["in_flight"] = {
+                    "item_key_sha256": _sha256(item_key.encode("utf-8")),
+                    "model": "gemini-3.8-flash-tts",
+                    "started_at": time.time(),
+                }
+                _job_provider.synthesize_speech(
+                    "Simulated prior approved request.",
+                    "Fixture",
+                    model="gemini-3.8-flash-tts",
+                )
+            job["in_flight"] = {
+                "item_key_sha256": _sha256(item_key.encode("utf-8")),
+                "model": "gemini-3.8-flash-tts",
+                "started_at": time.time(),
+            }
+            _job_provider.synthesize_speech(
+                "Simulated rate-limited request.",
+                "Fixture",
+                model="gemini-3.8-flash-tts",
+            )
+
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
+
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure, production)
+        with (
+            patch.object(
+                self.producer,
+                "_render_all",
+                side_effect=stop_at_speech_rate_limit,
+            ),
+            patch.object(provider, "synthesize_speech", side_effect=synthesize),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            paused = self._wait(queued["job_id"])
+
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["stage"], "rate_limited")
+        self.assertEqual(paused["rate_limit_rejections"], 1)
+        self.assertEqual(paused["requests_started"], plan["request_count"] + 1)
+        self.assertEqual(paused["requests_counted"], plan["request_count"])
+        self.assertEqual(paused["completed_items"], 1)
+        self.assertEqual(speech_calls, plan["request_count"])
+        self.assertEqual(music_calls, 1)
+        completed_keys = self.producer._load_job(
+            queued["job_id"]
+        )["completed_item_keys"]
+        self.assertIn(
+            _sha256(b"music:0"),
+            completed_keys,
+        )
+
+    def test_speech_billing_uncertainty_does_not_continue_pending_music(self):
+        provider = GeminiAudioProvider()
+        music_calls = 0
+        production = {
+            "music_cues": [{
+                "event_id": "opening",
+                "cue_type": "opening_signature",
+                "start_seconds": 0,
+                "duration_seconds": 3,
+                "prompt": "An original, gentle orchestral opening.",
+            }],
+        }
+
+        def stop_at_uncertain_speech(job, descriptor, _job_provider):
+            event_id, turns = next(iter(descriptor["script"].items()))
+            turn_index = next(
+                index for index, turn in enumerate(turns)
+                if turn.get("type") != "sfx"
+            )
+            item_key = f"speech:{event_id}:{turn_index}"
+            job["in_flight"] = {
+                "item_key_sha256": _sha256(item_key.encode("utf-8")),
+                "model": "gemini-3.8-flash-tts",
+                "started_at": time.time(),
+            }
+            self.producer._checkpoint_provider_start(
+                job,
+                job["requests_counted"] + 1,
+            )
+            raise BillingUncertainTimeoutError(
+                "The request timed out; do not retry."
+            )
+
+        def generate_music(*_args, **_kwargs):
+            nonlocal music_calls
+            music_calls += 1
+            return _test_wav()
+
+        self.producer.provider = provider
+        plan = self.producer.create_plan(self.adventure, production)
+        with (
+            patch.object(
+                self.producer,
+                "_render_all",
+                side_effect=stop_at_uncertain_speech,
+            ),
+            patch.object(provider, "generate_music", side_effect=generate_music),
+        ):
+            queued = self.producer.start_job(
+                plan["plan_hash"],
+                mode="execute",
+                confirm_spend=True,
+                approved_plan_hash=plan["plan_hash"],
+                hard_request_limit=plan["request_count"],
+            )
+            uncertain = self._wait(queued["job_id"])
+
+        self.assertEqual(uncertain["status"], "billing_uncertain")
+        self.assertEqual(uncertain["requests_started"], 1)
+        self.assertEqual(music_calls, 0)
+        self.assertTrue(
+            (
+                self.producer.recovery_root
+                / f"{queued['job_id']}.json"
+            ).is_file()
         )
 
     def test_pause_and_cancel_are_checked_between_music_provider_items(self):
@@ -4033,6 +4282,23 @@ class BatchProducerTests(unittest.TestCase):
                 stored["status"] = "paused"
                 stored["stage"] = "paused"
                 producer._save_job(stored)
+                status, body = request(
+                    f"api/batch-production/jobs/{simulated['job_id']}/resume",
+                    "POST",
+                    json.dumps({
+                        "plan_hash": plan["plan_hash"],
+                        "approve_paid_spend": True,
+                        "max_provider_requests": plan["request_count"] - 1,
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(status, 409)
+                response = json.loads(body)
+                self.assertEqual(response["code"], "spend_approval_required")
+                self.assertIn(
+                    f"{plan['request_count']} already used + 0 remaining "
+                    f"= {plan['request_count']}",
+                    response["error"],
+                )
                 server.options["batch_audio_execution_enabled"] = False
                 status, body = request(
                     f"api/batch-production/jobs/{simulated['job_id']}/resume",

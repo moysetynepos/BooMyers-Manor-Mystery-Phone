@@ -21,9 +21,9 @@ import zipfile
 PACKAGE_SCHEMA_VERSION = 1
 REGISTRY_VERSION = 1
 CHRISTMAS_READINESS_VERSION = 1
-MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
-MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
-MAX_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_MEMBER_BYTES = MAX_UNCOMPRESSED_BYTES
 MAX_MEMBERS = 256
 MAX_COMPRESSION_RATIO = 100
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -32,6 +32,11 @@ ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 EVENT_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9:_-]{0,95}\Z")
 LOGGER = logging.getLogger(__name__)
+
+
+def _format_package_size(size):
+    return f"{size / (1024 * 1024):.1f} MB ({size:,} bytes)"
+
 
 _REQUIRED_TOP_LEVEL = {
     "adventure_id",
@@ -377,13 +382,18 @@ def _package_files_from_directory(source):
         normalized_names.add(name.casefold())
         total += size
         if size > MAX_MEMBER_BYTES or total > MAX_UNCOMPRESSED_BYTES:
+            actual = (
+                f"file size {_format_package_size(size)}"
+                if size > MAX_MEMBER_BYTES
+                else f"extracted total {_format_package_size(total)}"
+            )
             raise PreparedAdventureError(
                 "package_size_limit",
                 "The package exceeds its uncompressed size limit.",
                 affected_file=name,
                 expected=f"at most {MAX_MEMBER_BYTES} bytes per file and "
                 f"{MAX_UNCOMPRESSED_BYTES} bytes total",
-                actual="over limit",
+                actual=actual,
                 stage="package_read",
             )
         files[name] = path.read_bytes()
@@ -392,12 +402,13 @@ def _package_files_from_directory(source):
 
 def _package_files_from_zip(source):
     source_path = Path(source)
-    if source_path.stat().st_size > MAX_ARCHIVE_BYTES:
+    archive_size = source_path.stat().st_size
+    if archive_size > MAX_ARCHIVE_BYTES:
         raise PreparedAdventureError(
             "archive_size_limit",
             "The package archive exceeds its compressed size limit.",
             expected=f"at most {MAX_ARCHIVE_BYTES} bytes",
-            actual="over limit",
+            actual=_format_package_size(archive_size),
             stage="package_read",
         )
     files = {}
@@ -475,7 +486,7 @@ def _package_files_from_zip(source):
                         "A package file exceeds its size limit.",
                         affected_file=name,
                         expected=f"at most {MAX_MEMBER_BYTES} bytes",
-                        actual="over limit",
+                        actual=_format_package_size(entry.file_size),
                         stage="package_read",
                     )
                 if entry.file_size and (
@@ -496,7 +507,7 @@ def _package_files_from_zip(source):
                         "package_size_limit",
                         "The package exceeds its uncompressed size limit.",
                         expected=f"at most {MAX_UNCOMPRESSED_BYTES} bytes total",
-                        actual="over limit",
+                        actual=_format_package_size(total),
                         stage="package_read",
                     )
                 try:

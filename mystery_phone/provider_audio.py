@@ -114,13 +114,31 @@ class AudioProviderClient:
                     ) from None
             self.request_count = next_count
 
+    def _record_provider_error(self, error):
+        if (
+            error.code == "rate_limited"
+            and error.status_code == 429
+            and not error.billing_uncertain
+        ):
+            with self._lock:
+                if self.request_count > 0:
+                    self.request_count -= 1
+
     def synthesize_speech(self, *args, **kwargs):
         self._before_send()
-        return self.provider.synthesize_speech(*args, **kwargs)
+        try:
+            return self.provider.synthesize_speech(*args, **kwargs)
+        except ProviderAudioError as error:
+            self._record_provider_error(error)
+            raise
 
     def generate_music(self, *args, **kwargs):
         self._before_send()
-        return self.provider.generate_music(*args, **kwargs)
+        try:
+            return self.provider.generate_music(*args, **kwargs)
+        except ProviderAudioError as error:
+            self._record_provider_error(error)
+            raise
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

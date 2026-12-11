@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.37
+
+- Support larger prepared drama packages, verified cross-plan music reuse, clearer paused-job limits, and more reliable mobile production controls.
+
 ## 0.1.36
 
 - View and copy spoiler-free production reports in the mobile interface, with clearer failure reasons and remaining audio work.
