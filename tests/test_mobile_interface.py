@@ -392,6 +392,42 @@ class SoundArchiveIngressTests(unittest.TestCase):
         )
         self.assertEqual(provider_setup_calls, [])
 
+    def test_network_free_plan_rejection_returns_field_and_rule(self):
+        source_package = build_fixture_package(
+            self.root / "invalid-plan-fixture.zip",
+            adventure_id="invalid-network-free-plan",
+        )
+        with zipfile.ZipFile(source_package) as archive:
+            adventure = json.loads(archive.read("adventure.json"))
+        adventure["case"]["stages"][0]["caller_speech"] = "x" * (
+            engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS + 1
+        )
+        request = Request(
+            self.base_url + self.ingress_path + "/api/batch-production/plan",
+            data=json.dumps({"adventure": adventure}).encode("utf-8"),
+            method="POST",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "Content-Type": "application/json",
+            },
+        )
+
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(request, timeout=15)
+
+        self.assertEqual(rejected.exception.code, 400)
+        result = json.loads(rejected.exception.read())
+        self.assertEqual(result["code"], "invalid_puzzle_structure")
+        self.assertEqual(result["stage"], "case_validation")
+        self.assertEqual(
+            result["details"]["field"],
+            "case.stages[0].caller_speech",
+        )
+        self.assertIn("16001 characters", result["error"])
+        self.assertIn("case.stages[0].caller_speech", result["details"]["field"])
+        self.assertIn("create a fresh network-free plan", result["next_action"])
+        self.assertNotIn("download", result["next_action"].lower())
+
 
 class MobileGameplayIntegrationTests(unittest.TestCase):
     def setUp(self):

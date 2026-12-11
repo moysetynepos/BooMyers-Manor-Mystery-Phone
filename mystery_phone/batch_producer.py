@@ -162,24 +162,62 @@ def _batch_next_action(code):
         )
     if code.endswith("_invalid") or code.endswith("_missing"):
         return (
-            "Correct the highlighted authored input, then create a fresh network-free "
-            "plan and download its Spoiler-Free Report if the problem remains."
+            "Correct the field or rule shown here, then create a fresh network-free "
+            "plan. Validation must pass before a plan can be created."
         )
     return (
-        "Keep saved work unchanged, download the relevant report, and follow its "
-        "next step before retrying."
+        "Keep saved work unchanged. Correct the field or rule shown here before "
+        "retrying; validation must pass before a plan can be created."
     )
+
+
+def _batch_error_field(code):
+    if code.startswith(("audio_script", "event_script", "event_speaker", "event_text")):
+        return "production.audio_script.events"
+    if code == "tts_model_invalid":
+        return "production.character_tts_model or production.operator_tts_model"
+    if code.startswith(("music_cue", "music_timing", "music_model", "music_prompt")):
+        return "production.music_cues"
+    if code.startswith(("essential_music",)):
+        return "production.music_cues"
+    if code.startswith(("ambience", "essential_ambience")):
+        return "production.ambience"
+    if code.startswith("sfx_anchor"):
+        return "production.sfx_anchors"
+    if code.startswith(("sfx_cue", "inline_sfx")):
+        return "production.sfx_cues"
+    if code.startswith(("phrase_slots", "phrase_slot")):
+        return "production.phrase_slots"
+    if code == "voice_reuse_mode_invalid":
+        return "production.voice_reuse_mode"
+    if code in {"character_direction_invalid", "character_invalid", "operator_voice_invalid", "operator_identity_invalid", "kore_role_restricted"}:
+        return "adventure.characters"
+    if code == "production_script_invalid":
+        return "production"
+    return None
 
 
 class BatchProductionError(ValueError):
     """A safe, actionable authored-script production error."""
 
-    def __init__(self, code, message, *, stage="validation", details=None):
+    def __init__(
+        self,
+        code,
+        message,
+        *,
+        stage="validation",
+        details=None,
+        next_action=None,
+    ):
         super().__init__(message)
         self.code = code
         self.stage = stage
-        self.details = details or {}
-        self.next_action = _batch_next_action(code)
+        self.details = dict(details or {})
+        if not self.details.get("field"):
+            field = _batch_error_field(code)
+            if field:
+                self.details["field"] = field
+        self.next_action = next_action or _batch_next_action(code)
 
 
 def _canonical_json(value):
@@ -485,11 +523,30 @@ def _case_script(adventure, production, required_events):
     default_caller = non_operators[0] if non_operators else operator
     stages = case.get("stages", [])
     custom = production.get("event_scripts", {})
-    if not isinstance(custom, dict) or set(custom) - set(required_events):
+    if not isinstance(custom, dict):
         raise BatchProductionError(
             "event_script_invalid",
-            "Authored event scripts contain an unsupported playback event.",
+            "production.event_scripts must be an object keyed by supported playback event IDs.",
+            details={"field": "production.event_scripts"},
         )
+    unsupported_events = sorted(set(custom) - set(required_events))
+    if unsupported_events:
+        event_id = unsupported_events[0]
+        raise BatchProductionError(
+            "event_script_invalid",
+            (
+                "production.event_scripts contains an unsupported playback "
+                f"event ID {event_id!r}."
+            ),
+            details={
+                "field": f"production.event_scripts.{event_id}",
+                "event_id": event_id,
+            },
+        )
+    script_field_by_event = {
+        event_id: f"production.event_scripts.{event_id}"
+        for event_id in custom
+    }
     audio_script = production.get("audio_script")
     if audio_script is not None:
         schema_version = (
@@ -497,26 +554,69 @@ def _case_script(adventure, production, required_events):
             if isinstance(audio_script, dict)
             else None
         )
-        if (
-            not isinstance(audio_script, dict)
-            or set(audio_script) - {"schema_version", "events"}
-            or type(schema_version) is not int
-            or schema_version != 1
-            or not isinstance(audio_script.get("events"), dict)
-            or set(audio_script["events"]) - set(required_events)
-        ):
+        if not isinstance(audio_script, dict):
             raise BatchProductionError(
                 "audio_script_invalid",
-                "The optional sources/audio_script.json must use the supported event-script schema.",
+                "production.audio_script must be a JSON object.",
+                details={"field": "production.audio_script"},
             )
-        if set(custom) & set(audio_script["events"]):
+        unknown_audio_fields = set(audio_script) - {"schema_version", "events"}
+        if unknown_audio_fields:
+            field = f"production.audio_script.{sorted(unknown_audio_fields)[0]}"
             raise BatchProductionError(
                 "audio_script_invalid",
-                "An event cannot be authored in both script inputs.",
+                f"{field} is not a supported audio-script field.",
+                details={"field": field},
             )
-        custom = {**custom, **audio_script["events"]}
+        if type(schema_version) is not int or schema_version != 1:
+            raise BatchProductionError(
+                "audio_script_invalid",
+                "production.audio_script.schema_version must be integer 1.",
+                details={"field": "production.audio_script.schema_version"},
+            )
+        audio_events = audio_script.get("events")
+        if not isinstance(audio_events, dict):
+            raise BatchProductionError(
+                "audio_script_invalid",
+                "production.audio_script.events must be an object keyed by playback event IDs.",
+                details={"field": "production.audio_script.events"},
+            )
+        unsupported_audio_events = sorted(set(audio_events) - set(required_events))
+        if unsupported_audio_events:
+            event_id = unsupported_audio_events[0]
+            raise BatchProductionError(
+                "audio_script_invalid",
+                (
+                    "production.audio_script.events contains unsupported "
+                    f"event ID {event_id!r}."
+                ),
+                details={
+                    "field": f"production.audio_script.events.{event_id}",
+                    "event_id": event_id,
+                },
+            )
+        duplicate_events = sorted(set(custom) & set(audio_events))
+        if duplicate_events:
+            event_id = duplicate_events[0]
+            raise BatchProductionError(
+                "audio_script_invalid",
+                (
+                    "Playback event ID "
+                    f"{event_id!r} is authored in both production.event_scripts "
+                    "and production.audio_script.events."
+                ),
+                details={
+                    "field": f"production.audio_script.events.{event_id}",
+                    "event_id": event_id,
+                },
+            )
+        custom = {**custom, **audio_events}
+        script_field_by_event.update({
+            event_id: f"production.audio_script.events.{event_id}"
+            for event_id in audio_events
+        })
 
-    def turn(speaker, text):
+    def turn(speaker, text, *, field="authored dialogue"):
         if isinstance(speaker, str):
             matches = [
                 character for character in characters.values()
@@ -526,12 +626,14 @@ def _case_script(adventure, production, required_events):
         if not isinstance(speaker, dict) or speaker.get("id") not in characters:
             raise BatchProductionError(
                 "event_speaker_invalid",
-                "An authored dialogue turn refers to an unknown character.",
+                f"{field}.speaker refers to an unknown character.",
+                details={"field": f"{field}.speaker"},
             )
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise BatchProductionError(
                 "event_text_invalid",
-                "An authored dialogue turn is empty or too long.",
+                f"{field}.text must contain 1 to 4000 characters.",
+                details={"field": f"{field}.text"},
             )
         return {
             "speaker_id": speaker["id"],
@@ -599,45 +701,92 @@ def _case_script(adventure, production, required_events):
             "duck_db": float(duck),
         }
 
-    def stage_lines(stage, caller_line):
+    def stage_lines(stage, caller_line, field):
         dialogue_turns = stage.get("dialogue_turns")
         if isinstance(dialogue_turns, list) and dialogue_turns:
             return [
-                turn(item["speaker"], item["text"])
-                for item in dialogue_turns
+                turn(
+                    item["speaker"],
+                    item["text"],
+                    field=f"{field}.dialogue_turns[{index}]",
+                )
+                for index, item in enumerate(dialogue_turns)
             ]
         caller_speech = stage.get("caller_speech")
         if not isinstance(caller_speech, str) or not caller_speech.strip():
             raise BatchProductionError(
                 "stage_dialogue_missing",
-                "A stage requires speaker-tagged dialogue or caller speech.",
+                f"{field}.caller_speech must contain caller dialogue.",
+                details={"field": f"{field}.caller_speech"},
             )
-        return [turn(caller_line, caller_speech)]
+        return [turn(caller_line, caller_speech, field=f"{field}.caller_speech")]
 
     first_stage = stages[0]
     scripts = {}
     for event_id in required_events:
         if event_id in custom:
             custom_turns = custom[event_id]
+            event_field = script_field_by_event.get(
+                event_id,
+                f"production.audio_script.events.{event_id}",
+            )
             if not isinstance(custom_turns, list) or not 1 <= len(custom_turns) <= MAX_SCRIPT_TURNS:
                 raise BatchProductionError(
                     "event_script_invalid",
-                    "Each authored event requires between 1 and 128 dialogue turns.",
+                    f"{event_field} requires between 1 and 128 dialogue turns.",
+                    details={"field": event_field, "event_id": event_id},
                 )
             scripts[event_id] = []
-            for item in custom_turns:
+            for turn_index, item in enumerate(custom_turns):
+                turn_field = f"{event_field}[{turn_index}]"
                 if not isinstance(item, dict):
-                    continue
+                    raise BatchProductionError(
+                        "event_script_invalid",
+                        f"{turn_field} must be a dialogue turn or inline sound effect.",
+                        details={
+                            "field": turn_field,
+                            "event_id": event_id,
+                            "turn_index": turn_index,
+                        },
+                    )
                 if item.get("type") == "sfx":
-                    scripts[event_id].append(inline_sfx(item))
+                    try:
+                        scripts[event_id].append(inline_sfx(item))
+                    except BatchProductionError as error:
+                        raise BatchProductionError(
+                            error.code,
+                            f"{turn_field}: {error}",
+                            stage=error.stage,
+                            details={
+                                "field": turn_field,
+                                "event_id": event_id,
+                                "turn_index": turn_index,
+                            },
+                            next_action=error.next_action,
+                        ) from error
                 elif set(item) == {"speaker", "text"}:
                     scripts[event_id].append(
-                        turn(item.get("speaker"), item.get("text"))
+                        turn(
+                            item.get("speaker"),
+                            item.get("text"),
+                            field=turn_field,
+                        )
+                    )
+                else:
+                    raise BatchProductionError(
+                        "event_script_invalid",
+                        f"{turn_field} must contain exactly speaker and text, or valid inline SFX fields.",
+                        details={
+                            "field": turn_field,
+                            "event_id": event_id,
+                            "turn_index": turn_index,
+                        },
                     )
             if len(scripts[event_id]) != len(custom_turns):
                 raise BatchProductionError(
                     "event_script_invalid",
-                    "Each authored turn must identify a speaker and text or a valid inline sound effect.",
+                    f"{event_field} contains an invalid authored turn.",
+                    details={"field": event_field, "event_id": event_id},
                 )
             continue
         operator_line = operator
@@ -658,14 +807,23 @@ def _case_script(adventure, production, required_events):
         elif event_id.startswith("stage:"):
             index = int(event_id.split(":")[1]) - 1
             stage = stages[index]
-            lines = stage_lines(stage, caller_line)
+            lines = stage_lines(
+                stage,
+                caller_line,
+                f"adventure.case.stages[{index}]",
+            )
         elif event_id.startswith("recap:"):
             stage = stages[int(event_id.split(":")[1]) - 1]
             recap = stage.get("recap") or "Let's review the clue from this stage."
             lines = [turn(operator_line, recap)]
         elif event_id.startswith(("replay:", "resume:")):
-            stage = stages[int(event_id.split(":")[1]) - 1]
-            lines = stage_lines(stage, caller_line)
+            index = int(event_id.split(":")[1]) - 1
+            stage = stages[index]
+            lines = stage_lines(
+                stage,
+                caller_line,
+                f"adventure.case.stages[{index}]",
+            )
         elif event_id.startswith("hint:"):
             _, stage_number, hint_number = event_id.split(":")
             stage = stages[int(stage_number) - 1]
@@ -1497,6 +1655,8 @@ class BatchProducer:
                 error.code,
                 error.stage,
                 str(error),
+                details=error.details,
+                next_action=error.next_action,
             )
             raise
         except Exception:
@@ -1568,10 +1728,26 @@ class BatchProducer:
                 adventure_revision,
             )
         except prepared_adventures.PreparedAdventureError as error:
+            details = {
+                key: value
+                for key, value in {
+                    "field": error.field,
+                    "affected_file": error.affected_file,
+                    "expected": error.expected,
+                    "actual": error.actual,
+                }.items()
+                if value is not None
+            }
+            if error.field:
+                details["field"] = error.field
+            if error.stage:
+                details["validation_stage"] = error.stage
             raise BatchProductionError(
                 error.code,
                 str(error),
                 stage=error.stage,
+                details=details,
+                next_action=error.next_action,
             ) from error
         if source.get("event_kind") not in {"ordinary", "special"}:
             raise BatchProductionError(
@@ -2246,9 +2422,24 @@ class BatchProducer:
             raise BatchProductionError(
                 "music_cues_invalid",
                 "Music cues must be a list of no more than 32 entries.",
+                details={"field": "production.music_cues"},
             )
+
+        def music_error(code, message, cue_index, event_id=None, field=None):
+            field = field or f"production.music_cues[{cue_index}]"
+            details = {"field": field}
+            location = f"Field: {field}."
+            if isinstance(event_id, str):
+                details["event_id"] = event_id
+                location += f" Event ID: {event_id}."
+            raise BatchProductionError(
+                code,
+                f"{message} {location}",
+                details=details,
+            )
+
         music_plan = []
-        for cue in music:
+        for cue_index, cue in enumerate(music):
             if not isinstance(cue, dict) or set(cue) - {
                 "event_id",
                 "start_seconds",
@@ -2267,9 +2458,11 @@ class BatchProducer:
                 "cover_scene",
                 "crossfade_ms",
             }:
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "A music cue contains unsupported fields.",
+                    cue_index,
+                    cue.get("event_id") if isinstance(cue, dict) else None,
                 )
             event_id = cue.get("event_id")
             duration = cue.get("duration_seconds")
@@ -2289,9 +2482,11 @@ class BatchProducer:
                 if value is not None
             }
             if len(supplied_types) > 1:
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "A music cue cannot select conflicting cue types.",
+                    cue_index,
+                    event_id,
                 )
             cue_type = next(iter(supplied_types), default_type)
             duration_range = MUSIC_DURATION_RANGES.get(cue_type)
@@ -2308,9 +2503,11 @@ class BatchProducer:
                 or duration_range is None
                 or not duration_range[0] <= duration <= duration_range[1]
             ):
-                raise BatchProductionError(
+                music_error(
                     "music_timing_invalid",
                     "Music timing must match the selected cue type's exact duration range.",
+                    cue_index,
+                    event_id,
                 )
             fade_in = cue.get("fade_in_seconds", 0.15)
             fade_out = cue.get("fade_out_seconds", 0.65)
@@ -2332,19 +2529,26 @@ class BatchProducer:
                 or not 0 <= crossfade_ms <= 2000
                 or ((loop or cover_scene) and cue_type != "underscore")
             ):
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "Music fades, loop settings, and scene coverage must be within supported limits.",
+                    cue_index,
+                    event_id,
                 )
             if "essential" in cue and type(cue["essential"]) is not bool:
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "Music essential flag must be true or false.",
+                    cue_index,
+                    event_id,
                 )
             if "model" in cue and cue["model"] not in LYRIA_MODELS:
-                raise BatchProductionError(
+                music_error(
                     "music_model_invalid",
                     "The selected Lyria model is unsupported.",
+                    cue_index,
+                    event_id,
+                    field=f"production.music_cues[{cue_index}].model",
                 )
             default_gain_db = -14.0 if cue_type == "underscore" else -16.0
             gain = cue.get("gain_db", default_gain_db)
@@ -2354,9 +2558,12 @@ class BatchProducer:
                 or not math.isfinite(gain)
                 or not -60 <= gain <= 24
             ):
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "Music gain must be between -60 and +24 dB.",
+                    cue_index,
+                    event_id,
+                    field=f"production.music_cues[{cue_index}].gain_db",
                 )
             default_duck_db = -4.0 if cue_type == "underscore" else -2.0
             duck_db = cue.get("duck_db", default_duck_db)
@@ -2366,9 +2573,12 @@ class BatchProducer:
                 or not math.isfinite(duck_db)
                 or not -18 <= duck_db <= 0
             ):
-                raise BatchProductionError(
+                music_error(
                     "music_cue_invalid",
                     "Music ducking must be between -18 and 0 dB.",
+                    cue_index,
+                    event_id,
+                    field=f"production.music_cues[{cue_index}].duck_db",
                 )
             synthesis_duration = (
                 min(float(duration), 180.0)
@@ -2382,9 +2592,12 @@ class BatchProducer:
                 expected_categories={"music", "musical_transition"},
             ) if cue.get("asset_id") else None
             if cue.get("asset_id") and asset is None and cue.get("essential") is True:
-                raise BatchProductionError(
+                music_error(
                     "essential_music_missing",
                     "An essential music cue has no approved local recording.",
+                    cue_index,
+                    event_id,
+                    field=f"production.music_cues[{cue_index}].asset_id",
                 )
             if asset:
                 model = asset["asset"].get("model")
@@ -2412,9 +2625,12 @@ class BatchProducer:
                 continue
             if cue.get("asset_id"):
                 if cue.get("essential") is True:
-                    raise BatchProductionError(
+                    music_error(
                         "essential_music_missing",
                         "An essential music cue has no approved local recording.",
+                        cue_index,
+                        event_id,
+                        field=f"production.music_cues[{cue_index}].asset_id",
                     )
                 warnings.append("optional_music_asset_missing")
             theme_id = str(source["metadata"]["theme_id"]).casefold()
@@ -2423,11 +2639,27 @@ class BatchProducer:
                 or theme_id in CHRISTMAS_MUSIC_THEMES
                 or theme_id in {"11", "12", "13"}
             )
-            prompt = _safe_prompt(
-                cue.get("prompt"),
-                answers,
-                seasonal_music=seasonal_music,
-            )
+            try:
+                prompt = _safe_prompt(
+                    cue.get("prompt"),
+                    answers,
+                    seasonal_music=seasonal_music,
+                )
+            except BatchProductionError as error:
+                raise BatchProductionError(
+                    error.code,
+                    (
+                        f"{error} Field: "
+                        f"production.music_cues[{cue_index}].prompt. "
+                        f"Event ID: {event_id}."
+                    ),
+                    stage=error.stage,
+                    details={
+                        "field": f"production.music_cues[{cue_index}].prompt",
+                        "event_id": event_id,
+                    },
+                    next_action=error.next_action,
+                ) from error
             model = audio_collections.select_lyria_model(
                 synthesis_duration, model_override=cue.get("model")
             )
@@ -7405,14 +7637,46 @@ class BatchProducer:
             "\n".join(lines).encode("utf-8"),
         )
 
-    def _write_preparation_failure(self, code, stage, reason=None):
+    def _write_preparation_failure(
+        self,
+        code,
+        stage,
+        reason=None,
+        *,
+        details=None,
+        next_action=None,
+    ):
+        details = details if isinstance(details, dict) else {}
         lines = [
             "Outcome: PLAN FAILED",
             f"Stage: {stage}",
             f"Failure code: {code}",
             *([f"Reason: {reason}"] if reason else []),
+            *(
+                [f"Field: {details['field']}"]
+                if isinstance(details.get("field"), str)
+                else []
+            ),
+            *(
+                [f"Event ID: {details['event_id']}"]
+                if isinstance(details.get("event_id"), str)
+                else []
+            ),
+            *(
+                [f"Expected: {details['expected']}"]
+                if isinstance(details.get("expected"), str)
+                else []
+            ),
+            *(
+                [f"Actual: {details['actual']}"]
+                if isinstance(details.get("actual"), str)
+                else []
+            ),
             "Puzzle answers and authored story text: excluded.",
-            "Next action: Correct the identified source or review field and create a new plan.",
+            (
+                "What to do next: "
+                f"{next_action or 'Correct the identified source or review field and create a new plan.'}"
+            ),
             "",
         ]
         report_id = uuid.uuid4().hex

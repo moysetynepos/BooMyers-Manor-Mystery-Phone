@@ -1078,16 +1078,19 @@ class MysteryEngineTests(unittest.TestCase):
             stage["recap"] = "r" * 600
         first = case["stages"][0]
         first.pop("dialogue_turns")
-        first["caller_speech"] = "s" * 4000
+        first["caller_speech"] = "s" * engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS
         self.assertIs(
             engine.validate_case_data(case, max_lives=5, prepared=True),
             case,
         )
 
         first["caller_speech"] += "s"
-        with self.assertRaisesRegex(ValueError, "at most 4000 characters"):
+        with self.assertRaisesRegex(
+            ValueError,
+            f"exceeding the {engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS}-character limit",
+        ):
             engine.validate_case_data(case, max_lives=5, prepared=True)
-        first["caller_speech"] = "s" * 4000
+        first["caller_speech"] = "s" * engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS
         case["stages"][1]["recap"] += "r"
         with self.assertRaisesRegex(ValueError, "recap must be at most 600"):
             engine.validate_case_data(case, max_lives=5, prepared=True)

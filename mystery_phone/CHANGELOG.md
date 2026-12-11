@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.34
+
+- Accept full-length prepared radio-drama dialogue and show field-specific production validation errors with clear recovery guidance.
+
 ## 0.1.33
 
 - Support longer authored radio-drama scenes, inline sound beats, smoother music beds, and spoiler-free puzzle history export.

@@ -368,6 +368,202 @@ for (const status of [null, "active", "paused"]) {
         self.assertIn("element.download = filename", download_link)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_network_free_plan_validation_reason_is_shown_on_screen(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const app = new Element("main");
+const context = {
+  app,
+  state: { production_office: {} },
+  batchAdventureFile: { name: "adventure.json" },
+  batchProductionFile: null,
+  batchAudioScriptFile: null,
+  batchCharacterTtsModel: "gemini-3.8-flash-tts",
+  batchOperatorTtsModel: "gemini-3.8-flash-tts",
+  voiceReuseMode: "mix",
+  batchPlan: null,
+  batchJob: null,
+  batchRecentJobs: [],
+  batchBusy: false,
+  batchError: "",
+  batchRestoreError: "",
+  batchJobsLoaded: true,
+  batchMode: "mock",
+  Headers,
+  fetch: async (path, options) => {
+    assert.equal(path, "api/batch-production/plan");
+    assert.equal(options.method, "POST");
+    return {
+      ok: false,
+      status: 400,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        error: "The canonical gameplay case failed local structural validation: stage 1 dialogue has 16001 characters, exceeding the 16000-character limit.",
+        code: "invalid_puzzle_structure",
+        stage: "case_validation",
+        details: {
+          field: "case.stages[0].caller_speech",
+          expected: "non-empty dialogue up to 16000 characters",
+          actual: "16001 characters",
+        },
+        next_action: "Correct the field and rule shown here, then create a fresh network-free plan. Validation must pass before a plan can be created.",
+      }),
+    };
+  },
+  readBatchJson: async (file) => file ? { adventure_id: "bad-fixture" } : null,
+  card: (title) => new Element("section", "surface-card", title),
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  ttsModelPicker: () => new Element("div", "segmented-control"),
+  voiceReuseModePicker: () => new Element("div", "segmented-control"),
+  batchJsonPicker: () => new Element("label", "file-picker"),
+  prependIcon: () => {},
+  renderProduction: () => {
+    app.replaceChildren();
+    context.renderBatchProduction();
+  },
+};
+vm.createContext(context);
+const functions = [
+  __API_FAILURE__,
+  __INFERRED_NEXT__,
+  __FORMAT_ERROR__,
+  __API__,
+  __CREATE_PLAN__,
+  __RENDER_BATCH__,
+];
+vm.runInContext(functions.join("\n"), context, { timeout: 1000 });
+(async () => {
+  context.renderBatchProduction();
+  const planButton = walk(app).find((element) =>
+    element.textContent === "Create Network-Free Plan"
+  );
+  assert.ok(planButton);
+  await planButton.action();
+  const error = walk(app).find((element) => element.className === "error-message");
+  assert.ok(error);
+  assert.match(error.textContent, /case\.stages\[0\]\.caller_speech/);
+  assert.match(error.textContent, /16001 characters/);
+  assert.match(error.textContent, /What to do next:/);
+  assert.doesNotMatch(error.textContent, /download.*report/i);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        replacements = {
+            "__API_FAILURE__": _function_source("apiFailureMessage"),
+            "__INFERRED_NEXT__": _function_source("inferredNextAction"),
+            "__FORMAT_ERROR__": _function_source("formatErrorForDisplay"),
+            "__API__": _function_source("api"),
+            "__CREATE_PLAN__": _function_source("createBatchPlan"),
+            "__RENDER_BATCH__": _function_source("renderBatchProduction"),
+        }
+        for marker, function in replacements.items():
+            source = source.replace(marker, json.dumps(function))
+        with tempfile.TemporaryDirectory(prefix="boomyers-plan-error-") as directory:
+            script_path = Path(directory) / "plan-validation-error.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_package_validation_results_show_reason_and_recovery_guidance(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+  }
+  append(...items) { this.children.push(...items); }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+let dialog;
+const context = {
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  setDialog: (value) => { dialog = value; },
+  dialog: { close() {} },
+  downloadFile: () => {},
+};
+vm.createContext(context);
+vm.runInContext(__SHOW_IMPORT_RESULTS__, context, { timeout: 1000 });
+context.showImportResults({
+  summary: { rejected: 1 },
+  results: [{
+    package_index: 1,
+    package_id: "example@1",
+    import_operation_status: "failed",
+    validation_status: "failed",
+    publication_status: "not_published",
+    playback_readiness: "not_ready",
+    failed_condition: {
+      code: "invalid_puzzle_structure",
+      stage: "case_validation",
+      field: "case.stages[0].caller_speech",
+      expected: "at most 16000 characters",
+      actual: "16001 characters",
+      reason: "Stage 1 dialogue has 16001 characters; case.stages[0].caller_speech exceeds the 16000-character limit.",
+    },
+    next_action: "Correct the named field and retry.",
+  }],
+});
+const visible = walk(dialog.content).map((element) => element.textContent).join(" ");
+assert.match(visible, /16001 characters/);
+assert.match(visible, /case\.stages\[0\]\.caller_speech/);
+assert.match(visible, /What to do next:/);
+assert.doesNotMatch(visible, /Next action:/);
+"""
+        source = source.replace(
+            "__SHOW_IMPORT_RESULTS__",
+            json.dumps(_function_source("showImportResults")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-package-error-") as directory:
+            script_path = Path(directory) / "package-validation-error.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_production_office_switches_to_a_saved_package_in_node(self):
         source = r"""
 const vm = require("node:vm");

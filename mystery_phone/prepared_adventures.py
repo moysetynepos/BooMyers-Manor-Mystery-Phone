@@ -111,6 +111,14 @@ class PreparedAdventureError(ValueError):
         self.retry_possible = retry_possible
 
     def as_result(self, package_index):
+        reason = str(self)
+        for label, value in (
+            ("Field", self.field),
+            ("Expected", self.expected),
+            ("Actual", self.actual),
+        ):
+            if value and str(value) not in reason:
+                reason += f" {label}: {value}."
         return {
             "package_index": package_index,
             "package_id": self.package_id or "unknown",
@@ -132,6 +140,7 @@ class PreparedAdventureError(ValueError):
                 "affected_file": self.affected_file,
                 "expected": self.expected,
                 "actual": self.actual,
+                "reason": reason,
             },
             "existing_content_preserved": True,
             "retry_possible": self.retry_possible,
@@ -711,7 +720,12 @@ def _validate_case(adventure, adventure_id, revision):
         field = "case"
         match = re.match(r"stage (\d+)", message)
         if match:
-            field = f"case.stages.{match.group(1)}"
+            stage_number = int(match.group(1))
+            field = f"case.stages[{stage_number - 1}]"
+            if "speaker-tagged turn" in message:
+                field += ".dialogue_turns"
+            elif "dialogue" in message:
+                field += ".caller_speech"
         if "reserved telephone code" in message:
             code = "reserved_answer_collision"
             field += ".answer"
@@ -721,17 +735,41 @@ def _validate_case(adventure, adventure_id, revision):
         elif "proof" in message:
             code = "invalid_puzzle_proof"
             field += ".solvability_proof"
+        expected = "a valid four-digit puzzle and engine-compatible case"
+        if "dialogue" in message:
+            expected = (
+                "non-empty dialogue up to "
+                f"{engine.MAX_PREPARED_STAGE_DIALOGUE_CHARACTERS} characters"
+            )
         raise PreparedAdventureError(
             code,
-            "The canonical gameplay case failed local structural validation.",
+            (
+                "The canonical gameplay case failed local structural "
+                f"validation: {message}."
+            ),
             field=field,
-            expected="a valid four-digit puzzle and engine-compatible case",
-            actual="rejected by local case validation",
+            expected=expected,
+            actual=(
+                f"{len(case['stages'][stage_number - 1].get('caller_speech', ''))} "
+                "characters"
+                if match
+                and "dialogue has " in message
+                and isinstance(case.get("stages"), list)
+                and stage_number - 1 < len(case["stages"])
+                and isinstance(case["stages"][stage_number - 1], dict)
+                and isinstance(
+                    case["stages"][stage_number - 1].get("caller_speech"), str
+                )
+                else "rejected by local case validation"
+            ),
             adventure_id=adventure_id,
             revision=revision,
             affected_file="adventure.json",
             stage="case_validation",
-            next_action="Correct the identified case field and export a new package revision.",
+            next_action=(
+                "Correct the field and rule shown here, then create a fresh "
+                "network-free plan. Validation must pass before a plan can be created."
+            ),
         ) from error
     scenes = case.get("narrative_scenes", [])
     if not isinstance(scenes, list) or len(scenes) > 32:
@@ -4156,7 +4194,10 @@ def support_report(results, destination, *, operation="package import"):
         lines.append(
             f"  Retry possible: {'yes' if result.get('retry_possible') else 'no'}"
         )
-        lines.append(f"  Next action: {result.get('next_action', 'Review the package and retry.')}")
+        lines.append(
+            "  What to do next: "
+            f"{result.get('next_action', 'Review the package and retry.')}"
+        )
         lines.append("")
     lines.extend([
         "Story text, puzzle answers, review notes, credentials, and private profile data are not included.",
