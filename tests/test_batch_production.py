@@ -165,6 +165,36 @@ class BatchProducerTests(unittest.TestCase):
         )
         return SimpleNamespace(returncode=0)
 
+    def test_import_rechecks_shared_audio_inside_registry_lock(self):
+        validation_count = 0
+
+        def fail_second_validation(*_args):
+            nonlocal validation_count
+            validation_count += 1
+            if validation_count == 2:
+                raise prepared_adventures.PreparedAdventureError(
+                    "shared_asset_unavailable",
+                    "A referenced recording is no longer available.",
+                    adventure_id="assignment26-batch-fixture",
+                    revision=1,
+                    stage="shared_asset_validation",
+                )
+
+        with patch.object(
+            prepared_adventures,
+            "_validate_shared_assets",
+            side_effect=fail_second_validation,
+        ):
+            result = self.store.import_packages([self.source_package])[0]
+
+        self.assertEqual(validation_count, 2)
+        self.assertEqual(result["import_operation_status"], "failed")
+        self.assertEqual(
+            result["failed_condition"]["stage"],
+            "shared_asset_validation",
+        )
+        self.assertEqual(self.store.public_adventures(), [])
+
     def tearDown(self):
         self.temporary.cleanup()
 
@@ -4433,6 +4463,51 @@ class BatchProducerTests(unittest.TestCase):
             plan["plan_hash"]
         ).decode("utf-8")
         self.assertNotIn(phrase["spoken_text"], plan_report)
+
+    def test_deleted_reusable_phrase_slug_can_be_prepared_again(self):
+        phrase = self._phrase_spec(
+            slug="discarded-operator-line",
+            title="Discarded Operator Line",
+            spoken_text="The connection is clear. Please continue.",
+        )
+        original_plan = self.producer.create_phrase_plan([phrase])
+        original_descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{original_plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        original_item = original_descriptor["items"][0]
+        original = self.library.add_reusable_voice_phrase(
+            original_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{original_item['asset_id']}.wav",
+            original_item["metadata"],
+        )
+        self.library.delete_asset(
+            original["id"],
+            expected_revision=original["revision"],
+        )
+
+        fresh_plan = self.producer.create_phrase_plan([phrase])
+        self.assertEqual(fresh_plan["request_count"], 1)
+        self.assertEqual(fresh_plan["skipped_count"], 0)
+        self.assertEqual(fresh_plan["items"][0]["status"], "pending")
+        fresh_descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{fresh_plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        fresh_item = fresh_descriptor["items"][0]
+        recreated = self.library.add_reusable_voice_phrase(
+            fresh_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{fresh_item['asset_id']}.wav",
+            fresh_item["metadata"],
+        )
+        self.assertEqual(recreated["id"], original["id"])
+        self.assertEqual(recreated["revision"], 1)
 
     def test_phrase_plan_enforces_kore_exclusivity_and_forty_item_cap(self):
         operator_phrase = self._phrase_spec(voice_id="fixture_voice")

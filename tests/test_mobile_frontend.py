@@ -14,6 +14,12 @@ JAVASCRIPT = (ROOT / "mystery_phone" / "boomyers.js").read_text(
 STYLESHEET = (ROOT / "mystery_phone" / "boomyers.css").read_text(
     encoding="utf-8"
 )
+ARCHIVE_HTML = (ROOT / "mystery_phone" / "audio_library.html").read_text(
+    encoding="utf-8"
+)
+ARCHIVE_JAVASCRIPT = (ROOT / "mystery_phone" / "audio_library.js").read_text(
+    encoding="utf-8"
+)
 
 
 def _function_source(name):
@@ -32,6 +38,41 @@ def _function_source(name):
 
 
 class MobileFrontendTests(unittest.TestCase):
+    def test_sound_archive_is_compact_and_uses_safe_custom_controls(self):
+        self.assertIn("Browse recordings", ARCHIVE_HTML)
+        self.assertIn("More filters", ARCHIVE_HTML)
+        self.assertIn("Import &amp; Transfer Tools", ARCHIVE_HTML)
+        self.assertIn("Delete Unused Disabled (0)", ARCHIVE_HTML)
+        self.assertIn("Approve & Enable", ARCHIVE_JAVASCRIPT)
+        self.assertIn("Delete Permanently", ARCHIVE_JAVASCRIPT)
+        self.assertIn("Telephone-quality preview", ARCHIVE_HTML)
+        self.assertIn("Edit name, tags &amp; mixing settings", ARCHIVE_HTML)
+        self.assertIn("Technical details, original master &amp; licence", ARCHIVE_HTML)
+        self.assertLess(
+            ARCHIVE_HTML.index("Export Sound Archive Catalogue (JSON)"),
+            ARCHIVE_HTML.index("Browse recordings"),
+        )
+        self.assertLess(
+            ARCHIVE_HTML.index("Import &amp; Transfer Tools"),
+            ARCHIVE_HTML.index("Bulk transfer from Windows"),
+        )
+        self.assertNotRegex(
+            ARCHIVE_JAVASCRIPT,
+            r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(",
+        )
+        self.assertNotRegex(
+            ARCHIVE_JAVASCRIPT,
+            r"\b(?:URL\.createObjectURL|new\s+Blob)\s*\(",
+        )
+        self.assertIn('select.classList.add("archive-native-select")', ARCHIVE_JAVASCRIPT)
+        self.assertIn("archive-native-select", STYLESHEET)
+        self.assertIn("dialog:not([open])", STYLESHEET)
+        self.assertRegex(STYLESHEET, r"\.application-dialog\[open\]\s*\{[^}]*display:\s*flex")
+        self.assertIn("position: sticky", STYLESHEET)
+        self.assertIn("overflow-wrap: anywhere", STYLESHEET)
+        self.assertIn("word-break: break-word", STYLESHEET)
+        self.assertIn("phrase-asset-id", JAVASCRIPT)
+
     def test_direct_dial_screen_renders_themed_keypad_and_uses_local_action(self):
         render = _function_source("renderDirectDialKeypad")
         submit = _function_source("submitDirectDialCode")

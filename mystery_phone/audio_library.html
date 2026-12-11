@@ -32,219 +32,182 @@
   </header>
   <p id="storage" class="surface-card archive-status" role="status">Loading storage information…</p>
   <p id="status" class="archive-status" role="status" aria-live="polite"></p>
-  <p class="actions">
+  <div class="archive-topbar">
     <a class="button button-secondary" href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json">Export Sound Archive Catalogue (JSON)</a>
-  </p>
-  <section aria-labelledby="bundle-heading">
-    <h2 id="bundle-heading">Bulk transfer from Windows</h2>
-    <p class="muted">Use the validated ZIP exported by the existing BooMyers Windows diagnostic. Copy the ZIP to the computer that opens this Home Assistant panel, select it here, then import it without unpacking or renaming it. The import preserves original masters, telephone derivatives, stable IDs, revisions, source/licence metadata, and current review and eligibility state. It validates the bundle, never approves recordings, and rejects conflicting destination IDs rather than replacing them.</p>
-    <label for="audio-bundle-input">Validated BooMyers audio-library ZIP bundle</label>
-    <input id="audio-bundle-input" type="file" accept=".zip,application/zip,application/x-zip-compressed">
-    <button id="audio-bundle-import-button" type="button" disabled>Validate and import bundle</button>
-  </section>
+  </div>
   <div class="layout">
     <section aria-labelledby="browse-heading">
-      <h2 id="browse-heading">Browse recordings</h2>
+      <div class="browse-toolbar">
+        <h2 id="browse-heading">Browse recordings</h2>
+        <button id="delete-unused-button" class="button-danger" type="button" disabled>
+          Delete Unused Disabled (0)
+        </button>
+      </div>
       <div class="filters">
         <label>Search
           <input id="search" type="search" placeholder="Name, theme, category, character or description">
         </label>
-        <label>State
+        <label>Status
           <select id="state-filter">
-            <option value="all">Enabled and disabled</option>
+            <option value="all">All</option>
             <option value="enabled">Enabled</option>
             <option value="disabled">Disabled</option>
+            <option value="needs_review">Needs review</option>
           </select>
         </label>
-        <label>Theme
-          <select id="theme-filter"><option value="">All themes</option></select>
-        </label>
-        <label>Category
-          <select id="category-filter"><option value="">All categories</option></select>
-        </label>
-        <label>Character
-          <select id="character-filter"><option value="">All characters</option></select>
-        </label>
       </div>
-      <div class="filters">
-        <label>Sort recordings
-          <button id="usage-sort-trigger" class="button button-secondary archive-select-trigger" type="button" aria-haspopup="dialog">
-            Least used first
-          </button>
-        </label>
-      </div>
+      <details class="archive-drawer">
+        <summary>More filters</summary>
+        <div class="filters">
+          <label>Theme
+            <select id="theme-filter"><option value="">All themes</option></select>
+          </label>
+          <label>Category
+            <select id="category-filter"><option value="">All categories</option></select>
+          </label>
+          <label>Character
+            <select id="character-filter"><option value="">All characters</option></select>
+          </label>
+          <label>Sort recordings
+            <button id="usage-sort-trigger" class="button button-secondary archive-select-trigger" type="button" aria-haspopup="dialog">
+              Least used first
+            </button>
+          </label>
+        </div>
+      </details>
       <ul id="asset-list"></ul>
     </section>
     <section aria-labelledby="edit-heading">
       <h2 id="edit-heading">Recording details</h2>
       <p id="empty-selection" class="muted">Choose a recording or add one below.</p>
       <form id="metadata-form" hidden>
-        <p><strong id="asset-title"></strong> <span id="asset-revision" class="muted"></span></p>
-        <p id="asset-usage" class="muted" role="status"></p>
-        <div class="previews">
-          <label>Original recording<audio id="original-preview" preload="none"></audio></label>
-          <label>Telephone-quality preview<audio id="telephone-preview" preload="none"></audio></label>
+        <div class="recording-review-card">
+          <h3 id="asset-name"></h3>
+          <p id="asset-id" class="recording-identifier"></p>
+          <div class="recording-meta">
+            <span id="asset-status" class="recording-status"></span>
+            <span id="asset-revision" class="muted"></span>
+            <span id="asset-usage" class="muted" role="status"></span>
+          </div>
+          <label class="telephone-preview">Telephone-quality preview — how this recording sounds in a story
+            <audio id="telephone-preview" preload="none"></audio>
+          </label>
+          <p id="spoken-wording" class="spoken-wording" hidden></p>
+          <div class="actions recording-actions">
+            <button id="primary-action" type="button" class="button-primary">Enable</button>
+            <button id="delete-recording-button" type="button" class="button-danger">Delete Recording</button>
+          </div>
+          <p id="delete-recording-reason" class="muted delete-reason" hidden></p>
         </div>
-        <div id="technical" class="technical"></div>
-        <div id="phrase-metadata" class="technical" hidden></div>
-        <details>
-          <summary>Source, licensing and acquisition assessment</summary>
-          <div id="provenance" class="technical"></div>
+
+        <details class="archive-drawer">
+          <summary>Edit name, tags &amp; mixing settings</summary>
+          <div class="archive-drawer-content">
+            <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
+            <label>Recording type (for example, Sound effect, Music or Voice phrase)
+              <input name="category" maxlength="48" required>
+            </label>
+            <label>Theme associations (leave empty for shared use)
+              <select id="themes" name="themes" multiple></select>
+            </label>
+            <label>Character associations
+              <select id="characters" name="characters" multiple></select>
+            </label>
+            <label>Story versions allowed (optional; separate names with commas)
+              <input name="interpretations" type="text" maxlength="300">
+            </label>
+            <label>What can someone hear?
+              <textarea name="description" maxlength="500"></textarea>
+            </label>
+            <label>When should this sound be used?
+              <textarea name="intended_use" maxlength="500"></textarea>
+            </label>
+            <label>When should this sound not be used? (one per line)
+              <textarea name="prohibited_uses" maxlength="1600"></textarea>
+            </label>
+            <label>Volume when played (dB)
+              <input name="default_gain_db" type="number" min="-36" max="6" step="0.5">
+            </label>
+            <label>How should this sound fit around speech?
+              <select name="speech_overlap_behavior">
+                <option value="duck_under_dialogue">Quieter beneath speech</option>
+                <option value="between_dialogue_only">Only between spoken lines</option>
+                <option value="never_overlap_dialogue">Never over speech</option>
+                <option value="allow_overlap">May overlap speech</option>
+              </select>
+            </label>
+            <label>Can this recording be used as evidence in a sound puzzle?
+              <select name="puzzle_safety">
+                <option value="not_verified">No — not checked for sound puzzles</option>
+                <option value="owner_approved_single_event">Yes — I verified one clear audible event</option>
+              </select>
+            </label>
+            <label><input name="loop_suitable" type="checkbox"> May repeat for a limited time</label>
+            <div class="filters">
+              <label>Fade in (seconds)<input name="fade_in" type="number" min="0" max="30" step="0.1"></label>
+              <label>Fade out (seconds)<input name="fade_out" type="number" min="0" max="30" step="0.1"></label>
+              <label>Maximum sound length (seconds)<input name="maximum_duration" type="number" min="0.1" max="600" step="0.1"></label>
+              <label>Maximum playback excerpt (seconds; blank plays the full recording)<input name="default_playback_duration_seconds" type="number" min="0.1" max="120" step="0.1"></label>
+            </div>
+            <label>Group similar sounds (optional)
+              <input name="alternative_group" type="text" maxlength="100">
+            </label>
+            <label>How often should this play compared with similar sounds?
+              <input name="selection_weight" type="number" min="0.1" max="10" step="0.1">
+            </label>
+            <label>Shared recording IDs this should replace (optional; comma-separated)
+              <input name="overrides" type="text" maxlength="300">
+            </label>
+            <label>Reusable Operator wording (only for Kore recordings)
+              <textarea name="speech_text" maxlength="800"></textarea>
+            </label>
+            <label>Operator message this recording matches
+              <select name="speech_key">
+                <option value="">Not an Operator message</option>
+                <option value="technical_failure">Technical connection failure</option>
+                <option value="switchboard_greeting">Switchboard greeting</option>
+                <option value="connection_failure">Connection failure</option>
+                <option value="no_active_adventure">No active adventure</option>
+                <option value="progress_saved">Progress saved</option>
+                <option value="hint_introduction">Hint introduction</option>
+                <option value="replay_introduction">Replay introduction</option>
+                <option value="recovery_message">Recovery message</option>
+                <option value="invalid_number">Invalid number</option>
+                <option value="maintenance_message">Maintenance message</option>
+                <option value="incorrect_answer_4">Incorrect answer — four lives</option>
+                <option value="incorrect_answer_3">Incorrect answer — three lives</option>
+                <option value="incorrect_answer_2">Incorrect answer — two lives</option>
+                <option value="final_life_warning">Final-life warning</option>
+                <option value="directory_instructions">Directory instructions</option>
+              </select>
+            </label>
+            <label><input name="enabled" type="checkbox"> Enabled for new playback</label>
+            <div class="actions">
+              <button type="submit" class="button-primary">Save Changes</button>
+            </div>
+          </div>
         </details>
-        <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
-        <label>Category<input name="category" maxlength="48" required></label>
-        <label>Theme associations (leave empty for shared use)
-          <select id="themes" name="themes" multiple></select>
-        </label>
-        <label>Character associations
-          <select id="characters" name="characters" multiple></select>
-        </label>
-        <label>Interpretation restrictions (comma-separated stable IDs)
-          <input name="interpretations" type="text" maxlength="300">
-        </label>
-        <label>What can the listener hear?
-          <textarea name="description" maxlength="500"></textarea>
-        </label>
-        <label>When should it be used?
-          <textarea name="intended_use" maxlength="500"></textarea>
-        </label>
-        <label>Prohibited uses (one per line)
-          <textarea name="prohibited_uses" maxlength="1600"></textarea>
-        </label>
-        <label>Default gain (dB)
-          <input name="default_gain_db" type="number" min="-36" max="6" step="0.5">
-        </label>
-        <label>Speech-overlap behaviour
-          <select name="speech_overlap_behavior">
-            <option value="duck_under_dialogue">Quiet beneath dialogue (ducked)</option>
-            <option value="between_dialogue_only">Between dialogue only</option>
-            <option value="never_overlap_dialogue">Never overlap dialogue</option>
-            <option value="allow_overlap">Allow overlap</option>
-          </select>
-        </label>
-        <label>May this recording be used as countable sound evidence?
-          <select name="puzzle_safety">
-            <option value="not_verified">No — not verified for sound puzzles</option>
-            <option value="owner_approved_single_event">Yes — I verified one clear audible event</option>
-          </select>
-        </label>
-        <label><input name="loop_suitable" type="checkbox"> Suitable for bounded looping</label>
-        <div class="filters">
-          <label>Fade in (seconds)<input name="fade_in" type="number" min="0" max="30" step="0.1"></label>
-          <label>Fade out (seconds)<input name="fade_out" type="number" min="0" max="30" step="0.1"></label>
-          <label>Suggested maximum duration (seconds)<input name="maximum_duration" type="number" min="0.1" max="600" step="0.1"></label>
-          <label>Default maximum playback excerpt (seconds; blank uses full asset)<input name="default_playback_duration_seconds" type="number" min="0.1" max="120" step="0.1"></label>
-        </div>
-        <label>Alternative group (same semantic sound)
-          <input name="alternative_group" type="text" maxlength="100">
-        </label>
-        <label>Selection weight<input name="selection_weight" type="number" min="0.1" max="10" step="0.1"></label>
-        <label>Overrides these shared asset IDs (comma-separated)
-          <input name="overrides" type="text" maxlength="300">
-        </label>
-        <label>Source<input name="source" type="text" maxlength="200"></label>
-        <label>Original source URL<input name="source_url" type="url" maxlength="500"></label>
-        <label>Original source title<input name="source_title" type="text" maxlength="240"></label>
-        <label>Original source description<textarea name="source_description" maxlength="1500"></textarea></label>
-        <label>Source categories (comma-separated)<input name="source_categories" type="text" maxlength="1000"></label>
-        <label>Source creator<input name="source_creator" type="text" maxlength="300"></label>
-        <label>Source licence<input name="source_licence" type="text" maxlength="300"></label>
-        <label>Modifications<textarea name="modification_notice" maxlength="500"></textarea></label>
-        <label>Attribution<input name="attribution" type="text" maxlength="300"></label>
-        <label>Licence / owner-supplied status<input name="licence" type="text" maxlength="200"></label>
-        <label><input name="owner_supplied" type="checkbox"> Owner supplied</label>
-        <label>Reusable Operator phrase (only for Kore recordings)
-          <textarea name="speech_text" maxlength="800"></textarea>
-        </label>
-        <label>Reusable speech key
-          <select name="speech_key">
-            <option value="">Not reusable speech</option>
-            <option value="technical_failure">Technical connection failure</option>
-            <option value="switchboard_greeting">Switchboard greeting</option>
-            <option value="connection_failure">Connection failure</option>
-            <option value="no_active_adventure">No active adventure</option>
-            <option value="progress_saved">Progress saved</option>
-            <option value="hint_introduction">Hint introduction</option>
-            <option value="replay_introduction">Replay introduction</option>
-            <option value="recovery_message">Recovery message</option>
-            <option value="invalid_number">Invalid number</option>
-            <option value="maintenance_message">Maintenance message</option>
-            <option value="incorrect_answer_4">Incorrect answer — four lives</option>
-            <option value="incorrect_answer_3">Incorrect answer — three lives</option>
-            <option value="incorrect_answer_2">Incorrect answer — two lives</option>
-            <option value="final_life_warning">Final-life warning</option>
-            <option value="directory_instructions">Directory instructions</option>
-          </select>
-        </label>
-        <label><input name="enabled" type="checkbox"> Enabled</label>
-        <div class="actions">
-          <button type="submit">Save descriptions</button>
-          <label>Replace recording<input id="replacement" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*"></label>
-          <button id="replace-button" type="button">Validate and replace</button>
-          <button id="disable-button" type="button">Disable without deleting</button>
-        </div>
-      </form>
-      <hr>
-      <h2>Add a recording</h2>
-      <form id="upload-form">
-        <label>Audio file<input name="audio" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*" required></label>
-        <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
-        <label>Category<input name="category" type="text" maxlength="48" value="ambience" required></label>
-        <label>Theme associations (leave empty for shared use)
-          <select id="new-themes" name="themes" multiple></select>
-        </label>
-        <label>Character associations
-          <select id="new-characters" name="characters" multiple></select>
-        </label>
-        <label>What can the listener hear?<textarea name="description" maxlength="500"></textarea></label>
-        <label>When should it be used?<textarea name="intended_use" maxlength="500"></textarea></label>
-        <label>Source<input name="source" type="text" maxlength="200" value="Owner supplied"></label>
-        <label>Attribution<input name="attribution" type="text" maxlength="300"></label>
-        <label>Licence<input name="licence" type="text" maxlength="200" value="Owner supplied"></label>
-        <label><input name="owner_supplied" type="checkbox" checked> Owner supplied</label>
-        <label>Speech-overlap behaviour
-          <select name="speech_overlap_behavior">
-            <option value="duck_under_dialogue">Quiet beneath dialogue (ducked)</option>
-            <option value="between_dialogue_only">Between dialogue only</option>
-            <option value="never_overlap_dialogue">Never overlap dialogue</option>
-            <option value="allow_overlap">Allow overlap</option>
-          </select>
-        </label>
-        <label>Sound clue safety
-          <select name="puzzle_safety">
-            <option value="not_verified">Not verified for sound puzzles</option>
-            <option value="owner_approved_single_event">I verified one clear audible event</option>
-          </select>
-        </label>
-        <fieldset>
-          <legend>Optional reusable Operator speech</legend>
-          <p class="muted">Use only for an existing recording of The Operator speaking the exact wording in Kore. This does not synthesize audio.</p>
-          <label>Exact spoken wording<textarea name="speech_text" maxlength="800"></textarea></label>
-          <label>Reusable speech key
-            <select name="speech_key">
-              <option value="">Not reusable speech</option>
-              <option value="technical_failure">Technical connection failure</option>
-              <option value="switchboard_greeting">Switchboard greeting</option>
-              <option value="connection_failure">Connection failure</option>
-              <option value="no_active_adventure">No active adventure</option>
-              <option value="progress_saved">Progress saved</option>
-              <option value="hint_introduction">Hint introduction</option>
-              <option value="replay_introduction">Replay introduction</option>
-              <option value="recovery_message">Recovery message</option>
-              <option value="invalid_number">Invalid number</option>
-              <option value="maintenance_message">Maintenance message</option>
-              <option value="incorrect_answer_4">Incorrect answer — four lives</option>
-              <option value="incorrect_answer_3">Incorrect answer — three lives</option>
-              <option value="incorrect_answer_2">Incorrect answer — two lives</option>
-              <option value="final_life_warning">Final-life warning</option>
-              <option value="directory_instructions">Directory instructions</option>
-            </select>
-          </label>
-          <label>Voice assignment
-            <select name="speech_voice"><option value="Kore">The Operator — Kore</option></select>
-          </label>
-        </fieldset>
-        <div class="actions"><button type="submit">Upload and validate</button></div>
+
+        <details class="archive-drawer">
+          <summary>Technical details, original master &amp; licence</summary>
+          <div class="archive-drawer-content">
+            <label>Original high-resolution recording<audio id="original-preview" preload="none"></audio></label>
+            <div id="technical" class="technical"></div>
+            <div id="phrase-metadata" class="technical" hidden></div>
+            <div id="provenance" class="technical"></div>
+            <label>Source description<input name="source" type="text" maxlength="200"></label>
+            <label>Original source web address<input name="source_url" type="url" maxlength="500"></label>
+            <label>Original source title<input name="source_title" type="text" maxlength="240"></label>
+            <label>Original source description<textarea name="source_description" maxlength="1500"></textarea></label>
+            <label>Source labels (comma-separated)<input name="source_categories" type="text" maxlength="1000"></label>
+            <label>Creator<input name="source_creator" type="text" maxlength="300"></label>
+            <label>Source licence<input name="source_licence" type="text" maxlength="300"></label>
+            <label>Changes made to the original<textarea name="modification_notice" maxlength="500"></textarea></label>
+            <label>Credit to show<input name="attribution" type="text" maxlength="300"></label>
+            <label>Usage rights<input name="licence" type="text" maxlength="200"></label>
+            <label><input name="owner_supplied" type="checkbox"> I supplied this recording</label>
+          </div>
+        </details>
       </form>
       <hr>
       <h2>Prepare audio collections</h2>
@@ -330,6 +293,84 @@
       </form>
     </section>
   </div>
+  <details class="archive-tools-drawer">
+    <summary>Import &amp; Transfer Tools</summary>
+    <section aria-labelledby="bundle-heading">
+      <h2 id="bundle-heading">Bulk transfer from Windows</h2>
+      <p class="muted">Choose a validated BooMyers audio-library ZIP exported by the Windows diagnostic. Import preserves original masters, telephone versions, recording IDs, revisions and review state. It validates the bundle, never approves recordings, and will not replace a conflicting recording.</p>
+      <label for="audio-bundle-input">Validated BooMyers audio-library ZIP bundle</label>
+      <input id="audio-bundle-input" type="file" accept=".zip,application/zip,application/x-zip-compressed">
+      <button id="audio-bundle-import-button" type="button" disabled>Validate and import bundle</button>
+    </section>
+    <section aria-labelledby="upload-heading">
+      <h2 id="upload-heading">Add a recording</h2>
+      <form id="upload-form">
+        <label>Audio file<input name="audio" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*" required></label>
+        <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
+        <label>Recording type<input name="category" type="text" maxlength="48" value="ambience" required></label>
+        <label>Theme associations (leave empty for shared use)
+          <select id="new-themes" name="themes" multiple></select>
+        </label>
+        <label>Character associations
+          <select id="new-characters" name="characters" multiple></select>
+        </label>
+        <label>What can someone hear?<textarea name="description" maxlength="500"></textarea></label>
+        <label>When should this sound be used?<textarea name="intended_use" maxlength="500"></textarea></label>
+        <label>Source description<input name="source" type="text" maxlength="200" value="Owner supplied"></label>
+        <label>Credit to show<input name="attribution" type="text" maxlength="300"></label>
+        <label>Usage rights<input name="licence" type="text" maxlength="200" value="Owner supplied"></label>
+        <label><input name="owner_supplied" type="checkbox" checked> I supplied this recording</label>
+        <label>How should this sound fit around speech?
+          <select name="speech_overlap_behavior">
+            <option value="duck_under_dialogue">Quieter beneath speech</option>
+            <option value="between_dialogue_only">Only between spoken lines</option>
+            <option value="never_overlap_dialogue">Never over speech</option>
+            <option value="allow_overlap">May overlap speech</option>
+          </select>
+        </label>
+        <label>Can this recording be used as evidence in a sound puzzle?
+          <select name="puzzle_safety">
+            <option value="not_verified">Not checked for sound puzzles</option>
+            <option value="owner_approved_single_event">I verified one clear audible event</option>
+          </select>
+        </label>
+        <fieldset>
+          <legend>Optional reusable Operator wording</legend>
+          <p class="muted">Use only for an existing recording of The Operator speaking the exact wording in Kore. This does not synthesize audio.</p>
+          <label>Exact spoken wording<textarea name="speech_text" maxlength="800"></textarea></label>
+          <label>Operator message this recording matches
+            <select name="speech_key">
+              <option value="">Not an Operator message</option>
+              <option value="technical_failure">Technical connection failure</option>
+              <option value="switchboard_greeting">Switchboard greeting</option>
+              <option value="connection_failure">Connection failure</option>
+              <option value="no_active_adventure">No active adventure</option>
+              <option value="progress_saved">Progress saved</option>
+              <option value="hint_introduction">Hint introduction</option>
+              <option value="replay_introduction">Replay introduction</option>
+              <option value="recovery_message">Recovery message</option>
+              <option value="invalid_number">Invalid number</option>
+              <option value="maintenance_message">Maintenance message</option>
+              <option value="incorrect_answer_4">Incorrect answer — four lives</option>
+              <option value="incorrect_answer_3">Incorrect answer — three lives</option>
+              <option value="incorrect_answer_2">Incorrect answer — two lives</option>
+              <option value="final_life_warning">Final-life warning</option>
+              <option value="directory_instructions">Directory instructions</option>
+            </select>
+          </label>
+          <label>Voice assignment
+            <select name="speech_voice"><option value="Kore">The Operator — Kore</option></select>
+          </label>
+        </fieldset>
+        <div class="actions"><button type="submit">Upload and validate</button></div>
+      </form>
+    </section>
+    <section aria-labelledby="replace-heading">
+      <h2 id="replace-heading">Replace the selected recording</h2>
+      <label>New audio file<input id="replacement" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a,audio/*"></label>
+      <button id="replace-button" type="button" disabled>Validate and replace</button>
+    </section>
+  </details>
   </main>
  </div>
  <dialog id="archive-dialog" class="application-dialog" aria-labelledby="archive-dialog-title">

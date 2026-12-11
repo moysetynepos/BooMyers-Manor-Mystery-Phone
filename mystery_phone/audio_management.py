@@ -42,6 +42,7 @@ if __package__:
         ASSET_ID_PATTERN,
         CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
+        AudioLibraryDeletionError,
         AudioLibraryError,
         AudioQualityError,
         AudioStorageLow,
@@ -86,6 +87,7 @@ else:
         ASSET_ID_PATTERN,
         CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
+        AudioLibraryDeletionError,
         AudioLibraryError,
         AudioQualityError,
         AudioStorageLow,
@@ -1779,6 +1781,59 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             urllib.parse.urlsplit(self.path).query, keep_blank_values=True
         )
 
+    def _deletion_usage_store(self):
+        producer = getattr(self.server, "batch_producer", None)
+        store = getattr(producer, "store", None)
+        if (
+            not callable(getattr(store, "asset_usage_counts", None))
+            or not callable(getattr(store, "_locked", None))
+        ):
+            raise ValueError("Prepared-adventure audio usage could not be verified.")
+        return store
+
+    def _checked_deletion_usage_counts(self, store=None):
+        store = store if store is not None else self._deletion_usage_store()
+        usage_counts = store.asset_usage_counts()
+        if not isinstance(usage_counts, dict):
+            raise ValueError("Prepared-adventure audio usage could not be verified.")
+        for asset_id, usage in usage_counts.items():
+            if (
+                not isinstance(asset_id, str)
+                or not isinstance(usage, dict)
+                or type(usage.get("usage_count", 0)) is not int
+                or usage.get("usage_count", 0) < 0
+                or not isinstance(usage.get("used_in_adventures", []), list)
+                or any(
+                    not isinstance(adventure_id, str)
+                    for adventure_id in usage.get("used_in_adventures", [])
+                )
+            ):
+                raise ValueError("Prepared-adventure audio usage could not be verified.")
+        return usage_counts
+
+    @staticmethod
+    def _usage_for_asset(usage_counts, asset_id):
+        usage = usage_counts.get(asset_id, {})
+        adventure_ids = sorted(set(usage.get("used_in_adventures", [])))
+        usage_count = usage.get("usage_count", 0)
+        if usage_count and not adventure_ids:
+            adventure_ids = ["an installed adventure"]
+        return adventure_ids, usage_count
+
+    @staticmethod
+    def _delete_eligible_assets(assets, usage_counts):
+        return [
+            asset
+            for asset in assets
+            if asset.get("enabled") is False
+            and not asset["id"].startswith("core_foley.")
+            and not any(
+                AudioLibraryManagementHandler._usage_for_asset(
+                    usage_counts, asset["id"]
+                )
+            )
+        ]
+
     def _filtered_assets(self):
         query = self._query()
         search = (query.get("q", [""])[0] or "").strip().casefold()
@@ -1788,8 +1843,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         theme = query.get("theme", [""])[0]
         character = query.get("character", [""])[0]
         enabled_filter = query.get("enabled", [""])[0]
+        status_filter = query.get("status", [""])[0]
         if enabled_filter not in {"", "true", "false"}:
             raise ValueError("Enabled-state filter is invalid.")
+        if status_filter not in {"", "all", "enabled", "disabled", "needs_review"}:
+            raise ValueError("Recording status filter is invalid.")
+        if enabled_filter and status_filter not in {"", "all"}:
+            raise ValueError("Choose only one recording status filter.")
         valid_themes = {
             item["id"] for item in self.server.library.available_themes()
         }
@@ -1812,6 +1872,21 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if (
                 asset["id"] == "shared.ringtone.rotary_twin_bell"
                 and asset.get("owner_supplied") is False
+            ):
+                continue
+            approval_status = asset.get("technical_metadata", {}).get(
+                "approval_status"
+            )
+            if status_filter == "needs_review" and approval_status != "needs_review":
+                continue
+            if status_filter == "enabled" and (
+                asset["enabled"] is not True
+                or approval_status == "needs_review"
+            ):
+                continue
+            if status_filter == "disabled" and (
+                asset["enabled"] is not False
+                or approval_status == "needs_review"
             ):
                 continue
             if enabled_filter and asset["enabled"] is not (enabled_filter == "true"):
@@ -2948,6 +3023,36 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             )
         if path == "/api/diagnostics":
             return self._send_json(200, self.server.library.storage_usage())
+        if path == "/api/audio-library/recordings/unused-disabled":
+            try:
+                store = self._deletion_usage_store()
+                with store._locked():
+                    with self.server.library._lock:
+                        usage_counts = self._checked_deletion_usage_counts(store)
+                        eligible = self._delete_eligible_assets(
+                            self.server.library.list_assets(),
+                            usage_counts,
+                        )
+                        storage = self.server.library.storage_usage()
+            except (
+                prepared_adventures.PreparedAdventureError,
+                ValueError,
+            ) as error:
+                LOG.error(
+                    "Unused-recording eligibility scan failed stage=asset_usage error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Saved-adventure recording use could not be verified, so deletion is unavailable.",
+                    code="asset_usage_unavailable",
+                    next_action="Restore the prepared-adventure registry, then refresh the Sound Archive before deleting recordings.",
+                    stage="asset_usage",
+                )
+            return self._send_json(200, {
+                "eligible_count": len(eligible),
+                "storage_usage": storage,
+            })
         if path == "/api/audio-library/catalogue.json":
             try:
                 content = self._catalogue_export()
@@ -3909,6 +4014,39 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             except OSError as error:
                 return _library_io_error(self, error)
             return self._send_json(202, job)
+        approve_match = re.fullmatch(
+            r"/api/assets/([a-z0-9._-]{1,100})/approve",
+            path,
+        )
+        if approve_match:
+            asset_id = approve_match.group(1)
+            try:
+                expected_revision = self._expected_metadata_revision()
+            except ValueError as error:
+                return self._send_error(428, str(error))
+            try:
+                if self.server.library.get_asset(asset_id) is None:
+                    return self._send_error(404, "Recording not found.")
+                asset = self.server.library.approve_asset(
+                    asset_id,
+                    expected_metadata_revision=expected_revision,
+                )
+            except AudioLibraryConflict as error:
+                return self._send_error(
+                    409,
+                    str(error),
+                    code="recording_changed",
+                    next_action="Refresh the recording and review its current status before approving it.",
+                )
+            except AudioLibraryError as error:
+                return self._send_error(
+                    409,
+                    str(error),
+                    code="recording_not_approvable",
+                    next_action="Replace the recording or review its telephone-quality details before approving it.",
+                )
+            return self._send_json(200, _jsonable_asset(asset))
+
         disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)
         if disable_match:
             try:
@@ -4063,6 +4201,303 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         except OSError as error:
             return _library_io_error(self, error)
         return self._send_json(200, _jsonable_asset(asset))
+
+    def do_DELETE(self):
+        if not self._authorize():
+            return
+        path = self._path()
+        if path == "/api/audio-library/recordings/unused-disabled":
+            expected_counts = self._query().get("expected_count", [])
+            if (
+                len(expected_counts) != 1
+                or not re.fullmatch(r"(?:0|[1-9]\d{0,8})", expected_counts[0])
+            ):
+                return self._send_error(
+                    428,
+                    "The eligible recording count is required before bulk deletion.",
+                    code="deletion_count_required",
+                    next_action="Refresh the Sound Archive, then confirm the current disabled-recording count.",
+                )
+            expected_count = int(expected_counts[0])
+            try:
+                store = self._deletion_usage_store()
+                with store._locked():
+                    with self.server.library._lock:
+                        usage_counts = self._checked_deletion_usage_counts(store)
+                        assets = self.server.library.list_assets()
+                        eligible = self._delete_eligible_assets(assets, usage_counts)
+                        if len(eligible) != expected_count:
+                            return self._send_error(
+                                409,
+                                "The eligible disabled-recording count changed; no recordings were deleted.",
+                                code="deletion_eligibility_changed",
+                                next_action="Close this confirmation, refresh the Sound Archive, and review the updated count before trying again.",
+                            )
+                        eligible_ids = {asset["id"] for asset in eligible}
+                        skipped = []
+                        deleted = []
+                        failures = []
+                        cleanup_warnings = []
+
+                        for asset in assets:
+                            if asset.get("enabled") is not False:
+                                continue
+                            row = {
+                                "asset_id": asset["id"],
+                                "title": asset["display_name"],
+                                "revision": asset["revision"],
+                            }
+                            if asset["id"].startswith("core_foley."):
+                                skipped.append({
+                                    **row,
+                                    "reason": "Built-in sound effects can be disabled but not permanently deleted.",
+                                })
+                                continue
+                            if asset["id"] not in eligible_ids:
+                                adventure_ids, _ = self._usage_for_asset(
+                                    usage_counts, asset["id"]
+                                )
+                                skipped.append({
+                                    **row,
+                                    "reason": (
+                                        "Used by saved adventure(s): "
+                                        + ", ".join(adventure_ids)
+                                        if adventure_ids
+                                        else "This recording is in use by a saved adventure."
+                                    ),
+                                })
+                                continue
+                            try:
+                                self.server.library.delete_asset(
+                                    asset["id"],
+                                    expected_revision=asset["revision"],
+                                )
+                                deleted.append(row)
+                            except AudioLibraryDeletionError as error:
+                                if error.committed:
+                                    LOG.warning(
+                                        "Bulk recording deletion committed with cleanup warning "
+                                        "stage=post_commit_cleanup error_type=%s.",
+                                        type(error).__name__,
+                                    )
+                                    deleted.append(row)
+                                    cleanup_warnings.append({
+                                        **row,
+                                        "message": str(error),
+                                    })
+                                else:
+                                    LOG.error(
+                                        "Bulk recording deletion failed stage=transaction "
+                                        "error_type=%s cause_type=%s.",
+                                        type(error).__name__,
+                                        type(error.__cause__).__name__
+                                        if error.__cause__ is not None
+                                        else "none",
+                                    )
+                                    failures.append({
+                                        **row,
+                                        "message": str(error),
+                                        "next_action": "Keep the remaining recordings unchanged, restart the BooMyers add-on, and check the Support Report.",
+                                    })
+                            except AudioLibraryConflict as error:
+                                failures.append({
+                                    **row,
+                                    "message": str(error),
+                                    "next_action": "Refresh the Sound Archive and review this recording before trying again.",
+                                })
+                            except AudioLibraryError as error:
+                                failures.append({
+                                    **row,
+                                    "message": str(error),
+                                    "next_action": "Keep the recording unchanged and check the Support Report before retrying.",
+                                })
+                            except OSError as error:
+                                LOG.error(
+                                    "Bulk recording deletion failed stage=file_cleanup error_type=%s errno=%s.",
+                                    type(error).__name__,
+                                    error.errno,
+                                )
+                                failures.append({
+                                    **row,
+                                    "message": f"Local audio cleanup failed ({type(error).__name__}).",
+                                    "next_action": "Restart the BooMyers add-on and check the Support Report before retrying.",
+                                })
+                        storage = self.server.library.storage_usage()
+            except (
+                prepared_adventures.PreparedAdventureError,
+                ValueError,
+            ) as error:
+                LOG.error(
+                    "Bulk recording deletion stopped before changes stage=asset_usage error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Saved-adventure recording use could not be verified, so no recordings were deleted.",
+                    code="asset_usage_unavailable",
+                    next_action="Restore the prepared-adventure registry, then refresh the Sound Archive before deleting recordings.",
+                    stage="asset_usage",
+                )
+            return self._send_json(200, {
+                "complete": not failures and not cleanup_warnings,
+                "deleted_count": len(deleted),
+                "deleted_recordings": deleted,
+                "skipped_count": len(skipped),
+                "skipped_recordings": skipped,
+                "failed_count": len(failures),
+                "failures": failures,
+                "cleanup_warnings": cleanup_warnings,
+                "storage_usage": storage,
+            })
+
+        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})", path)
+        if not match:
+            return self._send_error(404, "Not found.")
+        revision_values = self._query().get("revision", [])
+        if (
+            len(revision_values) != 1
+            or not re.fullmatch(r"[1-9]\d{0,9}", revision_values[0])
+        ):
+            return self._send_error(
+                428,
+                "The recording revision is required before permanent deletion.",
+                code="recording_revision_required",
+                next_action="Refresh the recording details, then confirm deletion of the displayed revision.",
+            )
+        asset_id = match.group(1)
+        expected_revision = int(revision_values[0])
+        asset = self.server.library.get_asset(asset_id)
+        if asset is None:
+            return self._send_error(404, "Recording not found.")
+        if asset["revision"] != expected_revision:
+            return self._send_error(
+                409,
+                "This recording changed in another session. Reload it before deleting.",
+                code="recording_changed",
+                next_action="Refresh the recording and review its current revision before deleting it.",
+            )
+        if asset_id.startswith("core_foley."):
+            return self._send_error(
+                409,
+                "Built-in sound effects can be disabled but not permanently deleted.",
+                code="protected_core_recording",
+                next_action="Disable this built-in sound effect instead; it is protected from permanent deletion.",
+            )
+        try:
+            store = self._deletion_usage_store()
+            with store._locked():
+                with self.server.library._lock:
+                    asset = self.server.library.get_asset(asset_id)
+                    if asset is None:
+                        return self._send_error(404, "Recording not found.")
+                    if asset["revision"] != expected_revision:
+                        return self._send_error(
+                            409,
+                            "This recording changed in another session. Reload it before deleting.",
+                            code="recording_changed",
+                            next_action="Refresh the recording and review its current revision before deleting it.",
+                        )
+                    if asset_id.startswith("core_foley."):
+                        return self._send_error(
+                            409,
+                            "Built-in sound effects can be disabled but not permanently deleted.",
+                            code="protected_core_recording",
+                            next_action="Disable this built-in sound effect instead; it is protected from permanent deletion.",
+                        )
+                    usage_counts = self._checked_deletion_usage_counts(store)
+                    adventure_ids, usage_count = self._usage_for_asset(
+                        usage_counts, asset_id
+                    )
+                    if usage_count or adventure_ids:
+                        named_adventures = ", ".join(adventure_ids)
+                        return self._send_error(
+                            409,
+                            (
+                                "This recording is in use by saved adventure(s): "
+                                + named_adventures
+                                + "."
+                            ),
+                            code="recording_in_use",
+                            next_action=(
+                                "Remove or replace this recording in saved adventure(s) "
+                                + named_adventures
+                                + ", re-import those adventures, then refresh the Sound Archive."
+                            ),
+                        )
+                    try:
+                        deleted_asset = self.server.library.delete_asset(
+                            asset_id,
+                            expected_revision=expected_revision,
+                        )
+                        cleanup_warning = ""
+                    except AudioLibraryDeletionError as error:
+                        if error.committed:
+                            LOG.warning(
+                                "Recording deletion committed with cleanup warning "
+                                "stage=post_commit_cleanup error_type=%s.",
+                                type(error).__name__,
+                            )
+                        else:
+                            LOG.error(
+                                "Recording deletion failed stage=transaction "
+                                "error_type=%s cause_type=%s.",
+                                type(error).__name__,
+                                type(error.__cause__).__name__
+                                if error.__cause__ is not None
+                                else "none",
+                            )
+                        if not error.committed:
+                            return self._send_error(
+                                500,
+                                str(error),
+                                code="recording_delete_failed",
+                                next_action="The recording was not removed. Preserve the audio library, restart the BooMyers add-on, and check the Support Report before retrying.",
+                            )
+                        deleted_asset = asset
+                        cleanup_warning = str(error)
+                    except AudioLibraryConflict as error:
+                        return self._send_error(
+                            409,
+                            str(error),
+                            code="recording_changed",
+                            next_action="Refresh the recording details before confirming deletion again.",
+                        )
+                    except AudioLibraryError as error:
+                        return self._send_error(
+                            503,
+                            "The recording could not be safely removed from the catalogue.",
+                            code="recording_delete_failed",
+                            next_action="Keep the audio library unchanged and check the Support Report before retrying.",
+                        )
+                    except OSError as error:
+                        return _library_io_error(self, error)
+        except (
+            prepared_adventures.PreparedAdventureError,
+            ValueError,
+            OSError,
+        ) as error:
+            LOG.error(
+                "Recording deletion stopped before changes stage=asset_usage error_type=%s.",
+                type(error).__name__,
+            )
+            return self._send_error(
+                503,
+                "Saved-adventure recording use could not be verified, so this recording was not deleted.",
+                code="asset_usage_unavailable",
+                next_action="Restore the prepared-adventure registry, then refresh the Sound Archive before deleting recordings.",
+                stage="asset_usage",
+            )
+        result = {
+            "deleted": True,
+            "asset_id": deleted_asset["id"],
+            "title": deleted_asset["display_name"],
+            "revision": deleted_asset["revision"],
+            "storage_usage": self.server.library.storage_usage(),
+        }
+        if cleanup_warning:
+            result["cleanup_warning"] = cleanup_warning
+            result["next_action"] = "The recording is no longer in the catalogue. Restart the BooMyers add-on and check the Support Report for remaining temporary files."
+        return self._send_json(200, result)
 
 
 def create_server(

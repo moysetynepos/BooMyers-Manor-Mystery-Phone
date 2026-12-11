@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.38
+
+- Simplify mobile Sound Archive browsing and add safe controls for permanently deleting unused recordings.
+
 ## 0.1.37
 
 - Support larger prepared drama packages, verified cross-plan music reuse, clearer paused-job limits, and more reliable mobile production controls.
