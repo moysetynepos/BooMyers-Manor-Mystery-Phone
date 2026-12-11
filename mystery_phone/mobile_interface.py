@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.36"
+APPLICATION_VERSION = "0.1.37"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -3879,7 +3879,6 @@ class BooMyersApplication:
                 or not name.lower().endswith(".zip")
                 or not isinstance(content, bytes)
                 or not content
-                or len(content) > prepared_adventures.MAX_ARCHIVE_BYTES
             ):
                 raise MobileInterfaceError(
                     "invalid_package_upload",
@@ -3887,12 +3886,33 @@ class BooMyersApplication:
                     status=413,
                     next_action="Select a complete ZIP within the package size limit.",
                 )
+            if len(content) > prepared_adventures.MAX_ARCHIVE_BYTES:
+                raise MobileInterfaceError(
+                    "invalid_package_upload",
+                    "A prepared package exceeds the 512 MiB package limit.",
+                    status=413,
+                    details={
+                        "expected": (
+                            f"at most {prepared_adventures.MAX_ARCHIVE_BYTES} bytes"
+                        ),
+                        "actual": prepared_adventures._format_package_size(
+                            len(content)
+                        ),
+                    },
+                    next_action="Select a complete ZIP within the package size limit.",
+                )
         total_size = sum(len(content) for _, content in uploads)
         if total_size > prepared_adventures.MAX_ARCHIVE_BYTES:
             raise MobileInterfaceError(
                 "upload_batch_too_large",
-                "The combined upload exceeds the 64 MiB request limit.",
+                "The combined upload exceeds the 512 MiB request limit.",
                 status=413,
+                details={
+                    "expected": (
+                        f"at most {prepared_adventures.MAX_ARCHIVE_BYTES} bytes total"
+                    ),
+                    "actual": prepared_adventures._format_package_size(total_size),
+                },
                 next_action="Import a smaller batch; each package will receive an independent result.",
             )
         with self._import_lock:

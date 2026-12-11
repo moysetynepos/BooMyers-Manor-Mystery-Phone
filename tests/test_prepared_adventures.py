@@ -282,15 +282,29 @@ class PreparedAdventurePackageTests(unittest.TestCase):
 
     def test_archive_size_and_entry_limits_are_reported(self):
         package = self.package()
-        with patch.object(prepared_adventures, "MAX_ARCHIVE_BYTES", 1):
+        archive_size = package.stat().st_size
+        with patch.object(
+            prepared_adventures,
+            "MAX_ARCHIVE_BYTES",
+            archive_size - 1,
+        ):
             archive_result = self.store.import_packages([package])[0]
         self.assertEqual(self.failure_code(archive_result), "archive_size_limit")
+        self.assertEqual(
+            archive_result["failed_condition"]["actual"],
+            prepared_adventures._format_package_size(archive_size),
+        )
+        self.assertEqual(
+            prepared_adventures._format_package_size(566_440_755),
+            "540.2 MB (566,440,755 bytes)",
+        )
 
         with patch.object(prepared_adventures, "MAX_UNCOMPRESSED_BYTES", 1):
             extraction_result = self.store.import_packages([package])[0]
         self.assertEqual(
             self.failure_code(extraction_result), "package_size_limit"
         )
+        self.assertIn("bytes", extraction_result["failed_condition"]["actual"])
 
         with patch.object(prepared_adventures, "MAX_MEMBERS", 1):
             entry_result = self.store.import_packages([package])[0]
@@ -303,6 +317,33 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         with patch.object(prepared_adventures, "MAX_COMPRESSION_RATIO", 0):
             ratio_result = self.store.import_packages([package])[0]
         self.assertEqual(self.failure_code(ratio_result), "compression_ratio_limit")
+
+    def test_imports_valid_archive_larger_than_64_mib(self):
+        package = self.package("large-source.zip")
+        files = _read_package_files(package)
+        large_source = b"x" * (64 * 1024 * 1024)
+        files["sources/full-length-radio-drama.txt"] = large_source
+        manifest = json.loads(files["manifest.json"])
+        manifest["files"] = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in sorted(files.items())
+            if name != "manifest.json"
+        }
+        files["manifest.json"] = json.dumps(
+            manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        package = _write_package(self.root / "full-length-radio-drama.zip", files)
+
+        self.assertGreater(package.stat().st_size, 64 * 1024 * 1024)
+        imported = self.store.import_packages([package])[0]
+
+        self.assertEqual(imported["import_operation_status"], "imported")
+        self.assertNotEqual(
+            self.failure_code(imported),
+            "archive_size_limit",
+        )
 
     def test_corrupt_registry_fails_closed_without_creating_a_fresh_one(self):
         package = self.package()

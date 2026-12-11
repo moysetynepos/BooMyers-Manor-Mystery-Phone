@@ -718,6 +718,18 @@
     return `${job.remaining_items} remaining (${job.remaining_speech_items} speech · ${job.remaining_music_items} music)`;
   }
 
+  function batchResumeRequestBudget(job) {
+    const rawUsed = Number(job?.requests_counted ?? job?.requests_started ?? 0);
+    const rawRemaining = Number(
+      job?.remaining_speech_items ?? 0,
+    ) + Number(job?.remaining_music_items ?? 0);
+    const used = Number.isSafeInteger(rawUsed) && rawUsed >= 0 ? rawUsed : 0;
+    const remaining = Number.isSafeInteger(rawRemaining) && rawRemaining >= 0
+      ? rawRemaining
+      : 0;
+    return { used, remaining, minimum: used + remaining };
+  }
+
   function batchCompletedWorkText(job) {
     const completed = Number.isInteger(job?.completed_items)
       ? job.completed_items
@@ -3684,6 +3696,7 @@
 
   function renderBatchProduction() {
     const info = state?.production_office || {};
+    const pausedJobSelected = batchJob?.status === "paused";
     if (batchCharacterTtsModel === null) {
       batchCharacterTtsModel = info.character_tts_model || "gemini-3.8-flash-tts";
     }
@@ -3706,7 +3719,7 @@
           batchError = "";
           renderProduction();
         },
-        batchJob?.status === "paused",
+        pausedJobSelected,
       ),
       voiceReuseModePicker(
         voiceReuseMode,
@@ -3716,7 +3729,7 @@
           batchError = "";
           renderProduction();
         },
-        batchJob?.status === "paused",
+        pausedJobSelected,
       ),
       ttsModelPicker(
         "Operator (Kore) speech model",
@@ -3727,8 +3740,15 @@
           batchError = "";
           renderProduction();
         },
-        batchJob?.status === "paused",
+        pausedJobSelected,
       ),
+      ...(pausedJobSelected
+        ? [node(
+          "p",
+          "muted-copy picker-lock-note",
+          "Speech models and reusable phrase mode are locked to match this paused job. Start a fresh plan with Create Network-Free Plan to unlock them.",
+        )]
+        : []),
       node(
         "p",
         "muted-copy",
@@ -3875,13 +3895,47 @@
       maxRequests.min = "0";
       maxRequests.max = "10000";
       maxRequests.step = "1";
-      maxRequests.value = String(
-        batchJob?.max_provider_requests ?? batchJob?.max_requests ?? batchPlan?.request_count ?? 0,
+      const resumeBudget = pausedMode
+        ? batchResumeRequestBudget(batchJob)
+        : null;
+      const requiredRequests = pausedMode && selectedMode === "execute"
+        ? resumeBudget.minimum
+        : batchPlan?.request_count ?? 0;
+      const savedRequestLimit = Number(
+        batchJob?.max_provider_requests ?? batchJob?.max_requests ?? 0,
       );
+      maxRequests.value = String(
+        pausedMode && selectedMode === "execute"
+          ? Math.max(
+            Number.isSafeInteger(savedRequestLimit) ? savedRequestLimit : 0,
+            requiredRequests,
+          )
+          : batchJob?.max_provider_requests
+            ?? batchJob?.max_requests
+            ?? batchPlan?.request_count
+            ?? 0,
+      );
+      if (pausedMode && selectedMode === "execute") {
+        maxRequests.min = String(requiredRequests);
+      }
       maxRequests.id = "batch-max-requests";
       maxRequests.setAttribute("aria-label", "Maximum provider requests");
       const maxLabel = node("label", "field-label", "Maximum provider requests");
       maxLabel.append(maxRequests);
+      const resumeLimitNote = pausedMode && selectedMode === "execute"
+        ? node(
+          "p",
+          "muted-copy resume-limit-note",
+          `Cumulative job limit: ${resumeBudget.used} already used + ${resumeBudget.remaining} remaining = set at least ${requiredRequests} to finish.`,
+        )
+        : null;
+      const resumeLimitError = pausedMode && selectedMode === "execute"
+        ? node("p", "resume-limit-error", "")
+        : null;
+      if (resumeLimitError) {
+        resumeLimitError.hidden = true;
+        resumeLimitError.setAttribute("role", "status");
+      }
       const approvalLabel = node("label", "checkbox-row");
       const approval = node("input");
       approval.type = "checkbox";
@@ -3891,6 +3945,9 @@
         node("span", "", "I explicitly approve paid provider spend for this exact plan."),
       );
       panel.append(modeLabel, maxLabel);
+      if (resumeLimitNote) {
+        panel.append(resumeLimitNote, resumeLimitError);
+      }
       if (pausedMode) {
         const remaining = batchRemainingWorkText(batchJob);
         if (remaining) {
@@ -3913,32 +3970,46 @@
               info.provider_execution_enabled !== true
               || !approval.checked
               || !Number.isInteger(Number(maxRequests.value))
-              || Number(maxRequests.value) < (
-                pausedMode
-                  ? (batchJob.max_provider_requests ?? batchJob.max_requests)
-                  : batchPlan.request_count
-              )
+              || Number(maxRequests.value) > 10000
+              || Number(maxRequests.value) < requiredRequests
             )
           ),
         },
       );
       const refreshActionState = () => {
         const execute = selectedBatchMode() === "execute";
-        const required = pausedMode
-          ? (batchJob.max_provider_requests ?? batchJob.max_requests)
-          : batchPlan?.request_count;
+        const requestLimit = Number(maxRequests.value);
+        const validLimit = Number.isInteger(requestLimit)
+          && requestLimit <= 10000
+          && requestLimit >= requiredRequests;
+        if (resumeLimitError) {
+          if (requestLimit < requiredRequests || !Number.isInteger(requestLimit)) {
+            resumeLimitError.textContent = (
+              `Set at least ${requiredRequests} cumulative requests: `
+              + `${resumeBudget.used} are already used and `
+              + `${resumeBudget.remaining} remain. Resume Production is disabled below this minimum.`
+            );
+            resumeLimitError.hidden = false;
+          } else if (requestLimit > 10000) {
+            resumeLimitError.textContent = "The maximum is 10,000 provider requests.";
+            resumeLimitError.hidden = false;
+          } else {
+            resumeLimitError.textContent = "";
+            resumeLimitError.hidden = true;
+          }
+        }
         actionButton.disabled = batchBusy || (
           execute
           && (
             info.provider_execution_enabled !== true
             || !approval.checked
-            || !Number.isInteger(Number(maxRequests.value))
-            || Number(maxRequests.value) < required
+            || !validLimit
           )
         );
       };
       maxRequests.addEventListener("input", refreshActionState);
       approval.addEventListener("change", refreshActionState);
+      refreshActionState();
       panel.append(actionButton);
     }
     if (batchJob?.job_id) {
@@ -5070,8 +5141,21 @@
     const mode = batchJob.mode || "mock";
     const approve = document.getElementById("batch-paid-approval")?.checked === true;
     const maxRequests = Number(document.getElementById("batch-max-requests")?.value);
-    if (mode === "execute" && (!approve || maxRequests !== (batchJob.max_provider_requests ?? batchJob.max_requests))) {
-      batchError = "Resume requires renewed explicit approval for the same plan and request ceiling.";
+    const requestBudget = batchResumeRequestBudget(batchJob);
+    if (
+      mode === "execute"
+      && (
+        !approve
+        || !Number.isInteger(maxRequests)
+        || maxRequests > 10000
+        || maxRequests < requestBudget.minimum
+      )
+    ) {
+      batchError = (
+        `Resume needs explicit approval and a cumulative limit of at least `
+        + `${requestBudget.used} already used + ${requestBudget.remaining} remaining `
+        + `= ${requestBudget.minimum} requests.`
+      );
       renderProduction();
       return;
     }

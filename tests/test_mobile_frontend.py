@@ -398,7 +398,6 @@ class Element {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener() {}
 }
 function walk(element) {
   return [element, ...element.children.flatMap((child) => walk(child))];
@@ -594,11 +593,12 @@ class Element {
     this.children = [];
     this.attributes = {};
     this.dataset = {};
+    this.listeners = {};
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener() {}
+  addEventListener(name, callback) { this.listeners[name] = callback; }
 }
 function walk(element) {
   return [element, ...element.children.flatMap((child) => walk(child))];
@@ -696,9 +696,11 @@ const ttsModelPicker = __TTS_MODEL_PICKER__;
 const voiceReuseModePicker = __VOICE_REUSE_MODE_PICKER__;
 const reportActionRow = __REPORT_ACTION_ROW__;
 const batchRemainingWorkText = __BATCH_REMAINING_WORK_TEXT__;
+const batchResumeRequestBudget = __BATCH_RESUME_REQUEST_BUDGET__;
 const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
+const selectedBatchMode = __SELECTED_BATCH_MODE__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchCompletedWorkText}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${selectedBatchMode}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
@@ -767,7 +769,15 @@ modelGroups = walk(app).filter((element) =>
   element.className === "segmented-control tts-model-choices"
 );
 assert.equal(modelGroups[0].children[1].attributes["aria-pressed"], "true");
-context.batchJob = { ...failed, status: "paused" };
+context.state.production_office.provider_execution_enabled = true;
+context.batchJob = {
+  ...failed,
+  status: "paused",
+  mode: "execute",
+  requests_counted: 62,
+  requests_started: 62,
+  max_provider_requests: 73,
+};
 context.renderProduction();
 modelGroups = walk(app).filter((element) =>
   element.className === "segmented-control tts-model-choices"
@@ -775,6 +785,34 @@ modelGroups = walk(app).filter((element) =>
 assert.ok(modelGroups.every((group) =>
   group.children.every((option) => option.disabled)
 ));
+let visible = walk(app);
+assert.ok(visible.some((element) =>
+  element.textContent === "Speech models and reusable phrase mode are locked to match this paused job. Start a fresh plan with Create Network-Free Plan to unlock them."
+));
+assert.ok(visible.some((element) =>
+  element.textContent === "Cumulative job limit: 62 already used + 11 remaining = set at least 73 to finish."
+));
+const maxRequests = visible.find((element) => element.id === "batch-max-requests");
+const resumeLimitError = visible.find((element) =>
+  element.className === "resume-limit-error"
+);
+const approval = visible.find((element) => element.id === "batch-paid-approval");
+const resumeButton = visible.find((element) =>
+  element.tagName === "button" && element.textContent === "Resume Production"
+);
+assert.equal(maxRequests.value, "73");
+assert.equal(maxRequests.min, "73");
+approval.checked = true;
+approval.listeners.change();
+maxRequests.value = "11";
+maxRequests.listeners.input();
+assert.equal(resumeLimitError.hidden, false);
+assert.match(resumeLimitError.textContent, /62 are already used and 11 remain/);
+assert.equal(resumeButton.disabled, true);
+maxRequests.value = "73";
+maxRequests.listeners.input();
+assert.equal(resumeLimitError.hidden, true);
+assert.equal(resumeButton.disabled, false);
 """
         source = source.replace(
             "__TTS_MODEL_PICKER__",
@@ -793,8 +831,16 @@ assert.ok(modelGroups.every((group) =>
             json.dumps(_function_source("batchRemainingWorkText")),
         )
         source = source.replace(
+            "__BATCH_RESUME_REQUEST_BUDGET__",
+            json.dumps(_function_source("batchResumeRequestBudget")),
+        )
+        source = source.replace(
             "__BATCH_COMPLETED_WORK_TEXT__",
             json.dumps(_function_source("batchCompletedWorkText")),
+        )
+        source = source.replace(
+            "__SELECTED_BATCH_MODE__",
+            json.dumps(_function_source("selectedBatchMode")),
         )
         source = source.replace(
             "__RENDER_BATCH__",
@@ -825,9 +871,14 @@ class Element {
     this.children = [];
     this.attributes = {};
     this.style = {};
+    this.dataset = {};
+    this.open = false;
   }
   append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+  showModal() { this.open = true; }
   select() { this.selected = true; }
   remove() { this.removed = true; }
 }
@@ -835,9 +886,14 @@ function walk(element) {
   return [element, ...element.children.flatMap((child) => walk(child))];
 }
 const report = "Production stopped after a provider timeout.\\nCompleted work is preserved.";
-let dialogOptions;
 let copiedText = "";
 let fallbackText = "";
+const dialogIcon = new Element("span");
+const dialogTitle = new Element("h2");
+const dialogContent = new Element("div");
+const dialogActions = new Element("div");
+const dialog = new Element("dialog");
+dialog.close = () => { dialog.open = false; };
 const body = {
   children: [],
   append(element) { this.children.push(element); },
@@ -848,8 +904,19 @@ const context = {
     return report;
   },
   node: (tag, className = "", text = "") => new Element(tag, className, text),
-  setDialog: (options) => { dialogOptions = options; },
-  dialog: { close() {} },
+  button: (label, className, action, options = {}) => {
+    const control = new Element("button", className, label);
+    control.action = action;
+    control.disabled = Boolean(options.disabled);
+    if (options.id) control.id = options.id;
+    return control;
+  },
+  svgIcon: (icon) => new Element("svg", "", icon),
+  dialogIcon,
+  dialogTitle,
+  dialogContent,
+  dialogActions,
+  dialog,
   navigator: {
     clipboard: {
       writeText: async (text) => { copiedText = text; },
@@ -867,22 +934,23 @@ const context = {
   formatErrorForDisplay: (error) => String(error),
 };
 vm.createContext(context);
+const setDialog = __SET_DIALOG__;
 const copyReportText = __COPY_REPORT_TEXT__;
 const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
 (async () => {
   vm.runInContext(
-    `${copyReportText}\n${viewPlainTextReport}\nviewPlainTextReport("api/batch-production/jobs/example/report", "Spoiler-Free Production Report");`,
+    `${setDialog}\n${copyReportText}\n${viewPlainTextReport}\nviewPlainTextReport("api/batch-production/jobs/example/report", "Spoiler-Free Production Report");`,
     context,
     { timeout: 1000 },
   );
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(dialogOptions.title, "Spoiler-Free Production Report");
-  assert.equal(dialogOptions.icon, "document");
+  assert.equal(dialog.open, true);
+  assert.equal(dialogTitle.textContent, "Spoiler-Free Production Report");
   assert.equal(
-    dialogOptions.actions.map((action) => action.label).join("|"),
+    dialogActions.children.map((action) => action.textContent).join("|"),
     "Copy Report|Close",
   );
-  const visible = walk(dialogOptions.content);
+  const visible = walk(dialogContent);
   assert.ok(visible.some((element) =>
     element.tagName === "pre" && element.textContent === report
   ));
@@ -890,7 +958,7 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
     element.attributes.role === "status"
     && element.attributes["aria-live"] === "polite"
   ));
-  await dialogOptions.actions[0].onClick();
+  await dialogActions.children[0].action();
   assert.equal(copiedText, report);
   assert.equal(
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
@@ -899,19 +967,24 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
   context.navigator.clipboard.writeText = async () => {
     throw new Error("clipboard permission denied");
   };
-  await dialogOptions.actions[0].onClick();
+  await dialogActions.children[0].action();
   assert.equal(fallbackText, report);
   assert.equal(
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
     "Report copied to the clipboard.",
   );
   assert.ok(body.children.at(-1).removed);
+  dialogActions.children[1].action();
+  assert.equal(dialog.open, false);
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });
 """
         source = source.replace(
+            "__SET_DIALOG__",
+            json.dumps(_function_source("setDialog")),
+        ).replace(
             "__COPY_REPORT_TEXT__",
             json.dumps(_function_source("copyReportText")),
         ).replace(
@@ -929,6 +1002,49 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
+        base_dialog_rule = re.search(
+            r"\.application-dialog\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(base_dialog_rule)
+        self.assertNotRegex(
+            base_dialog_rule.group(1),
+            r"\bdisplay\s*:\s*flex\b",
+        )
+        self.assertNotRegex(
+            base_dialog_rule.group(1),
+            r"\bflex-direction\s*:\s*column\b",
+        )
+        open_dialog_rule = re.search(
+            r"\.application-dialog\[open\]\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(open_dialog_rule)
+        self.assertRegex(open_dialog_rule.group(1), r"\bdisplay\s*:\s*flex\b")
+        self.assertRegex(
+            open_dialog_rule.group(1),
+            r"\bflex-direction\s*:\s*column\b",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog:not\(\[open\]\)\s*\{\s*display:\s*none;",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog\s*\{[^}]*overflow:\s*hidden",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.dialog-content\s*\{[^}]*overflow-y:\s*auto",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.dialog-actions\s*\{[^}]*flex:\s*0 0 auto",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.report-viewer-text\s*\{[^}]*overflow:\s*auto",
+        )
 
     def test_speech_model_picker_has_no_native_select_element(self):
         self.assertNotRegex(

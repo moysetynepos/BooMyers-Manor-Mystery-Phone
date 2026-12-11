@@ -187,6 +187,8 @@ a { color: var(--brass-highlight); }
 
 .body-copy { color: var(--text-secondary); }
 .muted-copy { color: var(--text-muted); font-size: 13px; }
+.picker-lock-note, .resume-limit-note { margin: 4px 0 10px; line-height: 1.45; }
+.resume-limit-error { margin: 6px 0 10px; color: var(--danger); font-size: 13px; line-height: 1.45; }
 .eyebrow {
   color: var(--brass-highlight);
   font-size: 12px;
@@ -1067,7 +1069,10 @@ a { color: var(--brass-highlight); }
   max-width: 540px;
   max-height: min(86vh, 760px);
   padding: 0;
-  overflow: auto;
+  max-height: min(calc(100vh - 24px), 760px);
+  max-height: min(calc(100dvh - 24px), 760px);
+  overflow: hidden;
+  box-sizing: border-box;
   border: 1px solid var(--brass);
   border-radius: 20px;
   background:
@@ -1077,14 +1082,27 @@ a { color: var(--brass-highlight); }
   box-shadow: 0 24px 80px #000b, inset 0 1px #fff2d411;
 }
 .application-dialog::backdrop { background: #070604c9; }
-.dialog-frame { display: flex; min-height: 100%; flex-direction: column; padding: 20px; }
+.dialog-frame {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  flex-direction: column;
+  padding: 20px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
 .dialog-icon { display: inline-flex; color: var(--brass-highlight); }
 .dialog-title { margin: 8px 0 7px; font: 700 21px/1.25 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
-.dialog-content { color: var(--text-secondary); }
+.dialog-content { min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; color: var(--text-secondary); }
 .dialog-content p { margin: 7px 0; }
 .dialog-content .text-field { margin-top: 7px; }
+.report-viewer { display: flex; min-height: 0; flex-direction: column; }
 .report-viewer-text {
+  min-height: 0;
+  flex: 1 1 auto;
   max-height: min(58vh, 560px);
+  max-height: min(58dvh, 560px);
   overflow: auto;
   margin: 10px 0;
   padding: 14px;
@@ -1111,7 +1129,18 @@ a { color: var(--brass-highlight); }
   font-weight: 650;
   line-height: 1.5;
 }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.dialog-actions {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 10px;
+  background: var(--card);
+}
 .dialog-actions .button { min-width: 112px; }
 .dialog-actions .button:first-child { margin-right: auto; }
 .dialog-options { display: grid; gap: 8px; max-height: 47vh; overflow-y: auto; margin: 12px 0; }
@@ -1259,7 +1288,12 @@ a { color: var(--brass-highlight); }
 .archive-page #asset-list button[aria-current="true"] { border-color: var(--brass-highlight); background: var(--card-highlight); box-shadow: inset 0 0 0 1px #c8a56a22; }
 .archive-page .previews { align-items: start; }
 .archive-page .previews > label { flex: 1 1 240px; min-width: 0; }
-.application-dialog[open] { margin: auto; }
+.application-dialog:not([open]) { display: none; }
+.application-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  margin: auto;
+}
 .application-dialog .dialog-frame { margin: 0; }
 .application-dialog .dialog-actions .button { min-height: 48px; }
 .archive-navigation-actions { display: flex; align-items: center; gap: 8px; }
@@ -1352,7 +1386,7 @@ a { color: var(--brass-highlight); }
 }
 
 @media (orientation: landscape) and (max-height: 500px) {
-  .application-dialog { max-height: calc(100vh - 20px); }
+  .application-dialog { max-height: calc(100vh - 20px); max-height: calc(100dvh - 20px); }
   .dialog-options { max-height: 32vh; }
 }
 

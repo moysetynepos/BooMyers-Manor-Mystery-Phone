@@ -2031,8 +2031,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if content_length <= 0 or content_length > maximum:
             raise MobileInterfaceError(
                 "upload_too_large",
-                "The combined prepared-package upload exceeds 64 MiB.",
+                "The combined prepared-package upload exceeds 512 MiB.",
                 status=413,
+                details={
+                    "expected": f"at most {maximum} bytes including form data",
+                    "actual": prepared_adventures._format_package_size(
+                        content_length
+                    ),
+                },
                 next_action="Import a smaller batch; package outcomes are processed independently.",
             )
         body = self.rfile.read(content_length)
@@ -2096,16 +2102,32 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if len(payload) > prepared_adventures.MAX_ARCHIVE_BYTES:
                 raise MobileInterfaceError(
                     "package_too_large",
-                    "A prepared package exceeds the 64 MiB package limit.",
+                    "A prepared package exceeds the 512 MiB package limit.",
                     status=413,
+                    details={
+                        "expected": (
+                            f"at most {prepared_adventures.MAX_ARCHIVE_BYTES} bytes"
+                        ),
+                        "actual": prepared_adventures._format_package_size(
+                            len(payload)
+                        ),
+                    },
                     next_action="Select a package within the documented size limit.",
                 )
             total_size += len(payload)
             if total_size > prepared_adventures.MAX_ARCHIVE_BYTES:
                 raise MobileInterfaceError(
                     "batch_too_large",
-                    "The combined package upload exceeds 64 MiB.",
+                    "The combined package upload exceeds 512 MiB.",
                     status=413,
+                    details={
+                        "expected": (
+                            f"at most {prepared_adventures.MAX_ARCHIVE_BYTES} bytes total"
+                        ),
+                        "actual": prepared_adventures._format_package_size(
+                            total_size
+                        ),
+                    },
                     next_action="Import fewer packages in each batch.",
                 )
             uploads.append((filename, payload))
