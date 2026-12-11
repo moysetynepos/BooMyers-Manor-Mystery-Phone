@@ -206,9 +206,17 @@
             <label>Credit to show<input name="attribution" type="text" maxlength="300"></label>
             <label>Usage rights<input name="licence" type="text" maxlength="200"></label>
             <label><input name="owner_supplied" type="checkbox"> I supplied this recording</label>
+            <div class="actions">
+              <button type="submit" class="button-primary">Save Changes</button>
+            </div>
           </div>
         </details>
       </form>
+    </section>
+  </div>
+  <details class="archive-tools-drawer">
+    <summary>Audio Preparation &amp; Voice Tools</summary>
+    <section aria-label="Audio collection and voice preparation">
       <hr>
       <h2>Prepare audio collections</h2>
       <p class="muted">Collections are prepared only when you start a batch. Original procedural assets can be prepared offline. Commons recordings are candidates until source metadata, licence, duration and telephone quality pass validation. Free/procedural and Commons preparation is separate from paid music. To generate Lyria music, check the specific clips below and approve exactly that many requests. A paid job contains only those clips. Optional Christmas Lyria music uses the configured Gemini API key, costs US$0.04 per 30-second clip at the published list price, and is never requested during preview. The bounded request approval is not a guaranteed billing cap.</p>
@@ -292,7 +300,7 @@
         <button type="submit">Prepare and store Kore recording</button>
       </form>
     </section>
-  </div>
+  </details>
   <details class="archive-tools-drawer">
     <summary>Import &amp; Transfer Tools</summary>
     <section aria-labelledby="bundle-heading">

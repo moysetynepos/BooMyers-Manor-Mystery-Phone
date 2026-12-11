@@ -48,6 +48,33 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn("Telephone-quality preview", ARCHIVE_HTML)
         self.assertIn("Edit name, tags &amp; mixing settings", ARCHIVE_HTML)
         self.assertIn("Technical details, original master &amp; licence", ARCHIVE_HTML)
+        technical_drawer = ARCHIVE_HTML.split(
+            '<summary>Technical details, original master &amp; licence</summary>',
+            1,
+        )[1].split("</details>", 1)[0]
+        self.assertIn(">Save Changes</button>", technical_drawer)
+        preparation_drawer = ARCHIVE_HTML.split(
+            "Audio Preparation &amp; Voice Tools",
+            1,
+        )[1].split('<details class="archive-tools-drawer">', 1)[0]
+        self.assertIn("Prepare audio collections", preparation_drawer)
+        self.assertIn("Prepare reusable Operator speech", preparation_drawer)
+        self.assertIn("eligible_recordings", ARCHIVE_JAVASCRIPT)
+        self.assertIn("Waiting for review", ARCHIVE_JAVASCRIPT)
+        self.assertIn("not used by any saved adventure", ARCHIVE_JAVASCRIPT)
+        self.assertIn(".deletion-preview-list", STYLESHEET)
+        self.assertIn(".deletion-preview-id", STYLESHEET)
+        self.assertIn("#b69a61", STYLESHEET)
+        self.assertIn("#100e0c", STYLESHEET)
+        self.assertIn("#e9dfc9", STYLESHEET)
+        bulk_delete_handler = ARCHIVE_JAVASCRIPT.split(
+            'byId("delete-unused-button").addEventListener("click",',
+            1,
+        )[1].split("function renderCollectionPlan", 1)[0]
+        self.assertNotIn(
+            "await Promise.all([refreshAssets(), refreshDeletionSummary()]);",
+            bulk_delete_handler,
+        )
         self.assertLess(
             ARCHIVE_HTML.index("Export Sound Archive Catalogue (JSON)"),
             ARCHIVE_HTML.index("Browse recordings"),

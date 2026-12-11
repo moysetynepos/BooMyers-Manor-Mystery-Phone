@@ -1098,6 +1098,28 @@ a { color: var(--brass-highlight); }
 .dialog-title { margin: 8px 0 7px; font: 700 21px/1.25 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
 .dialog-content { min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; color: var(--text-secondary); }
 .dialog-content p { margin: 7px 0; }
+.deletion-preview-list {
+  display: grid;
+  gap: 7px;
+  max-height: min(42vh, 360px);
+  max-height: min(42dvh, 360px);
+  overflow: auto;
+  margin: 12px 0 4px;
+  padding: 0 6px 0 0;
+  list-style: none;
+  overscroll-behavior: contain;
+}
+.deletion-preview-item {
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid #b69a61;
+  border-radius: 10px;
+  background: #100e0c;
+  color: #e9dfc9;
+}
+.deletion-preview-heading { display: flex; min-width: 0; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.deletion-preview-heading strong { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.deletion-preview-id { display: block; min-width: 0; margin-top: 5px; color: #c9b991; font-size: 12px; overflow-wrap: anywhere; word-break: break-word; }
 .dialog-content .text-field { margin-top: 7px; }
 .report-viewer { display: flex; min-height: 0; flex-direction: column; }
 .report-viewer-text {

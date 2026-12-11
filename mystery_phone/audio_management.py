@@ -3051,6 +3051,21 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             return self._send_json(200, {
                 "eligible_count": len(eligible),
+                "eligible_recordings": [
+                    {
+                        "asset_id": asset["id"],
+                        "title": asset["display_name"],
+                        "revision": asset["revision"],
+                        "status": (
+                            "needs_review"
+                            if asset.get("technical_metadata", {}).get(
+                                "approval_status"
+                            ) == "needs_review"
+                            else "disabled"
+                        ),
+                    }
+                    for asset in eligible
+                ],
                 "storage_usage": storage,
             })
         if path == "/api/audio-library/catalogue.json":

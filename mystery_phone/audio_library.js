@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 let selectedAssetId = "";
 let currentAsset = null;
 let deletionUsageAvailable = false;
+let eligibleDeletions = [];
 let themes = [];
 let characters = [];
 let searchTimer = null;
@@ -367,13 +368,21 @@ byId("archive-open-navigation").addEventListener("click", () => {
   content.querySelector("a")?.focus();
 });
 
-function confirmArchiveAction({ title, message, confirm = "Confirm", danger = false, onConfirm }) {
+function confirmArchiveAction({
+  title,
+  message,
+  confirm = "Confirm",
+  danger = false,
+  onConfirm,
+  preview = null,
+}) {
   byId("archive-dialog-icon").textContent = danger ? "!" : "?";
   byId("archive-dialog-title").textContent = title;
   const copy = document.createElement("p");
   copy.className = "body-copy";
   copy.textContent = message;
   byId("archive-dialog-content").replaceChildren(copy);
+  if (preview) byId("archive-dialog-content").append(preview);
   const actions = byId("archive-dialog-actions");
   actions.replaceChildren();
   const cancel = document.createElement("button");
@@ -772,19 +781,33 @@ async function refreshDeletionSummary() {
       "api/audio-library/recordings/unused-disabled",
     );
     const count = Number(summary.eligible_count);
-    if (!Number.isInteger(count) || count < 0) {
+    if (
+      !Number.isInteger(count)
+      || count < 0
+      || !Array.isArray(summary.eligible_recordings)
+      || summary.eligible_recordings.length !== count
+      || summary.eligible_recordings.some((item) => (
+        !item
+        || typeof item.asset_id !== "string"
+        || typeof item.title !== "string"
+        || !Number.isInteger(item.revision)
+        || !["disabled", "needs_review"].includes(item.status)
+      ))
+    ) {
       throw new Error("The unused-recording count was invalid.");
     }
+    eligibleDeletions = summary.eligible_recordings;
     button.dataset.eligibleCount = String(count);
     button.textContent = `Delete Unused Disabled (${count})`;
     button.disabled = count === 0;
     deletionUsageAvailable = true;
     updateDeleteControl();
     button.title = count
-      ? `Permanently delete ${count} disabled recording(s) not used by a saved adventure.`
-      : "There are no unused disabled recordings eligible for deletion.";
+      ? `Permanently delete ${count} disabled or waiting-for-review recording(s) not used by a saved adventure.`
+      : "There are no unused disabled or waiting-for-review recordings eligible for deletion.";
     return null;
   } catch (error) {
+    eligibleDeletions = [];
     button.dataset.eligibleCount = "0";
     button.textContent = "Delete Unused Disabled (unavailable)";
     button.title = "Saved-adventure recording use could not be verified.";
@@ -1059,12 +1082,37 @@ byId("delete-recording-button").addEventListener("click", () => {
 
 byId("delete-unused-button").addEventListener("click", () => {
   const count = Number(byId("delete-unused-button").dataset.eligibleCount || 0);
-  if (!Number.isInteger(count) || count < 1) return;
+  const recordings = eligibleDeletions.slice();
+  if (!Number.isInteger(count) || count < 1 || recordings.length !== count) return;
+  const preview = document.createElement("ul");
+  preview.className = "deletion-preview-list";
+  for (const recording of recordings) {
+    const item = document.createElement("li");
+    item.className = "deletion-preview-item";
+    const heading = document.createElement("div");
+    heading.className = "deletion-preview-heading";
+    const title = document.createElement("strong");
+    title.textContent = recording.title;
+    const status = document.createElement("span");
+    status.className = `recording-status recording-status-${
+      recording.status === "needs_review" ? "needs-review" : "disabled"
+    }`;
+    status.textContent = recording.status === "needs_review"
+      ? "Waiting for review"
+      : "Disabled";
+    heading.append(title, status);
+    const identifier = document.createElement("span");
+    identifier.className = "deletion-preview-id";
+    identifier.textContent = `${recording.asset_id} · Revision ${recording.revision}`;
+    item.append(heading, identifier);
+    preview.append(item);
+  }
   confirmArchiveAction({
     title: "Delete unused disabled recordings?",
-    message: `Permanently delete ${count} disabled recording(s) that are not used by a saved adventure. Enabled recordings, built-in sound effects and recordings used by saved adventures will be kept.`,
+    message: `The ${count} recordings listed below will be permanently deleted. This includes disabled and waiting-for-review recordings not used by any saved adventure. Enabled recordings, built-in sound effects, and recordings used by saved adventures will be kept.`,
     confirm: "Delete Permanently",
     danger: true,
+    preview,
     onConfirm: async () => {
       const query = new URLSearchParams({ expected_count: String(count) });
       const result = await request(
@@ -1083,7 +1131,6 @@ byId("delete-unused-button").addEventListener("click", () => {
         byId("replace-button").disabled = true;
       }
       updateStorageSummary(result.storage_usage || {});
-      await Promise.all([refreshAssets(), refreshDeletionSummary()]);
       const notes = [];
       if (result.skipped_count) {
         notes.push(`${result.skipped_count} protected or in-use recording(s) were kept.`);

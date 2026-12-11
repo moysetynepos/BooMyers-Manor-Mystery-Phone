@@ -2737,9 +2737,26 @@ class AudioLibrary:
                 raise AudioLibraryConflict(
                     "This recording is no longer waiting for approval. Reload it before continuing."
                 )
+            quality_status = quality.get("status")
+            quality_is_approvable = (
+                quality_status == "valid"
+                or (
+                    isinstance(quality_status, str)
+                    and quality_status.endswith("_review")
+                    and quality_status
+                    not in {
+                        "clipping_review",
+                        "silent_or_near_silent_review",
+                        "failed_review",
+                        "invalid_review",
+                        "unplayable_review",
+                    }
+                )
+            )
             if (
                 technical.get("validation_status") != "valid"
-                or quality.get("status") != "valid"
+                or technical.get("telephone_conversion_status") != "valid"
+                or not quality_is_approvable
             ):
                 raise AudioQualityError(
                     "This recording has not passed telephone-quality checks and cannot be approved."
