@@ -1735,6 +1735,7 @@ class BatchProducer:
                     "affected_file": error.affected_file,
                     "expected": error.expected,
                     "actual": error.actual,
+                    "stage_number": error.stage_number,
                 }.items()
                 if value is not None
             }

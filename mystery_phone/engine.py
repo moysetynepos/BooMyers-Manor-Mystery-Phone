@@ -108,6 +108,28 @@ _PREPARATION_OPERATION = contextvars.ContextVar(
 )
 
 
+class AudioSuitabilityError(ValueError):
+    """A visual-only puzzle dependency with its exact prepared-stage location."""
+
+    def __init__(
+        self,
+        *,
+        stage_number,
+        field,
+        reason,
+        expected,
+        actual,
+    ):
+        self.stage_number = stage_number
+        self.field = field
+        self.reason = reason
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"stage {stage_number} audio suitability failed in {field}: {reason}"
+        )
+
+
 def _preparation_operation_path(job_id):
     safe_job_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id))[:100]
     return os.path.join(BASE_DIR, "preparation-progress", f"{safe_job_id}.json")
@@ -7078,6 +7100,20 @@ def validate_case_data(
         require_reasoning_patterns=require_puzzle_metadata,
         check_variety=not (prepared and len(stages) < 4),
     )
+    if "stage_audio_suitability_failed" in diagnostics:
+        for stage_number, stage in enumerate(stages, start=1):
+            issues = puzzle_quality.audio_suitability_issues(stage)
+            if not issues:
+                continue
+            issue = issues[0]
+            field = f"case.stages[{stage_number - 1}].{issue['field']}"
+            raise AudioSuitabilityError(
+                stage_number=stage_number,
+                field=field,
+                reason=issue["reason"],
+                expected=issue["expected"],
+                actual=issue["actual"],
+            )
     if diagnostics:
         raise ValueError(diagnostics[0])
     return case_data

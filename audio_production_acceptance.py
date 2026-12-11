@@ -108,6 +108,24 @@ def run_acceptance():
             import json
 
             adventure = json.loads(archive.read("adventure.json"))
+        first_stage = adventure["case"]["stages"][0]
+        first_stage.pop("dialogue_turns", None)
+        first_stage["caller_speech"] = (
+            Path(__file__).resolve().parent
+            .joinpath(
+                "tests",
+                "fixtures",
+                "prepared_radio_drama_dialogue.txt",
+            )
+            .read_text(encoding="utf-8")
+        )
+        radio_drama_word_count = len(first_stage["caller_speech"].split())
+        engine.validate_case_data(
+            adventure["case"],
+            max_lives=5,
+            difficulty=adventure["metadata"]["difficulty"],
+            prepared=True,
+        )
         library = audio_library.AudioLibrary(
             work / "audio-library",
             low_space_min_bytes=0,
@@ -156,6 +174,12 @@ def run_acceptance():
             patch("socket.create_connection", side_effect=blocked_network),
         ):
             plan = producer.create_plan(adventure)
+            checks.append((
+                "full-length prepared radio-drama validation and plan",
+                450 <= radio_drama_word_count <= 600
+                and plan["network_free"]
+                and plan["provider_calls"] == 0,
+            ))
             checks.append(("network-free plan", plan["network_free"] and plan["provider_calls"] == 0))
             checks.append(("complete 7 + 10N event set", plan["event_count"] == 27))
             queued = producer.start_job(plan["plan_hash"], mode="mock")
