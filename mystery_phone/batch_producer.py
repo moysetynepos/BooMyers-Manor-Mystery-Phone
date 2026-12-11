@@ -1336,6 +1336,9 @@ def _safe_job(job):
     keys = (
         "job_id",
         "plan_hash",
+        "adventure_title",
+        "adventure_id",
+        "package_id",
         "mode",
         "status",
         "stage",
@@ -1363,6 +1366,97 @@ def _safe_job(job):
     result["report_available"] = job.get("report_available") is True
     result["package_available"] = job.get("package_available") is True
     return result
+
+
+def _job_failure_summary(job):
+    status = job.get("status")
+    if status not in {
+        "billing_uncertain",
+        "failed",
+        "permanent_failure",
+        "paused",
+    }:
+        return None
+    failures = job.get("failures")
+    failure = next(
+        (item for item in reversed(failures) if isinstance(item, dict)),
+        {},
+    ) if isinstance(failures, list) else {}
+    code = failure.get("code")
+    summaries = {
+        "billing_uncertain_timeout": (
+            "The provider request timed out before its result could be confirmed. "
+            "It may have been billed. Do not repeat it; check provider billing "
+            "before starting a new plan."
+        ),
+        "billing_uncertain": (
+            "A provider request may have been billed, but its result could not "
+            "be confirmed. Do not repeat it; check provider billing before "
+            "starting a new plan."
+        ),
+        "orphan_in_flight": (
+            "A provider request was in progress when the add-on stopped. Its "
+            "result may have been billed. Do not repeat it; check provider "
+            "billing before starting a new plan."
+        ),
+        "incomplete_stream": (
+            "The provider returned an incomplete audio result that may have "
+            "been billed. Do not repeat the request; check provider billing."
+        ),
+        "checkpoint_failed": (
+            "The provider returned audio, but it could not be saved safely. "
+            "The request may have been billed. Do not repeat it; check provider "
+            "billing."
+        ),
+        "rate_limited": (
+            "The provider returned a rate limit (HTTP 429). No automatic retry "
+            "was made; wait for the limit to reset before resuming with fresh "
+            "approval."
+        ),
+        "worker_interrupted": (
+            "Production was interrupted. The last verified checkpoint was "
+            "saved; review the report before resuming."
+        ),
+        "disk_space_low": (
+            "Production stopped because there is not enough free disk space. "
+            "Completed work is preserved; free space before resuming."
+        ),
+        "offline_asset_missing": (
+            "An approved local audio asset is missing. No provider request was "
+            "made; restore the asset and create a new plan."
+        ),
+        "audio_quality_failed": (
+            "The generated audio did not pass its quality checks. Completed "
+            "work is preserved; review the report and correct the indicated "
+            "audio before making a new plan."
+        ),
+        "local_processing_failure": (
+            "A local processing or storage step failed. Completed work is "
+            "preserved; review the report and correct the local issue."
+        ),
+    }
+    if isinstance(code, str) and code in summaries:
+        return summaries[code]
+    if status in {"billing_uncertain", "permanent_failure"}:
+        return (
+            "A provider request may have been billed, but its result could "
+            "not be confirmed. Do not repeat it; check provider billing before "
+            "starting a new plan."
+        )
+    if status == "paused":
+        if job.get("stage") == "rate_limited":
+            return summaries["rate_limited"]
+        return (
+            "Production is safely paused between items. Completed work is "
+            "saved; resume the saved plan to continue."
+        )
+    if status in {"failed", "permanent_failure"}:
+        return (
+            "Production stopped during processing. Completed work is "
+            "preserved; review the spoiler-free report before taking another "
+            "action."
+        )
+    return None
 
 
 class BatchProducer:
@@ -4335,9 +4429,34 @@ class BatchProducer:
                 )
             try:
                 job_id = uuid.uuid4().hex
+                adventure = descriptor.get("adventure", {})
+                metadata = (
+                    adventure.get("metadata", {})
+                    if isinstance(adventure, dict)
+                    else {}
+                )
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                adventure_id = self._summary_identity(
+                    adventure.get("adventure_id")
+                    if isinstance(adventure, dict)
+                    else None
+                )
+                package_id = self._summary_identity(
+                    adventure.get("package_id")
+                    if isinstance(adventure, dict)
+                    else None
+                )
+                adventure_title = self._summary_identity(metadata.get("title"))
+                adventure_title = (
+                    adventure_title or adventure_id or package_id
+                )
                 job = {
                     "job_id": job_id,
                     "plan_hash": plan_hash,
+                    "adventure_title": adventure_title,
+                    "adventure_id": adventure_id,
+                    "package_id": package_id,
                     "mode": mode,
                     "status": "queued",
                     "stage": "queued",
@@ -4378,7 +4497,7 @@ class BatchProducer:
                     daemon=True,
                 )
                 self._worker.start()
-                return _safe_job(job)
+                return self._public_job(job, descriptor)
             except Exception:
                 _WORKER_GUARD.release()
                 raise
@@ -4390,13 +4509,200 @@ class BatchProducer:
             for turns in descriptor["script"].values()
         ) + sum(not cue.get("reuse") for cue in descriptor["music"])
 
+    @staticmethod
+    def _summary_identity(value):
+        if not isinstance(value, str):
+            return None
+        value = value.strip()
+        return value if value and value.casefold() != "unknown" else None
+
+    def _public_job(self, job, descriptor=None):
+        result = _safe_job(job)
+        if descriptor is None:
+            try:
+                descriptor = self._load_plan(job.get("plan_hash"))
+            except BatchProductionError:
+                descriptor = None
+
+        adventure = (
+            descriptor.get("adventure", {})
+            if isinstance(descriptor, dict)
+            else {}
+        )
+        if not isinstance(adventure, dict):
+            adventure = {}
+        metadata = adventure.get("metadata", {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        descriptor_adventure_id = (
+            self._summary_identity(descriptor.get("adventure_id"))
+            if isinstance(descriptor, dict)
+            else None
+        )
+        descriptor_package_id = (
+            self._summary_identity(descriptor.get("package_id"))
+            if isinstance(descriptor, dict)
+            else None
+        )
+        descriptor_title = (
+            self._summary_identity(descriptor.get("title"))
+            if isinstance(descriptor, dict)
+            else None
+        )
+        adventure_id = self._summary_identity(
+            result.get("adventure_id")
+        ) or self._summary_identity(
+            adventure.get("adventure_id")
+        ) or descriptor_adventure_id
+        package_id = self._summary_identity(
+            result.get("package_id")
+        ) or self._summary_identity(
+            adventure.get("package_id")
+        ) or descriptor_package_id
+        adventure_title = (
+            self._summary_identity(result.get("adventure_title"))
+            or self._summary_identity(job.get("title"))
+            or self._summary_identity(metadata.get("title"))
+            or self._summary_identity(adventure.get("title"))
+            or descriptor_title
+            or adventure_id
+            or package_id
+        )
+        if adventure_title:
+            result["adventure_title"] = adventure_title
+        if adventure_id:
+            result["adventure_id"] = adventure_id
+        if package_id:
+            result["package_id"] = package_id
+
+        failure_summary = _job_failure_summary(job)
+        result["failure_summary"] = failure_summary
+        result["last_error_message"] = failure_summary
+        if isinstance(descriptor, dict):
+            result.update(self._job_work_summary(job, descriptor))
+        return result
+
+    def _job_work_summary(self, job, descriptor):
+        completed_keys = job.get("completed_item_keys")
+        completed_keys = {
+            key for key in completed_keys
+            if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
+        } if isinstance(completed_keys, list) else set()
+        completed_item = lambda item_key: (
+            _sha256(item_key.encode("utf-8")) in completed_keys
+        )
+        cached_items = 0
+        remaining_speech = 0
+        remaining_music = 0
+        mode = job.get("mode")
+        provider_kind = "mock" if mode == "mock" else "gemini-v1"
+
+        def has_generated_cache(item_key, model, text, voice, direction, duration):
+            if mode == "mock":
+                return False
+            signature = _sha256(_canonical_json({
+                "plan_hash": job.get("plan_hash"),
+                "provider_kind": provider_kind,
+                "item_key": item_key,
+                "model": model,
+                "text": text,
+                "voice": voice,
+                "direction": direction,
+                "duration": duration,
+            }))
+            return self._read_cache(signature) is not None
+
+        adventure = descriptor.get("adventure", {})
+        metadata = adventure.get("metadata", {}) if isinstance(adventure, dict) else {}
+        theme_id = metadata.get("theme_id") if isinstance(metadata, dict) else None
+        speech_cache = descriptor.get("speech_cache", {})
+        reusable = descriptor.get("reusable", {})
+        reusable_revisions = descriptor.get("reusable_revisions", {})
+        tts_models = descriptor.get("tts_models", {})
+
+        for event_id, turns in descriptor.get("script", {}).items():
+            if not isinstance(turns, list):
+                continue
+            for turn_index, turn in enumerate(turns):
+                if not isinstance(turn, dict) or turn.get("type") == "sfx":
+                    continue
+                item_key = f"speech:{event_id}:{turn_index}"
+                if completed_item(item_key):
+                    continue
+                turn_key = f"{event_id}\0{turn_index}"
+                locally_available = False
+                reusable_id = reusable.get(turn_key)
+                if reusable_id and isinstance(theme_id, str):
+                    locally_available = _safe_asset_audio(
+                        self.library,
+                        reusable_id,
+                        theme_id,
+                        expected_categories={"reusable_speech"},
+                        revision=reusable_revisions.get(turn_key),
+                    ) is not None
+                cached_speech = speech_cache.get(turn_key)
+                if not locally_available and isinstance(cached_speech, dict):
+                    locally_available = self._read_speech_cache(
+                        cached_speech.get("key_sha256"),
+                        expected_master_sha256=cached_speech.get("master_sha256"),
+                        expected_telephone_sha256=cached_speech.get(
+                            "telephone_sha256"
+                        ),
+                    ) is not None
+                model = tts_models.get(turn_key)
+                if (
+                    not locally_available
+                    and isinstance(model, str)
+                    and isinstance(turn.get("text"), str)
+                ):
+                    locally_available = has_generated_cache(
+                        item_key,
+                        model,
+                        turn["text"],
+                        turn.get("voice_id"),
+                        turn.get("performance_direction", ""),
+                        None,
+                    )
+                if locally_available:
+                    cached_items += 1
+                else:
+                    remaining_speech += 1
+
+        for cue_index, cue in enumerate(descriptor.get("music", [])):
+            if not isinstance(cue, dict) or cue.get("reuse"):
+                continue
+            item_key = f"music:{cue_index}"
+            if completed_item(item_key):
+                continue
+            if has_generated_cache(
+                item_key,
+                cue.get("model"),
+                cue.get("prompt"),
+                None,
+                "",
+                cue.get(
+                    "synthesis_duration_seconds",
+                    cue.get("duration_seconds"),
+                ),
+            ):
+                cached_items += 1
+            else:
+                remaining_music += 1
+
+        return {
+            "remaining_items": remaining_speech + remaining_music,
+            "remaining_speech_items": remaining_speech,
+            "remaining_music_items": remaining_music,
+            "cached_items": cached_items,
+        }
+
     def get_job(self, job_id):
         if not isinstance(job_id, str) or not re_full_job_id(job_id):
             return None
         for path in self._job_paths(job_id):
             try:
                 job = json.loads(path.read_text(encoding="utf-8"))
-                return _safe_job(job)
+                return self._public_job(job)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
         return None
@@ -4464,7 +4770,7 @@ class BatchProducer:
             return None
         if not isinstance(job, dict) or job.get("job_id") != job_id:
             return None
-        result = _safe_job(job)
+        result = self._public_job(job)
         saved_paths = job.get("paths")
         paths = saved_paths if isinstance(saved_paths, dict) else {}
         result["paths"] = {
@@ -5129,21 +5435,22 @@ class BatchProducer:
         ):
             return None
         path = self.auditions_root / f"{audition_id}.json"
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if (
-            not isinstance(state, dict)
-            or state.get("schema_version") != 1
-            or state.get("audition_id") != audition_id
-            or state.get("mode")
-            not in {"flash_only", "lite_only", "side_by_side"}
-            or not isinstance(state.get("items"), list)
-            or len(state["items"]) not in {3, 6}
-        ):
-            return None
-        return state
+        with self._audition_lock:
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if (
+                not isinstance(state, dict)
+                or state.get("schema_version") != 1
+                or state.get("audition_id") != audition_id
+                or state.get("mode")
+                not in {"flash_only", "lite_only", "side_by_side"}
+                or not isinstance(state.get("items"), list)
+                or len(state["items"]) not in {3, 6}
+            ):
+                return None
+            return state
 
     def _write_operator_audition_report(self, state):
         failure = state.get("failure")
@@ -5293,7 +5600,7 @@ class BatchProducer:
         job["stage"] = "pause_requested"
         job["next_action"] = "The worker will pause safely after its current item."
         self._save_job(job)
-        return _safe_job(job)
+        return self._public_job(job)
 
     def resume_job(
         self,
@@ -5368,7 +5675,7 @@ class BatchProducer:
             except Exception:
                 _WORKER_GUARD.release()
                 raise
-        return _safe_job(job)
+        return self._public_job(job, descriptor)
 
     def get_report(self, job_id):
         if not re_full_job_id(job_id):
@@ -6009,7 +6316,7 @@ class BatchProducer:
         job["stage"] = "cancel_requested"
         job["next_action"] = "The worker will cancel safely between provider requests."
         self._save_job(job)
-        return _safe_job(job)
+        return self._public_job(job)
 
     def _check_resources(self):
         try:
