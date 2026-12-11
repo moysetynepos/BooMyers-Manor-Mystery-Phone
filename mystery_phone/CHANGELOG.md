@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.36
+
+- View and copy spoiler-free production reports in the mobile interface, with clearer failure reasons and remaining audio work.
+
 ## 0.1.35
 
 - Accept spoken radio-drama clues and show exact stage-level audio validation reasons.

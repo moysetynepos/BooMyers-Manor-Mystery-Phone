@@ -154,9 +154,10 @@ const context = {
 vm.createContext(context);
 const renderCard = __RENDER_CARD__;
 const loadLatestJob = __LOAD_LATEST_JOB__;
+const reportActionRow = __REPORT_ACTION_ROW__;
 (async () => {
   vm.runInContext(
-    `${renderCard}\n${loadLatestJob}\nrenderReusableVoicePhraseCard();`,
+    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\nrenderReusableVoicePhraseCard();`,
     context,
     { timeout: 1000 },
   );
@@ -180,6 +181,9 @@ const loadLatestJob = __LOAD_LATEST_JOB__;
         ).replace(
             "__LOAD_LATEST_JOB__",
             json.dumps(_function_source("loadLatestVoicePhraseBatchJob")),
+        ).replace(
+            "__REPORT_ACTION_ROW__",
+            json.dumps(_function_source("reportActionRow")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-phrase-render-test-") as directory:
             script_path = Path(directory) / "phrase-render-test.js"
@@ -331,6 +335,17 @@ for (const status of [null, "active", "paused"]) {
         render_batch = _function_source("renderBatchProduction")
         load_latest = _function_source("loadLatestBatchJob")
         download_link = _function_source("downloadLink")
+        self.assertIn("function viewPlainTextReport", JAVASCRIPT)
+        self.assertIn("navigator.clipboard.writeText(text)", JAVASCRIPT)
+        self.assertIn('"Copy Report"', JAVASCRIPT)
+        self.assertIn("function reportActionRow", JAVASCRIPT)
+        self.assertIn("batchJob.failure_summary", render_batch)
+        self.assertIn('"Remaining work"', render_batch)
+        self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
+        )
         self.assertIn(
             "if (!batchJobsLoaded && !batchJob) loadLatestBatchJob()",
             render_batch,
@@ -341,7 +356,7 @@ for (const status of [null, "active", "paused"]) {
         self.assertIn("batchRecentJobs.length > 1", render_batch)
         self.assertIn('themedSelector(\n          "Saved production job"', render_batch)
         self.assertIn('chooseOne(\n            "Saved production job"', render_batch)
-        self.assertIn("job.import_status", render_batch)
+        self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
         self.assertIn("job.job_id.slice(0, 8)", render_batch)
         self.assertIn('["queued", "running", "pause_requested"]', render_batch)
         self.assertIn("batchJob.import_summary", render_batch)
@@ -590,16 +605,27 @@ function walk(element) {
 }
 const failed = {
   job_id: "11111111111111111111111111111111",
-  status: "failed",
-  completed_items: 0,
-  total_items: 41,
+  status: "billing_uncertain",
+  adventure_id: "re_arklay_quarantine_line",
+  failure_summary: "The provider request timed out before its result could be confirmed. It may have been billed. Do not repeat it; check provider billing before starting a new plan.",
+  completed_items: 87,
+  total_items: 98,
+  remaining_items: 11,
+  remaining_speech_items: 1,
+  remaining_music_items: 10,
+  cached_items: 0,
   import_status: "unknown",
 };
 const review = {
   job_id: "22222222222222222222222222222222",
-  status: "needs_review",
-  completed_items: 41,
-  total_items: 41,
+  status: "paused",
+  adventure_title: "The Arklay Quarantine Line",
+  completed_items: 87,
+  total_items: 98,
+  remaining_items: 11,
+  remaining_speech_items: 1,
+  remaining_music_items: 10,
+  cached_items: 3,
   import_status: "needs_review",
   import_summary: "Package import needs review.",
   import_report_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/import-report`,
@@ -668,23 +694,38 @@ context.renderProduction = () => {
 vm.createContext(context);
 const ttsModelPicker = __TTS_MODEL_PICKER__;
 const voiceReuseModePicker = __VOICE_REUSE_MODE_PICKER__;
+const reportActionRow = __REPORT_ACTION_ROW__;
+const batchRemainingWorkText = __BATCH_REMAINING_WORK_TEXT__;
+const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchCompletedWorkText}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+assert.ok(walk(app).some((element) =>
+  element.textContent === failed.failure_summary
+));
 assert.equal(selectors[0].label, "Saved production job");
 selectors[0].open();
 assert.equal(openedChoices.title, "Saved production job");
 const choices = JSON.parse(JSON.stringify(openedChoices.choices));
 assert.deepEqual(choices.map((choice) => choice.label), [
-  "failed · 0 / 41",
-  "needs_review · 41 / 41",
+  "billing_uncertain · 87 / 98",
+  "paused · 87 / 98",
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
-  "unknown · 11111111",
-  "needs_review · 22222222",
+  "re_arklay_quarantine_line · 11111111",
+  "The Arklay Quarantine Line · 22222222",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
+assert.ok(elements.some((element) =>
+  element.textContent === "Remaining work 11 remaining (1 speech · 10 music)"
+));
+assert.ok(elements.some((element) =>
+  element.textContent === "Completed / cached 87 completed · 3 cached"
+));
 assert.ok(elements.some((element) => element.textContent === review.import_summary));
+assert.ok(elements.some((element) =>
+  element.tagName === "button" && element.textContent === "View Report"
+));
 assert.ok(elements.some((element) =>
   element.tagName === "button"
   && element.textContent === "Import Saved Package"
@@ -744,11 +785,141 @@ assert.ok(modelGroups.every((group) =>
             json.dumps(_function_source("voiceReuseModePicker")),
         )
         source = source.replace(
+            "__REPORT_ACTION_ROW__",
+            json.dumps(_function_source("reportActionRow")),
+        )
+        source = source.replace(
+            "__BATCH_REMAINING_WORK_TEXT__",
+            json.dumps(_function_source("batchRemainingWorkText")),
+        )
+        source = source.replace(
+            "__BATCH_COMPLETED_WORK_TEXT__",
+            json.dumps(_function_source("batchCompletedWorkText")),
+        )
+        source = source.replace(
             "__RENDER_BATCH__",
             json.dumps(_function_source("renderBatchProduction")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
             script_path = Path(directory) / "production-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_plain_text_report_viewer_displays_and_copies_without_browser_dialogs(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.style = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  select() { this.selected = true; }
+  remove() { this.removed = true; }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const report = "Production stopped after a provider timeout.\\nCompleted work is preserved.";
+let dialogOptions;
+let copiedText = "";
+let fallbackText = "";
+const body = {
+  children: [],
+  append(element) { this.children.push(element); },
+};
+const context = {
+  api: async (path) => {
+    assert.equal(path, "api/batch-production/jobs/example/report");
+    return report;
+  },
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  setDialog: (options) => { dialogOptions = options; },
+  dialog: { close() {} },
+  navigator: {
+    clipboard: {
+      writeText: async (text) => { copiedText = text; },
+    },
+  },
+  document: {
+    createElement: (tag) => new Element(tag),
+    body,
+    execCommand: (command) => {
+      fallbackText = body.children.at(-1)?.value || "";
+      return command === "copy";
+    },
+  },
+  notify: () => {},
+  formatErrorForDisplay: (error) => String(error),
+};
+vm.createContext(context);
+const copyReportText = __COPY_REPORT_TEXT__;
+const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
+(async () => {
+  vm.runInContext(
+    `${copyReportText}\n${viewPlainTextReport}\nviewPlainTextReport("api/batch-production/jobs/example/report", "Spoiler-Free Production Report");`,
+    context,
+    { timeout: 1000 },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(dialogOptions.title, "Spoiler-Free Production Report");
+  assert.equal(dialogOptions.icon, "document");
+  assert.equal(
+    dialogOptions.actions.map((action) => action.label).join("|"),
+    "Copy Report|Close",
+  );
+  const visible = walk(dialogOptions.content);
+  assert.ok(visible.some((element) =>
+    element.tagName === "pre" && element.textContent === report
+  ));
+  assert.ok(visible.some((element) =>
+    element.attributes.role === "status"
+    && element.attributes["aria-live"] === "polite"
+  ));
+  await dialogOptions.actions[0].onClick();
+  assert.equal(copiedText, report);
+  assert.equal(
+    visible.find((element) => element.className.includes("report-copy-status")).textContent,
+    "Report copied to the clipboard.",
+  );
+  context.navigator.clipboard.writeText = async () => {
+    throw new Error("clipboard permission denied");
+  };
+  await dialogOptions.actions[0].onClick();
+  assert.equal(fallbackText, report);
+  assert.equal(
+    visible.find((element) => element.className.includes("report-copy-status")).textContent,
+    "Report copied to the clipboard.",
+  );
+  assert.ok(body.children.at(-1).removed);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__COPY_REPORT_TEXT__",
+            json.dumps(_function_source("copyReportText")),
+        ).replace(
+            "__VIEW_PLAIN_TEXT_REPORT__",
+            json.dumps(_function_source("viewPlainTextReport")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-report-viewer-") as directory:
+            script_path = Path(directory) / "report-viewer-test.js"
             script_path.write_text(source, encoding="utf-8")
             result = subprocess.run(
                 ["node", str(script_path)],

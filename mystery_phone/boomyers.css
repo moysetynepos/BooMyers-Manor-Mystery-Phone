@@ -1083,6 +1083,34 @@ a { color: var(--brass-highlight); }
 .dialog-content { color: var(--text-secondary); }
 .dialog-content p { margin: 7px 0; }
 .dialog-content .text-field { margin-top: 7px; }
+.report-viewer-text {
+  max-height: min(58vh, 560px);
+  overflow: auto;
+  margin: 10px 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #100d0a;
+  color: var(--ivory);
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.report-copy-status { min-height: 1.4em; color: var(--text-muted); }
+.report-copy-success { color: var(--brass-highlight); }
+.report-actions { display: flex; gap: 8px; align-items: stretch; }
+.report-actions > .button { flex: 1 1 0; min-width: 0; }
+.report-actions > .button-wide { width: auto; }
+.production-failure-summary {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #8a6743;
+  border-radius: 12px;
+  background: #2c2115;
+  color: var(--ivory);
+  font-weight: 650;
+  line-height: 1.5;
+}
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 .dialog-actions .button { min-width: 112px; }
 .dialog-actions .button:first-child { margin-right: auto; }

@@ -619,6 +619,113 @@
     panel.textContent = message;
   }
 
+  async function copyReportText(text, feedback) {
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_error) {
+      copied = false;
+    }
+    if (!copied) {
+      let temporary = null;
+      try {
+        temporary = document.createElement("textarea");
+        temporary.value = text;
+        temporary.setAttribute("readonly", "");
+        temporary.setAttribute("aria-hidden", "true");
+        temporary.style.position = "fixed";
+        temporary.style.opacity = "0";
+        document.body.append(temporary);
+        temporary.select();
+        copied = document.execCommand("copy") === true;
+      } catch (_error) {
+        copied = false;
+      } finally {
+        temporary?.remove();
+      }
+    }
+    feedback.textContent = copied
+      ? "Report copied to the clipboard."
+      : "Copy was blocked. Select the report text and copy it manually.";
+    feedback.className = copied
+      ? "report-copy-status report-copy-success"
+      : "report-copy-status";
+  }
+
+  async function viewPlainTextReport(path, title) {
+    try {
+      const report = await api(path);
+      if (typeof report !== "string") {
+        throw new Error("The requested report was not plain text.");
+      }
+      const content = node("div", "report-viewer");
+      const preformatted = node("pre", "report-viewer-text");
+      preformatted.textContent = report;
+      preformatted.tabIndex = 0;
+      preformatted.setAttribute("aria-label", title);
+      const feedback = node("p", "report-copy-status");
+      feedback.setAttribute("role", "status");
+      feedback.setAttribute("aria-live", "polite");
+      content.append(preformatted, feedback);
+      setDialog({
+        icon: "document",
+        title,
+        content,
+        actions: [
+          {
+            label: "Copy Report",
+            className: "button-secondary",
+            onClick: () => copyReportText(report, feedback),
+          },
+          {
+            label: "Close",
+            className: "button-primary",
+            onClick: () => dialog.close(),
+          },
+        ],
+      });
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The report could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
+  function reportActionRow(downloadControl, path, title) {
+    const actions = node("div", "report-actions");
+    actions.append(
+      downloadControl,
+      button(
+        "View Report",
+        "button-secondary button-wide",
+        () => viewPlainTextReport(path, title),
+      ),
+    );
+    return actions;
+  }
+
+  function batchRemainingWorkText(job) {
+    if (
+      !Number.isInteger(job?.remaining_items)
+      || !Number.isInteger(job?.remaining_speech_items)
+      || !Number.isInteger(job?.remaining_music_items)
+    ) return "";
+    return `${job.remaining_items} remaining (${job.remaining_speech_items} speech · ${job.remaining_music_items} music)`;
+  }
+
+  function batchCompletedWorkText(job) {
+    const completed = Number.isInteger(job?.completed_items)
+      ? job.completed_items
+      : 0;
+    const cached = Number.isInteger(job?.cached_items) ? job.cached_items : 0;
+    return `${completed} completed · ${cached} cached`;
+  }
+
   function chooseOne(title, choices, selectedValue, onChoose, icon = "caretDown") {
     const content = node("div");
     const list = node("div", "dialog-options");
@@ -3501,7 +3608,11 @@
         downloadFile("api/boomyers/import/report", "prepared-adventure-support-report.txt");
       });
       prependIcon(reportButton, "download", 20);
-      importCard.append(reportButton);
+      importCard.append(reportActionRow(
+        reportButton,
+        "api/boomyers/import/report",
+        "Prepared Adventure Import Report",
+      ));
     }
     app.append(importCard);
   }
@@ -3717,13 +3828,17 @@
           "Special-event packages remain inactive and await separate explicit publication.",
         ));
       }
-      panel.append(button(
-        "Download Plan Report",
-        "button-secondary button-wide",
-        () => downloadFile(
-          `api/batch-production/plans/${batchPlan.plan_hash}/report`,
-          `audio-production-plan-${batchPlan.plan_hash.slice(0, 12)}.txt`,
+      panel.append(reportActionRow(
+        button(
+          "Download Plan Report",
+          "button-secondary button-wide",
+          () => downloadFile(
+            `api/batch-production/plans/${batchPlan.plan_hash}/report`,
+            `audio-production-plan-${batchPlan.plan_hash.slice(0, 12)}.txt`,
+          ),
         ),
+        `api/batch-production/plans/${batchPlan.plan_hash}/report`,
+        "Production Plan Report",
       ));
     }
     const canStart = batchPlan || batchJob?.status === "paused";
@@ -3775,7 +3890,18 @@
         approval,
         node("span", "", "I explicitly approve paid provider spend for this exact plan."),
       );
-      panel.append(modeLabel, maxLabel, approvalLabel);
+      panel.append(modeLabel, maxLabel);
+      if (pausedMode) {
+        const remaining = batchRemainingWorkText(batchJob);
+        if (remaining) {
+          panel.append(node(
+            "p",
+            "availability-note",
+            `Before resuming: ${remaining}; ${batchCompletedWorkText(batchJob)}.`,
+          ));
+        }
+      }
+      panel.append(approvalLabel);
       const actionButton = button(
         batchJob?.status === "paused" ? "Resume Production" : "Start Production",
         "button-primary button-wide",
@@ -3821,7 +3947,7 @@
         const jobChoices = batchRecentJobs.map((job) => ({
           value: job.job_id,
           label: `${job.status || "unknown"} · ${job.completed_items ?? 0} / ${job.total_items ?? 0}`,
-          meta: `${job.import_status || "unknown"} · ${job.job_id.slice(0, 8)}`,
+          meta: `${job.adventure_title || job.adventure_id || job.package_id || "Saved adventure"} · ${job.job_id.slice(0, 8)}`,
         }));
         const selectedChoice = jobChoices.find(
           (choice) => choice.value === batchJob.job_id,
@@ -3857,6 +3983,12 @@
           "Completed items",
           `${batchJob.completed_items || 0} / ${batchJob.total_items || 0}`,
         ),
+        ...(batchRemainingWorkText(batchJob)
+          ? [
+            statusRow("Remaining work", batchRemainingWorkText(batchJob)),
+            statusRow("Completed / cached", batchCompletedWorkText(batchJob)),
+          ]
+          : []),
         statusRow(
           "Provider requests started",
           String(batchJob.requests_started || 0),
@@ -3873,6 +4005,21 @@
             : "",
         ),
       );
+      if (
+        ["billing_uncertain", "failed", "permanent_failure", "paused"].includes(
+          batchJob.status,
+        )
+        && batchJob.failure_summary
+      ) {
+        const reason = node(
+          "p",
+          "production-failure-summary",
+          batchJob.failure_summary,
+        );
+        reason.setAttribute("role", "status");
+        reason.setAttribute("aria-live", "polite");
+        panel.append(reason);
+      }
       if (
         batchJob.package_available
         && batchJob.import_status !== "ready"
@@ -3913,21 +4060,31 @@
         ));
       }
       if (batchJob.report_available) {
-        panel.append(downloadLink(
-          "Download Spoiler-Free Report",
-          batchJob.report_endpoint
-            || `api/batch-production/jobs/${batchJob.job_id}/report`,
-          `audio-production-${batchJob.job_id}-report.txt`,
+        const reportPath = batchJob.report_endpoint
+          || `api/batch-production/jobs/${batchJob.job_id}/report`;
+        panel.append(reportActionRow(
+          downloadLink(
+            "Download Spoiler-Free Report",
+            reportPath,
+            `audio-production-${batchJob.job_id}-report.txt`,
+          ),
+          reportPath,
+          "Spoiler-Free Production Report",
         ));
       }
       if (batchJob.import_summary) {
         panel.append(
           node("p", "availability-note", batchJob.import_summary),
-          downloadLink(
-            "Download Package Import Report",
+          reportActionRow(
+            downloadLink(
+              "Download Package Import Report",
+              batchJob.import_report_endpoint
+                || `api/batch-production/jobs/${batchJob.job_id}/import-report`,
+              `package-import-${batchJob.job_id}-report.txt`,
+            ),
             batchJob.import_report_endpoint
               || `api/batch-production/jobs/${batchJob.job_id}/import-report`,
-            `package-import-${batchJob.job_id}-report.txt`,
+            "Package Import Report",
           ),
         );
       }
@@ -4060,12 +4217,16 @@
         statusRow("Default model", voicePhraseBatchPlan.selected_tts_model),
         node("p", "muted-copy", voicePhraseBatchPlan.summary),
         node("p", "muted-copy", `Plan hash: ${voicePhraseBatchPlan.plan_hash}`),
+      );
+      panel.append(reportActionRow(
         downloadLink(
           "Download Phrase Plan Report",
           `api/batch-production/phrase-batches/plans/${voicePhraseBatchPlan.plan_hash}/report`,
           `voice-phrase-plan-${voicePhraseBatchPlan.plan_hash.slice(0, 12)}.txt`,
         ),
-      );
+        `api/batch-production/phrase-batches/plans/${voicePhraseBatchPlan.plan_hash}/report`,
+        "Reusable Phrase Plan Report",
+      ));
       const phraseList = node("ul", "selected-files");
       phraseList.setAttribute("aria-label", "Planned reusable phrases");
       for (const item of voicePhraseBatchPlan.items || []) {
@@ -4161,11 +4322,16 @@
         ),
       );
       if (job.report_available) {
-        panel.append(downloadLink(
-          "Download Plain-English Batch Report",
-          job.report_endpoint
-            || `api/batch-production/phrase-batches/jobs/${job.job_id}/report`,
-          `voice-phrase-batch-${job.job_id}-report.txt`,
+        const reportPath = job.report_endpoint
+          || `api/batch-production/phrase-batches/jobs/${job.job_id}/report`;
+        panel.append(reportActionRow(
+          downloadLink(
+            "Download Plain-English Batch Report",
+            reportPath,
+            `voice-phrase-batch-${job.job_id}-report.txt`,
+          ),
+          reportPath,
+          "Reusable Phrase Batch Report",
         ));
       }
       for (const item of job.items || []) {
@@ -4628,10 +4794,14 @@
         ));
       }
       if (operatorAudition.report_available) {
-        panel.append(downloadLink(
-          "Download Audition Report",
+        panel.append(reportActionRow(
+          downloadLink(
+            "Download Audition Report",
+            operatorAudition.report_endpoint,
+            `operator-audition-${operatorAudition.audition_id}-report.txt`,
+          ),
           operatorAudition.report_endpoint,
-          `operator-audition-${operatorAudition.audition_id}-report.txt`,
+          "Operator Audition Report",
         ));
       }
     }
@@ -5115,6 +5285,14 @@
       title: "Prepared package import results",
       content,
       actions: [
+        {
+          label: "View Report",
+          className: "button-secondary",
+          onClick: () => viewPlainTextReport(
+            "api/boomyers/import/report",
+            "Prepared Adventure Import Report",
+          ),
+        },
         {
           label: "Download Report",
           className: "button-secondary",
@@ -5731,14 +5909,15 @@
     recovery.append(
       node("p", "body-copy", "Export the local support report for readable timestamps, delivery state and actionable recovery context."),
     );
-    const diagnostics = button("", "navigation-tile diagnostics-tile", exportSupportReport);
-    diagnostics.append(
-      tileIcon("activity"),
-      node("span", "tile-title", "DIAGNOSTICS"),
-      node("span", "tile-subtitle", "Export a spoiler-safe support report."),
-      node("span", "tile-status state-positive", "Available"),
-    );
-    recovery.append(diagnostics);
+    recovery.append(reportActionRow(
+      button(
+        "Download Support Report",
+        "button-secondary button-wide",
+        exportSupportReport,
+      ),
+      "api/boomyers/support-report",
+      "BooMyers Support Report",
+    ));
     app.append(recovery);
   }
 

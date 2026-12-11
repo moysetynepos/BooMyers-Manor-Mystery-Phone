@@ -775,6 +775,108 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertFalse((legacy_job_root / f"{job_id}.json").exists())
 
+    def test_job_status_reports_safe_failure_and_remaining_speech_music(self):
+        plan = self.producer.create_plan(self.adventure)
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        descriptor["script"] = {
+            "opening": [
+                {
+                    "type": "speech",
+                    "text": "A private story line.",
+                    "voice_id": "mara",
+                    "performance_direction": "calm",
+                },
+                {
+                    "type": "speech",
+                    "text": "Another private story line.",
+                    "voice_id": "mara",
+                    "performance_direction": "calm",
+                },
+            ],
+        }
+        descriptor["tts_models"] = {
+            "opening\0" + "0": "gemini-3.8-flash-tts",
+            "opening\0" + "1": "gemini-3.8-flash-tts",
+        }
+        descriptor["reusable"] = {}
+        descriptor["reusable_revisions"] = {}
+        descriptor["speech_cache"] = {}
+        descriptor["music"] = [{
+            "model": "lyria-3-clip-preview",
+            "prompt": "Original instrumental suspense.",
+            "duration_seconds": 10,
+            "synthesis_duration_seconds": 10,
+        }]
+        cached_audio = _test_wav()
+        cached_digest = _sha256(cached_audio)
+        (self.producer.cache_root / f"{cached_digest}.audio").write_bytes(
+            cached_audio
+        )
+        cache_signature = _sha256(_canonical_json({
+            "plan_hash": plan["plan_hash"],
+            "provider_kind": "gemini-v1",
+            "item_key": "speech:opening:1",
+            "model": "gemini-3.8-flash-tts",
+            "text": "Another private story line.",
+            "voice": "mara",
+            "direction": "calm",
+            "duration": None,
+        }))
+        (self.producer.cache_root / f"{cache_signature}.json").write_text(
+            json.dumps({
+                "content_sha256": cached_digest,
+                "filename": f"{cached_digest}.audio",
+            }),
+            encoding="utf-8",
+        )
+        job = {
+            "job_id": "c" * 32,
+            "plan_hash": plan["plan_hash"],
+            "mode": "execute",
+            "status": "paused",
+            "stage": "rate_limited",
+            "completed_items": 1,
+            "total_items": 3,
+            "completed_item_keys": [
+                _sha256(b"speech:opening:0"),
+            ],
+            "failures": [{
+                "code": "rate_limited",
+                "stage": "provider_request",
+                "message": "A private story answer 2846 must not be returned.",
+            }],
+        }
+
+        status = self.producer._public_job(job, descriptor)
+
+        self.assertEqual(status["remaining_items"], 1)
+        self.assertEqual(status["remaining_speech_items"], 0)
+        self.assertEqual(status["remaining_music_items"], 1)
+        self.assertEqual(status["cached_items"], 1)
+        self.assertIn("HTTP 429", status["failure_summary"])
+        self.assertEqual(status["failure_summary"], status["last_error_message"])
+        self.assertNotIn("2846", json.dumps(status))
+        fallback_descriptor = json.loads(json.dumps(descriptor))
+        fallback_descriptor["adventure"]["metadata"].pop("title", None)
+        job_with_title = {**job, "title": "Saved Job Title"}
+        self.assertEqual(
+            self.producer._public_job(
+                job_with_title,
+                fallback_descriptor,
+            )["adventure_title"],
+            "Saved Job Title",
+        )
+        self.assertEqual(
+            self.producer._public_job(job, fallback_descriptor)["adventure_title"],
+            fallback_descriptor["adventure"]["adventure_id"],
+        )
+        fallback_descriptor["adventure"].pop("adventure_id", None)
+        fallback_descriptor["package_id"] = "arklay@1"
+        self.assertEqual(
+            self.producer._public_job(job, fallback_descriptor)["adventure_title"],
+            "arklay@1",
+        )
+
     def test_reviewers_must_be_distinct_and_special_prompts_are_blocked(self):
         adventure = json.loads(json.dumps(self.adventure))
         adventure["reviews"]["puzzle"]["reviewer_id"] = (
@@ -1603,7 +1705,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "billing_uncertain")
         self.assertEqual(opener.calls, 1)
 
-    def test_execute_pause_resume_reuses_verified_audio_cache_without_rebilling(self):
+    def test_saved_legacy_paused_job_preserves_audio_cache_and_resumes_without_rebilling(self):
         entered = threading.Event()
         release = threading.Event()
         calls = 0
@@ -1637,6 +1739,40 @@ class BatchProducerTests(unittest.TestCase):
             release.set()
             paused = self._wait(queued["job_id"])
             self.assertEqual(paused["status"], "paused")
+            job_path = self.producer.jobs_root / f"{queued['job_id']}.json"
+            saved_job = json.loads(job_path.read_text(encoding="utf-8"))
+            cached_files_before = {
+                path: path.read_bytes()
+                for root in (
+                    self.producer.cache_root,
+                    self.producer.speech_cache_root,
+                )
+                for path in root.rglob("*")
+                if path.is_file()
+            }
+            self.assertTrue(saved_job["items"])
+            self.assertTrue(cached_files_before)
+            for added_field in (
+                "adventure_title",
+                "adventure_id",
+                "package_id",
+            ):
+                saved_job.pop(added_field, None)
+            job_path.write_text(json.dumps(saved_job), encoding="utf-8")
+            legacy_job_bytes = job_path.read_bytes()
+            restored = self.producer.get_job(queued["job_id"])
+            self.assertEqual(restored["status"], "paused")
+            self.assertEqual(
+                restored["adventure_title"],
+                self.adventure["metadata"]["title"],
+            )
+            self.assertEqual(job_path.read_bytes(), legacy_job_bytes)
+            self.assertEqual(
+                self.producer._load_job(queued["job_id"])["items"],
+                saved_job["items"],
+            )
+            for path, content in cached_files_before.items():
+                self.assertEqual(path.read_bytes(), content)
             resumed = self.producer.resume_job(
                 queued["job_id"],
                 confirm_spend=True,
@@ -1652,6 +1788,8 @@ class BatchProducerTests(unittest.TestCase):
             report.decode("utf-8", "replace") if report else "No job report was saved.",
         )
         self.assertEqual(calls, plan["request_count"])
+        for path, content in cached_files_before.items():
+            self.assertEqual(path.read_bytes(), content)
 
     def test_cross_plan_speech_cache_reuses_validated_clips_without_provider_calls(self):
         provider = GeminiAudioProvider()
@@ -3508,6 +3646,43 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             plan = json.loads(body)
             self.assertEqual(plan["event_count"], 27)
+            timeout_job_id = "e" * 32
+            descriptor = producer._load_plan(plan["plan_hash"])
+            producer._save_job({
+                "job_id": timeout_job_id,
+                "plan_hash": plan["plan_hash"],
+                "mode": "execute",
+                "status": "billing_uncertain",
+                "stage": "billing_uncertain",
+                "completed_items": 0,
+                "total_items": producer._item_count(descriptor),
+                "failures": [{
+                    "code": "billing_uncertain_timeout",
+                    "stage": "provider_request",
+                    "message": "A private story answer 2846 must not be exposed.",
+                }],
+            })
+            status, body = request(
+                f"api/batch-production/jobs/{timeout_job_id}/progress"
+            )
+            self.assertEqual(status, 200)
+            timeout_progress = json.loads(body)
+            self.assertEqual(
+                timeout_progress["failure_summary"],
+                "The provider request timed out before its result could be confirmed. "
+                "It may have been billed. Do not repeat it; check provider billing "
+                "before starting a new plan.",
+            )
+            self.assertEqual(
+                timeout_progress["adventure_title"],
+                self.adventure["metadata"]["title"],
+            )
+            self.assertEqual(
+                timeout_progress["remaining_items"],
+                timeout_progress["remaining_speech_items"]
+                + timeout_progress["remaining_music_items"],
+            )
+            self.assertNotIn("2846", body.decode("utf-8"))
             paid_request = json.dumps({
                 "plan_hash": plan["plan_hash"],
                 "mode": "execute",
