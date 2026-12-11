@@ -4714,24 +4714,24 @@ class BatchProducer:
                 continue
             music_cache = cue.get("music_cache")
             if isinstance(music_cache, dict):
-                    duration = cue.get(
-                        "synthesis_duration_seconds",
-                        cue.get("duration_seconds"),
-                    )
-                    locally_available = self._read_music_cache(
-                        music_cache.get("key_sha256"),
-                        model=cue.get("model"),
-                        prompt=cue.get("prompt"),
-                        duration=duration,
-                        expected_content_sha256=music_cache.get(
-                            "content_sha256"
-                        ),
-                    ) is not None
-                    if locally_available:
-                        cached_items += 1
-                    else:
-                        remaining_music += 1
-                    continue
+                duration = cue.get(
+                    "synthesis_duration_seconds",
+                    cue.get("duration_seconds"),
+                )
+                locally_available = self._read_music_cache(
+                    music_cache.get("key_sha256"),
+                    model=cue.get("model"),
+                    prompt=cue.get("prompt"),
+                    duration=duration,
+                    expected_content_sha256=music_cache.get(
+                        "content_sha256"
+                    ),
+                ) is not None
+                if locally_available:
+                    cached_items += 1
+                else:
+                    remaining_music += 1
+                continue
             if has_generated_cache(
                 item_key,
                 cue.get("model"),
@@ -6235,6 +6235,14 @@ class BatchProducer:
             )
             primary_error = error
             music_continuation_blocked = False
+            if not rate_limited:
+                job.setdefault("failures", []).append({
+                    "code": error.code,
+                    "stage": "provider_request",
+                    "message": str(error)[:240],
+                    "provider_http_status": error.status_code,
+                    "retry_possible": False,
+                })
             if rate_limited:
                 job["rate_limit_rejections"] = (
                     int(job.get("rate_limit_rejections", 0)) + 1

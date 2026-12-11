@@ -1002,6 +1002,33 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
+        base_dialog_rule = re.search(
+            r"\.application-dialog\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(base_dialog_rule)
+        self.assertNotRegex(
+            base_dialog_rule.group(1),
+            r"\bdisplay\s*:\s*flex\b",
+        )
+        self.assertNotRegex(
+            base_dialog_rule.group(1),
+            r"\bflex-direction\s*:\s*column\b",
+        )
+        open_dialog_rule = re.search(
+            r"\.application-dialog\[open\]\s*\{([^}]*)\}",
+            STYLESHEET,
+        )
+        self.assertIsNotNone(open_dialog_rule)
+        self.assertRegex(open_dialog_rule.group(1), r"\bdisplay\s*:\s*flex\b")
+        self.assertRegex(
+            open_dialog_rule.group(1),
+            r"\bflex-direction\s*:\s*column\b",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.application-dialog:not\(\[open\]\)\s*\{\s*display:\s*none;",
+        )
         self.assertRegex(
             STYLESHEET,
             r"\.application-dialog\s*\{[^}]*overflow:\s*hidden",

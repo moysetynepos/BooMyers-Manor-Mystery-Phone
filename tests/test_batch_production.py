@@ -2742,6 +2742,23 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(uncertain["status"], "billing_uncertain")
         self.assertEqual(uncertain["requests_started"], 1)
         self.assertEqual(music_calls, 0)
+        saved_job = self.producer._load_job(queued["job_id"])
+        self.assertIn(
+            "billing_uncertain_timeout",
+            [failure["code"] for failure in saved_job["failures"]],
+        )
+        self.assertTrue(
+            uncertain["failure_summary"].startswith(
+                "The provider request timed out before its result could be confirmed"
+            ),
+            uncertain,
+        )
+        report = self.producer.get_report(queued["job_id"])
+        self.assertIsNotNone(report)
+        self.assertIn(
+            b"provider_request:billing_uncertain_timeout",
+            report,
+        )
         self.assertTrue(
             (
                 self.producer.recovery_root
