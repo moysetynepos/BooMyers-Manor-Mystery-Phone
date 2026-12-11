@@ -5435,21 +5435,22 @@ class BatchProducer:
         ):
             return None
         path = self.auditions_root / f"{audition_id}.json"
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if (
-            not isinstance(state, dict)
-            or state.get("schema_version") != 1
-            or state.get("audition_id") != audition_id
-            or state.get("mode")
-            not in {"flash_only", "lite_only", "side_by_side"}
-            or not isinstance(state.get("items"), list)
-            or len(state["items"]) not in {3, 6}
-        ):
-            return None
-        return state
+        with self._audition_lock:
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if (
+                not isinstance(state, dict)
+                or state.get("schema_version") != 1
+                or state.get("audition_id") != audition_id
+                or state.get("mode")
+                not in {"flash_only", "lite_only", "side_by_side"}
+                or not isinstance(state.get("items"), list)
+                or len(state["items"]) not in {3, 6}
+            ):
+                return None
+            return state
 
     def _write_operator_audition_report(self, state):
         failure = state.get("failure")
