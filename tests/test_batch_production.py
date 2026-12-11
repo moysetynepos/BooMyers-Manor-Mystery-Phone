@@ -18,7 +18,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import wave
 
-from mystery_phone import audio_collections, audio_library, audio_mixer, prepared_adventures
+from mystery_phone import (
+    audio_collections,
+    audio_library,
+    audio_mixer,
+    engine,
+    prepared_adventures,
+)
 from mystery_phone.batch_producer import (
     BatchProducer,
     BatchProductionError,
@@ -425,11 +431,23 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("plan_hash", plan)
         self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
 
-    def test_long_prepared_stage_dialogue_passes_network_free_preflight(self):
+    def test_full_length_radio_drama_stage_passes_network_free_preflight(self):
         adventure = json.loads(json.dumps(self.adventure))
         stage = adventure["case"]["stages"][0]
         stage.pop("dialogue_turns", None)
-        stage["caller_speech"] = "Long reviewed radio-drama dialogue. " * 180
+        stage["caller_speech"] = (
+            Path(__file__).parent
+            .joinpath("fixtures", "prepared_radio_drama_dialogue.txt")
+            .read_text(encoding="utf-8")
+        )
+        self.assertGreaterEqual(len(stage["caller_speech"].split()), 450)
+        self.assertLessEqual(len(stage["caller_speech"].split()), 600)
+        engine.validate_case_data(
+            adventure["case"],
+            max_lives=5,
+            difficulty=adventure["metadata"]["difficulty"],
+            prepared=True,
+        )
         speaker = next(
             character
             for character in adventure["characters"]
@@ -454,7 +472,6 @@ class BatchProducerTests(unittest.TestCase):
         ):
             plan = self.producer.create_plan(adventure, production)
 
-        self.assertGreater(len(stage["caller_speech"]), 4000)
         self.assertEqual(plan["provider_calls"], 0)
         self.assertTrue(plan["network_free"])
 
@@ -468,7 +485,6 @@ class BatchProducerTests(unittest.TestCase):
         schema_limit = schema["$defs"]["stage"]["properties"]["caller_speech"][
             "maxLength"
         ]
-        from mystery_phone import engine
 
         self.assertEqual(
             schema_limit,

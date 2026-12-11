@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.35
+
+- Accept spoken radio-drama clues and show exact stage-level audio validation reasons.
+
 ## 0.1.34
 
 - Accept full-length prepared radio-drama dialogue and show field-specific production validation errors with clear recovery guidance.

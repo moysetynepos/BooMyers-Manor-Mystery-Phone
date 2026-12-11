@@ -360,6 +360,10 @@
     }
     const details = body && typeof body === "object" ? body.details : null;
     if (details && typeof details === "object") {
+      if (Number.isSafeInteger(details.stage_number) && details.stage_number > 0) {
+        const stageLabel = `Adventure stage: stage ${details.stage_number}.`;
+        if (!explanation.includes(stageLabel)) explanation += ` ${stageLabel}`;
+      }
       for (const [label, key] of [
         ["Field", "field"],
         ["Event ID", "event_id"],

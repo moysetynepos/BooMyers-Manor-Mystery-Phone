@@ -95,6 +95,7 @@ class PreparedAdventureError(ValueError):
         revision=None,
         affected_file=None,
         stage="validation",
+        stage_number=None,
         retry_possible=True,
     ):
         super().__init__(message)
@@ -108,6 +109,7 @@ class PreparedAdventureError(ValueError):
         self.revision = revision
         self.affected_file = affected_file
         self.stage = stage
+        self.stage_number = stage_number
         self.retry_possible = retry_possible
 
     def as_result(self, package_index):
@@ -119,6 +121,17 @@ class PreparedAdventureError(ValueError):
         ):
             if value and str(value) not in reason:
                 reason += f" {label}: {value}."
+        failed_condition = {
+            "code": self.code,
+            "stage": self.stage,
+            "field": self.field,
+            "affected_file": self.affected_file,
+            "expected": self.expected,
+            "actual": self.actual,
+            "reason": reason,
+        }
+        if self.stage_number is not None:
+            failed_condition["stage_number"] = self.stage_number
         return {
             "package_index": package_index,
             "package_id": self.package_id or "unknown",
@@ -133,15 +146,7 @@ class PreparedAdventureError(ValueError):
             "validation_status": "failed",
             "publication_status": "not_published",
             "playback_readiness": "not_ready",
-            "failed_condition": {
-                "code": self.code,
-                "stage": self.stage,
-                "field": self.field,
-                "affected_file": self.affected_file,
-                "expected": self.expected,
-                "actual": self.actual,
-                "reason": reason,
-            },
+            "failed_condition": failed_condition,
             "existing_content_preserved": True,
             "retry_possible": self.retry_possible,
             "next_action": self.next_action,
@@ -714,6 +719,27 @@ def _validate_case(adventure, adventure_id, revision):
             difficulty=metadata["difficulty"],
             prepared=True,
         )
+    except engine.AudioSuitabilityError as error:
+        raise PreparedAdventureError(
+            "stage_audio_suitability_failed",
+            (
+                "The canonical gameplay case failed local audio-suitability "
+                f"validation: {error}."
+            ),
+            field=error.field,
+            expected=error.expected,
+            actual=error.actual,
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file="adventure.json",
+            stage="case_validation",
+            stage_number=error.stage_number,
+            next_action=(
+                f"Rewrite stage {error.stage_number} so every required clue is "
+                "available in spoken dialogue or audio cues, then create a fresh "
+                "network-free plan. No plan or report exists yet."
+            ),
+        ) from error
     except (KeyError, TypeError, ValueError) as error:
         message = str(error)
         code = "invalid_puzzle_structure"

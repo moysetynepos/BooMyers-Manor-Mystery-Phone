@@ -139,12 +139,31 @@ _ORDINAL_WORDS = (
     ("third", "3rd"),
     ("fourth", "4th"),
 )
-_VISUAL_ONLY_PATTERNS = (
-    r"\b(?:look at|see|view) (?:the )?(?:picture|image|diagram|screen|map|chart)\b",
-    r"\b(?:in|on) the (?:picture|image|diagram|screen|map|chart)\b",
-    r"\b(?:bold|italic(?:ized)?|underlined|highlighted text|font size)\b",
-    r"\b(?:red|blue|green|yellow) (?:circle|square|arrow|line|highlight)\b",
-    r"\b(?:leftmost|rightmost|top row|bottom row|column [a-z0-9]+)\b",
+_AUDIO_SUITABILITY_RULES = (
+    (
+        "visual_inspection",
+        r"\b(?:look at|see|view)\b[^.!?]{0,120}\b(?:picture|image|diagram|screen|map|chart)\b",
+        "The dialogue directs the player to inspect visual material instead of supplying the relevant clue aloud.",
+        "direct instruction to inspect a picture, image, diagram, screen, map, or chart",
+    ),
+    (
+        "image_only_content",
+        r"\b(?:answer|clue|code|number|letter|symbol|word)\b[^.!?]{0,80}\b(?:in|on) the (?:picture|image|diagram|screen)\b",
+        "The answer or clue is located in a picture, image, diagram, or screen instead of being given in speech.",
+        "answer or clue located in a picture, image, diagram, or screen",
+    ),
+    (
+        "text_formatting",
+        r"\b(?:bold|italic(?:ized)?|underlined|highlighted text|font size)\b[^.!?]{0,80}\b(?:answer|clue|code|number|letter|symbol|word)\b|\b(?:answer|clue|code|number|letter|symbol|word)\b[^.!?]{0,80}\b(?:bold|italic(?:ized)?|underlined|highlighted text|font size)\b",
+        "The answer or clue depends on visual text formatting rather than spoken information.",
+        "reference to bold, italic, underlined, highlighted, or differently sized text",
+    ),
+    (
+        "color_coded_selection",
+        r"\b(?:choose|select|follow|use|find|identify)\s+(?:the\s+)?(?:red|blue|green|yellow)\s+(?:circle|square|arrow|line|highlight)\b",
+        "The clue requires selecting a color-coded visual mark rather than giving its identifying information aloud.",
+        "instruction to select a red, blue, green, or yellow visual mark",
+    ),
 )
 
 
@@ -263,11 +282,47 @@ def _spoken_text(stage):
     return " ".join(part for part in (dialogue, recap) if isinstance(part, str))
 
 
-def _has_visual_only_dependency(text):
-    return any(
-        re.search(pattern, text, flags=re.IGNORECASE)
-        for pattern in _VISUAL_ONLY_PATTERNS
-    )
+def _audio_suitability_sources(stage):
+    turns = stage.get("dialogue_turns")
+    if isinstance(turns, list):
+        for index, turn in enumerate(turns):
+            if isinstance(turn, dict) and isinstance(turn.get("text"), str):
+                yield f"dialogue_turns[{index}].text", turn["text"]
+    else:
+        speech = stage.get("caller_speech")
+        if isinstance(speech, str):
+            yield "caller_speech", speech
+
+    recap = stage.get("recap")
+    if isinstance(recap, str):
+        yield "recap", recap
+
+    hints = stage.get("hints")
+    if isinstance(hints, list):
+        for index, hint in enumerate(hints):
+            if isinstance(hint, str):
+                yield f"hints[{index}]", hint
+
+
+def audio_suitability_issues(stage):
+    """Return spoiler-safe visual-dependency issues with their source fields."""
+    if not isinstance(stage, dict):
+        return []
+    issues = []
+    for field, text in _audio_suitability_sources(stage):
+        for rule, pattern, reason, actual in _AUDIO_SUITABILITY_RULES:
+            if re.search(pattern, text, flags=re.IGNORECASE):
+                issues.append({
+                    "rule": rule,
+                    "field": field,
+                    "reason": reason,
+                    "expected": (
+                        "all required puzzle information is available through "
+                        "spoken dialogue or audio cues"
+                    ),
+                    "actual": actual,
+                })
+    return issues
 
 
 def deterministic_quality_diagnostics(
@@ -354,12 +409,7 @@ def deterministic_quality_diagnostics(
             ):
                 diagnostics.append("stage_hint_answer_revealed")
 
-        if _has_visual_only_dependency(spoken):
-            diagnostics.append("stage_audio_suitability_failed")
-        if isinstance(hints, list) and any(
-            isinstance(hint, str) and _has_visual_only_dependency(hint)
-            for hint in hints
-        ):
+        if audio_suitability_issues(stage):
             diagnostics.append("stage_audio_suitability_failed")
 
         dependencies = stage.get("earlier_clue_dependencies")

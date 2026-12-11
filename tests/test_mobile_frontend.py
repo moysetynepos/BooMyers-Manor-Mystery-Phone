@@ -415,15 +415,16 @@ const context = {
       status: 400,
       headers: { get: () => "application/json" },
       json: async () => ({
-        error: "The canonical gameplay case failed local structural validation: stage 1 dialogue has 16001 characters, exceeding the 16000-character limit.",
-        code: "invalid_puzzle_structure",
+        error: "The canonical gameplay case failed local audio-suitability validation: stage 2 audio suitability failed in case.stages[1].caller_speech: The dialogue directs the player to inspect visual material instead of supplying the relevant clue aloud.",
+        code: "stage_audio_suitability_failed",
         stage: "case_validation",
         details: {
-          field: "case.stages[0].caller_speech",
-          expected: "non-empty dialogue up to 16000 characters",
-          actual: "16001 characters",
+          stage_number: 2,
+          field: "case.stages[1].caller_speech",
+          expected: "all required puzzle information is available through spoken dialogue or audio cues",
+          actual: "direct instruction to inspect a picture, image, diagram, screen, map, or chart",
         },
-        next_action: "Correct the field and rule shown here, then create a fresh network-free plan. Validation must pass before a plan can be created.",
+        next_action: "Rewrite stage 2 so every required clue is available in spoken dialogue or audio cues, then create a fresh network-free plan. No plan or report exists yet.",
       }),
     };
   },
@@ -464,8 +465,10 @@ vm.runInContext(functions.join("\n"), context, { timeout: 1000 });
   await planButton.action();
   const error = walk(app).find((element) => element.className === "error-message");
   assert.ok(error);
-  assert.match(error.textContent, /case\.stages\[0\]\.caller_speech/);
-  assert.match(error.textContent, /16001 characters/);
+  assert.match(error.textContent, /Adventure stage: stage 2/);
+  assert.match(error.textContent, /case\.stages\[1\]\.caller_speech/);
+  assert.match(error.textContent, /inspect visual material/);
+  assert.match(error.textContent, /spoken dialogue or audio cues/);
   assert.match(error.textContent, /What to do next:/);
   assert.doesNotMatch(error.textContent, /download.*report/i);
 })().catch((error) => {

@@ -58,6 +58,71 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
                 else:
                     self.assertEqual(diagnostics[0], fixture["expected"])
 
+    def test_spoken_grid_and_read_aloud_clues_are_audio_suitable(self):
+        stage = copy.deepcopy(next(
+            fixture["stage"]
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["id"].startswith("adult-level-1")
+        ))
+        stage["dialogue_turns"] = [
+            {
+                "speaker": "Archivist",
+                "text": (
+                    "I read the plaque and wiring plate aloud, then describe "
+                    "the three keypad rows, each column, compass steps, and "
+                    "the chart's spoken map grid."
+                ),
+            }
+        ]
+        stage["hints"] = [
+            "The placard is read aloud before the options are compared.",
+            "The top and bottom rows and an underlined heading are described over the telephone.",
+            "The classic ABC–WXYZ letter groups are stated for buttons two to nine.",
+        ]
+        stage["recap"] = (
+            "The underlined heading on the diagram is described aloud beside "
+            "the map."
+        )
+
+        self.assertEqual(puzzle_quality.audio_suitability_issues(stage), [])
+        self.assertNotIn(
+            "stage_audio_suitability_failed",
+            puzzle_quality.deterministic_quality_diagnostics(
+                {"stages": [stage]},
+                difficulty=1,
+                reserved_codes=engine.RESERVED_CODES,
+                check_variety=False,
+            ),
+        )
+
+    def test_visual_inspection_failure_names_its_field_and_plain_reason(self):
+        base_stage = copy.deepcopy(next(
+            fixture["stage"]
+            for fixture in BENCHMARK["puzzles"]
+            if fixture["id"].startswith("adult-level-1")
+        ))
+        cases = (
+            (
+                "visual_inspection",
+                "Look at the blue arrow on the diagram to find the drawer.",
+            ),
+            ("image_only_content", "The answer is written on the diagram."),
+            ("text_formatting", "The answer is the underlined word."),
+            ("color_coded_selection", "Select the red square to get the code."),
+        )
+        for expected_rule, text in cases:
+            stage = copy.deepcopy(base_stage)
+            stage["dialogue_turns"] = [
+                {"speaker": "Witness", "text": text}
+            ]
+            with self.subTest(rule=expected_rule):
+                issue = puzzle_quality.audio_suitability_issues(stage)[0]
+                self.assertEqual(issue["rule"], expected_rule)
+                self.assertEqual(issue["field"], "dialogue_turns[0].text")
+                self.assertTrue(issue["reason"])
+                self.assertIn("spoken dialogue or audio cues", issue["expected"])
+                self.assertTrue(issue["actual"])
+
     def test_one_acceptable_benchmark_puzzle_passes_at_each_level(self):
         accepted = [
             fixture

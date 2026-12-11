@@ -428,6 +428,54 @@ class SoundArchiveIngressTests(unittest.TestCase):
         self.assertIn("create a fresh network-free plan", result["next_action"])
         self.assertNotIn("download", result["next_action"].lower())
 
+    def test_audio_suitability_rejection_returns_exact_stage_field_and_reason(self):
+        source_package = build_fixture_package(
+            self.root / "audio-suitability-fixture.zip",
+            adventure_id="audio-suitability-plan-fixture",
+        )
+        with zipfile.ZipFile(source_package) as archive:
+            adventure = json.loads(archive.read("adventure.json"))
+        stage = adventure["case"]["stages"][1]
+        stage.pop("dialogue_turns", None)
+        stage["caller_speech"] = (
+            "Inspector Rowan: Look at the blue arrow on the map; it identifies "
+            "the drawer."
+        )
+        request = Request(
+            self.base_url + self.ingress_path + "/api/batch-production/plan",
+            data=json.dumps({"adventure": adventure}).encode("utf-8"),
+            method="POST",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "Content-Type": "application/json",
+            },
+        )
+
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(request, timeout=15)
+
+        self.assertEqual(rejected.exception.code, 400)
+        result = json.loads(rejected.exception.read())
+        self.assertEqual(result["code"], "stage_audio_suitability_failed")
+        self.assertEqual(result["stage"], "case_validation")
+        self.assertEqual(result["details"]["stage_number"], 2)
+        self.assertEqual(
+            result["details"]["field"],
+            "case.stages[1].caller_speech",
+        )
+        self.assertIn("stage 2", result["error"])
+        self.assertIn(
+            "directs the player to inspect visual material",
+            result["error"],
+        )
+        self.assertIn(
+            "spoken dialogue or audio cues",
+            result["details"]["expected"],
+        )
+        self.assertIn("instruction to inspect", result["details"]["actual"])
+        self.assertIn("create a fresh network-free plan", result["next_action"])
+        self.assertNotIn("download", result["next_action"].lower())
+
 
 class MobileGameplayIntegrationTests(unittest.TestCase):
     def setUp(self):
