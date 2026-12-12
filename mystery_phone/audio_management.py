@@ -4259,6 +4259,48 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             return self._send_json(200, _jsonable_asset(asset))
 
+        enable_match = re.fullmatch(
+            r"/api/assets/([a-z0-9._-]{1,100})/enable",
+            path,
+        )
+        if enable_match:
+            try:
+                expected_revision = self._expected_metadata_revision()
+            except ValueError as error:
+                return self._send_error(428, str(error))
+            asset_id = enable_match.group(1)
+            try:
+                current = self.server.library.get_asset(asset_id)
+                if current is None:
+                    return self._send_error(404, "Recording not found.")
+                technical = current.get("technical_metadata", {})
+                if (
+                    current.get("enabled") is not False
+                    or not isinstance(technical, dict)
+                    or technical.get("approval_status") != "approved"
+                ):
+                    return self._send_error(
+                        409,
+                        "Only previously approved, disabled recordings can be enabled here.",
+                        code="recording_not_reenableable",
+                        next_action="Refresh the recording and verify it is approved and disabled before enabling it.",
+                    )
+                asset = self.server.library.update_metadata(
+                    asset_id,
+                    {"enabled": True},
+                    expected_metadata_revision=expected_revision,
+                )
+            except AudioLibraryConflict as error:
+                return self._send_error(
+                    409,
+                    str(error),
+                    code="recording_changed",
+                    next_action="Refresh the recording and review its current status before enabling it.",
+                )
+            except AudioLibraryError as error:
+                return self._send_error(404, str(error))
+            return self._send_json(200, _jsonable_asset(asset))
+
         disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)
         if disable_match:
             try:

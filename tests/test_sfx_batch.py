@@ -689,6 +689,70 @@ class SoundEffectsBatchTests(unittest.TestCase):
                     })
                 self.assertFalse(public["items"][0]["can_approve"])
 
+    def test_public_job_marks_approved_disabled_assets_and_keeps_unsaved_unrevised(self):
+        asset_id = "custom.sfx.disabled_bell"
+        asset = self.library.add_recording(
+            asset_id,
+            _master_wav_bytes(amplitude=25000),
+            "disabled-bell.wav",
+            {
+                "display_name": "Disabled Bell",
+                "category": "sfx",
+                "enabled": False,
+                "owner_supplied": False,
+            },
+        )
+        approved = self.library.approve_asset(
+            asset_id,
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        disabled = self.library.disable_asset(
+            asset_id,
+            expected_metadata_revision=approved["metadata_revision"],
+        )
+        self.assertFalse(disabled["enabled"])
+
+        public = self.producer._public_sfx_batch_job({
+            "job_id": "d" * 32,
+            "plan_hash": "e" * 64,
+            "status": "running",
+            "items": [
+                {
+                    "effect_index": 0,
+                    "title": "Disabled Bell",
+                    "asset_id": asset_id,
+                    "status": "needs_review",
+                    "revision": asset["revision"],
+                },
+                {
+                    "effect_index": 1,
+                    "title": "Pending Wind",
+                    "asset_id": "custom.ambience.pending_wind",
+                    "status": "pending",
+                    "revision": None,
+                },
+                {
+                    "effect_index": 2,
+                    "title": "Rate Limited Rain",
+                    "asset_id": "custom.ambience.rate_limited_rain",
+                    "status": "rate_limited",
+                    "revision": None,
+                },
+            ],
+        })
+
+        approved_disabled, pending, rate_limited = public["items"]
+        self.assertEqual(approved_disabled["status"], "disabled")
+        self.assertEqual(
+            approved_disabled["enable_endpoint"],
+            f"api/assets/{asset_id}/enable",
+        )
+        self.assertEqual(approved_disabled["approval_status"], "approved")
+        self.assertIs(pending["revision"], None)
+        self.assertEqual(pending["status"], "pending")
+        self.assertIs(rate_limited["revision"], None)
+        self.assertEqual(rate_limited["status"], "rate_limited")
+
     def test_api_plan_and_execution_save_pcm_archive_assets_with_safe_report(self):
         prompt = "Wind moving through a quiet forest without voices."
         opener = FakeOpener(FakeResponse(
@@ -806,6 +870,12 @@ class SoundEffectsBatchTests(unittest.TestCase):
             returned_job = json.loads(job_body)
             self.assertTrue(returned_job["items"][0]["audio_endpoint"])
             self.assertTrue(returned_job["items"][0]["can_approve"])
+            status, unapproved_enable = request(
+                f"api/assets/{saved['id']}/enable",
+                "POST",
+                headers={"If-Match": f'"{saved["metadata_revision"]}"'},
+            )
+            self.assertEqual(status, 409, unapproved_enable.decode())
             for _ in range(20):
                 status, report = request(returned_job["report_endpoint"])
                 if status == 200 and b"Outcome: NEEDS_REVIEW" in report:
@@ -815,6 +885,42 @@ class SoundEffectsBatchTests(unittest.TestCase):
             self.assertIn(b"Outcome: NEEDS_REVIEW", report)
             self.assertNotIn(prompt.encode(), report)
             self.assertNotIn(b"test-elevenlabs-key", report)
+
+            status, approved_body = request(
+                f"api/assets/{saved['id']}/approve",
+                "POST",
+                headers={"If-Match": f'"{saved["metadata_revision"]}"'},
+            )
+            self.assertEqual(status, 200, approved_body.decode())
+            approved = json.loads(approved_body)
+            status, disabled_body = request(
+                f"api/assets/{saved['id']}/disable",
+                "POST",
+                headers={"If-Match": f'"{approved["metadata_revision"]}"'},
+            )
+            self.assertEqual(status, 200, disabled_body.decode())
+            disabled = json.loads(disabled_body)
+            self.assertFalse(disabled["enabled"])
+
+            status, job_body = request(
+                f"api/batch-production/sfx-batches/jobs/{queued['job_id']}"
+            )
+            self.assertEqual(status, 200, job_body.decode())
+            disabled_item = json.loads(job_body)["items"][0]
+            self.assertEqual(disabled_item["status"], "disabled")
+            self.assertEqual(
+                disabled_item["enable_endpoint"],
+                f"api/assets/{saved['id']}/enable",
+            )
+            status, enabled_body = request(
+                disabled_item["enable_endpoint"],
+                "POST",
+                headers={
+                    "If-Match": f'"{disabled_item["metadata_revision"]}"'
+                },
+            )
+            self.assertEqual(status, 200, enabled_body.decode())
+            self.assertTrue(json.loads(enabled_body)["enabled"])
         finally:
             server.shutdown()
             server.server_close()

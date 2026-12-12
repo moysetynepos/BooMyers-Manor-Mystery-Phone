@@ -5216,6 +5216,11 @@ class BatchProducer:
                     item["revision"] = asset["revision"]
                 if item["enabled"]:
                     item["status"] = "completed"
+                elif technical.get("approval_status") == "approved":
+                    item["status"] = "disabled"
+                    item["enable_endpoint"] = (
+                        f"api/assets/{item['asset_id']}/enable"
+                    )
                 elif item.get("status") not in {
                     "skip_existing",
                     "deleted",

@@ -4710,7 +4710,7 @@
       const job = sfxBatchJob;
       const items = job.items || [];
       const savedCount = items.filter((item) => (
-        ["completed", "needs_review", "skip_existing"].includes(item.status)
+        ["completed", "disabled", "needs_review", "skip_existing"].includes(item.status)
       )).length;
       panel.append(
         statusRow("Status", String(job.status || "unknown")),
@@ -4780,6 +4780,20 @@
         }
         if (
           item.enabled !== true
+          && item.status === "disabled"
+          && item.enable_endpoint
+        ) {
+          result.append(button(
+            "Enable",
+            "button-primary button-wide",
+            () => enableSfxAsset(item),
+            {
+              disabled: sfxBatchBusy
+                || !Number.isInteger(item.metadata_revision),
+            },
+          ));
+        } else if (
+          item.enabled !== true
           && item.status !== "deleted"
           && item.can_approve === true
         ) {
@@ -4794,9 +4808,10 @@
             },
           ));
         } else if (
-          item.enabled !== true
+          Number.isInteger(item.revision)
+          && item.enabled !== true
           && item.status !== "deleted"
-          && item.asset_id
+          && item.approval_status !== "approved"
           && item.can_approve !== true
         ) {
           result.append(node(
@@ -5202,7 +5217,7 @@
     sfxBatchError = "";
     renderProduction();
     try {
-      rememberSfxBatchJob(await api(
+      const job = await api(
         "api/batch-production/sfx-batches/jobs",
         {
           method: "POST",
@@ -5212,7 +5227,9 @@
             max_provider_requests: maxRequests,
           }),
         },
-      ));
+      );
+      sfxBatchPlan = null;
+      rememberSfxBatchJob(job);
     } catch (error) {
       sfxBatchError = formatErrorForDisplay(
         error,
@@ -5404,6 +5421,40 @@
       sfxBatchError = formatErrorForDisplay(
         error,
         "The sound effect could not be disabled.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function enableSfxAsset(item) {
+    if (
+      sfxBatchBusy
+      || !item?.enable_endpoint
+      || !Number.isInteger(item.metadata_revision)
+    ) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const enabled = await api(item.enable_endpoint, {
+        method: "POST",
+        body: "{}",
+        headers: {
+          "If-Match": `"${item.metadata_revision}"`,
+        },
+      });
+      if (enabled.enabled !== true) {
+        throw new Error("The Sound Archive did not confirm that the effect was enabled.");
+      }
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound effect could not be enabled.",
       );
     } finally {
       sfxBatchBusy = false;
