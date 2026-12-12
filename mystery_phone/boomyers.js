@@ -4301,11 +4301,16 @@
       const phraseList = node("ul", "selected-files");
       phraseList.setAttribute("aria-label", "Planned reusable phrases");
       for (const item of voicePhraseBatchPlan.items || []) {
-        const row = node("li");
+        const row = node("li", "phrase-asset-row");
         row.append(node(
           "span",
           "selected-file-name",
-          `${item.title} · ${item.status} · ${item.asset_id}`,
+          `${item.title} · ${item.status}`,
+        ));
+        row.append(node(
+          "span",
+          "phrase-asset-id",
+          `Asset ID: ${item.asset_id}`,
         ));
         if (item.skip_reason) {
           row.append(node("span", "muted-copy", item.skip_reason));
@@ -4410,7 +4415,12 @@
         result.append(node(
           "p",
           "body-copy",
-          `${item.title} · ${item.status} · ${item.asset_id || "not saved"}`,
+          `${item.title} · ${item.status}`,
+        ));
+        result.append(node(
+          "p",
+          "phrase-asset-id",
+          `Asset ID: ${item.asset_id || "not saved"}`,
         ));
         if (item.approval_status) {
           result.append(node(

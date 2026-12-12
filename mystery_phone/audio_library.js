@@ -2,6 +2,9 @@
 
 const byId = (id) => document.getElementById(id);
 let selectedAssetId = "";
+let currentAsset = null;
+let deletionUsageAvailable = false;
+let eligibleDeletions = [];
 let themes = [];
 let characters = [];
 let searchTimer = null;
@@ -311,6 +314,12 @@ function installCustomSelectors(root = document) {
     control.className = "button button-secondary archive-select-trigger";
     control.setAttribute("aria-haspopup", "dialog");
     control.addEventListener("click", () => openCustomSelect(select));
+    label?.addEventListener("click", (event) => {
+      if (event.target === control) return;
+      event.preventDefault();
+      control.focus();
+      openCustomSelect(select);
+    });
     select.insertAdjacentElement("afterend", control);
     select._archiveControl = control;
     refreshCustomSelect(select);
@@ -359,13 +368,21 @@ byId("archive-open-navigation").addEventListener("click", () => {
   content.querySelector("a")?.focus();
 });
 
-function confirmArchiveAction({ title, message, confirm = "Confirm", danger = false, onConfirm }) {
+function confirmArchiveAction({
+  title,
+  message,
+  confirm = "Confirm",
+  danger = false,
+  onConfirm,
+  preview = null,
+}) {
   byId("archive-dialog-icon").textContent = danger ? "!" : "?";
   byId("archive-dialog-title").textContent = title;
   const copy = document.createElement("p");
   copy.className = "body-copy";
   copy.textContent = message;
   byId("archive-dialog-content").replaceChildren(copy);
+  if (preview) byId("archive-dialog-content").append(preview);
   const actions = byId("archive-dialog-actions");
   actions.replaceChildren();
   const cancel = document.createElement("button");
@@ -396,6 +413,88 @@ function confirmArchiveAction({ title, message, confirm = "Confirm", danger = fa
   cancel.focus();
 }
 
+function formatFileSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return "Unknown";
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  return `${(value / 1024).toFixed(1)} KB`;
+}
+
+function formatStorageSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return "Unknown";
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+  return `${(value / 1024 ** 2).toFixed(1)} MB`;
+}
+
+function updateStorageSummary(diagnostics) {
+  const notes = [];
+  if (diagnostics.soft_limit_exceeded) {
+    notes.push("Soft allocation exceeded; existing recordings were kept.");
+  }
+  if (diagnostics.low_space) notes.push("Free storage is low.");
+  byId("storage").textContent =
+    `Library: ${formatStorageSize(diagnostics.permanent_bytes)} used · ` +
+    `${formatStorageSize(diagnostics.free_bytes)} free` +
+    (notes.length ? ` · ${notes.join(" ")}` : "");
+}
+
+function humanize(value) {
+  if (value == null || value === "") return "Unknown";
+  return String(value)
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function friendlyCategory(category) {
+  const labels = {
+    ambience: "Ambient sound",
+    music: "Music",
+    operator_speech: "Voice phrase",
+    reusable_speech: "Voice phrase",
+    sfx: "Sound effect",
+    sound_effect: "Sound effect",
+    puzzle_sound: "Sound clue",
+  };
+  return labels[category] || humanize(category);
+}
+
+function statusForAsset(asset) {
+  if (asset.technical_metadata?.approval_status === "needs_review") {
+    return { label: "Needs review", value: "needs-review" };
+  }
+  return asset.enabled
+    ? { label: "Enabled", value: "enabled" }
+    : { label: "Disabled", value: "disabled" };
+}
+
+function setRecordingStatus(element, asset) {
+  const status = statusForAsset(asset);
+  element.textContent = status.label;
+  element.className = `recording-status recording-status-${status.value}`;
+}
+
+function updateDeleteControl(asset = currentAsset) {
+  if (!asset) return;
+  const deleteButton = byId("delete-recording-button");
+  const deleteReason = byId("delete-recording-reason");
+  const usedIn = asset.used_in_adventures || [];
+  let blockedReason = "";
+  if (asset.id.startsWith("core_foley.")) {
+    blockedReason = "Built-in sound effects can be disabled but cannot be permanently deleted.";
+  } else if (!deletionUsageAvailable) {
+    blockedReason = "Saved-adventure use could not be checked, so deletion is unavailable. Refresh the Sound Archive and try again.";
+  } else if (usedIn.length || Number(asset.usage_count || 0) > 0) {
+    blockedReason = usedIn.length
+      ? `This recording is used by saved adventure(s): ${usedIn.join(", ")}.`
+      : "This recording is in use by a saved adventure.";
+  }
+  deleteButton.disabled = Boolean(blockedReason);
+  deleteButton.setAttribute("aria-describedby", "delete-recording-reason");
+  deleteReason.textContent = blockedReason;
+  deleteReason.hidden = !blockedReason;
+}
+
 function selectedValues(select) {
   return Array.from(select.selectedOptions, (option) => option.value).filter(Boolean);
 }
@@ -408,14 +507,14 @@ function appendTechnical(container, technical) {
   container.replaceChildren();
   const items = [
     ["Duration", `${technical.duration_seconds ?? "Unknown"} seconds`],
-    ["Format", technical.file_format || "Unknown"],
+    ["Format", technical.file_format === "pcm_s16le" ? "PCM, 16-bit" : humanize(technical.file_format)],
     ["Sample rate", `${technical.sample_rate_hz ?? "Unknown"} Hz`],
     ["Channels", technical.channels ?? "Unknown"],
-    ["Original file size", `${technical.file_size_bytes ?? "Unknown"} bytes`],
-    ["Telephone file size", `${technical.telephone_file_size_bytes ?? "Unknown"} bytes`],
-    ["Validation", technical.validation_status || "Unknown"],
-    ["Telephone conversion", technical.telephone_conversion_status || "Unknown"],
-    ["Audio quality", technical.quality?.status || "Not checked"],
+    ["Original file size", formatFileSize(technical.file_size_bytes)],
+    ["Telephone file size", formatFileSize(technical.telephone_file_size_bytes)],
+    ["Recording checks", humanize(technical.validation_status)],
+    ["Telephone conversion", humanize(technical.telephone_conversion_status)],
+    ["Audio quality", humanize(technical.quality?.status || "Not checked")],
     ["Peak level", technical.quality?.peak_dbfs == null ? "Unknown" : `${technical.quality.peak_dbfs} dBFS`],
     ["RMS level", technical.quality?.rms_dbfs == null ? "Unknown" : `${technical.quality.rms_dbfs} dBFS`],
     ["Clipped samples", technical.quality?.clipped_fraction == null ? "Unknown" : `${(technical.quality.clipped_fraction * 100).toFixed(3)}%`],
@@ -432,14 +531,13 @@ function appendTechnical(container, technical) {
 function appendPhraseMetadata(container, asset) {
   container.replaceChildren();
   const entries = [
-    ["Phrase slot", asset.phrase_slot],
-    ["Theme scope", asset.theme_scope],
-    ["Role", asset.role],
+    ["Phrase purpose", asset.phrase_slot],
+    ["Theme", asset.theme_scope],
+    ["Speaker role", asset.role],
     ["Character", asset.character_id],
-    ["Voice", asset.voice_id],
-    ["TTS model", asset.tts_model],
-    ["Spoken wording", asset.spoken_text],
-    ["Performance direction", asset.performance_direction],
+    ["Voice assignment", asset.voice_id],
+    ["Speech model", asset.tts_model],
+    ["Performance notes", asset.performance_direction],
   ].filter(([, value]) => value);
   container.hidden = entries.length === 0;
   for (const [label, value] of entries) {
@@ -461,9 +559,9 @@ function appendProvenance(container, asset) {
     ["Source creator", asset.source_creator || asset.attribution || "Not recorded"],
     ["Licence", asset.source_licence || asset.licence || "Not recorded"],
     ["Attribution", asset.attribution || "Not recorded"],
-    ["Modification", asset.modification_notice || "None recorded"],
-    ["Technical validation", asset.technical_validation_status || "Not assessed"],
-    ["Relevance assessment", `${relevance.status || "not_assessed"} (${Number(relevance.score || 0).toFixed(3)})`],
+    ["Changes made", asset.modification_notice || "None recorded"],
+    ["Recording checks", humanize(asset.technical_validation_status || "Not assessed")],
+    ["Source match review", `${humanize(relevance.status || "not_assessed")} (${Number(relevance.score || 0).toFixed(3)})`],
     ["Matched required concepts", (relevance.matched_required_concepts || []).join("; ") || "None"],
     ["Missing required concepts", (relevance.missing_required_concepts || []).join("; ") || "None"],
     ["Matched preferred concepts", (relevance.matched_preferred_concepts || []).join("; ") || "None"],
@@ -514,11 +612,37 @@ function populateMetadata(asset) {
   const form = byId("metadata-form");
   selectedAssetId = asset.id;
   form.dataset.metadataRevision = String(asset.metadata_revision);
+  form.dataset.assetRevision = String(asset.revision);
   byId("empty-selection").hidden = true;
   form.hidden = false;
-  byId("asset-title").textContent = `${asset.display_name} (${asset.id})`;
+  byId("asset-name").textContent = asset.display_name;
+  byId("asset-id").textContent = `Asset ID: ${asset.id}`;
   byId("asset-revision").textContent = `Revision ${asset.revision}`;
   byId("asset-usage").textContent = `Used ${asset.usage_count || 0} times`;
+  setRecordingStatus(byId("asset-status"), asset);
+  const wording = asset.spoken_text || asset.speech_text || "";
+  const spokenWording = byId("spoken-wording");
+  spokenWording.hidden = !wording;
+  spokenWording.replaceChildren();
+  if (wording) {
+    const heading = document.createElement("strong");
+    heading.textContent = "Spoken wording: ";
+    spokenWording.append(heading, document.createTextNode(wording));
+  }
+  const approvalPending =
+    asset.technical_metadata?.approval_status === "needs_review";
+  currentAsset = asset;
+  const primary = byId("primary-action");
+  primary.textContent = approvalPending
+    ? "Approve & Enable"
+    : asset.enabled ? "Disable" : "Enable";
+  primary.dataset.action = approvalPending
+    ? "approve"
+    : asset.enabled ? "disable" : "enable";
+  primary.className = `button ${asset.enabled && !approvalPending ? "button-secondary" : "button-primary"}`;
+
+  updateDeleteControl(asset);
+  byId("replace-button").disabled = false;
   setFormValue(form, "display_name", asset.display_name);
   setFormValue(form, "category", asset.category);
   setFormValue(form, "description", asset.description);
@@ -573,8 +697,14 @@ async function openAsset(assetId) {
     for (const button of byId("asset-list").querySelectorAll("button[data-asset-id]")) {
       button.setAttribute("aria-current", String(button.dataset.assetId === assetId));
     }
+    byId("metadata-form").scrollIntoView({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      block: "start",
+    });
+    return null;
   } catch (error) {
     showStatus(error.message, true);
+    return error;
   }
 }
 
@@ -586,10 +716,18 @@ function appendAssetItem(list, asset) {
   button.setAttribute("aria-current", String(asset.id === selectedAssetId));
   const title = document.createElement("strong");
   title.textContent = asset.display_name;
-  const detail = document.createElement("span");
-  detail.className = "muted";
-  detail.textContent = `Asset ID: ${asset.id} · Revision ${asset.revision} — ${asset.category}; ${(asset.themes || []).length ? asset.themes.join(", ") : "shared"}; ${asset.enabled ? "enabled" : "disabled"}; Used ${asset.usage_count || 0} times`;
-  button.append(title, document.createElement("br"), detail);
+  const status = document.createElement("span");
+  setRecordingStatus(status, asset);
+  const category = document.createElement("span");
+  category.className = "recording-category";
+  category.textContent = friendlyCategory(asset.category);
+  const identifier = document.createElement("span");
+  identifier.className = "recording-identifier";
+  identifier.textContent = `Asset ID: ${asset.id} · Revision ${asset.revision}`;
+  const usage = document.createElement("span");
+  usage.className = "recording-usage";
+  usage.textContent = `Used ${asset.usage_count || 0} times`;
+  button.append(title, status, category, identifier, usage);
   button.addEventListener("click", () => openAsset(asset.id));
   item.append(button);
   list.append(item);
@@ -600,7 +738,7 @@ async function refreshAssets() {
   const search = byId("search").value.trim();
   const state = byId("state-filter").value;
   if (search) query.set("q", search);
-  if (state !== "all") query.set("enabled", state === "enabled" ? "true" : "false");
+  if (state !== "all") query.set("status", state);
   if (byId("theme-filter").value) query.set("theme", byId("theme-filter").value);
   if (byId("category-filter").value) query.set("category", byId("category-filter").value);
   if (byId("character-filter").value) query.set("character", byId("character-filter").value);
@@ -626,9 +764,73 @@ async function refreshAssets() {
       empty.textContent = "No recordings match these filters.";
       list.append(empty);
     }
+    return null;
   } catch (error) {
     showStatus(error.message, true);
+    return error;
   }
+}
+
+async function refreshDeletionSummary() {
+  const button = byId("delete-unused-button");
+  button.disabled = true;
+  button.textContent = "Delete Unused Disabled (checking…)";
+  button.title = "Checking saved adventures before allowing deletion.";
+  try {
+    const summary = await request(
+      "api/audio-library/recordings/unused-disabled",
+    );
+    const count = Number(summary.eligible_count);
+    if (
+      !Number.isInteger(count)
+      || count < 0
+      || !Array.isArray(summary.eligible_recordings)
+      || summary.eligible_recordings.length !== count
+      || summary.eligible_recordings.some((item) => (
+        !item
+        || typeof item.asset_id !== "string"
+        || typeof item.title !== "string"
+        || !Number.isInteger(item.revision)
+        || !["disabled", "needs_review"].includes(item.status)
+      ))
+    ) {
+      throw new Error("The unused-recording count was invalid.");
+    }
+    eligibleDeletions = summary.eligible_recordings;
+    button.dataset.eligibleCount = String(count);
+    button.textContent = `Delete Unused Disabled (${count})`;
+    button.disabled = count === 0;
+    deletionUsageAvailable = true;
+    updateDeleteControl();
+    button.title = count
+      ? `Permanently delete ${count} disabled or waiting-for-review recording(s) not used by a saved adventure.`
+      : "There are no unused disabled or waiting-for-review recordings eligible for deletion.";
+    return null;
+  } catch (error) {
+    eligibleDeletions = [];
+    button.dataset.eligibleCount = "0";
+    button.textContent = "Delete Unused Disabled (unavailable)";
+    button.title = "Saved-adventure recording use could not be verified.";
+    deletionUsageAvailable = false;
+    updateDeleteControl();
+    showStatus(error.message, true);
+    return error;
+  }
+}
+
+async function refreshAfterMutation(assetId, completedMessage) {
+  const [assetsError, summaryError] = await Promise.all([
+    refreshAssets(),
+    refreshDeletionSummary(),
+  ]);
+  let error = assetsError || summaryError;
+  if (!error && assetId) error = await openAsset(assetId);
+  if (!error) return true;
+  showStatus(
+    `${completedMessage} The change was saved, but the Sound Archive could not be fully refreshed: ${error.message}. Reload the Sound Archive before making another change.`,
+    true,
+  );
+  return false;
 }
 
 function openUsageSortChooser() {
@@ -727,15 +929,15 @@ function formMetadata(form) {
 byId("metadata-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!selectedAssetId) return;
+  const assetId = selectedAssetId;
   try {
-    const saved = await request(`api/assets/${encodeURIComponent(selectedAssetId)}`, {
+    await request(`api/assets/${encodeURIComponent(assetId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(formMetadata(event.currentTarget)),
     });
-    populateMetadata(saved);
-    showStatus("Recording descriptions saved.");
-    await refreshAssets();
+    if (!await refreshAfterMutation(assetId, "Recording changes were saved.")) return;
+    showStatus("Recording changes saved.");
   } catch (error) {
     showStatus(error.message, true);
   }
@@ -752,8 +954,7 @@ byId("upload-form").addEventListener("submit", async (event) => {
     form.reset();
     refreshCustomSelect(byId("new-themes"));
     refreshCustomSelect(byId("new-characters"));
-    await refreshAssets();
-    await openAsset(asset.id);
+    if (!await refreshAfterMutation(asset.id, `Uploaded and validated ${asset.display_name}.`)) return;
     showStatus(`Uploaded and validated ${asset.display_name}.`);
   } catch (error) {
     showStatus(error.message, true);
@@ -777,31 +978,172 @@ byId("replace-button").addEventListener("click", async () => {
       body: data,
     });
     byId("replacement").value = "";
-    populateMetadata(asset);
-    await refreshAssets();
+    if (!await refreshAfterMutation(
+      asset.id,
+      `Validated replacement saved as revision ${asset.revision}.`,
+    )) return;
     showStatus(`Validated replacement saved as revision ${asset.revision}.`);
   } catch (error) {
     showStatus(error.message, true);
   }
 });
 
-byId("disable-button").addEventListener("click", async () => {
+byId("primary-action").addEventListener("click", async () => {
   if (!selectedAssetId) return;
   const assetId = selectedAssetId;
+  const action = byId("primary-action").dataset.action;
   const metadataRevision = byId("metadata-form").dataset.metadataRevision;
-  confirmArchiveAction({
-    title: "Disable this recording?",
-    message: "The recording becomes unavailable for new playback, but its files, revisions, and history are preserved.",
-    confirm: "Disable Recording",
-    danger: true,
-    onConfirm: async () => {
-      const asset = await request(`api/assets/${encodeURIComponent(assetId)}/disable`, {
+  if (action === "disable") {
+    confirmArchiveAction({
+      title: "Disable this recording?",
+      message: "It will no longer be selected for new playback. Its files and revision history will remain in the Sound Archive.",
+      confirm: "Disable Recording",
+      danger: true,
+      onConfirm: async () => {
+        await request(`api/assets/${encodeURIComponent(assetId)}/disable`, {
+          method: "POST",
+          headers: { "If-Match": `"${metadataRevision}"` },
+        });
+        if (!await refreshAfterMutation(
+          assetId,
+          "Recording disabled. Its files and revision history were retained.",
+        )) return;
+        showStatus("Recording disabled. Its files and revision history were retained.");
+      },
+    });
+    return;
+  }
+  try {
+    if (action === "approve") {
+      await request(`api/assets/${encodeURIComponent(assetId)}/approve`, {
         method: "POST",
         headers: { "If-Match": `"${metadataRevision}"` },
       });
-      populateMetadata(asset);
-      await refreshAssets();
-      showStatus("Recording disabled. Its files and history were retained.");
+    } else {
+      await request(`api/assets/${encodeURIComponent(assetId)}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "If-Match": `"${metadataRevision}"`,
+        },
+        body: JSON.stringify({ enabled: true }),
+      });
+    }
+    if (!await refreshAfterMutation(
+      assetId,
+      action === "approve"
+        ? "Recording approved and enabled for new playback."
+        : "Recording enabled for new playback.",
+    )) return;
+    showStatus(
+      action === "approve"
+        ? "Recording approved and enabled for new playback."
+        : "Recording enabled for new playback.",
+    );
+  } catch (error) {
+    showStatus(error.message, true);
+  }
+});
+
+byId("delete-recording-button").addEventListener("click", () => {
+  if (!selectedAssetId || byId("delete-recording-button").disabled) return;
+  const assetId = selectedAssetId;
+  const revision = byId("metadata-form").dataset.assetRevision;
+  const title = byId("asset-name").textContent;
+  confirmArchiveAction({
+    title: "Permanently delete this recording?",
+    message: `${title} and its local audio files will be permanently removed from the Sound Archive. This cannot be undone.`,
+    confirm: "Delete Permanently",
+    danger: true,
+    onConfirm: async () => {
+      const query = new URLSearchParams({ revision });
+      const result = await request(
+        `api/assets/${encodeURIComponent(assetId)}?${query}`,
+        { method: "DELETE" },
+      );
+      selectedAssetId = "";
+      currentAsset = null;
+      byId("metadata-form").hidden = true;
+      byId("empty-selection").hidden = false;
+      byId("empty-selection").textContent = "Choose a recording or add one below.";
+      byId("replace-button").disabled = true;
+      updateStorageSummary(result.storage_usage || {});
+      const completion = result.cleanup_warning
+        ? `${result.title} was removed from the archive. ${result.cleanup_warning}`
+        : `${result.title} was permanently deleted.`;
+      if (!await refreshAfterMutation("", completion)) return;
+      showStatus(
+        completion,
+        Boolean(result.cleanup_warning),
+      );
+    },
+  });
+});
+
+byId("delete-unused-button").addEventListener("click", () => {
+  const count = Number(byId("delete-unused-button").dataset.eligibleCount || 0);
+  const recordings = eligibleDeletions.slice();
+  if (!Number.isInteger(count) || count < 1 || recordings.length !== count) return;
+  const preview = document.createElement("ul");
+  preview.className = "deletion-preview-list";
+  for (const recording of recordings) {
+    const item = document.createElement("li");
+    item.className = "deletion-preview-item";
+    const heading = document.createElement("div");
+    heading.className = "deletion-preview-heading";
+    const title = document.createElement("strong");
+    title.textContent = recording.title;
+    const status = document.createElement("span");
+    status.className = `recording-status recording-status-${
+      recording.status === "needs_review" ? "needs-review" : "disabled"
+    }`;
+    status.textContent = recording.status === "needs_review"
+      ? "Waiting for review"
+      : "Disabled";
+    heading.append(title, status);
+    const identifier = document.createElement("span");
+    identifier.className = "deletion-preview-id";
+    identifier.textContent = `${recording.asset_id} · Revision ${recording.revision}`;
+    item.append(heading, identifier);
+    preview.append(item);
+  }
+  confirmArchiveAction({
+    title: "Delete unused disabled recordings?",
+    message: `The ${count} recordings listed below will be permanently deleted. This includes disabled and waiting-for-review recordings not used by any saved adventure. Enabled recordings, built-in sound effects, and recordings used by saved adventures will be kept.`,
+    confirm: "Delete Permanently",
+    danger: true,
+    preview,
+    onConfirm: async () => {
+      const query = new URLSearchParams({ expected_count: String(count) });
+      const result = await request(
+        `api/audio-library/recordings/unused-disabled?${query}`,
+        { method: "DELETE" },
+      );
+      if (
+        selectedAssetId
+        && result.deleted_recordings.some((item) => item.asset_id === selectedAssetId)
+      ) {
+        selectedAssetId = "";
+        currentAsset = null;
+        byId("metadata-form").hidden = true;
+        byId("empty-selection").hidden = false;
+        byId("empty-selection").textContent = "Choose a recording or add one below.";
+        byId("replace-button").disabled = true;
+      }
+      updateStorageSummary(result.storage_usage || {});
+      const notes = [];
+      if (result.skipped_count) {
+        notes.push(`${result.skipped_count} protected or in-use recording(s) were kept.`);
+      }
+      if (result.failed_count) {
+        notes.push(`${result.failed_count} recording(s) could not be deleted.`);
+      }
+      if (result.cleanup_warnings?.length) {
+        notes.push("Some removed recordings still need local file cleanup.");
+      }
+      const completion = `Deleted ${result.deleted_count} recording(s).${notes.length ? ` ${notes.join(" ")}` : ""}`;
+      if (!await refreshAfterMutation(selectedAssetId, completion)) return;
+      showStatus(completion, Boolean(result.failed_count || result.cleanup_warnings?.length));
     },
   });
 });
@@ -1104,6 +1446,7 @@ async function refreshJobs(refreshRelated = true) {
       if (refreshRelated) {
         await Promise.all([
           refreshAssets(),
+          refreshDeletionSummary(),
           refreshCollectionPlan(),
           refreshSpeechBatchPlan(),
         ]);
@@ -1139,7 +1482,7 @@ byId("audio-bundle-import-button").addEventListener("click", async () => {
     onConfirm: async () => {
       button.disabled = true;
       showStatus(
-        `Uploading ${file.size} bytes. Keep this panel open while the bundle is validated and imported.`,
+        `Uploading ${formatFileSize(file.size)}. Keep this panel open while the bundle is validated and imported.`,
       );
       try {
         const result = await request("api/library/import", {
@@ -1147,7 +1490,11 @@ byId("audio-bundle-import-button").addEventListener("click", async () => {
           headers: { "Content-Type": "application/zip" },
           body: file,
         });
-        await Promise.all([refreshAssets(), refreshCollectionPlan()]);
+        await Promise.all([
+          refreshAssets(),
+          refreshDeletionSummary(),
+          refreshCollectionPlan(),
+        ]);
         input.value = "";
         showStatus(
           `${result.imported_asset_count} new assets imported; ` +
@@ -1259,7 +1606,7 @@ byId("speech-form").addEventListener("submit", async (event) => {
       }),
     });
     event.currentTarget.reset();
-    await refreshAssets();
+    await Promise.all([refreshAssets(), refreshDeletionSummary()]);
     await openAsset(result.id);
     showStatus("Kore Operator recording prepared, validated, and stored locally.");
   } catch (error) {
@@ -1290,17 +1637,15 @@ async function start() {
     fillOptions(byId("characters"), characters);
     fillOptions(byId("new-characters"), characters);
     for (const category of options.categories || []) {
-      byId("category-filter").add(new Option(category, category));
+      byId("category-filter").add(
+        new Option(friendlyCategory(category), category),
+      );
     }
     refreshCustomSelect(byId("category-filter"));
-    byId("storage").textContent =
-      `Permanent library: ${diagnostics.permanent_bytes} bytes. ` +
-      `Soft allocation: ${diagnostics.soft_limit_bytes} bytes` +
-      `${diagnostics.soft_limit_exceeded ? " (above allocation; files were not deleted)" : ""}. ` +
-      `Free storage: ${diagnostics.free_bytes} bytes` +
-      `${diagnostics.low_space ? " (low-space safeguard active)" : ""}.`;
+    updateStorageSummary(diagnostics);
     await Promise.all([
       refreshAssets(),
+      refreshDeletionSummary(),
       loadCollections(),
       refreshSpeechBatchPlan(),
       refreshJobs(false),

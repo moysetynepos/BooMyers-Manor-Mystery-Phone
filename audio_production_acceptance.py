@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import sys
@@ -84,6 +85,36 @@ def _write_report(path, outcome, checks, detail, ffmpeg_mode):
     path.write_text("\n".join(lines), encoding="utf-8")
     if os.name == "posix":
         os.chmod(path, 0o600)
+
+
+def _report_is_spoiler_free(report):
+    try:
+        lines = report.decode("utf-8").splitlines()
+    except (AttributeError, UnicodeDecodeError):
+        return False
+    job_ids = []
+    plan_hashes = []
+    human_readable_lines = []
+    for line in lines:
+        if line.startswith("Job: "):
+            job_ids.append(line.removeprefix("Job: "))
+        elif line.startswith("Plan SHA-256: "):
+            plan_hashes.append(line.removeprefix("Plan SHA-256: "))
+        else:
+            human_readable_lines.append(line)
+    if (
+        len(job_ids) != 1
+        or re.fullmatch(r"[a-f0-9]{32}", job_ids[0]) is None
+        or len(plan_hashes) != 1
+        or re.fullmatch(r"[a-f0-9]{64}", plan_hashes[0]) is None
+    ):
+        return False
+    # Opaque IDs are excluded from answer matching; their random hex may collide.
+    safe_report_text = "\n".join(human_readable_lines).casefold()
+    return (
+        all(answer not in safe_report_text for answer in FIXTURE_ANSWERS)
+        and "story text: excluded" in safe_report_text
+    )
 
 
 def run_acceptance():
@@ -205,8 +236,7 @@ def run_acceptance():
             report = producer.get_report(queued["job_id"]) or b""
             checks.append((
                 "spoiler-free report",
-                all(answer.encode("ascii") not in report for answer in FIXTURE_ANSWERS)
-                and b"story text: excluded" in report,
+                _report_is_spoiler_free(report),
             ))
             package = producer.get_package(queued["job_id"])
             store_entry = store._read_registry()["adventures"].get(

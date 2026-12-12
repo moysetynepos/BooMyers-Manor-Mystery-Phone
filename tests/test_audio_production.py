@@ -1,4 +1,5 @@
 from array import array
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mystery_phone.audio_library import (
@@ -28,7 +30,8 @@ from mystery_phone.audio_preparation import (
     _audio_is_usable,
     _audio_review_reason,
 )
-from mystery_phone import audio_library, engine
+from mystery_phone import audio_library, engine, prepared_adventures
+from audio_production_acceptance import _report_is_spoiler_free
 from mystery_phone.audio_management import _asset_identifier, create_server
 from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
 from mystery_phone.audio_mixer import (
@@ -93,6 +96,22 @@ class AudioLibraryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_acceptance_spoiler_check_ignores_only_valid_opaque_identifiers(self):
+        job_id = "00002846000000000000000000000000"
+        plan_hash = "7319" + ("a" * 60)
+        safe_report = (
+            f"Job: {job_id}\n"
+            f"Plan SHA-256: {plan_hash}\n"
+            "Puzzle answers and authored story text: excluded."
+        ).encode("utf-8")
+        self.assertTrue(_report_is_spoiler_free(safe_report))
+
+        leaked_report = safe_report + b"\nNext action: enter 2846 to continue."
+        self.assertFalse(_report_is_spoiler_free(leaked_report))
+
+        malformed_identifier = safe_report.replace(job_id.encode(), b"job-2846")
+        self.assertFalse(_report_is_spoiler_free(malformed_identifier))
 
     def test_local_telephone_gain_adjustment_recovers_high_level_master(self):
         master = make_wav(amplitude=30000)
@@ -177,6 +196,90 @@ class AudioLibraryTests(unittest.TestCase):
         mr_x = library.get_asset("resident_evil.mrx.footsteps")
         self.assertEqual(mr_x["characters"], ["mr_x_game"])
         self.assertEqual(mr_x["interpretations"], ["resident_evil_2"])
+
+    def test_delete_removes_all_revisions_and_allows_asset_id_reuse(self):
+        first = make_asset(
+            self.library,
+            "custom.sfx.discarded-take",
+            make_wav(frequency=440),
+            category="sfx",
+        )
+        second = self.library.replace_recording(
+            first["id"],
+            make_wav(frequency=550),
+            "replacement.wav",
+        )
+        revision_paths = [
+            self.library._safe_path(revision[field])
+            for revision in second["revisions"]
+            for field in ("file_reference", "telephone_file_reference")
+        ]
+        self.assertTrue(all(path.is_file() for path in revision_paths))
+
+        with self.assertRaises(AudioLibraryConflict):
+            self.library.delete_asset(first["id"], expected_revision=1)
+        self.assertIsNotNone(self.library.get_asset(first["id"]))
+
+        deleted = self.library.delete_asset(first["id"], expected_revision=2)
+        self.assertEqual(deleted["revision"], 2)
+        self.assertIsNone(self.library.get_asset(first["id"]))
+        self.assertTrue(all(not path.exists() for path in revision_paths))
+
+        recreated = make_asset(
+            self.library,
+            first["id"],
+            make_wav(frequency=660),
+            category="sfx",
+        )
+        self.assertEqual(recreated["revision"], 1)
+        self.assertGreater(len(self.library.read_audio(first["id"])), 44)
+
+    def test_delete_retains_content_files_shared_by_another_recording(self):
+        shared_audio = make_wav(frequency=440)
+        first = make_asset(self.library, "custom.sfx.shared_first", shared_audio)
+        second = make_asset(self.library, "custom.sfx.shared_second", shared_audio)
+        second_revision = second["revisions"][-1]
+        shared_paths = [
+            self.library._safe_path(second_revision[field])
+            for field in ("file_reference", "telephone_file_reference")
+        ]
+        self.assertTrue(all(path.is_file() for path in shared_paths))
+
+        self.library.delete_asset(first["id"], expected_revision=1)
+
+        self.assertTrue(all(path.is_file() for path in shared_paths))
+        self.assertGreater(len(self.library.read_audio(second["id"])), 44)
+
+    def test_builtin_core_foley_cannot_be_permanently_deleted(self):
+        core_variant = next(
+            item
+            for item in audio_library.OFFLINE_FOLEY_VARIANTS
+            if item["id"].startswith("core_foley.")
+        )
+        asset = make_asset(
+            self.library,
+            core_variant["id"],
+            category="sfx",
+        )
+
+        with self.assertRaises(audio_library.AudioLibraryDeletionError):
+            self.library.delete_asset(asset["id"], expected_revision=1)
+
+        self.assertIsNotNone(self.library.get_asset(asset["id"]))
+
+    def test_delete_restores_staged_files_when_catalogue_write_fails(self):
+        asset = make_asset(self.library, "custom.sfx.keep_on_failure")
+        paths = [
+            self.library._safe_path(asset["revisions"][-1][field])
+            for field in ("file_reference", "telephone_file_reference")
+        ]
+
+        with patch.object(self.library, "_write_catalog", side_effect=OSError("disk full")):
+            with self.assertRaises(audio_library.AudioLibraryDeletionError):
+                self.library.delete_asset(asset["id"], expected_revision=1)
+
+        self.assertIsNotNone(self.library.get_asset(asset["id"]))
+        self.assertTrue(all(path.is_file() for path in paths))
 
     def test_owner_recording_ids_are_canonical_and_names_are_title_case(self):
         self.assertEqual(
@@ -1010,6 +1113,13 @@ class AudioManagementTests(unittest.TestCase):
         headers.update(extra or {})
         return headers
 
+    def set_usage_counts(self, counts):
+        store = SimpleNamespace(
+            asset_usage_counts=lambda: counts,
+            _locked=nullcontext,
+        )
+        self.server.batch_producer = SimpleNamespace(store=store)
+
     @staticmethod
     def multipart(fields, filename=None, file_content=None):
         boundary = "AudioLibraryBoundaryTest"
@@ -1267,6 +1377,370 @@ class AudioManagementTests(unittest.TestCase):
             headers=self.ingress_headers(),
         )
         self.assertEqual(traversal.code, 404)
+
+    def test_single_delete_fails_closed_for_usage_and_removes_unused_recording(self):
+        asset = make_asset(self.library, "custom.sfx.delete_me")
+        revision = asset["revision"]
+        permanent_bytes_before = self.library.storage_usage()["permanent_bytes"]
+        paths = [
+            self.library._safe_path(asset["revisions"][-1][field])
+            for field in ("file_reference", "telephone_file_reference")
+        ]
+
+        unavailable = self.request(
+            f"/api/assets/{asset['id']}?revision={revision}",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(unavailable.code, 503)
+        self.assertIsNotNone(self.library.get_asset(asset["id"]))
+        self.assertTrue(all(path.is_file() for path in paths))
+
+        self.set_usage_counts({
+            asset["id"]: {
+                "usage_count": 1,
+                "used_in_adventures": ["winter-manor-case"],
+            },
+        })
+        in_use = self.request(
+            f"/api/assets/{asset['id']}?revision={revision}",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(in_use.code, 409)
+        blocked = json.loads(in_use.read())
+        self.assertIn("winter-manor-case", blocked["error"])
+        self.assertIn("winter-manor-case", blocked["next_action"])
+        self.assertIsNotNone(self.library.get_asset(asset["id"]))
+
+        self.set_usage_counts({})
+        deleted = self.request(
+            f"/api/assets/{asset['id']}?revision={revision}",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(deleted.code, 200)
+        result = json.loads(deleted.read())
+        self.assertTrue(result["deleted"])
+        self.assertEqual(result["asset_id"], asset["id"])
+        self.assertLess(
+            result["storage_usage"]["permanent_bytes"],
+            permanent_bytes_before,
+        )
+        self.assertIsNone(self.library.get_asset(asset["id"]))
+        self.assertTrue(all(not path.exists() for path in paths))
+
+    def test_bulk_delete_keeps_enabled_used_and_builtin_recordings(self):
+        unused = make_asset(
+            self.library,
+            "custom.sfx.bulk_unused",
+            enabled=False,
+        )
+        needs_review = make_asset(
+            self.library,
+            "custom.sfx.bulk_review",
+            enabled=False,
+        )
+        catalog = self.library._catalog()
+        stored_review = next(
+            item
+            for item in catalog["assets"]
+            if item["id"] == needs_review["id"]
+        )
+        stored_review["technical_metadata"]["approval_status"] = "needs_review"
+        stored_review["revisions"][-1]["technical_metadata"] = dict(
+            stored_review["technical_metadata"]
+        )
+        self.library._write_catalog(catalog)
+        used = make_asset(
+            self.library,
+            "custom.sfx.bulk_used",
+            enabled=False,
+        )
+        enabled = make_asset(self.library, "custom.sfx.bulk_enabled")
+        core_variant = next(
+            item
+            for item in audio_library.OFFLINE_FOLEY_VARIANTS
+            if item["id"].startswith("core_foley.")
+        )
+        core = make_asset(
+            self.library,
+            core_variant["id"],
+            category="sfx",
+            enabled=False,
+        )
+        self.set_usage_counts({
+            used["id"]: {
+                "usage_count": 1,
+                "used_in_adventures": ["manor-evening"],
+            },
+        })
+
+        eligibility = self.request(
+            "/api/audio-library/recordings/unused-disabled",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(eligibility.code, 200)
+        eligibility_result = json.loads(eligibility.read())
+        self.assertEqual(eligibility_result["eligible_count"], 2)
+        self.assertEqual(
+            {
+                (item["asset_id"], item["status"])
+                for item in eligibility_result["eligible_recordings"]
+            },
+            {
+                (unused["id"], "disabled"),
+                (needs_review["id"], "needs_review"),
+            },
+        )
+
+        stale_confirmation = self.request(
+            "/api/audio-library/recordings/unused-disabled?expected_count=3",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(stale_confirmation.code, 409)
+        self.assertIsNotNone(self.library.get_asset(unused["id"]))
+        self.assertIsNotNone(self.library.get_asset(needs_review["id"]))
+
+        response = self.request(
+            "/api/audio-library/recordings/unused-disabled?expected_count=2",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(response.code, 200)
+        result = json.loads(response.read())
+        self.assertEqual(result["deleted_count"], 2)
+        self.assertEqual(
+            {item["asset_id"] for item in result["deleted_recordings"]},
+            {unused["id"], needs_review["id"]},
+        )
+        self.assertEqual(result["skipped_count"], 2)
+        self.assertEqual(result["failed_count"], 0)
+        self.assertIn("storage_usage", result)
+        self.assertIsNone(self.library.get_asset(unused["id"]))
+        self.assertIsNone(self.library.get_asset(needs_review["id"]))
+        self.assertIsNotNone(self.library.get_asset(used["id"]))
+        self.assertIsNotNone(self.library.get_asset(enabled["id"]))
+        self.assertIsNotNone(self.library.get_asset(core["id"]))
+        self.assertTrue(
+            any(
+                item["asset_id"] == core["id"]
+                for item in result["skipped_recordings"]
+            )
+        )
+
+    def test_approval_requires_valid_telephone_quality(self):
+        def needs_owner_review(asset_id, updates):
+            asset = make_asset(self.library, asset_id, enabled=False)
+            catalog = self.library._catalog()
+            stored = next(
+                item for item in catalog["assets"] if item["id"] == asset["id"]
+            )
+            stored["enabled"] = False
+            stored["technical_metadata"]["approval_status"] = "needs_review"
+            stored["technical_metadata"].update(updates)
+            stored["revisions"][-1]["technical_metadata"] = dict(
+                stored["technical_metadata"]
+            )
+            self.library._write_catalog(catalog)
+            return asset
+
+        reviewable = needs_owner_review(
+            "custom.sfx.reviewable",
+            {"quality": {"status": "high_level_review"}},
+        )
+        approved = self.request(
+            f"/api/assets/{reviewable['id']}/approve",
+            method="POST",
+            headers=self.ingress_headers({"If-Match": '"1"'}),
+        )
+        self.assertEqual(approved.code, 200)
+        result = json.loads(approved.read())
+        self.assertTrue(result["enabled"])
+        self.assertEqual(
+            result["technical_metadata"]["quality"]["status"],
+            "high_level_review",
+        )
+        self.assertEqual(
+            result["technical_metadata"]["approval_status"],
+            "approved",
+        )
+
+        other_soft_review = needs_owner_review(
+            "custom.sfx.other_soft_review",
+            {"quality": {"status": "background_noise_review"}},
+        )
+        other_approved = self.request(
+            f"/api/assets/{other_soft_review['id']}/approve",
+            method="POST",
+            headers=self.ingress_headers({"If-Match": '"1"'}),
+        )
+        self.assertEqual(other_approved.code, 200)
+        other_result = json.loads(other_approved.read())
+        self.assertTrue(other_result["enabled"])
+        self.assertEqual(
+            other_result["technical_metadata"]["approval_status"],
+            "approved",
+        )
+
+        failed_assets = (
+            (
+                "custom.sfx.failed_validation",
+                {"validation_status": "failed"},
+            ),
+            (
+                "custom.sfx.failed_conversion",
+                {"telephone_conversion_status": "failed"},
+            ),
+            (
+                "custom.sfx.silent",
+                {"quality": {"status": "silent_or_near_silent"}},
+            ),
+            (
+                "custom.sfx.clipping",
+                {"quality": {"status": "clipping"}},
+            ),
+        )
+        for asset_id, updates in failed_assets:
+            with self.subTest(asset_id=asset_id):
+                failed = needs_owner_review(asset_id, updates)
+                rejected = self.request(
+                    f"/api/assets/{failed['id']}/approve",
+                    method="POST",
+                    headers=self.ingress_headers({"If-Match": '"1"'}),
+                )
+                self.assertEqual(rejected.code, 409)
+                current = self.library.get_asset(failed["id"])
+                self.assertFalse(current["enabled"])
+                self.assertEqual(
+                    current["technical_metadata"]["approval_status"],
+                    "needs_review",
+                )
+                self.assertEqual(
+                    current["technical_metadata"]["quality"]["status"],
+                    updates.get("quality", {}).get("status", "valid"),
+                )
+
+    def test_create_server_uses_real_prepared_store_for_deletion_routes(self):
+        root = Path(self.temporary_directory.name) / "real-server"
+        library = AudioLibrary(
+            root / "audio_library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        single = make_asset(library, "custom.sfx.real_server_single", enabled=False)
+        bulk = make_asset(library, "custom.sfx.real_server_bulk", enabled=False)
+        ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        headers = {"X-Ingress-Path": ingress}
+
+        with patch.object(engine, "BASE_DIR", str(root)):
+            server = create_server(
+                ("127.0.0.1", 0),
+                library,
+                engine,
+                {"audio_library_management_enabled": True},
+                trusted_proxy_ip="127.0.0.1",
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{server.server_port}{ingress}"
+
+            def request(path, method="GET"):
+                request = urllib.request.Request(
+                    base_url + path,
+                    headers=headers,
+                    method=method,
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        return BufferedResponse(response.status, response.read())
+                except urllib.error.HTTPError as error:
+                    try:
+                        return BufferedResponse(error.code, error.read())
+                    finally:
+                        error.close()
+
+            try:
+                self.assertIsInstance(
+                    server.batch_producer.store,
+                    prepared_adventures.PreparedAdventureStore,
+                )
+                self.assertIsNotNone(server.mobile_application)
+                self.assertIsInstance(
+                    server.mobile_application._store(),
+                    prepared_adventures.PreparedAdventureStore,
+                )
+                eligibility = request(
+                    "api/audio-library/recordings/unused-disabled"
+                )
+                self.assertEqual(eligibility.code, 200)
+                self.assertEqual(
+                    json.loads(eligibility.read())["eligible_count"],
+                    2,
+                )
+
+                single_result = request(
+                    f"api/assets/{single['id']}?revision={single['revision']}",
+                    method="DELETE",
+                )
+                self.assertEqual(single_result.code, 200)
+                self.assertTrue(json.loads(single_result.read())["deleted"])
+
+                bulk_result = request(
+                    "api/audio-library/recordings/unused-disabled?expected_count=1",
+                    method="DELETE",
+                )
+                self.assertEqual(bulk_result.code, 200)
+                self.assertEqual(json.loads(bulk_result.read())["deleted_count"], 1)
+                self.assertIsNone(library.get_asset(single["id"]))
+                self.assertIsNone(library.get_asset(bulk["id"]))
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+                server.server_close()
+
+    def test_recording_status_filters_match_the_visible_status_pill(self):
+        disabled = make_asset(
+            self.library,
+            "custom.sfx.status_disabled",
+            enabled=False,
+        )
+        needs_review = make_asset(
+            self.library,
+            "custom.sfx.status_review",
+            enabled=False,
+        )
+        catalog = self.library._catalog()
+        stored = next(
+            item
+            for item in catalog["assets"]
+            if item["id"] == needs_review["id"]
+        )
+        stored["technical_metadata"]["approval_status"] = "needs_review"
+        stored["revisions"][-1]["technical_metadata"] = dict(
+            stored["technical_metadata"]
+        )
+        self.library._write_catalog(catalog)
+
+        disabled_response = self.request(
+            "/api/assets?status=disabled",
+            headers=self.ingress_headers(),
+        )
+        review_response = self.request(
+            "/api/assets?status=needs_review",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(disabled_response.code, 200)
+        self.assertEqual(review_response.code, 200)
+        self.assertEqual(
+            [item["id"] for item in json.loads(disabled_response.read())],
+            [disabled["id"]],
+        )
+        self.assertEqual(
+            [item["id"] for item in json.loads(review_response.read())],
+            [needs_review["id"]],
+        )
 
 
 if __name__ == "__main__":

@@ -1971,6 +1971,12 @@ class PreparedAdventureStore:
 
         self.root.mkdir(parents=True, exist_ok=True)
         with self._locked():
+            _validate_shared_assets(
+                adventure,
+                self.shared_asset_resolver,
+                adventure_id,
+                revision,
+            )
             registry = self._read_registry()
             existing = registry["adventures"].get(adventure_id)
             if existing is not None:

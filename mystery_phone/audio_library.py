@@ -2,6 +2,7 @@
 
 import hashlib
 import copy
+import errno
 from functools import lru_cache
 import io
 import json
@@ -179,6 +180,14 @@ class AudioStorageLow(AudioLibraryError):
 
 class AudioLibraryConflict(AudioLibraryError):
     """A concurrent catalogue edit made the requested update stale."""
+
+
+class AudioLibraryDeletionError(AudioLibraryError):
+    """A permanent deletion failed, optionally after its catalogue commit."""
+
+    def __init__(self, message, *, committed=False):
+        self.committed = committed
+        super().__init__(message)
 
 
 def _sha256(data):
@@ -2697,6 +2706,251 @@ class AudioLibrary:
             self._write_catalog(catalog)
             return json.loads(json.dumps(updated))
 
+    def approve_asset(self, asset_id, expected_metadata_revision=None):
+        with self._lock:
+            catalog = self._catalog()
+            index = next(
+                (i for i, asset in enumerate(catalog["assets"]) if asset["id"] == asset_id),
+                None,
+            )
+            if index is None:
+                raise AudioLibraryError("The requested asset does not exist.")
+            old_asset = catalog["assets"][index]
+            if (
+                expected_metadata_revision is not None
+                and expected_metadata_revision != old_asset["metadata_revision"]
+            ):
+                raise AudioLibraryConflict(
+                    "This recording changed in another session. Reload it before approving."
+                )
+            technical = old_asset.get("technical_metadata", {})
+            if not isinstance(technical, dict):
+                raise AudioQualityError(
+                    "This recording has no verified telephone-quality details and cannot be approved."
+                )
+            quality = technical.get("quality", {})
+            if not isinstance(quality, dict):
+                raise AudioQualityError(
+                    "This recording has invalid telephone-quality details and cannot be approved."
+                )
+            if technical.get("approval_status") != "needs_review":
+                raise AudioLibraryConflict(
+                    "This recording is no longer waiting for approval. Reload it before continuing."
+                )
+            quality_status = quality.get("status")
+            quality_is_approvable = (
+                quality_status == "valid"
+                or (
+                    isinstance(quality_status, str)
+                    and quality_status.endswith("_review")
+                    and quality_status
+                    not in {
+                        "clipping_review",
+                        "silent_or_near_silent_review",
+                        "failed_review",
+                        "invalid_review",
+                        "unplayable_review",
+                    }
+                )
+            )
+            if (
+                technical.get("validation_status") != "valid"
+                or technical.get("telephone_conversion_status") != "valid"
+                or not quality_is_approvable
+            ):
+                raise AudioQualityError(
+                    "This recording has not passed telephone-quality checks and cannot be approved."
+                )
+
+            updated = dict(old_asset)
+            updated["enabled"] = True
+            updated["metadata_revision"] = old_asset["metadata_revision"] + 1
+            updated["technical_metadata"] = {
+                **technical,
+                "approval_status": "approved",
+            }
+            updated["revisions"] = [
+                dict(revision) for revision in old_asset["revisions"]
+            ]
+            updated["revisions"][-1]["technical_metadata"] = dict(
+                updated["technical_metadata"]
+            )
+            updated["revisions"][-1]["source_provenance"] = (
+                self._source_provenance(updated)
+            )
+            updated["updated_at"] = _now()
+            self._validate_catalog_asset(updated)
+            catalog["assets"][index] = updated
+            self._write_catalog(catalog)
+            return json.loads(json.dumps(updated))
+
+    def delete_asset(self, asset_id, expected_revision):
+        if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
+            raise AudioLibraryError("Asset ID is invalid.")
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise AudioLibraryError("Asset revision is invalid.")
+
+        with self._lock:
+            catalog = self._catalog()
+            index = next(
+                (i for i, asset in enumerate(catalog["assets"]) if asset["id"] == asset_id),
+                None,
+            )
+            if index is None:
+                raise AudioLibraryError("The requested asset does not exist.")
+            asset = catalog["assets"][index]
+            if asset["revision"] != expected_revision:
+                raise AudioLibraryConflict(
+                    "This recording changed in another session. Reload it before deleting."
+                )
+            if asset_id.startswith("core_foley."):
+                raise AudioLibraryDeletionError(
+                    "Built-in sound effects can be disabled but not permanently deleted."
+                )
+
+            asset_paths = set()
+            remaining_paths = set()
+            for asset_index, catalogue_asset in enumerate(catalog["assets"]):
+                references = asset_paths if asset_index == index else remaining_paths
+                for revision in catalogue_asset["revisions"]:
+                    for field in ("file_reference", "telephone_file_reference"):
+                        references.add(self._safe_path(revision[field]))
+
+            paths_to_stage = sorted(asset_paths - remaining_paths, key=os.fspath)
+            stage_directory = Path(
+                tempfile.mkdtemp(prefix=".delete-", dir=self.root / "temporary")
+            )
+            staged = []
+
+            def restore_staged_files():
+                failures = []
+                for original, staged_path in reversed(staged):
+                    if not staged_path.exists():
+                        continue
+                    try:
+                        original.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(staged_path, original)
+                    except OSError as error:
+                        failures.append(type(error).__name__)
+                try:
+                    stage_directory.rmdir()
+                except OSError:
+                    pass
+                return failures
+
+            try:
+                for path in paths_to_stage:
+                    if not path.exists():
+                        continue
+                    if not path.is_file():
+                        raise OSError("A recording file reference is not a regular file.")
+                    staged_path = stage_directory / f"{len(staged):04d}.audio"
+                    os.replace(path, staged_path)
+                    staged.append((path, staged_path))
+            except OSError as error:
+                restore_failures = restore_staged_files()
+                detail = (
+                    " Some staged files could not be restored; preserve the audio "
+                    "library and check the Support Report."
+                    if restore_failures
+                    else " The catalogue entry and recording were left unchanged."
+                )
+                raise AudioLibraryDeletionError(
+                    "Recording files could not be staged for deletion "
+                    f"({type(error).__name__})." + detail
+                ) from error
+
+            updated_catalog = dict(catalog)
+            updated_catalog["assets"] = [
+                item for item in catalog["assets"] if item["id"] != asset_id
+            ]
+            catalogue_write_error = None
+            try:
+                self._write_catalog(updated_catalog)
+            except OSError as error:
+                try:
+                    catalog_after_write = self._read_catalog()
+                except AudioLibraryError:
+                    restore_failures = restore_staged_files()
+                    detail = (
+                        " Staged files could not all be restored; preserve the "
+                        "audio library and check the Support Report."
+                        if restore_failures
+                        else ""
+                    )
+                    raise AudioLibraryDeletionError(
+                        "The catalogue update failed "
+                        f"({type(error).__name__}) and its final state could not be verified."
+                        + detail
+                    ) from error
+                if any(item["id"] == asset_id for item in catalog_after_write["assets"]):
+                    restore_failures = restore_staged_files()
+                    detail = (
+                        " Staged files could not all be restored; preserve the "
+                        "audio library and check the Support Report."
+                        if restore_failures
+                        else " The recording remains in the catalogue."
+                    )
+                    raise AudioLibraryDeletionError(
+                        "The catalogue could not be updated "
+                        f"({type(error).__name__})." + detail
+                    ) from error
+                catalogue_write_error = error
+
+            cleanup_errors = []
+            for _, staged_path in staged:
+                try:
+                    staged_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    cleanup_errors.append(type(error).__name__)
+            for original in paths_to_stage:
+                base_directory = next(
+                    (
+                        base
+                        for base in (
+                            self.root / "masters",
+                            self.root / "telephone",
+                        )
+                        if original.is_relative_to(base)
+                    ),
+                    None,
+                )
+                if base_directory is None:
+                    continue
+                parent = original.parent
+                while parent != base_directory:
+                    try:
+                        parent.rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                            break
+                        cleanup_errors.append(type(error).__name__)
+                        break
+                    parent = parent.parent
+            try:
+                stage_directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cleanup_errors.append(type(error).__name__)
+
+            if catalogue_write_error is not None:
+                cleanup_errors.append(
+                    f"catalogue_sync:{type(catalogue_write_error).__name__}"
+                )
+            if cleanup_errors:
+                raise AudioLibraryDeletionError(
+                    "The recording was removed from the catalogue, but file cleanup or catalogue durability could not be confirmed "
+                    f"({', '.join(sorted(set(cleanup_errors)))}). "
+                    "Restart the BooMyers add-on and check the Support Report.",
+                    committed=True,
+                )
+            return json.loads(json.dumps(asset))
+
     def disable_asset(self, asset_id, expected_metadata_revision=None):
         return self.update_metadata(
             asset_id,
@@ -3571,6 +3825,7 @@ __all__ = [
     "CORE_FOLEY_ASSET_ID_PATTERN",
     "AudioLibrary",
     "AudioLibraryConflict",
+    "AudioLibraryDeletionError",
     "AudioLibraryError",
     "AudioStorageLow",
     "CATALOG_SCHEMA_VERSION",
