@@ -408,6 +408,19 @@ def re_contains_protected_imitation(value):
     ) is not None
 
 
+def _validated_voice_effect(value, field):
+    if not isinstance(value, str) or value not in audio_mixer.VOICE_EFFECTS:
+        raise BatchProductionError(
+            "voice_effect_invalid",
+            (
+                f"{field} must be one of: "
+                f"{', '.join(audio_mixer.VOICE_EFFECTS)}."
+            ),
+            details={"field": field},
+        )
+    return value
+
+
 def _character_table(adventure):
     characters = adventure.get("characters")
     if not isinstance(characters, list) or not characters:
@@ -435,6 +448,11 @@ def _character_table(adventure):
             raise BatchProductionError(
                 "character_direction_invalid",
                 "A per-character voice direction is invalid.",
+            )
+        if "voice_effect" in entry:
+            _validated_voice_effect(
+                entry["voice_effect"],
+                "case.character_voice_directions.voice_effect",
             )
         key = re.sub(r"[^a-z0-9]+", "", entry["speaker"].casefold())
         if key in directions:
@@ -469,9 +487,16 @@ def _character_table(adventure):
             )
             if supplied_voice is not None:
                 character["voice_id"] = supplied_voice
+            if "voice_effect" in direction_entry:
+                character["voice_effect"] = direction_entry["voice_effect"]
         character_id = character.get("id")
         role = character.get("role")
         voice = character.get("voice_id")
+        if "voice_effect" in character:
+            _validated_voice_effect(
+                character["voice_effect"],
+                f"characters.{character_id or 'unknown'}.voice_effect",
+            )
         if (
             not isinstance(character_id, str)
             or not character_id
@@ -616,7 +641,13 @@ def _case_script(adventure, production, required_events):
             for event_id in audio_events
         })
 
-    def turn(speaker, text, *, field="authored dialogue"):
+    def turn(
+        speaker,
+        text,
+        *,
+        field="authored dialogue",
+        voice_effect=None,
+    ):
         if isinstance(speaker, str):
             matches = [
                 character for character in characters.values()
@@ -635,11 +666,17 @@ def _case_script(adventure, production, required_events):
                 f"{field}.text must contain 1 to 4000 characters.",
                 details={"field": f"{field}.text"},
             )
+        selected_voice_effect = (
+            speaker.get("voice_effect", "none")
+            if voice_effect is None
+            else voice_effect
+        )
         return {
             "speaker_id": speaker["id"],
             "role": speaker["role"],
             "voice_id": speaker["voice_id"],
             "performance_direction": speaker["performance_direction"],
+            "voice_effect": selected_voice_effect,
             "text": text.strip(),
         }
 
@@ -764,12 +801,22 @@ def _case_script(adventure, production, required_events):
                             },
                             next_action=error.next_action,
                         ) from error
-                elif set(item) == {"speaker", "text"}:
+                elif (
+                    {"speaker", "text"}.issubset(item)
+                    and set(item) <= {"speaker", "text", "voice_effect"}
+                ):
+                    voice_effect = None
+                    if "voice_effect" in item:
+                        voice_effect = _validated_voice_effect(
+                            item["voice_effect"],
+                            f"{turn_field}.voice_effect",
+                        )
                     scripts[event_id].append(
                         turn(
                             item.get("speaker"),
                             item.get("text"),
                             field=turn_field,
+                            voice_effect=voice_effect,
                         )
                     )
                 else:
@@ -829,9 +876,11 @@ def _case_script(adventure, production, required_events):
             stage = stages[int(stage_number) - 1]
             lines = [turn(operator_line, stage["hints"][int(hint_number) - 1])]
         elif event_id.startswith("wrong:"):
-            remaining = int(event_id.split(":")[1])
+            attempt_number = int(event_id.split(":")[1])
             reactions = first_stage.get("wrong_reactions", [])
-            reaction_index = max(0, min(len(reactions) - 1, 4 - remaining))
+            reaction_index = max(
+                0, min(len(reactions) - 1, attempt_number - 1)
+            )
             reaction = reactions[reaction_index] if reactions else "The line is quiet for a moment."
             lines = [turn(caller_line, reaction)]
         elif event_id.startswith("correct:"):
@@ -8044,6 +8093,9 @@ class BatchProducer:
 
     def _build_package(self, job, descriptor, products):
         adventure = copy.deepcopy(descriptor["adventure"])
+        adventure["wrong_answer_event_contract"] = (
+            prepared_adventures.WRONG_ANSWER_EVENT_CONTRACT
+        )
         files = {}
         for name, content in products["audio"].items():
             files[name] = content

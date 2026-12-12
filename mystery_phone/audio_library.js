@@ -207,10 +207,13 @@ function refreshCustomSelect(control) {
 
 function setCustomSelectValue(control, values, dispatchChange = false) {
   const requested = Array.isArray(values) ? values.map(String) : [];
-  const allowed = new Set(control._archiveOptions.map((option) => option.value));
-  const selected = requested.filter((value) => (
-    !allowed.size || allowed.has(value)
-  ));
+  const options = control._archiveOptions || [];
+  const selected = requested.map((value) => {
+    const option = options.find((candidate) => (
+      candidate.value === value || candidate.aliases?.includes(value)
+    ));
+    return options.length ? option?.value : value;
+  }).filter(Boolean);
   control._archiveValues = control._archiveMultiple
     ? [...new Set(selected)]
     : selected.slice(0, 1);
@@ -239,6 +242,7 @@ function fillOptions(control, items, includeShared = false) {
   options.push(...items.map((item) => ({
     value: String(item.id),
     label: String(item.label || item.name),
+    aliases: Array.isArray(item.aliases) ? item.aliases.map(String) : [],
   })));
   control._archiveOptions = options;
   control._archivePlaceholder = allLabel;

@@ -1547,7 +1547,7 @@ def validate_private_profile(profile):
             ):
                 raise ValueError("invalid private profile")
         if "profile_id" in cat and cat["profile_id"] not in {
-            "private_cat_a", "private_cat_b"
+            "private_cat_a", "private_cat_b", "cat_a", "cat_b"
         }:
             raise ValueError("invalid private profile")
 
@@ -1692,7 +1692,9 @@ def _private_profile_character_ids(profile):
     for cat in cats[:len(profile_ids)]:
         if not isinstance(cat, dict):
             continue
-        profile_id = cat.get("profile_id")
+        profile_id = creative_resources.canonical_character_profile_id(
+            cat.get("profile_id")
+        )
         if profile_id not in profile_ids:
             profile_id = next(
                 (candidate for candidate in profile_ids if candidate not in available),
@@ -5550,6 +5552,8 @@ def _validate_prepared_pending_transition(state, pending):
             or not re.fullmatch(r"\d{4}", pending["action_code"])
             or type(remaining) is not int
             or remaining < 1
+            or type(state.get("max_lives")) is not int
+            or state["max_lives"] < remaining
         ):
             expected_updates = None
         elif remaining == 1:
@@ -5561,7 +5565,9 @@ def _validate_prepared_pending_transition(state, pending):
                 "terminal_reason": "lives_exhausted",
             }
         else:
-            expected_event = f"wrong:{remaining - 1}"
+            expected_event = (
+                f"wrong:{state['max_lives'] - remaining + 1}"
+            )
             expected_updates = {"lives_left": remaining - 1}
     elif action == "hint":
         hints = stages[stage_index].get("hints", [])
@@ -11178,7 +11184,10 @@ def _handle_prepared_dial(raw_code, output_wav):
                     "terminal_completed_at": _utc_now(),
                 }
             else:
-                event_id = f"wrong:{next_lives}"
+                wrong_attempt = (
+                    state["max_lives"] - state["lives_left"] + 1
+                )
+                event_id = f"wrong:{wrong_attempt}"
                 updates = {"lives_left": next_lives}
             try:
                 _begin_gameplay_transition(

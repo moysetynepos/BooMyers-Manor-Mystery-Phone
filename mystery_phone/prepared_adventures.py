@@ -56,7 +56,9 @@ _OPTIONAL_TOP_LEVEL = {
     "season",
     "episode",
     "collection",
+    "wrong_answer_event_contract",
 }
+WRONG_ANSWER_EVENT_CONTRACT = "attempt_numbered_v1"
 _ALLOWED_ROOT_FILES = {"manifest.json", "adventure.json"}
 _ALLOWED_DIRECTORIES = {"audio", "artwork", "sources", "masters"}
 _ALLOWED_SOURCE_SUFFIXES = {".csv", ".json", ".md", ".txt"}
@@ -922,6 +924,19 @@ def _validate_metadata(adventure):
             field="adventure.json",
             expected=", ".join(sorted(_REQUIRED_TOP_LEVEL)),
             actual="missing or unexpected fields",
+            affected_file="adventure.json",
+        )
+    if (
+        "wrong_answer_event_contract" in adventure
+        and adventure["wrong_answer_event_contract"]
+        != WRONG_ANSWER_EVENT_CONTRACT
+    ):
+        raise PreparedAdventureError(
+            "wrong_answer_event_contract_invalid",
+            "The wrong-answer playback event contract is not supported.",
+            field="wrong_answer_event_contract",
+            expected=WRONG_ANSWER_EVENT_CONTRACT,
+            actual="invalid event contract",
             affected_file="adventure.json",
         )
     adventure_id = adventure.get("adventure_id")
@@ -2311,7 +2326,23 @@ class PreparedAdventureStore:
         revision_root, manifest, adventure = self._read_installed_adventure(
             adventure_id, revision, version
         )
-        event = adventure.get("playback_events", {}).get(event_id)
+        resolved_event_id = event_id
+        wrong_attempt = re.fullmatch(r"wrong:([1-9][0-9]*)", event_id)
+        if (
+            wrong_attempt
+            and adventure.get("wrong_answer_event_contract")
+            != WRONG_ANSWER_EVENT_CONTRACT
+        ):
+            attempt_number = int(wrong_attempt.group(1))
+            legacy_wrong_count = sum(
+                item.startswith("wrong:")
+                for item in required_playback_events(adventure["case"])
+            )
+            if 1 <= attempt_number <= legacy_wrong_count:
+                resolved_event_id = (
+                    f"wrong:{legacy_wrong_count - attempt_number + 1}"
+                )
+        event = adventure.get("playback_events", {}).get(resolved_event_id)
         if not isinstance(event, dict):
             raise PreparedAdventureError(
                 "playback_event_missing",

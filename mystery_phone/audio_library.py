@@ -3235,8 +3235,17 @@ class AudioLibrary:
             return False
         if asset["themes"] and theme_id not in asset["themes"]:
             return False
-        if asset["characters"] and not set(asset["characters"]).intersection(character_ids):
-            return False
+        if asset["characters"]:
+            asset_characters = {
+                creative_resources.canonical_character_picker_id(character)
+                for character in asset["characters"]
+            }
+            selected_characters = {
+                creative_resources.canonical_character_picker_id(character)
+                for character in character_ids
+            }
+            if not asset_characters.intersection(selected_characters):
+                return False
         if asset["interpretations"] and interpretation_id not in asset["interpretations"]:
             return False
         return True
