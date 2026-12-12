@@ -4573,6 +4573,133 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertTrue(calibrated["enabled"])
 
+    def test_public_phrase_job_marks_deleted_recordings_without_breaking_load(self):
+        phrase = self._phrase_spec(
+            slug="deleted-review-phrase",
+            title="Deleted Review Phrase",
+            spoken_text="A phrase removed from the Sound Archive.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_reusable_voice_phrase(
+            plan_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        self.library.delete_asset(asset["id"], asset["revision"])
+
+        public_job = self.producer._public_phrase_batch_job({
+            "job_id": "33333333333333333333333333333333",
+            "status": "needs_review",
+            "items": [{
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "metadata_revision": asset["metadata_revision"],
+                "status": "needs_review",
+            }],
+        })
+
+        removed = public_job["items"][0]
+        self.assertEqual(removed["status"], "deleted")
+        self.assertEqual(removed["approval_status"], "deleted")
+        self.assertFalse(removed["enabled"])
+        self.assertIsNone(removed["metadata_revision"])
+        self.assertNotIn("audio_endpoint", removed)
+        self.assertNotIn("disable_endpoint", removed)
+
+    def test_public_phrase_job_requires_revision_only_for_existing_review_asset(self):
+        phrase = self._phrase_spec(
+            slug="missing-review-revision",
+            title="Missing Review Revision",
+            spoken_text="An existing review phrase.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_reusable_voice_phrase(
+            plan_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        invalid_asset = dict(asset, metadata_revision=None)
+
+        with patch.object(self.library, "get_asset", return_value=invalid_asset):
+            with self.assertRaises(BatchProductionError) as missing_revision:
+                self.producer._public_phrase_batch_job({
+                    "job_id": "44444444444444444444444444444444",
+                    "status": "needs_review",
+                    "items": [{
+                        "asset_id": asset["id"],
+                        "revision": asset["revision"],
+                        "status": "needs_review",
+                    }],
+                })
+        self.assertEqual(
+            missing_revision.exception.code,
+            "phrase_review_revision_unavailable",
+        )
+
+    def test_public_phrase_job_syncs_approved_live_archive_state(self):
+        phrase = self._phrase_spec(
+            slug="approved-live-review-phrase",
+            title="Approved Live Review Phrase",
+            spoken_text="A review phrase approved in the Sound Archive.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_recording(
+            plan_item["asset_id"],
+            _test_wav(amplitude=32700),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        self.assertEqual(
+            asset["technical_metadata"]["approval_status"],
+            "needs_review",
+        )
+        self.assertFalse(asset["enabled"])
+        approved = self.library.approve_asset(
+            asset["id"],
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        self.assertEqual(approved["technical_metadata"]["approval_status"], "approved")
+        self.assertTrue(approved["enabled"])
+
+        public_job = self.producer._public_phrase_batch_job({
+            "job_id": "55555555555555555555555555555555",
+            "status": "needs_review",
+            "items": [{
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "metadata_revision": asset["metadata_revision"],
+                "status": "needs_review",
+                "approval_status": "needs_review",
+                "enabled": False,
+            }],
+        })
+
+        live_item = public_job["items"][0]
+        self.assertEqual(live_item["status"], "completed")
+        self.assertEqual(live_item["approval_status"], "approved")
+        self.assertTrue(live_item["enabled"])
+        self.assertTrue(live_item["disable_endpoint"])
+
     def test_phrase_calibration_keeps_clipped_silent_and_unplayable_audio_blocked(self):
         phrase = self._phrase_spec(
             slug="damaged-calibration-source",
@@ -4600,37 +4727,6 @@ class BatchProducerTests(unittest.TestCase):
         self.assertFalse(clipped["enabled"])
         self.assertGreater(clipped_quality["source_clipped_fraction"], 0.001)
         self.assertIn(clipped_quality["status"], {"clipping", "clipping_review"})
-        public_review_job = self.producer._public_phrase_batch_job({
-            "job_id": "33333333333333333333333333333333",
-            "status": "needs_review",
-            "items": [{
-                "asset_id": clipped["id"],
-                "revision": clipped["revision"],
-                "metadata_revision": None,
-                "status": "needs_review",
-            }],
-        })
-        self.assertIs(
-            type(public_review_job["items"][0]["metadata_revision"]),
-            int,
-        )
-        self.assertGreaterEqual(
-            public_review_job["items"][0]["metadata_revision"],
-            1,
-        )
-        with self.assertRaises(BatchProductionError) as missing_revision:
-            self.producer._public_phrase_batch_job({
-                "job_id": "44444444444444444444444444444444",
-                "status": "needs_review",
-                "items": [{
-                    "asset_id": "operator.opening.generic.missing",
-                    "status": "needs_review",
-                }],
-            })
-        self.assertEqual(
-            missing_revision.exception.code,
-            "phrase_review_revision_unavailable",
-        )
         with self.assertRaises(audio_library.AudioQualityError):
             self.library.approve_asset(
                 clipped["id"],

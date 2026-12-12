@@ -4385,7 +4385,9 @@
         item.enabled === true && item.approval_status !== "needs_review"
       )).length;
       const reviewCount = items.filter((item) => (
-        item.approval_status === "needs_review" || item.status === "needs_review"
+        item.approval_status
+          ? item.approval_status === "needs_review"
+          : item.status === "needs_review"
       )).length;
       panel.append(
         statusRow(
@@ -4445,7 +4447,10 @@
           player.setAttribute("aria-label", `Play reusable phrase ${item.title}`);
           result.append(player);
         }
-        if (item.approval_status === "needs_review" || item.status === "needs_review") {
+        const waitingForReview = item.approval_status
+          ? item.approval_status === "needs_review"
+          : item.status === "needs_review";
+        if (waitingForReview) {
           result.append(button(
             "Approve & Enable",
             "button-primary button-wide",

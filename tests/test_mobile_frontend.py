@@ -312,6 +312,13 @@ const context = {
       enabled: false,
       metadata_revision: 4,
       audio_endpoint: "api/assets/voice.greeting/telephone",
+    }, {
+      title: "Deleted phrase",
+      status: "deleted",
+      asset_id: "voice.removed",
+      approval_status: "deleted",
+      enabled: false,
+      metadata_revision: null,
     }],
   },
   voicePhraseBatchRecentJobs: [],
@@ -384,7 +391,7 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
   );
   const reviewDrawer = drawers.find((element) =>
     element.children.some((child) =>
-      child.textContent === "Review recorded phrases (1)"
+      child.textContent === "Review recorded phrases (2)"
     )
   );
   assert.ok(plannedDrawer);
@@ -392,6 +399,25 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
   assert.ok(tree.some((element) =>
     element.tagName === "button" && element.textContent === "Approve & Enable"
   ));
+  assert.ok(tree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 1"
+  ));
+  assert.ok(tree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 0"
+  ));
+  const deletedCard = tree.find((element) =>
+    element.className === "audition-recording phrase-review-card"
+    && element.children.some((child) =>
+      child.textContent === "Deleted phrase · deleted"
+    )
+  );
+  assert.ok(deletedCard);
+  assert.equal(walk(deletedCard).some((element) =>
+    element.tagName === "button"
+    && ["Approve & Enable", "Disable"].includes(element.textContent)
+  ), false);
   const approveIndex = tree.findIndex((element) =>
     element.textContent === "Approve up to 1 paid voice recordings."
   );
@@ -441,6 +467,25 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
   assert.ok(updatedTree.some((element) =>
     element.tagName === "button" && element.textContent === "Disable"
   ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 0"
+  ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 1"
+  ));
+  const updatedDeletedCard = updatedTree.find((element) =>
+    element.className === "audition-recording phrase-review-card"
+    && element.children.some((child) =>
+      child.textContent === "Deleted phrase · deleted"
+    )
+  );
+  assert.ok(updatedDeletedCard);
+  assert.equal(walk(updatedDeletedCard).some((element) =>
+    element.tagName === "button"
+    && ["Approve & Enable", "Disable"].includes(element.textContent)
+  ), false);
   assert.equal(updatedTree.some((element) =>
     element.textContent === "Opening greeting · needs_review"
   ), false);
