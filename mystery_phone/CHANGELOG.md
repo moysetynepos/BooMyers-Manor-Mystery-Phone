@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.42
+
+- Make Sound Archive catalogue and attribution exports viewable and copyable in mobile WebViews, and add an in-app history export fallback.
+
 ## 0.1.41
 
 - Add approved ElevenLabs Sound Effects v3 batch creation, save generated

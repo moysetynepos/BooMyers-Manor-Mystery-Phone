@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 JAVASCRIPT = (ROOT / "mystery_phone" / "boomyers.js").read_text(
     encoding="utf-8"
 )
+MAIN_HTML = (ROOT / "mystery_phone" / "boomyers.html").read_text(
+    encoding="utf-8"
+)
 STYLESHEET = (ROOT / "mystery_phone" / "boomyers.css").read_text(
     encoding="utf-8"
 )
@@ -35,6 +38,21 @@ def _function_source(name):
     )
     end = start.end() + following.start() if following else len(JAVASCRIPT)
     return JAVASCRIPT[start.start():end]
+
+
+def _archive_function_source(name):
+    start = re.search(
+        rf"(?m)^(?:async )?function {re.escape(name)}\(",
+        ARCHIVE_JAVASCRIPT,
+    )
+    if not start:
+        raise AssertionError(f"Could not find Sound Archive function {name}.")
+    following = re.search(
+        r"(?m)^(?:async )?function [A-Za-z_$][\w$]*\(",
+        ARCHIVE_JAVASCRIPT[start.end():],
+    )
+    end = start.end() + following.start() if following else len(ARCHIVE_JAVASCRIPT)
+    return ARCHIVE_JAVASCRIPT[start.start():end]
 
 
 class MobileFrontendTests(unittest.TestCase):
@@ -79,6 +97,24 @@ class MobileFrontendTests(unittest.TestCase):
             ARCHIVE_HTML.index("Export Sound Archive Catalogue (JSON)"),
             ARCHIVE_HTML.index("Browse recordings"),
         )
+        self.assertIn(
+            'href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json"',
+            ARCHIVE_HTML,
+        )
+        self.assertIn('id="view-catalogue-button"', ARCHIVE_HTML)
+        self.assertIn('id="view-attributions-button"', ARCHIVE_HTML)
+        self.assertIn(
+            'href="../api/attributions.csv" download="audio-library-attributions.csv"',
+            ARCHIVE_HTML,
+        )
+        self.assertIn('class="application-dialog"', ARCHIVE_HTML)
+        self.assertIn('byId("view-catalogue-button").addEventListener', ARCHIVE_JAVASCRIPT)
+        self.assertIn('byId("view-attributions-button").addEventListener', ARCHIVE_JAVASCRIPT)
+        self.assertIn('"api/audio-library/catalogue.json"', ARCHIVE_JAVASCRIPT)
+        self.assertIn('"api/attributions.csv"', ARCHIVE_JAVASCRIPT)
+        self.assertIn("textarea.readOnly = true", ARCHIVE_JAVASCRIPT)
+        self.assertIn('makeAction("Copy"', ARCHIVE_JAVASCRIPT)
+        self.assertIn('makeAction("Select All"', ARCHIVE_JAVASCRIPT)
         self.assertLess(
             ARCHIVE_HTML.index("Import &amp; Transfer Tools"),
             ARCHIVE_HTML.index("Bulk transfer from Windows"),
@@ -140,6 +176,161 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn("overflow-wrap: anywhere", STYLESHEET)
         self.assertIn("word-break: break-word", STYLESHEET)
         self.assertIn("phrase-asset-id", JAVASCRIPT)
+
+    def test_all_frontend_download_sources_avoid_unsupported_apis_and_controls(self):
+        frontend = "\n".join((
+            JAVASCRIPT,
+            ARCHIVE_JAVASCRIPT,
+            MAIN_HTML,
+            ARCHIVE_HTML,
+        ))
+        self.assertNotRegex(
+            frontend,
+            r"\bURL\.createObjectURL\s*\(|\bnew\s+Blob\s*\(|"
+            r"\bresponse\.blob\s*\(",
+        )
+        self.assertNotRegex(
+            frontend,
+            r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
+        )
+        self.assertNotRegex(
+            frontend,
+            r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(",
+        )
+        self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
+        self.assertIn("#b69a61", STYLESHEET)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_sound_archive_exports_render_copyable_dialog_controls_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.children = [];
+    this.attributes = {};
+    this.handlers = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.open = false;
+  }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(name, handler) { this.handlers[name] = handler; }
+  focus() { this.focused = true; }
+  select() { this.selected = true; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const elements = new Map();
+const archiveDialog = new Element("dialog");
+const requests = [];
+let copied = "";
+let blockClipboard = false;
+const context = {
+  document: {
+    createElement: (tagName) => new Element(tagName),
+  },
+  navigator: {
+    clipboard: {
+      async writeText(text) {
+        if (blockClipboard) throw new Error("Clipboard permission denied.");
+        copied = text;
+      },
+    },
+  },
+  archiveDialog,
+  byId(id) {
+    if (!elements.has(id)) elements.set(id, new Element("div"));
+    return elements.get(id);
+  },
+  setArchiveDialogIcon() {},
+  async request(path) {
+    requests.push(path);
+    if (path === "api/audio-library/catalogue.json") {
+      return { schema_version: 1, recordings: [{ asset_id: "shared.clock.chime" }] };
+    }
+    return "asset_id,title\nshared.clock.chime,Clock Chime\n";
+  },
+  showStatus(message, isError) {
+    context.status = { message, isError };
+  },
+};
+vm.createContext(context);
+for (const source of [
+  __ARCHIVE_DIALOG__,
+  __VIEW_TEXT_EXPORT__,
+  __VIEW_CATALOGUE__,
+  __VIEW_ATTRIBUTIONS__,
+]) {
+  vm.runInContext(source, context);
+}
+(async () => {
+  await context.viewCatalogueExport();
+  assert.equal(requests[0], "api/audio-library/catalogue.json");
+  assert.equal(context.byId("archive-dialog-title").textContent, "Sound Archive Catalogue");
+  const content = context.byId("archive-dialog-content");
+  const textarea = content.children.find((child) => child.tagName === "textarea");
+  assert.equal(textarea.readOnly, true);
+  assert.match(textarea.value, /"asset_id": "shared\.clock\.chime"/);
+  const actions = context.byId("archive-dialog-actions").children;
+  assert.deepEqual(actions.map((button) => button.textContent), ["Copy", "Select All", "Close"]);
+  await actions[0].handlers.click();
+  assert.equal(copied, textarea.value);
+  actions[1].handlers.click();
+  assert.equal(textarea.selected, true);
+
+  actions[2].handlers.click();
+  await context.viewAttributionExport();
+  assert.equal(requests[1], "api/attributions.csv");
+  assert.equal(context.byId("archive-dialog-title").textContent, "Sound Archive Attribution Report");
+  const csv = context.byId("archive-dialog-content").children
+    .find((child) => child.tagName === "textarea");
+  assert.equal(csv.readOnly, true);
+  assert.match(csv.value, /^asset_id,title/m);
+  blockClipboard = true;
+  const copyButton = context.byId("archive-dialog-actions").children[0];
+  await copyButton.handlers.click();
+  assert.equal(csv.selected, true);
+  assert.match(
+    context.byId("archive-dialog-content").children[1].textContent,
+    /Automatic copying is unavailable/,
+  );
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__ARCHIVE_DIALOG__",
+            json.dumps(_archive_function_source("openTextExportDialog")),
+        )
+        source = source.replace(
+            "__VIEW_TEXT_EXPORT__",
+            json.dumps(_archive_function_source("viewTextExport")),
+        )
+        source = source.replace(
+            "__VIEW_CATALOGUE__",
+            json.dumps(_archive_function_source("viewCatalogueExport")),
+        )
+        source = source.replace(
+            "__VIEW_ATTRIBUTIONS__",
+            json.dumps(_archive_function_source("viewAttributionExport")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-archive-export-") as directory:
+            script_path = Path(directory) / "archive-export-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_direct_dial_screen_renders_themed_keypad_and_uses_local_action(self):
         render = _function_source("renderDirectDialKeypad")
@@ -2087,6 +2278,11 @@ vm.runInContext(`${releaseFunction}\n${requestFunction}\n${mediaFunction}`, cont
         self.assertIn("api/prepared-adventures/history-export.json", production)
         self.assertIn("boomyers-adventure-puzzle-history.json", production)
         self.assertIn("Answers, hints, proofs, and story text are never included", production)
+        self.assertIn('"View / Copy History"', production)
+        self.assertIn("viewJsonExport", production)
+        history_view = _function_source("viewJsonExport")
+        self.assertIn("JSON.stringify(report, null, 2)", history_view)
+        self.assertNotIn("Array.isArray(report)", history_view)
 
     def test_answer_and_audio_url_changes_stop_previous_playback(self):
         perform_action = _function_source("performAction")

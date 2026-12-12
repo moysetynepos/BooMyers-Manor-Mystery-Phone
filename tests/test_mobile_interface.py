@@ -319,6 +319,14 @@ class SoundArchiveIngressTests(unittest.TestCase):
             "/api/audio-library/catalogue.json"
         )
         self.assertEqual(status, 200)
+        self.assertEqual(
+            headers["Content-Type"],
+            "application/json; charset=utf-8",
+        )
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="boomyers-sound-archive-catalogue.json"',
+        )
         self.assertEqual(int(headers["Content-Length"]), len(body))
         catalogue = json.loads(body)
         self.assertIn("naming_convention", catalogue)
@@ -343,6 +351,20 @@ class SoundArchiveIngressTests(unittest.TestCase):
             expected_fields.issubset(catalogue["recordings"][0])
         )
         first = catalogue["recordings"][0]
+        self.assertTrue(first["asset_id"])
+
+        status, body, headers = self._get("/api/attributions.csv")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers["Content-Type"],
+            "text/csv; charset=utf-8",
+        )
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="audio-library-attributions.csv"',
+        )
+        self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertTrue(body.removeprefix(b"\xef\xbb\xbf").startswith(b"asset_id,"))
         asset = self.library.get_asset(first["asset_id"])
         self.assertEqual(first["revision"], asset["revision"])
 

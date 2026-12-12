@@ -744,6 +744,22 @@
     }
   }
 
+  async function viewJsonExport(path, title) {
+    try {
+      const report = await api(path);
+      if (report === null || typeof report !== "object") {
+        throw new Error("The requested export was not valid JSON data.");
+      }
+      showReportDialog(JSON.stringify(report, null, 2), title);
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The export could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
   function reportActionRow(downloadControl, path, title, options = {}) {
     const actions = node("div", "report-actions");
     actions.append(
@@ -3602,10 +3618,15 @@
         "body-copy",
         "Download spoiler-free adventure and puzzle-style history. Answers, hints, proofs, and story text are never included.",
       ),
-      downloadLink(
-        "Export Adventure & Puzzle History (JSON)",
+      reportActionRow(
+        downloadLink(
+          "Export Adventure & Puzzle History (JSON)",
+          "api/prepared-adventures/history-export.json",
+          "boomyers-adventure-puzzle-history.json",
+        ),
         "api/prepared-adventures/history-export.json",
-        "boomyers-adventure-puzzle-history.json",
+        "Adventure & Puzzle History",
+        { viewLabel: "View / Copy History", viewReport: viewJsonExport },
       ),
     );
     tools.append(historyExport);
