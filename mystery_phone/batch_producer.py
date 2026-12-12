@@ -3608,6 +3608,22 @@ class BatchProducer:
                 item["approval_status"] = asset.get(
                     "technical_metadata", {}
                 ).get("approval_status")
+            if (
+                item.get("status") == "needs_review"
+                and (
+                    type(item.get("metadata_revision")) is not int
+                    or item["metadata_revision"] < 1
+                )
+            ):
+                raise BatchProductionError(
+                    "phrase_review_revision_unavailable",
+                    "A phrase waiting for review has no valid Sound Archive revision.",
+                    stage="phrase_job_read",
+                    next_action=(
+                        "Refresh the Sound Archive and inspect the saved phrase "
+                        "before approving it."
+                    ),
+                )
             if item.get("asset_id") and type(item.get("revision")) is int:
                 item["audio_endpoint"] = (
                     f"api/assets/{item['asset_id']}/telephone"

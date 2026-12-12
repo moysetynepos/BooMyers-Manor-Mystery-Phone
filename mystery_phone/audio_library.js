@@ -1327,8 +1327,17 @@ async function refreshCollectionPlan() {
 async function loadCollections() {
   try {
     collections = await request("api/preparations/collections");
-    fillOptions(byId("collection-select"), collections);
-    if (collections.length) await refreshCollectionPlan();
+    const picker = byId("collection-select");
+    fillOptions(picker, collections);
+    if (
+      collections.length
+      && !collections.some((collection) => (
+        String(collection.id) === picker.value
+      ))
+    ) {
+      setCustomSelectValue(picker, [String(collections[0].id)]);
+    }
+    if (picker.value) await refreshCollectionPlan();
   } catch (error) {
     showStatus(error.message, true);
   }

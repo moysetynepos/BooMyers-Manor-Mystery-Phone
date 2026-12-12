@@ -4732,9 +4732,13 @@
         throw new Error("The Sound Archive did not confirm that the phrase was approved and enabled.");
       }
       item.enabled = true;
+      item.status = "completed";
       item.metadata_revision = approved.metadata_revision;
       item.approval_status = approved.technical_metadata?.approval_status;
       item.quality = approved.technical_metadata?.quality;
+      item.disable_endpoint ||= (
+        `api/assets/${encodeURIComponent(item.asset_id)}/disable`
+      );
     } catch (error) {
       voicePhraseBatchError = formatErrorForDisplay(
         error,

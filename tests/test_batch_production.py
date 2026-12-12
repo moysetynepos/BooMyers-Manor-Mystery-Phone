@@ -65,11 +65,10 @@ def _read_adventure(package_path):
         return json.loads(package.read("adventure.json"))
 
 
-def _test_wav(amplitude=2400):
+def _test_wav(amplitude=2400, frames=2400):
     import math
     import struct
 
-    frames = 2400
     samples = (
         int(amplitude * math.sin(2 * math.pi * 440 * index / 24000))
         for index in range(frames)
@@ -4504,6 +4503,76 @@ class BatchProducerTests(unittest.TestCase):
         ).decode("utf-8")
         self.assertNotIn(phrase["spoken_text"], plan_report)
 
+    def test_clean_hot_master_with_one_telephone_overshoot_sample_auto_approves(self):
+        phrase = self._phrase_spec(
+            slug="single-overshoot-clean-master",
+            title="Single Overshoot Clean Master",
+            spoken_text="Please hold while I connect your call.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        item = descriptor["items"][0]
+        hot_master = _test_wav(amplitude=32700, frames=24000)
+        self.assertEqual(
+            self.library._pcm16_clipped_fraction(
+                hot_master,
+                f"{item['asset_id']}.wav",
+            ),
+            0.0,
+        )
+        inspect_telephone = self.library._inspect_telephone
+        inspections = 0
+
+        def report_single_preview_overshoot(path):
+            nonlocal inspections
+            quality = inspect_telephone(path)
+            inspections += 1
+            if inspections == 1:
+                self.assertEqual(quality["status"], "high_level_review")
+                quality = dict(quality)
+                quality["clipped_fraction"] = round(
+                    1 / quality["sample_count"],
+                    6,
+                )
+                self.assertLessEqual(quality["clipped_fraction"], 0.001)
+            return quality
+
+        with patch.object(
+            self.library,
+            "_inspect_telephone",
+            side_effect=report_single_preview_overshoot,
+        ):
+            calibrated = self.library.add_reusable_voice_phrase(
+                item["asset_id"],
+                hot_master,
+                f"{item['asset_id']}.wav",
+                item["metadata"],
+            )
+
+        self.assertEqual(inspections, 2)
+        self.assertLess(calibrated["technical_metadata"]["telephone_gain_db"], 0)
+        self.assertEqual(
+            calibrated["technical_metadata"]["quality"]["status"],
+            "valid",
+        )
+        self.assertLessEqual(
+            calibrated["technical_metadata"]["quality"]["clipped_fraction"],
+            0.001,
+        )
+        self.assertEqual(
+            calibrated["technical_metadata"]["quality"]["source_clipped_fraction"],
+            0.0,
+        )
+        self.assertEqual(
+            calibrated["technical_metadata"]["approval_status"],
+            "approved",
+        )
+        self.assertTrue(calibrated["enabled"])
+
     def test_phrase_calibration_keeps_clipped_silent_and_unplayable_audio_blocked(self):
         phrase = self._phrase_spec(
             slug="damaged-calibration-source",
@@ -4531,6 +4600,37 @@ class BatchProducerTests(unittest.TestCase):
         self.assertFalse(clipped["enabled"])
         self.assertGreater(clipped_quality["source_clipped_fraction"], 0.001)
         self.assertIn(clipped_quality["status"], {"clipping", "clipping_review"})
+        public_review_job = self.producer._public_phrase_batch_job({
+            "job_id": "33333333333333333333333333333333",
+            "status": "needs_review",
+            "items": [{
+                "asset_id": clipped["id"],
+                "revision": clipped["revision"],
+                "metadata_revision": None,
+                "status": "needs_review",
+            }],
+        })
+        self.assertIs(
+            type(public_review_job["items"][0]["metadata_revision"]),
+            int,
+        )
+        self.assertGreaterEqual(
+            public_review_job["items"][0]["metadata_revision"],
+            1,
+        )
+        with self.assertRaises(BatchProductionError) as missing_revision:
+            self.producer._public_phrase_batch_job({
+                "job_id": "44444444444444444444444444444444",
+                "status": "needs_review",
+                "items": [{
+                    "asset_id": "operator.opening.generic.missing",
+                    "status": "needs_review",
+                }],
+            })
+        self.assertEqual(
+            missing_revision.exception.code,
+            "phrase_review_revision_unavailable",
+        )
         with self.assertRaises(audio_library.AudioQualityError):
             self.library.approve_asset(
                 clipped["id"],

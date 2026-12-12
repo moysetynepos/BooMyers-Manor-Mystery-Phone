@@ -1515,7 +1515,7 @@ class AudioLibrary:
             except (KeyError, TypeError, ValueError):
                 pass
             else:
-                if clipped_fraction == 0:
+                if clipped_fraction <= 0.001:
                     attenuation_db = min(
                         -3.0 - peak_dbfs,
                         -18.0 - rms_dbfs,

@@ -109,6 +109,20 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertRegex(STYLESHEET, r"\.dialog-option\s*\{[^}]*text-decoration:\s*none")
         self.assertNotRegex(
+            ARCHIVE_JAVASCRIPT,
+            r"(?<!\.)\.\s*options\b|\.selectedOptions\b|\bnew\s+Option\b",
+        )
+        load_collections = ARCHIVE_JAVASCRIPT.split(
+            "async function loadCollections()",
+            1,
+        )[1].split("\nfunction ", 1)[0]
+        self.assertIn('fillOptions(picker, collections)', load_collections)
+        self.assertIn(
+            'setCustomSelectValue(picker, [String(collections[0].id)])',
+            load_collections,
+        )
+        self.assertIn("if (picker.value) await refreshCollectionPlan()", load_collections)
+        self.assertNotRegex(
             "\n".join((JAVASCRIPT, ARCHIVE_JAVASCRIPT)),
             r"\b(?:alert|confirm|prompt)\s*\(",
         )
@@ -302,8 +316,21 @@ const context = {
   },
   voicePhraseBatchRecentJobs: [],
   window: { localStorage: { getItem: () => null } },
-  api: async (path) => {
+  api: async (path, options) => {
     apiCalls.push(path);
+    if (path === "api/assets/voice.greeting/approve") {
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["If-Match"], '"4"');
+      return {
+        id: "voice.greeting",
+        enabled: true,
+        metadata_revision: 5,
+        technical_metadata: {
+          approval_status: "approved",
+          quality: { status: "valid" },
+        },
+      };
+    }
     return [];
   },
   card: (title) => new Element("section", "surface-card", title),
@@ -326,15 +353,20 @@ const context = {
   createVoicePhrasePlan: () => {},
   startVoicePhraseBatch: () => {},
   formatErrorForDisplay: (error) => String(error),
-  renderProduction: () => { productionRenders += 1; },
+  renderProduction: () => {
+    productionRenders += 1;
+    app.replaceChildren();
+    vm.runInContext("renderReusableVoicePhraseCard();", context, { timeout: 1000 });
+  },
 };
 vm.createContext(context);
 const renderCard = __RENDER_CARD__;
 const loadLatestJob = __LOAD_LATEST_JOB__;
 const reportActionRow = __REPORT_ACTION_ROW__;
+const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
 (async () => {
   vm.runInContext(
-    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\nrenderReusableVoicePhraseCard();`,
+    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\n${approveVoicePhrase}\nrenderReusableVoicePhraseCard();`,
     context,
     { timeout: 1000 },
   );
@@ -377,6 +409,41 @@ const reportActionRow = __REPORT_ACTION_ROW__;
     && link.href === `api/batch-production/phrase-batches/plans/${context.voicePhraseBatchPlan.plan_hash}/report`
     && link.download === "voice-phrase-plan-abcdef012345.txt"
   ));
+  const phraseItem = context.voicePhraseBatchJob.items[0];
+  const approveButton = tree.find((element) =>
+    element.tagName === "button" && element.textContent === "Approve & Enable"
+  );
+  await approveButton.action();
+  assert.deepEqual(apiCalls, [
+    "api/batch-production/phrase-batches/jobs",
+    "api/assets/voice.greeting/approve",
+  ]);
+  assert.equal(phraseItem.status, "completed");
+  assert.equal(phraseItem.approval_status, "approved");
+  assert.equal(phraseItem.enabled, true);
+  assert.equal(phraseItem.metadata_revision, 5);
+  assert.equal(
+    phraseItem.disable_endpoint,
+    "api/assets/voice.greeting/disable",
+  );
+  const updatedTree = walk(app);
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 0"
+  ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 1"
+  ));
+  assert.equal(updatedTree.some((element) =>
+    element.tagName === "button" && element.textContent === "Approve & Enable"
+  ), false);
+  assert.ok(updatedTree.some((element) =>
+    element.tagName === "button" && element.textContent === "Disable"
+  ));
+  assert.equal(updatedTree.some((element) =>
+    element.textContent === "Opening greeting · needs_review"
+  ), false);
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -391,6 +458,9 @@ const reportActionRow = __REPORT_ACTION_ROW__;
         ).replace(
             "__REPORT_ACTION_ROW__",
             json.dumps(_function_source("reportActionRow")),
+        ).replace(
+            "__APPROVE_VOICE_PHRASE__",
+            json.dumps(_function_source("approveVoicePhrase")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-phrase-render-test-") as directory:
             script_path = Path(directory) / "phrase-render-test.js"
