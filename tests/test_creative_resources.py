@@ -6,13 +6,45 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mystery_phone import creative_resources, engine
+from mystery_phone import audio_library, creative_resources, engine
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class CreativeResourceTests(unittest.TestCase):
+    def test_builtin_character_picker_deduplicates_names_and_keeps_cat_aliases(self):
+        options = creative_resources.character_picker_options()
+        names = [item["name"].casefold() for item in options]
+        identifiers = [item["id"] for item in options]
+
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(identifiers), len(set(identifiers)))
+        self.assertIn("Male Cat", [item["name"] for item in options])
+        self.assertIn("Female Cat", [item["name"] for item in options])
+        self.assertNotIn("Cat A", [item["name"] for item in options])
+        self.assertNotIn("Cat B", [item["name"] for item in options])
+        self.assertEqual(
+            creative_resources.canonical_character_profile_id("cat_a"),
+            "private_cat_a",
+        )
+        self.assertEqual(
+            creative_resources.canonical_character_profile_id("cat_b"),
+            "private_cat_b",
+        )
+        self.assertTrue(audio_library.AudioLibrary._eligible(
+            object(),
+            {
+                "enabled": True,
+                "themes": [],
+                "characters": ["cat_a"],
+                "interpretations": [],
+            },
+            "boomyers_manor_cat_caper",
+            {"private_cat_a"},
+            None,
+        ))
+
     def test_theme_catalogue_preserves_current_codes_and_random_surprise(self):
         expected = {
             "11": "save_santa",

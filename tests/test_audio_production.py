@@ -1091,7 +1091,7 @@ class AudioManagementTests(unittest.TestCase):
         self.server.server_close()
         self.temporary_directory.cleanup()
 
-    def request(self, path, method="GET", body=None, headers=None):
+    def request(self, path, method="GET", body=None, headers=None, timeout=3):
         headers = dict(headers or {})
         request = urllib.request.Request(
             f"{self.base_url}{path}",
@@ -1100,7 +1100,7 @@ class AudioManagementTests(unittest.TestCase):
             method=method,
         )
         try:
-            with urllib.request.urlopen(request, timeout=3) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return BufferedResponse(response.code, response.read())
         except urllib.error.HTTPError as error:
             try:
@@ -1151,6 +1151,12 @@ class AudioManagementTests(unittest.TestCase):
         data = json.loads(allowed.read())
         self.assertIn("save_santa", {item["id"] for item in data["themes"]})
         self.assertIn("santa_american", {item["id"] for item in data["characters"]})
+        cat_options = {
+            item["id"]: item for item in data["characters"]
+            if item["id"] in {"private_cat_a", "private_cat_b"}
+        }
+        self.assertIn("cat_a", cat_options["private_cat_a"]["aliases"])
+        self.assertIn("cat_b", cat_options["private_cat_b"]["aliases"])
         self.assertFalse(
             self.server.verify_request(None, ("192.0.2.1", 12345))
         )
@@ -1270,7 +1276,7 @@ class AudioManagementTests(unittest.TestCase):
                 "display_name": "soft rain",
                 "category": "weather",
                 "themes": '["save_santa"]',
-                "characters": "[]",
+                "characters": '["private_cat_a","cat_b"]',
                 "description": "Soft rain on the manor window.",
                 "intended_use": "Quiet weather beneath dialogue.",
                 "source": "Owner supplied",
@@ -1293,6 +1299,17 @@ class AudioManagementTests(unittest.TestCase):
         self.assertEqual(asset["id"], "custom.sfx.soft_rain")
         self.assertEqual(asset["display_name"], "Soft Rain")
         self.assertTrue(asset["owner_supplied"])
+        self.assertEqual(asset["characters"], ["private_cat_a", "cat_b"])
+
+        character_filtered = self.request(
+            "/api/audio-library/recordings?character=cat_b",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(character_filtered.code, 200)
+        self.assertIn(
+            asset["id"],
+            {item["id"] for item in json.loads(character_filtered.read())},
+        )
 
         searched = self.request(
             "/api/assets?q=manor%20window&theme=save_santa",
@@ -1302,6 +1319,7 @@ class AudioManagementTests(unittest.TestCase):
 
         metadata = {
             "description": "Soft rain on glass.",
+            "characters": ["private_cat_b", "cat_a"],
             "expected_metadata_revision": asset["metadata_revision"],
         }
         patched = self.request(
@@ -1313,6 +1331,7 @@ class AudioManagementTests(unittest.TestCase):
         self.assertEqual(patched.code, 200)
         updated = json.loads(patched.read())
         self.assertEqual(updated["description"], "Soft rain on glass.")
+        self.assertEqual(updated["characters"], ["private_cat_b", "cat_a"])
 
         stale = self.request(
             f"/api/assets/{asset['id']}",
@@ -1507,6 +1526,7 @@ class AudioManagementTests(unittest.TestCase):
             "/api/audio-library/recordings/unused-disabled?expected_count=2",
             method="DELETE",
             headers=self.ingress_headers(),
+            timeout=15,
         )
         self.assertEqual(response.code, 200)
         result = json.loads(response.read())

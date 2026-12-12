@@ -124,6 +124,14 @@
           "voice_id": {
             "type": "string",
             "maxLength": 120
+          },
+          "voice_effect": {
+            "enum": [
+              "none",
+              "tannoy",
+              "intercom",
+              "radio"
+            ]
           }
         },
         "additionalProperties": false
@@ -291,6 +299,38 @@
           "maxItems": 10,
           "items": {
             "$ref": "#/$defs/stage"
+          }
+        },
+        "character_voice_directions": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": [
+              "speaker",
+              "direction"
+            ],
+            "properties": {
+              "speaker": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "direction": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "voice_effect": {
+                "enum": [
+                  "none",
+                  "tannoy",
+                  "intercom",
+                  "radio"
+                ]
+              }
+            },
+            "additionalProperties": false
           }
         },
         "narrative_scenes": {

@@ -687,6 +687,298 @@ class BatchProducerTests(unittest.TestCase):
             expected_stage_text,
         )
 
+    def test_wrong_reaction_scripts_are_indexed_by_attempt_number(self):
+        required_events = [f"wrong:{attempt}" for attempt in range(1, 5)]
+        scripts, _, _ = _case_script(self.adventure, {}, required_events)
+        reactions = self.adventure["case"]["stages"][0]["wrong_reactions"]
+
+        self.assertEqual(
+            [scripts[event_id][0]["text"] for event_id in required_events],
+            reactions[:4],
+        )
+
+    def test_voice_effect_validation_defaults_and_explicit_turn_override(self):
+        speaker = next(
+            item
+            for item in self.adventure["characters"]
+            if item.get("role") != "operator"
+        )
+        adventure = json.loads(json.dumps(self.adventure))
+        caller = next(
+            item
+            for item in adventure["characters"]
+            if item.get("role") != "operator"
+        )
+        caller["voice_effect"] = "tannoy"
+
+        scripts, _, _ = _case_script(adventure, {}, ["wrong:1"])
+        self.assertEqual(scripts["wrong:1"][0]["voice_effect"], "tannoy")
+        operator_script, _, _ = _case_script(adventure, {}, ["opening"])
+        self.assertEqual(operator_script["opening"][0]["voice_effect"], "none")
+        directed_adventure = json.loads(json.dumps(self.adventure))
+        directed_adventure["case"]["character_voice_directions"] = [{
+            "speaker": speaker["id"],
+            "direction": "A narrow intercom sound.",
+            "voice_effect": "intercom",
+        }]
+        production_default, _, _ = _case_script(
+            directed_adventure, {}, ["wrong:1"]
+        )
+        self.assertEqual(
+            production_default["wrong:1"][0]["voice_effect"], "intercom"
+        )
+
+        custom = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "wrong:1": [{
+                        "speaker": speaker["id"],
+                        "text": "The caller speaks through a radio.",
+                        "voice_effect": "radio",
+                    }]
+                },
+            }
+        }
+        for effect in audio_mixer.VOICE_EFFECTS:
+            authored = json.loads(json.dumps(custom))
+            authored["audio_script"]["events"]["wrong:1"][0][
+                "voice_effect"
+            ] = effect
+            scripts, _, _ = _case_script(adventure, authored, ["wrong:1"])
+            with self.subTest(effect=effect):
+                self.assertEqual(scripts["wrong:1"][0]["voice_effect"], effect)
+
+        invalid_character = json.loads(json.dumps(adventure))
+        next(
+            item
+            for item in invalid_character["characters"]
+            if item.get("role") != "operator"
+        )["voice_effect"] = "megaphone"
+        with self.assertRaises(BatchProductionError) as raised:
+            _case_script(invalid_character, {}, ["wrong:1"])
+        self.assertEqual(raised.exception.code, "voice_effect_invalid")
+        self.assertIn("none, tannoy, intercom, radio", str(raised.exception))
+
+        invalid_masked_character = json.loads(json.dumps(self.adventure))
+        masked_caller = next(
+            item
+            for item in invalid_masked_character["characters"]
+            if item.get("role") != "operator"
+        )
+        masked_caller["voice_effect"] = "megaphone"
+        invalid_masked_character["case"]["character_voice_directions"] = [{
+            "speaker": masked_caller["id"],
+            "direction": "A valid overriding production direction.",
+            "voice_effect": "radio",
+        }]
+        with self.assertRaises(BatchProductionError) as raised:
+            _case_script(invalid_masked_character, {}, ["wrong:1"])
+        self.assertEqual(raised.exception.code, "voice_effect_invalid")
+
+        invalid_direction = json.loads(json.dumps(self.adventure))
+        invalid_direction["case"]["character_voice_directions"] = [{
+            "speaker": speaker["id"],
+            "direction": "A test direction.",
+            "voice_effect": "megaphone",
+        }]
+        with self.assertRaises(BatchProductionError) as raised:
+            _case_script(invalid_direction, {}, ["wrong:1"])
+        self.assertEqual(raised.exception.code, "voice_effect_invalid")
+        self.assertIn("none, tannoy, intercom, radio", str(raised.exception))
+
+        invalid_turn = json.loads(json.dumps(custom))
+        invalid_turn["audio_script"]["events"]["wrong:1"][0][
+            "voice_effect"
+        ] = "megaphone"
+        with self.assertRaises(BatchProductionError) as raised:
+            _case_script(adventure, invalid_turn, ["wrong:1"])
+        self.assertEqual(raised.exception.code, "voice_effect_invalid")
+        self.assertIn("none, tannoy, intercom, radio", str(raised.exception))
+
+    def test_mock_production_applies_voice_effects_and_reports_rendered_speakers(self):
+        caller_id = "mara_vale"
+        operator_id = "switchboard_operator"
+        authored_script = {
+            "schema_version": 1,
+            "events": {
+                "opening": [
+                    {
+                        "speaker": operator_id,
+                        "text": "The line is open. Please tell us what happened.",
+                    },
+                    {
+                        "speaker": caller_id,
+                        "text": "I found the lantern burning beside the gate.",
+                        "voice_effect": "radio",
+                    },
+                ],
+            },
+        }
+
+        def produce(adventure_id, default_effect, direction_effect, turn_effect):
+            adventure = json.loads(json.dumps(self.adventure))
+            adventure["adventure_id"] = adventure_id
+            caller = next(
+                item for item in adventure["characters"]
+                if item["id"] == caller_id
+            )
+            caller["voice_effect"] = default_effect
+            operator = next(
+                item for item in adventure["characters"]
+                if item["id"] == operator_id
+            )
+            adventure["case"]["character_voice_directions"] = [{
+                "speaker": operator_id,
+                "direction": operator["performance_direction"],
+                "voice_effect": direction_effect,
+            }]
+            production = {
+                "audio_script": {
+                    "schema_version": 1,
+                    "events": {
+                        "opening": [
+                            dict(authored_script["events"]["opening"][0]),
+                            {
+                                **authored_script["events"]["opening"][1],
+                                "voice_effect": turn_effect,
+                            },
+                        ],
+                    },
+                },
+            }
+            plan = self.producer.create_plan(adventure, production)
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+            self.assertEqual(
+                job["status"],
+                "completed",
+                (
+                    f"Failures: {job.get('failures')!r}\n"
+                    f"Report: {(self.producer.get_report(job['job_id']) or b'').decode('utf-8')}"
+                ),
+            )
+            package = self.producer.get_package(job["job_id"])
+            with zipfile.ZipFile(io.BytesIO(package)) as archive:
+                opening_audio = archive.read("audio/opening.wav")
+                review = json.loads(
+                    archive.read("sources/production-review-report.json")
+                )
+            registry = self.store._read_registry()["adventures"]
+            revision = registry[adventure_id]["revisions"][
+                str(registry[adventure_id]["active_revision"])
+            ]
+            self.assertEqual(revision["validation_status"], "ready")
+            self.assertEqual(review["outcome"], "ready_for_import")
+            return opening_audio, review
+
+        baseline_audio, baseline_review = produce(
+            "assignment26-voice-effect-none",
+            "none",
+            "none",
+            "none",
+        )
+        effected_audio, effected_review = produce(
+            "assignment26-voice-effect-applied",
+            "tannoy",
+            "intercom",
+            "radio",
+        )
+
+        self.assertNotEqual(effected_audio, baseline_audio)
+        baseline_speakers = baseline_review["rendered_speaker_diagnostics"]
+        effect_speakers = effected_review["rendered_speaker_diagnostics"]
+        self.assertEqual(
+            {item["voice_effect"] for item in baseline_speakers["opening"]},
+            {"none"},
+        )
+        opening_effects = {
+            item["speaker_id"]: item["voice_effect"]
+            for item in effect_speakers["opening"]
+        }
+        self.assertEqual(
+            opening_effects,
+            {
+                operator_id: "intercom",
+                caller_id: "radio",
+            },
+        )
+        self.assertEqual(
+            effect_speakers["stage:1"],
+            [{"speaker_id": caller_id, "voice_effect": "tannoy"}],
+        )
+
+    def test_voice_effects_are_distinct_telephone_safe_and_cache_key_neutral(self):
+        source = _test_wav(amplitude=6000, frames=24000)
+        outputs = {
+            effect: audio_mixer.mix_authored_script([{
+                "audio": source,
+                "voice_effect": effect,
+            }])
+            for effect in audio_mixer.VOICE_EFFECTS
+        }
+        self.assertEqual(len(set(outputs.values())), len(audio_mixer.VOICE_EFFECTS))
+
+        for effect, master in outputs.items():
+            telephone = self.producer._fallback_telephone(master, 0)
+            quality = self.producer._inspect_final_telephone(telephone)
+            with self.subTest(effect=effect):
+                self.assertEqual(quality["status"], "valid", quality)
+                self.assertLessEqual(quality["clipped_fraction"], 0.001)
+                self.assertGreaterEqual(quality["peak_dbfs"], -54.19)
+                self.assertLess(quality["peak_dbfs"], -0.46)
+                self.assertGreaterEqual(quality["rms_dbfs"], -66.23)
+                self.assertLess(quality["rms_dbfs"], -6.23)
+
+        turn = {
+            "voice_id": "Aoede",
+            "performance_direction": "Natural and clear.",
+            "text": "The transmission is breaking up.",
+        }
+        cache_keys = {
+            self.producer._speech_cache_key(
+                {**turn, "voice_effect": effect},
+                "gemini-3.8-flash-tts",
+            )
+            for effect in audio_mixer.VOICE_EFFECTS
+        }
+        self.assertEqual(len(cache_keys), 1)
+        mix_keys = {
+            audio_mixer.mix_cache_key(
+                {
+                    "dialogue": [{
+                        "speaker": "Mara Vale",
+                        "text": turn["text"],
+                        "voice_effect": effect,
+                    }],
+                },
+                {},
+                [],
+                {},
+                audio_mixer.DEFAULT_MIX_SETTINGS,
+            )
+            for effect in audio_mixer.VOICE_EFFECTS
+        }
+        self.assertEqual(len(mix_keys), len(audio_mixer.VOICE_EFFECTS))
+
+        radio_silence = audio_mixer.mix_authored_script([{
+            "audio": _test_wav(amplitude=0, frames=24000),
+            "voice_effect": "radio",
+        }])
+        telephone_static = self.producer._fallback_telephone(radio_silence, 0)
+        with wave.open(io.BytesIO(telephone_static), "rb") as rendered:
+            telephone_samples = struct.unpack(
+                f"<{rendered.getnframes()}h",
+                rendered.readframes(rendered.getnframes()),
+            )
+        static_rms = math.sqrt(
+            sum(sample * sample for sample in telephone_samples[:8000])
+            / 8000
+        )
+        static_dbfs = 20 * math.log10(static_rms / 32768)
+        self.assertGreaterEqual(static_dbfs, -46.0)
+        self.assertLessEqual(static_dbfs, -39.0)
+
     def test_planner_reports_precise_source_validation_errors(self):
         source = json.loads(
             (
@@ -1264,8 +1556,16 @@ class BatchProducerTests(unittest.TestCase):
             manifest = json.loads(archive.read("manifest.json"))
             adventure = json.loads(archive.read("adventure.json"))
             self.assertEqual(len(adventure["playback_events"]), 27)
+            self.assertNotIn("wrong_answer_event_contract", adventure)
             self.assertEqual(set(manifest["files"]), set(archive.namelist()) - {"manifest.json"})
             self.assertEqual(adventure["original_masters"][0].split("/")[0], "masters")
+        for attempt_number in range(1, 5):
+            recording = self.store.resolve_event(
+                "assignment26-batch-fixture",
+                1,
+                f"wrong:{attempt_number}",
+            )
+            self.assertEqual(recording.name, f"wrong-{attempt_number}.wav")
         registry = self.store._read_registry()["adventures"]
         self.assertEqual(
             registry["assignment26-batch-fixture"]["revisions"]["1"]["validation_status"],

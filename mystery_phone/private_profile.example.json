@@ -37,7 +37,6 @@
     {
       "profile_id": "private_cat_a",
       "name": "Fictional Cat One",
-      "aliases": ["Example Cat A"],
       "species": "Domestic cat",
       "breed": "Invented mixed-breed example",
       "appearance": "A fictional black-and-copper cat.",
@@ -57,7 +56,6 @@
     {
       "profile_id": "private_cat_b",
       "name": "Fictional Cat Two",
-      "aliases": ["Example Cat B"],
       "species": "Domestic cat",
       "breed": "Invented mixed-breed example",
       "appearance": "A fictional grey tabby cat.",
