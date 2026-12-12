@@ -31,6 +31,7 @@ from mystery_phone.audio_preparation import (
     _audio_review_reason,
 )
 from mystery_phone import audio_library, engine, prepared_adventures
+from audio_production_acceptance import _report_is_spoiler_free
 from mystery_phone.audio_management import _asset_identifier, create_server
 from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
 from mystery_phone.audio_mixer import (
@@ -95,6 +96,22 @@ class AudioLibraryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_acceptance_spoiler_check_ignores_only_valid_opaque_identifiers(self):
+        job_id = "00002846000000000000000000000000"
+        plan_hash = "7319" + ("a" * 60)
+        safe_report = (
+            f"Job: {job_id}\n"
+            f"Plan SHA-256: {plan_hash}\n"
+            "Puzzle answers and authored story text: excluded."
+        ).encode("utf-8")
+        self.assertTrue(_report_is_spoiler_free(safe_report))
+
+        leaked_report = safe_report + b"\nNext action: enter 2846 to continue."
+        self.assertFalse(_report_is_spoiler_free(leaked_report))
+
+        malformed_identifier = safe_report.replace(job_id.encode(), b"job-2846")
+        self.assertFalse(_report_is_spoiler_free(malformed_identifier))
 
     def test_local_telephone_gain_adjustment_recovers_high_level_master(self):
         master = make_wav(amplitude=30000)
