@@ -72,8 +72,10 @@ Timed music uses `cue_type`: `opening_signature` (3–8 seconds),
 mixing supports up to 360 seconds; underscore generation is capped at 180
 seconds and can be looped locally for longer coverage. Music cues fade in over
 0.15 seconds and fade out over 0.65 seconds by default; `fade_in_seconds` and
-`fade_out_seconds` can override those envelopes. An underscore can use
-`loop: true` or `cover_scene: true` with a 400 ms equal-power crossfade.
+`fade_out_seconds` can override those envelopes, except that a bed continued
+through the final music-only tail uses its required 1.8-second fade. An
+underscore can use `loop: true` or `cover_scene: true` with a 400 ms
+equal-power crossfade.
 The seven
 SFX anchors are `scene_opening`, `before_dialogue`, `between_segments`,
 `character_arrival`, `after_dialogue`, `scene_ending`, and
@@ -95,6 +97,26 @@ equal-power 150 ms crossfade and supports either ducked under-dialogue
 playback or between-dialogue-only playback in gaps longer than 600 ms.
 `sources/production-review-report.json` records per-event mixed cue status,
 asset revision, placement, and gain before the prepared package is imported.
+
+Every authored event ends with an unclipped speech ending: dialogue itself is
+not faded out. An underscore or `cover_scene` music bed continues into a
+1.8-second music-only fade-out tail; events without such a bed receive 0.65
+seconds of clean silence after their final speech or inline effect. The tail
+counts toward the 360-second event limit.
+
+Spoken turns in `production.audio_script.events` may set `voice_effect` to
+`"none"`, `"tannoy"`, `"intercom"`, or `"radio"`; omitted values default to
+`"none"`. A character in `adventure.json` may set the same field as its
+default, and `case.character_voice_directions` can set it as a production
+default; a per-turn value overrides either default. Effects are applied locally
+to the normalized master during mixing, after cache lookup, so the raw speech
+cache remains reusable across plans and effects do not add provider requests.
+Unsupported values are rejected during plan validation.
+
+Newly produced packages mark their wrong-answer event contract as
+`attempt_numbered_v1`: `wrong:1` is the first incorrect answer and
+`wrong:4` is the fourth. Existing unmarked packages retain their historical
+event recordings through a compatibility mapping when gameplay resolves them.
 
 ### Reusable voice phrases
 

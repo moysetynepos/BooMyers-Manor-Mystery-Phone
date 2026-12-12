@@ -55,8 +55,8 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         diagnostics = {}
         output = mix_authored_script(
             [
-                {"audio": _silence_wav(179.85), "speaker_id": "mara"},
-                {"audio": _silence_wav(179.85), "speaker_id": "operator"},
+                {"audio": _silence_wav(178.95), "speaker_id": "mara"},
+                {"audio": _silence_wav(178.95), "speaker_id": "operator"},
             ],
             music_cues=[{
                 "audio": _wav(0.2),
@@ -73,7 +73,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         )
         self.assertTrue(underscore["looped"], underscore)
         self.assertEqual(underscore["fade_in_seconds"], 0.15)
-        self.assertEqual(underscore["fade_out_seconds"], 0.65)
+        self.assertEqual(underscore["fade_out_seconds"], 1.8)
         self.assertEqual(underscore["crossfade_ms"], 400)
 
     def test_default_and_configured_turn_pauses_keep_speaker_directions(self):
@@ -101,7 +101,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             self.assertEqual(rendered.getframerate(), 24000)
             self.assertEqual(rendered.getnchannels(), 1)
             self.assertEqual(rendered.getsampwidth(), 2)
-            self.assertAlmostEqual(rendered.getnframes() / 24000, 0.5, places=3)
+            self.assertAlmostEqual(rendered.getnframes() / 24000, 1.15, places=3)
         self.assertEqual(diagnostics["turn_gap_ms"], 300)
         self.assertEqual(
             [speaker["voice_id"] for speaker in diagnostics["speakers"]],
@@ -114,7 +114,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             diagnostics=diagnostics,
         )
         with wave.open(io.BytesIO(configured), "rb") as rendered:
-            self.assertAlmostEqual(rendered.getnframes() / 24000, 0.675, places=3)
+            self.assertAlmostEqual(rendered.getnframes() / 24000, 1.325, places=3)
         self.assertEqual(diagnostics["turn_gap_ms"], 475)
 
     def test_ambience_loops_with_equal_power_crossfade_and_is_ducked(self):
@@ -125,7 +125,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             diagnostics=diagnostics,
         )
         with wave.open(io.BytesIO(output), "rb") as rendered:
-            self.assertEqual(rendered.getnframes(), 9600)
+            self.assertEqual(rendered.getnframes(), round(1.05 * MASTER_SAMPLE_RATE))
         self.assertEqual(diagnostics["ambience_crossfade_ms"], 150)
         self.assertEqual(
             diagnostics["cues"][0]["status"],
@@ -398,7 +398,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             diagnostics=diagnostics,
         )
         with wave.open(io.BytesIO(inserted), "rb") as rendered:
-            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 0.3, places=3)
+            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 0.95, places=3)
         beat = next(cue for cue in diagnostics["cues"] if cue.get("type") == "sfx")
         self.assertEqual(beat["status"], "inserted_beat")
         self.assertAlmostEqual(beat["start_seconds"], 0.12, places=3)
@@ -457,8 +457,8 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         self.assertTrue(cue["looped"])
         self.assertEqual(cue["crossfade_ms"], 100)
         self.assertEqual(cue["fade_in_seconds"], 0.15)
-        self.assertEqual(cue["fade_out_seconds"], 0.2)
-        self.assertAlmostEqual(cue["duration_seconds"], 1.0, places=3)
+        self.assertEqual(cue["fade_out_seconds"], 1.8)
+        self.assertAlmostEqual(cue["duration_seconds"], 2.8, places=3)
         self.assertLess(_rms(samples[:240]), _rms(samples[4800:5280]))
         self.assertLess(_rms(samples[-240:]), _rms(samples[18000:18480]))
 
@@ -534,7 +534,7 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             diagnostics=diagnostics,
         )
         with wave.open(io.BytesIO(output), "rb") as rendered:
-            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 1.01, places=3)
+            self.assertAlmostEqual(rendered.getnframes() / MASTER_SAMPLE_RATE, 1.66, places=3)
         statuses = {
             (cue["kind"], cue["anchor"]): cue
             for cue in diagnostics["cues"]
@@ -553,6 +553,49 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             + statuses[("music", "success_closing")]["duration_seconds"],
             statuses[("sound_effect", "scene_ending")]["start_seconds"],
         )
+
+    def test_speech_only_event_keeps_final_samples_and_adds_silence_tail(self):
+        speech = _wav(0.2, amplitude=6000)
+        diagnostics = {}
+        output = mix_authored_script([{"audio": speech}], diagnostics=diagnostics)
+        source_samples = _read_samples(speech)
+        mixed_samples = _read_samples(output)
+
+        self.assertEqual(mixed_samples[:len(source_samples)], source_samples)
+        self.assertEqual(set(mixed_samples[len(source_samples):]), {0})
+        self.assertAlmostEqual(
+            diagnostics["trailing_tail_seconds"], 0.65, places=3
+        )
+        self.assertEqual(diagnostics["trailing_tail_kind"], "silence")
+
+    def test_underscore_music_fades_only_during_trailing_music_tail(self):
+        speech = _wav(0.4, amplitude=6000)
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": speech}],
+            music_cues=[{
+                "audio": _wav(0.2, frequency=220, amplitude=9000),
+                "anchor_id": "underscore",
+                "duration_seconds": 0.4,
+                "loop": True,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+        samples = _read_samples(output)
+        tail_start = round(0.4 * MASTER_SAMPLE_RATE)
+        tail = samples[tail_start:]
+
+        self.assertAlmostEqual(
+            diagnostics["trailing_tail_seconds"], 1.8, places=3
+        )
+        self.assertEqual(diagnostics["trailing_tail_kind"], "music_fade_out")
+        self.assertGreater(_rms(tail[:round(0.1 * MASTER_SAMPLE_RATE)]), 0)
+        self.assertGreater(
+            _rms(tail[:round(0.1 * MASTER_SAMPLE_RATE)]),
+            _rms(tail[-round(0.1 * MASTER_SAMPLE_RATE):]),
+        )
+        self.assertEqual(tail[-1], 0)
 
 
 if __name__ == "__main__":

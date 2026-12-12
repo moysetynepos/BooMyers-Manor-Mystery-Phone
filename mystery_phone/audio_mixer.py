@@ -19,6 +19,10 @@ SAMPLE_RATE = TELEPHONE_FORMAT["sample_rate_hz"]
 MAX_MIX_DURATION_SECONDS = 900
 MAX_MIX_CUES = 12
 BLOCK_FRAMES = SAMPLE_RATE // 50
+MAX_AUTHORED_EVENT_DURATION_SECONDS = 360
+MUSIC_TAIL_SECONDS = 1.8
+SPEECH_SILENCE_TAIL_SECONDS = 0.65
+VOICE_EFFECTS = ("none", "tannoy", "intercom", "radio")
 DEFAULT_MIX_SETTINGS = {
     "music_enabled": True,
     "ambience_enabled": True,
@@ -746,6 +750,92 @@ def _fade_music(samples, fade_in_seconds, fade_out_seconds):
     return faded
 
 
+def _one_pole(samples, cutoff_hz, *, highpass):
+    alpha = math.exp(
+        -2.0 * math.pi * cutoff_hz / MASTER_SAMPLE_RATE
+    )
+    output = array("d")
+    previous_input = 0.0
+    previous_output = 0.0
+    for sample in samples:
+        value = float(sample)
+        if highpass:
+            result = alpha * (previous_output + value - previous_input)
+            previous_input = value
+        else:
+            result = (1.0 - alpha) * value + alpha * previous_output
+        previous_output = result
+        output.append(result)
+    return output
+
+
+def _bandpass(samples, low_hz, high_hz):
+    return _one_pole(
+        _one_pole(samples, low_hz, highpass=True),
+        high_hz,
+        highpass=False,
+    )
+
+
+def _apply_voice_effect(samples, effect):
+    if not isinstance(effect, str) or effect not in VOICE_EFFECTS:
+        raise AudioMixError(
+            "Voice effect must be one of: none, tannoy, intercom, radio."
+        )
+    if effect == "none":
+        return samples
+    if effect == "tannoy":
+        filtered = _bandpass(samples, 300, 3600)
+        cabinet = _bandpass(filtered, 900, 1750)
+        filtered = array(
+            "d",
+            (
+                sample + resonance * 0.08
+                for sample, resonance in zip(filtered, cabinet)
+            ),
+        )
+        echo_delay = round(0.035 * MASTER_SAMPLE_RATE)
+        output = array("d", filtered)
+        output.extend([0.0] * echo_delay)
+        for index, sample in enumerate(filtered):
+            output[index + echo_delay] += sample * 0.08
+        drive = 1.2
+        normalization = math.tanh(drive)
+        return array("h", (
+            max(-30000, min(
+                30000,
+                round(
+                    math.tanh(sample / 32768.0 * drive)
+                    / normalization * 32768
+                ),
+            ))
+            for sample in output
+        ))
+    if effect == "intercom":
+        filtered = _bandpass(samples, 480, 2900)
+        drive = 1.5
+        normalization = math.tanh(drive)
+        return array("h", (
+            max(-30000, min(
+                30000,
+                round(
+                    math.tanh(sample / 32768.0 * drive)
+                    / normalization * 32768
+                ),
+            ))
+            for sample in filtered
+        ))
+
+    filtered = _bandpass(samples, 350, 3000)
+    noise_state = 0x5EED
+    output = array("h")
+    for sample in filtered:
+        noise_state = (1664525 * noise_state + 1013904223) & 0xFFFFFFFF
+        static = ((noise_state >> 16) & 0x7FFF) - 16384
+        output.append(max(-30000, min(30000, round(sample + static * 0.0015))))
+    return output
+
+
 def mix_authored_script(
     turns,
     *,
@@ -876,7 +966,7 @@ def mix_authored_script(
                 if (
                     len(samples) + pause_before_frames + len(effect)
                     + round(pause_after * MASTER_SAMPLE_RATE / 1000)
-                    > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+                    > MASTER_SAMPLE_RATE * MAX_AUTHORED_EVENT_DURATION_SECONDS
                 ):
                     raise AudioMixError("The authored event exceeds the duration limit.")
                 samples.extend([0] * pause_before_frames)
@@ -916,7 +1006,12 @@ def mix_authored_script(
         rendered = _read_master_wav(turn["audio"])
         if not rendered:
             raise AudioMixError("An authored speech turn is empty.")
-        if len(samples) + len(rendered) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
+        voice_effect = turn.get("voice_effect", "none")
+        rendered = _apply_voice_effect(rendered, voice_effect)
+        if (
+            len(samples) + len(rendered)
+            > MASTER_SAMPLE_RATE * MAX_AUTHORED_EVENT_DURATION_SECONDS
+        ):
             raise AudioMixError("The authored event exceeds the duration limit.")
         start = len(samples)
         samples.extend(rendered)
@@ -926,6 +1021,7 @@ def mix_authored_script(
             "role": str(turn.get("role", ""))[:32],
             "voice_id": str(turn.get("voice_id", ""))[:80],
             "performance_direction": str(turn.get("performance_direction", ""))[:500],
+            "voice_effect": voice_effect,
         })
         if pending_underlays:
             for item, _ in pending_underlays:
@@ -948,7 +1044,7 @@ def mix_authored_script(
             if pause_after:
                 if (
                     len(samples) + round(pause_after * MASTER_SAMPLE_RATE / 1000)
-                    > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+                    > MASTER_SAMPLE_RATE * MAX_AUTHORED_EVENT_DURATION_SECONDS
                 ):
                     raise AudioMixError("The authored event exceeds the duration limit.")
                 samples.extend([0] * round(pause_after * MASTER_SAMPLE_RATE / 1000))
@@ -957,7 +1053,7 @@ def mix_authored_script(
         has_spoken = True
     if pending_underlays:
         raise AudioMixError("An inline under-next sound effect has no following speech turn.")
-    if len(samples) > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS:
+    if len(samples) > MASTER_SAMPLE_RATE * MAX_AUTHORED_EVENT_DURATION_SECONDS:
         raise AudioMixError("The authored event exceeds the duration limit.")
     pre_dialogue_anchors = {
         "opening_signature",
@@ -1039,11 +1135,31 @@ def mix_authored_script(
         if post_dialogue_end
         else 0
     )
+    music_tail_cue_ids = set()
+    for cue in music_cues:
+        if not isinstance(cue, dict) or not isinstance(cue.get("audio"), bytes):
+            continue
+        anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
+        if anchor != "underscore" and cue.get("cover_scene") is not True:
+            continue
+        try:
+            if _read_master_wav(cue["audio"]):
+                music_tail_cue_ids.add(id(cue))
+        except AudioMixError:
+            continue
+    tail_kind = "music_fade_out" if music_tail_cue_ids else "silence"
+    tail_seconds = (
+        MUSIC_TAIL_SECONDS
+        if music_tail_cue_ids
+        else SPEECH_SILENCE_TAIL_SECONDS
+    )
+    tail_frames = round(tail_seconds * MASTER_SAMPLE_RATE)
+    post_dialogue_frames += tail_frames
     if (
         pre_dialogue_frames
         + len(samples)
         + post_dialogue_frames
-        > MASTER_SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
+        > MASTER_SAMPLE_RATE * MAX_AUTHORED_EVENT_DURATION_SECONDS
     ):
         raise AudioMixError("The authored event exceeds the duration limit.")
     for cue_status in cue_statuses:
@@ -1090,9 +1206,10 @@ def mix_authored_script(
                 ambience_samples = None
                 ambience_warning = "optional_silent"
         if ambience_samples:
+            ambience_frames = max(0, len(mixed) - tail_frames)
             loop = _equal_power_loop(
                 ambience_samples,
-                len(mixed),
+                ambience_frames,
                 round(ambience_crossfade_ms * MASTER_SAMPLE_RATE / 1000),
             )
             quiet_gain = gain_from_db(float(ambience_gain_db))
@@ -1358,13 +1475,18 @@ def mix_authored_script(
                 raise AudioMixError("Music fade and loop settings are invalid.")
             is_underscore = anchor == "underscore"
             cover_scene = cue.get("cover_scene") is True
-            should_loop = is_underscore and (
+            extends_through_tail = id(cue) in music_tail_cue_ids
+            should_loop = (is_underscore or cover_scene) and (
                 cue.get("loop") is True
                 or cover_scene
                 or requested_frames > len(cue_samples)
+                or extends_through_tail
             )
             available_frames = max(0, len(mixed) - start)
-            if (cover_scene or (cue.get("loop") is True and duration is None)):
+            if extends_through_tail:
+                requested_frames = available_frames
+                fade_out_seconds = MUSIC_TAIL_SECONDS
+            elif (cover_scene or (cue.get("loop") is True and duration is None)):
                 requested_frames = available_frames
             count = min(requested_frames, available_frames)
             if should_loop and count > 0:
@@ -1394,11 +1516,9 @@ def mix_authored_script(
             and anchor not in pre_dialogue_anchors | post_dialogue_anchors
         )
         if safe_gap_required:
-            safe_end = (
-                min(len(mixed), post_dialogue_start)
-                if post_music_end
-                else len(mixed)
-            )
+            safe_end = len(mixed) - tail_frames
+            if post_music_end:
+                safe_end = min(safe_end, post_dialogue_start)
             safe_gaps = []
             gap_start = pre_dialogue_frames
             for dialogue_start, dialogue_end in dialogue_intervals:
@@ -1589,6 +1709,8 @@ def mix_authored_script(
             "channels": 1,
             "sample_width_bytes": 2,
             "duration_seconds": round(len(rendered) / MASTER_SAMPLE_RATE, 3),
+            "trailing_tail_seconds": tail_seconds,
+            "trailing_tail_kind": tail_kind,
             "turn_gap_ms": turn_gap_ms,
             "ambience_crossfade_ms": ambience_crossfade_ms,
             "ambience_mode": ambience_mode,
@@ -1609,8 +1731,10 @@ __all__ = [
     "EssentialSFXError",
     "MAX_MIX_CUES",
     "MAX_MIX_DURATION_SECONDS",
+    "MAX_AUTHORED_EVENT_DURATION_SECONDS",
     "MASTER_SAMPLE_RATE",
     "SFX_ANCHORS",
+    "VOICE_EFFECTS",
     "gain_from_db",
     "mix_authored_script",
     "mix_cache_key",

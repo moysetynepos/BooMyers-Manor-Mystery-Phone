@@ -124,6 +124,14 @@
           "voice_id": {
             "type": "string",
             "maxLength": 120
+          },
+          "voice_effect": {
+            "enum": [
+              "none",
+              "tannoy",
+              "intercom",
+              "radio"
+            ]
           }
         },
         "additionalProperties": false
@@ -236,6 +244,9 @@
     "collection": {
       "type": "string",
       "maxLength": 120
+    },
+    "wrong_answer_event_contract": {
+      "const": "attempt_numbered_v1"
     }
   },
   "$defs": {

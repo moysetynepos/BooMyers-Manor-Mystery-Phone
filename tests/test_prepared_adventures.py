@@ -769,6 +769,39 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(after_wrong_replay["current_stage"], 0)
         self.assertEqual(self.provider_calls, 0)
 
+    def test_five_life_wrong_answers_play_reactions_in_attempt_order_then_failure(self):
+        package = build_fixture_package(self.root / "wrong-order.zip")
+        self.store.import_packages([package])
+        for provider_patch in self._provider_boundaries():
+            provider_patch.start()
+            self.addCleanup(provider_patch.stop)
+
+        self.assertTrue(engine.handle_dial("2701", str(self.output)))
+        self.assertEqual(engine.load_state()["max_lives"], 5)
+
+        for attempt_number in range(1, 5):
+            expected = _read_wav(
+                self.store.resolve_event(
+                    FIXTURE_ID, 1, f"wrong:{attempt_number}"
+                )
+            )
+            self.assertTrue(engine.handle_dial("1111", str(self.output)))
+            self.assertEqual(_read_wav(self.output), expected)
+            self.assertEqual(
+                engine.load_state()["lives_left"], 5 - attempt_number
+            )
+
+        expected_failure = _read_wav(
+            self.store.resolve_event(FIXTURE_ID, 1, "ending:failure:1")
+        )
+        self.assertTrue(engine.handle_dial("1111", str(self.output)))
+        final_state = engine.load_state()
+        self.assertEqual(_read_wav(self.output), expected_failure)
+        self.assertEqual(final_state["lives_left"], 0)
+        self.assertFalse(final_state["active"])
+        self.assertEqual(final_state["terminal_outcome"], "failure")
+        self.assertEqual(self.provider_calls, 0)
+
     def test_saved_prepared_transition_recovers_locally_after_restart(self):
         package = build_fixture_package(self.root / "restart.zip")
         self.store.import_packages([package])
@@ -859,7 +892,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
                 },
                 {},
             ),
-            ("incorrect_answer", "0000", "wrong:4", {"lives_left": 4}, {}),
+            ("incorrect_answer", "0000", "wrong:1", {"lives_left": 4}, {}),
             (
                 "hint",
                 "0000",

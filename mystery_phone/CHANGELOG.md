@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.40
+
+- Fix wrong-answer reaction order, add natural scene tails and optional local voice effects, and deduplicate character picker entries.
+
 ## 0.1.39
 
 - Simplify the Production Office, fix Android report copying and Sound Archive navigation, and calibrate clean voice-phrase loudness.

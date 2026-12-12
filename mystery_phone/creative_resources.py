@@ -2594,7 +2594,7 @@ CHARACTER_PROFILES = {
     ),
 
     "private_cat_a": _character_profile(
-        "private_cat_a", "Private household cat profile A", "Private household profile",
+        "private_cat_a", "Male Cat", "Original feline characters",
         "Owner-controlled /data/private_profile.json; name and traits are not stored in public resources.",
         personality="Use only the corresponding valid local private profile; no traits are inferred here.",
         nationality="Not applicable; domestic cat",
@@ -2606,10 +2606,11 @@ CHARACTER_PROFILES = {
         voice=None, voice_direction="Use only the private profile's owner-controlled performance direction.",
         selection_weight=8, prominence="principal", interpretation_id="manor_cat_domestic",
         eligible_interpretations=("manor_cat_domestic", "feline_conspiracy"),
+        aliases=("cat_a",),
         private_profile_required=True, casting_status="pending_private_profile",
     ),
     "private_cat_b": _character_profile(
-        "private_cat_b", "Private household cat profile B", "Private household profile",
+        "private_cat_b", "Female Cat", "Original feline characters",
         "Owner-controlled /data/private_profile.json; name and traits are not stored in public resources.",
         personality="Use only the corresponding valid local private profile; no traits are inferred here.",
         nationality="Not applicable; domestic cat",
@@ -2621,6 +2622,7 @@ CHARACTER_PROFILES = {
         voice=None, voice_direction="Use only the private profile's owner-controlled performance direction.",
         selection_weight=8, prominence="principal", interpretation_id="manor_cat_domestic",
         eligible_interpretations=("manor_cat_domestic", "feline_conspiracy"),
+        aliases=("cat_b",),
         private_profile_required=True, casting_status="pending_private_profile",
     ),
 
@@ -3905,6 +3907,65 @@ def _profile_matches_name(profile, name):
     }
 
 
+CHARACTER_PROFILE_ID_ALIASES = {
+    "cat_a": "private_cat_a",
+    "cat_b": "private_cat_b",
+}
+
+
+def canonical_character_profile_id(character_id):
+    if not isinstance(character_id, str):
+        return character_id
+    return CHARACTER_PROFILE_ID_ALIASES.get(character_id, character_id)
+
+
+def canonical_character_picker_id(character_id):
+    profile_id = canonical_character_profile_id(character_id)
+    profile = CHARACTER_PROFILES.get(profile_id)
+    if profile is None:
+        return profile_id
+    display_name = _normalize_name(profile["display_name"])
+    matching_ids = sorted(
+        identifier
+        for identifier, candidate in CHARACTER_PROFILES.items()
+        if _normalize_name(candidate["display_name"]) == display_name
+    )
+    return matching_ids[0] if matching_ids else profile_id
+
+
+def character_picker_options():
+    character_ids = sorted({
+        character_id
+        for theme in THEME_PROFILES.values()
+        for character_id in theme.get("character_ids", [])
+    })
+    picker_ids = sorted({
+        canonical_character_picker_id(character_id)
+        for character_id in character_ids
+    })
+    options = []
+    for picker_id in picker_ids:
+        profile = CHARACTER_PROFILES.get(picker_id)
+        if profile is None:
+            continue
+        aliases = sorted({
+            character_id
+            for character_id in character_ids
+            if character_id != picker_id
+            and canonical_character_picker_id(character_id) == picker_id
+        } | {
+            alias
+            for alias, canonical_id in CHARACTER_PROFILE_ID_ALIASES.items()
+            if canonical_character_picker_id(canonical_id) == picker_id
+        })
+        options.append({
+            "id": picker_id,
+            "name": profile["display_name"],
+            "aliases": aliases,
+        })
+    return sorted(options, key=lambda item: (item["name"].casefold(), item["id"]))
+
+
 def character_profile_for_speaker(
     speaker, context=None, *, include_incompatible=False
 ):
@@ -3915,6 +3976,10 @@ def character_profile_for_speaker(
     theme = THEME_PROFILES.get(theme_id)
     if not isinstance(selected_ids, list):
         return None
+    selected_ids = [
+        canonical_character_profile_id(character_id)
+        for character_id in selected_ids
+    ]
 
     profile_ids = list(dict.fromkeys(
         selected_ids + (theme["character_ids"] if theme else [])
@@ -4182,6 +4247,19 @@ def selection_metadata(context):
 
 def validate_creative_resources():
     """Raise a content-free ValueError if the local resource graph is inconsistent."""
+    character_options = character_picker_options()
+    if (
+        any(
+            alias in CHARACTER_PROFILES
+            or canonical_id not in CHARACTER_PROFILES
+            for alias, canonical_id in CHARACTER_PROFILE_ID_ALIASES.items()
+        )
+        or len({item["id"] for item in character_options})
+        != len(character_options)
+        or len({item["name"].casefold() for item in character_options})
+        != len(character_options)
+    ):
+        raise ValueError("The built-in character picker contains duplicate or invalid entries.")
     if len(THEME_PROFILES) != 25:
         raise ValueError("The creative bible must define 25 individual theme profiles.")
     if len(THEME_ID_BY_DIAL_CODE) != 26:

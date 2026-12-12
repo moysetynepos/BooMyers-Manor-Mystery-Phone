@@ -1854,16 +1854,20 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             item["id"] for item in self.server.library.available_themes()
         }
         valid_characters = {
-            character
-            for profile in creative_resources.THEME_PROFILES.values()
-            for character in profile.get("character_ids", [])
+            creative_resources.canonical_character_picker_id(item["id"])
+            for item in creative_resources.character_picker_options()
         }
+        character_key = (
+            creative_resources.canonical_character_picker_id(character)
+            if character and character != "shared"
+            else character
+        )
         if theme and theme != "shared" and theme not in valid_themes:
             raise ValueError("Theme filter is invalid.")
         if (
-            character
-            and character != "shared"
-            and character not in valid_characters
+            character_key
+            and character_key != "shared"
+            and character_key not in valid_characters
         ):
             raise ValueError("Character filter is invalid.")
         usage_counts = self.server.lyria_presets._usage_counts()
@@ -1899,7 +1903,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 continue
             if character == "shared" and asset["characters"]:
                 continue
-            if character and character != "shared" and character not in asset["characters"]:
+            if (
+                character_key
+                and character_key != "shared"
+                and character_key not in {
+                    creative_resources.canonical_character_picker_id(item)
+                    for item in asset["characters"]
+                }
+            ):
                 continue
             searchable = " ".join(
                 [
@@ -2006,22 +2017,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def _options(self):
         library = self.server.library
         categories = sorted({asset["category"] for asset in library.list_assets()})
-        character_ids = sorted({
-            character
-            for profile in creative_resources.THEME_PROFILES.values()
-            for character in profile.get("character_ids", [])
-        })
+        characters = creative_resources.character_picker_options()
         return {
             "themes": library.available_themes(),
-            "characters": [
-                {
-                    "id": identifier,
-                    "name": creative_resources.CHARACTER_PROFILES.get(
-                        identifier, {}
-                    ).get("display_name", identifier.replace("_", " ").title()),
-                }
-                for identifier in character_ids
-            ],
+            "characters": characters,
             "categories": categories,
         }
 
