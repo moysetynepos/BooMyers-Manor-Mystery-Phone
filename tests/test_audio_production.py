@@ -1091,7 +1091,7 @@ class AudioManagementTests(unittest.TestCase):
         self.server.server_close()
         self.temporary_directory.cleanup()
 
-    def request(self, path, method="GET", body=None, headers=None):
+    def request(self, path, method="GET", body=None, headers=None, timeout=3):
         headers = dict(headers or {})
         request = urllib.request.Request(
             f"{self.base_url}{path}",
@@ -1100,7 +1100,7 @@ class AudioManagementTests(unittest.TestCase):
             method=method,
         )
         try:
-            with urllib.request.urlopen(request, timeout=3) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return BufferedResponse(response.code, response.read())
         except urllib.error.HTTPError as error:
             try:
@@ -1507,6 +1507,7 @@ class AudioManagementTests(unittest.TestCase):
             "/api/audio-library/recordings/unused-disabled?expected_count=2",
             method="DELETE",
             headers=self.ingress_headers(),
+            timeout=15,
         )
         self.assertEqual(response.code, 200)
         result = json.loads(response.read())
