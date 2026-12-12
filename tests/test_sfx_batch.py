@@ -115,6 +115,8 @@ class SoundEffectsBatchTests(unittest.TestCase):
         )
         self.library.ffmpeg_path = TEST_FFMPEG
         self.library.ffprobe_path = None
+        self.ffmpeg_output_duration = None
+        self.ffmpeg_master_command = None
         self.options = {
             "audio_production_enabled": True,
             "batch_audio_execution_enabled": True,
@@ -142,7 +144,16 @@ class SoundEffectsBatchTests(unittest.TestCase):
         destination = Path(command[-1])
         output_rate = command[command.index("-ar") + 1]
         if output_rate == "48000":
-            destination.write_bytes(_master_wav_bytes())
+            self.ffmpeg_master_command = command
+            source = Path(command[command.index("-i") + 1])
+            if source.read_bytes() == b"not an MP3":
+                return SimpleNamespace(returncode=1)
+            duration = (
+                1.0
+                if self.ffmpeg_output_duration is None
+                else self.ffmpeg_output_duration
+            )
+            destination.write_bytes(_master_wav_bytes(duration=duration))
         else:
             source = Path(command[command.index("-i") + 1])
             gain = 0.0
@@ -192,6 +203,17 @@ class SoundEffectsBatchTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"Sound-effects job {job_id} did not reach a terminal status.")
 
+    def test_documented_sfx_report_location_matches_persisted_test_results(self):
+        documentation = (
+            Path(__file__).resolve().parents[1] / "AUDIO_PRODUCTION.md"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            self.producer.sfx_reports_root.relative_to(self.root / "data"),
+            Path("test-results") / "sound-effects",
+        )
+        self.assertIn("`test-results/sound-effects/`", documentation)
+        self.assertNotIn("`batch_production/sfx-reports/`", documentation)
+
     def test_provider_builds_explicit_v3_request_and_omits_auto_duration(self):
         opener = FakeOpener(
             FakeResponse(ElevenLabsSfxProvider.ENDPOINT, b"mp3-data"),
@@ -234,6 +256,15 @@ class SoundEffectsBatchTests(unittest.TestCase):
         self.assertEqual(second_body["duration_seconds"], 2.75)
         self.assertTrue(second_body["loop"])
         self.assertEqual(second_body["prompt_influence"], 0.8)
+        for invalid_duration in (0.49, 30.01):
+            with self.subTest(duration=invalid_duration):
+                with self.assertRaises(ProviderAudioError) as raised:
+                    provider.generate_sound_effect(
+                        "A duration boundary check.",
+                        duration_seconds=invalid_duration,
+                    )
+                self.assertEqual(raised.exception.code, "invalid_duration")
+        self.assertEqual(len(opener.requests), 2)
 
         default_provider = ElevenLabsSfxProvider(
             api_key_provider=lambda: "test-elevenlabs-key",
@@ -498,6 +529,166 @@ class SoundEffectsBatchTests(unittest.TestCase):
             self.producer._convert_sfx_mp3_to_master_wav(b"not an MP3")
         self.assertEqual(raised.exception.code, "sfx_audio_decode_failed")
 
+    def test_decoded_short_hits_and_mp3_padded_loops_pass_duration_validation(self):
+        for duration in (0.35, 30.05):
+            with self.subTest(duration=duration):
+                self.ffmpeg_output_duration = duration
+                master = self.producer._convert_sfx_mp3_to_master_wav(
+                    b"synthetic encoded MP3"
+                )
+                with wave.open(io.BytesIO(master), "rb") as wav:
+                    actual_duration = wav.getnframes() / wav.getframerate()
+                self.assertAlmostEqual(actual_duration, duration, places=4)
+                self.assertEqual(
+                    self.ffmpeg_master_command[
+                        self.ffmpeg_master_command.index("-t") + 1
+                    ],
+                    "35",
+                )
+
+        with self.assertRaises(BatchProductionError) as empty:
+            self.producer._convert_sfx_mp3_to_master_wav(b"")
+        self.assertEqual(empty.exception.code, "sfx_audio_invalid")
+        with self.assertRaises(BatchProductionError) as corrupt:
+            self.producer._convert_sfx_mp3_to_master_wav(b"not an MP3")
+        self.assertEqual(corrupt.exception.code, "sfx_audio_decode_failed")
+
+    def test_orphaned_sfx_jobs_are_reconciled_on_fresh_producer_startup(self):
+        cases = (
+            ("a" * 32, None, "failed", "recoverable", "failed"),
+            (
+                "b" * 32,
+                {"effect_index": 0, "started_at": time.time()},
+                "billing_uncertain",
+                "permanent_failure",
+                "billing_uncertain",
+            ),
+        )
+        for job_id, in_flight, status, outcome, item_status in cases:
+            self.producer._save_sfx_batch_job({
+                "job_id": job_id,
+                "plan_hash": "c" * 64,
+                "status": "running",
+                "stage": "synthesis:1",
+                "request_count": 1,
+                "estimated_elevenlabs_credits": 200,
+                "requests_started": int(in_flight is not None),
+                "requests_counted": int(in_flight is not None),
+                "hard_request_limit": 1,
+                "completed_items": 0,
+                "total_items": 1,
+                "items": [{
+                    "effect_index": 0,
+                    "title": "Restart Wind",
+                    "asset_id": f"custom.ambience.restart_{job_id[0]}",
+                    "category": "ambience",
+                    "theme_scope": "generic",
+                    "duration_seconds": None,
+                    "loop": True,
+                    "status": "in_progress",
+                }],
+                "in_flight": in_flight,
+                "failures": [],
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "next_action": "The original in-process action.",
+            })
+
+        fresh = BatchProducer(
+            self.library,
+            self.root / "data",
+            options=self.options,
+            ffmpeg_path=TEST_FFMPEG,
+        )
+
+        for job_id, _in_flight, status, outcome, item_status in cases:
+            with self.subTest(job_id=job_id):
+                job = fresh.get_sfx_batch_job(job_id)
+                self.assertEqual(job["status"], status)
+                self.assertEqual(job["outcome"], outcome)
+                self.assertEqual(job["stage"], "restart_recovery")
+                self.assertIsNone(
+                    fresh._load_sfx_batch_job(job_id)["in_flight"]
+                )
+                self.assertEqual(job["items"][0]["status"], item_status)
+                if status == "billing_uncertain":
+                    self.assertIn("Do not retry", job["next_action"])
+                else:
+                    self.assertIn("Approve & Enable", job["next_action"])
+                report = fresh.get_sfx_batch_report(job_id).decode()
+                self.assertIn(f"Status: {status}", report)
+                self.assertIn("Next action:", report)
+
+    def test_public_job_allows_soft_review_but_blocks_failed_audio(self):
+        asset_id = "custom.sfx.review_bell"
+        asset = self.library.add_recording(
+            asset_id,
+            _master_wav_bytes(amplitude=25000),
+            "review-bell.wav",
+            {
+                "display_name": "Review Bell",
+                "category": "sfx",
+                "enabled": False,
+                "owner_supplied": False,
+            },
+        )
+        quality_status = asset["technical_metadata"]["quality"]["status"]
+        self.assertEqual(quality_status, "high_level_review")
+        item = {
+            "effect_index": 0,
+            "title": "Review Bell",
+            "asset_id": asset_id,
+            "status": "needs_review",
+            "revision": asset["revision"],
+        }
+        public = self.producer._public_sfx_batch_job({
+            "job_id": "d" * 32,
+            "plan_hash": "e" * 64,
+            "status": "needs_review",
+            "items": [item],
+        })
+        self.assertTrue(public["items"][0]["can_approve"])
+        self.assertEqual(
+            public["items"][0]["quality"]["status"],
+            "high_level_review",
+        )
+        approved = self.library.approve_asset(
+            asset_id,
+            expected_metadata_revision=public["items"][0]["metadata_revision"],
+        )
+        self.assertTrue(approved["enabled"])
+
+        for quality_status in (
+            "clipping_review",
+            "silent_or_near_silent_review",
+            "failed_review",
+            "invalid_review",
+            "unplayable_review",
+        ):
+            with self.subTest(quality_status=quality_status):
+                failed_asset = {
+                    **asset,
+                    "technical_metadata": {
+                        **asset["technical_metadata"],
+                        "approval_status": "needs_review",
+                        "validation_status": "valid",
+                        "telephone_conversion_status": "valid",
+                        "quality": {"status": quality_status},
+                    },
+                }
+                with patch.object(
+                    self.library,
+                    "get_asset",
+                    return_value=failed_asset,
+                ):
+                    public = self.producer._public_sfx_batch_job({
+                        "job_id": "d" * 32,
+                        "plan_hash": "e" * 64,
+                        "status": "needs_review",
+                        "items": [item],
+                    })
+                self.assertFalse(public["items"][0]["can_approve"])
+
     def test_api_plan_and_execution_save_pcm_archive_assets_with_safe_report(self):
         prompt = "Wind moving through a quiet forest without voices."
         opener = FakeOpener(FakeResponse(
@@ -615,11 +806,128 @@ class SoundEffectsBatchTests(unittest.TestCase):
             returned_job = json.loads(job_body)
             self.assertTrue(returned_job["items"][0]["audio_endpoint"])
             self.assertTrue(returned_job["items"][0]["can_approve"])
-            status, report = request(returned_job["report_endpoint"])
+            for _ in range(20):
+                status, report = request(returned_job["report_endpoint"])
+                if status == 200 and b"Outcome: NEEDS_REVIEW" in report:
+                    break
+                time.sleep(0.01)
             self.assertEqual(status, 200)
             self.assertIn(b"Outcome: NEEDS_REVIEW", report)
             self.assertNotIn(prompt.encode(), report)
             self.assertNotIn(b"test-elevenlabs-key", report)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_api_rejects_unapproved_or_invalid_ceilings_without_provider_requests(self):
+        store = prepared_adventures.PreparedAdventureStore(
+            self.root / "approval-prepared"
+        )
+
+        class EngineStub:
+            BASE_DIR = str(self.root)
+
+            @staticmethod
+            def _prepared_store(shared_asset_resolver=None):
+                return store
+
+        opener = FakeOpener()
+        provider = self._provider(opener)
+        self.producer.sfx_execute_provider_factory = lambda: provider
+        server = create_server(
+            ("127.0.0.1", 0),
+            self.library,
+            EngineStub(),
+            self.options,
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=self.producer,
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        base = f"http://127.0.0.1:{server.server_port}{ingress}"
+
+        def request(path, method="GET", body=None):
+            headers = {"X-Ingress-Path": ingress}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            request_object = urllib.request.Request(
+                base + path,
+                data=body,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(request_object, timeout=5) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                try:
+                    return error.code, error.read()
+                finally:
+                    error.close()
+
+        try:
+            status, plan_body = request(
+                "api/batch-production/sfx-batches/plan",
+                "POST",
+                json.dumps({
+                    "effects": [
+                        self._effect(slug="approval_bell", title="Approval Bell")
+                    ]
+                }).encode(),
+            )
+            self.assertEqual(status, 200, plan_body.decode())
+            plan_hash = json.loads(plan_body)["plan_hash"]
+            rejected_payloads = [
+                {
+                    "plan_hash": plan_hash,
+                    "approve_paid_spend": False,
+                    "max_provider_requests": 1,
+                },
+                {
+                    "plan_hash": "not-a-plan-hash",
+                    "approve_paid_spend": True,
+                    "max_provider_requests": 1,
+                },
+                {
+                    "plan_hash": "0" * 64,
+                    "approve_paid_spend": True,
+                    "max_provider_requests": 1,
+                },
+                {
+                    "plan_hash": plan_hash,
+                    "approve_paid_spend": True,
+                    "max_provider_requests": 0,
+                },
+                {
+                    "plan_hash": plan_hash,
+                    "approve_paid_spend": True,
+                    "max_provider_requests": 41,
+                },
+            ]
+            for payload in rejected_payloads:
+                with self.subTest(payload=payload):
+                    status, body = request(
+                        "api/batch-production/sfx-batches/jobs",
+                        "POST",
+                        json.dumps(payload).encode(),
+                    )
+                    self.assertIn(status, {400, 409}, body.decode())
+
+            self.options["batch_audio_execution_enabled"] = False
+            status, body = request(
+                "api/batch-production/sfx-batches/jobs",
+                "POST",
+                json.dumps({
+                    "plan_hash": plan_hash,
+                    "approve_paid_spend": True,
+                    "max_provider_requests": 1,
+                }).encode(),
+            )
+            self.assertEqual(status, 409, body.decode())
+            self.assertEqual(opener.requests, [])
+            self.assertEqual(self.producer.list_sfx_batch_jobs(), [])
         finally:
             server.shutdown()
             server.server_close()
@@ -655,6 +963,8 @@ class SoundEffectsBatchTests(unittest.TestCase):
         report = self.producer.get_sfx_batch_report(job["job_id"]).decode()
         self.assertIn("HTTP 429", report)
         self.assertIn("No automatic retry was made", report)
+        self.assertIn("Approve & Enable to keep and skip", job["next_action"])
+        self.assertIn("Delete to remove it", job["next_action"])
 
     def test_billing_uncertain_stops_batch_without_automatic_retry(self):
         opener = FakeOpener(socket.timeout("private timeout detail"))
@@ -765,6 +1075,8 @@ class SoundEffectsBatchTests(unittest.TestCase):
         report = self.producer.get_sfx_batch_report(job["job_id"]).decode()
         self.assertIn("HTTP 429", report)
         self.assertIn("Effect 1: needs_review", report)
+        self.assertIn("Approve & Enable to keep and skip", job["next_action"])
+        self.assertIn("Delete to remove it", job["next_action"])
 
 
 if __name__ == "__main__":

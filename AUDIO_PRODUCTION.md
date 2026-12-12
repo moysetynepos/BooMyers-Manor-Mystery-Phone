@@ -219,12 +219,12 @@ The returned MP3 is decoded locally with FFmpeg, validated, and normalized to
 a PCM master and an 8 kHz mono 16-bit PCM telephone file. Each successful
 effect is saved immediately as `source_provider: "elevenlabs_sfx_v3"`, with
 its prompt and loop metadata retained for archive management; it remains
-disabled until reviewed and approved. Plans, job checkpoints, and
-spoiler-free reports are kept under `batch_production/sfx-plans/`,
-`batch_production/sfx-jobs/`, and `batch_production/sfx-reports/`. HTTP 429
-pauses the batch without retrying; timeouts and incomplete responses are
-billing-uncertain and are never retried. Completed assets remain saved if a
-later effect fails or the job is cancelled.
+disabled until reviewed and approved. Plans and job checkpoints are kept under
+`batch_production/sfx-plans/` and `batch_production/sfx-jobs/`; spoiler-free
+reports are saved in `test-results/sound-effects/`. HTTP 429 pauses the batch
+without retrying; timeouts and incomplete responses are billing-uncertain and
+are never retried. Completed assets remain saved if a later effect fails or
+the job is cancelled.
 
 ## What this feature does
 

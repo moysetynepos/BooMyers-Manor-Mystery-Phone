@@ -211,6 +211,7 @@ class MobileFrontendTests(unittest.TestCase):
             "3.8 Flash-Lite",
             "Authored-Script Audio Production",
             "Create Network-Free Phrase Plan",
+            "Create Network-Free Plan",
             "Hard request ceiling",
             "Start Approved Phrase Batch",
             "The operating-system file picker is used only to select files.",
@@ -308,6 +309,11 @@ const context = {
   sfxBatchJobsLoaded: true,
   createSfxBatchPlan: () => {},
   startSfxBatch: () => {},
+  refreshSfxBatchJob: () => {},
+  approveSfxAsset: () => {},
+  disableSfxAsset: () => {},
+  cancelSfxBatch: () => {},
+  recoverSfxBatch: () => {},
   card: (title) => new Element("section", "surface-card", title),
   node: (tag, className = "", text = "") => new Element(tag, className, text),
   jsonFilePicker: (title) => new Element("div", "file-picker", title),
@@ -328,14 +334,91 @@ vm.runInNewContext(__SFX_RENDER__, context);
 vm.runInNewContext("renderSoundEffectsCard()", context);
 const labels = walk(app).map((element) => element.textContent);
 assert(labels.includes("Create Sound Effects"));
-assert(labels.includes("Create Network-Free Plan"));
+assert(labels.includes("Check Sound Effects (Free)"));
 assert(labels.some((label) => label.includes("Free-tier-compatible MP3 format")));
+assert(labels.includes("Approve up to 1 ElevenLabs sound-effect requests."));
 assert(labels.includes("Estimated ElevenLabs credits: 200"));
 assert(labels.includes("Request limit"));
 assert(labels.includes("View planned effects (1)"));
 assert(labels.includes("Download Sound Effects Plan Report"));
 assert(labels.includes("View Report"));
 assert(!walk(app).some((element) => element.tagName === "select"));
+
+context.sfxBatchPlan = {
+  effect_count: 1,
+  request_count: 0,
+  billable_request_count: 0,
+  skipped_count: 0,
+  invalid_count: 1,
+  estimated_elevenlabs_credits: 0,
+  plan_hash: "abcdef0123456789".repeat(4),
+  items: [{
+    effect_index: 0,
+    title: "Bad Effect",
+    status: "invalid",
+    errors: ["Invalid title."],
+  }],
+  validation_errors: ["Invalid title."],
+};
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+assert(!walk(context.app).some((element) => (
+  element.textContent.includes("No new requests are needed")
+)));
+
+context.sfxBatchPlan = null;
+context.state.production_office.elevenlabs_api_key_configured = false;
+context.state.production_office.sfx_provider_execution_enabled = false;
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const noKeyLabels = walk(context.app).map((element) => element.textContent);
+assert(noKeyLabels.some((label) => (
+  label.includes("BooMyers Mystery Phone → Configuration")
+)));
+assert(!noKeyLabels.some((label) => (
+  label.includes("BooMyers Manor Mystery Phone")
+)));
+
+context.state.production_office.elevenlabs_api_key_configured = true;
+context.state.production_office.sfx_provider_execution_enabled = true;
+context.sfxBatchJob = {
+  job_id: "a".repeat(32),
+  status: "needs_review",
+  total_items: 1,
+  requests_counted: 1,
+  hard_request_limit: 1,
+  estimated_elevenlabs_credits: 200,
+  report_available: false,
+  items: [{
+    effect_index: 0,
+    title: "Quiet Ambience",
+    asset_id: "custom.ambience.quiet_ambience",
+    status: "needs_review",
+    enabled: false,
+    can_approve: true,
+    metadata_revision: 1,
+    quality: { status: "ambience_review" },
+    audio_endpoint: "api/assets/custom.ambience.quiet_ambience/telephone",
+  }],
+};
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const softReviewElements = walk(context.app);
+const softReviewLabels = softReviewElements.map((element) => element.textContent);
+assert(softReviewLabels.includes("Status: needs_review"));
+assert(softReviewLabels.includes("Telephone quality: ambience_review"));
+assert(softReviewLabels.includes("Approve & Enable"));
+assert(softReviewElements.some((element) => element.tagName === "audio"));
+
+context.sfxBatchJob.items[0].can_approve = false;
+context.sfxBatchJob.items[0].quality.status = "silent_or_near_silent";
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const failedQualityLabels = walk(context.app).map((element) => element.textContent);
+assert(failedQualityLabels.some((label) => (
+  label.includes("failed audio checks")
+  && label.includes("Delete it in The Sound Archive")
+)));
 """
         source = source.replace(
             "__SFX_RENDER__",

@@ -2600,6 +2600,10 @@ class AudioLibrary:
                     f"{quality.get('rms_dbfs')} dBFS, clipped fraction "
                     f"{quality.get('clipped_fraction')}."
                 )
+            elif _automatic_telephone_calibration:
+                metadata = dict(metadata)
+                metadata["enabled"] = False
+                technical["approval_status"] = "needs_review"
             elif approval_status == "approved":
                 technical["approval_status"] = "approved"
             editable = self._validate_editable_metadata(

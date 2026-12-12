@@ -4531,7 +4531,7 @@
       panel.append(node(
         "p",
         "availability-note",
-        "What to do next: Add your ElevenLabs API key in Home Assistant → Settings → Add-ons → BooMyers Manor Mystery Phone → Configuration, then save and restart the add-on.",
+        "What to do next: Add your ElevenLabs API key in Home Assistant → Settings → Add-ons → BooMyers Mystery Phone → Configuration, then save and restart the add-on.",
       ));
     } else if (info.sfx_provider_execution_enabled !== true) {
       panel.append(node(
@@ -4552,7 +4552,7 @@
       },
     ));
     panel.append(button(
-      sfxBatchBusy ? "Checking sound effects…" : "Create Network-Free Plan",
+      sfxBatchBusy ? "Checking sound effects…" : "Check Sound Effects (Free)",
       "button-primary button-wide",
       createSfxBatchPlan,
       { disabled: sfxBatchBusy || !sfxBatchFile },
@@ -4625,7 +4625,7 @@
           node(
             "span",
             "",
-            `Approve up to ${sfxBatchPlan.request_count} paid sound-effect requests.`,
+            `Approve up to ${sfxBatchPlan.request_count} ElevenLabs sound-effect requests.`,
           ),
         );
         const maxRequests = node("input", "form-input");
@@ -4656,7 +4656,10 @@
         approval.addEventListener("change", refreshStartState);
         maxRequests.addEventListener("input", refreshStartState);
         panel.append(approvalLabel, maxLabel, startButton);
-      } else if (sfxBatchPlan.request_count === 0) {
+      } else if (
+        sfxBatchPlan.request_count === 0
+        && sfxBatchPlan.invalid_count === 0
+      ) {
         panel.append(node(
           "p",
           "availability-note",
@@ -4710,6 +4713,7 @@
         ["completed", "needs_review", "skip_existing"].includes(item.status)
       )).length;
       panel.append(
+        statusRow("Status", String(job.status || "unknown")),
         statusRow("Saved or skipped", `${savedCount} / ${job.total_items || 0}`),
         statusRow(
           "Requests used",
@@ -4798,7 +4802,7 @@
           result.append(node(
             "p",
             "availability-note",
-            "This recording needs Sound Archive quality review before it can be enabled.",
+            "This recording failed audio checks, such as silence or clipping. Delete it in The Sound Archive and create it again before enabling a recording.",
           ));
         }
         if (item.enabled === true && item.disable_endpoint) {

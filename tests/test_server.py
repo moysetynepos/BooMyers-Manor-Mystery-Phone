@@ -108,6 +108,24 @@ class MysteryPhoneServerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ElevenLabs API key must be a string"):
             server.load_options(str(self.options_path))
 
+        for invalid in ([], {}, 1, True):
+            with self.subTest(value=invalid):
+                configured_options["elevenlabs_api_key"] = invalid
+                self.options_path.write_text(
+                    json.dumps(configured_options), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "ElevenLabs API key must be a string"
+                ):
+                    server.load_options(str(self.options_path))
+
+        configured_options["elevenlabs_api_key"] = None
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+        options, _ = server.load_options(str(self.options_path))
+        self.assertEqual(options["elevenlabs_api_key"], "")
+
     def test_preparation_deadline_defaults_to_thirty_minutes_and_is_bounded(self):
         configured_options = json.loads(
             self.options_path.read_text(encoding="utf-8")

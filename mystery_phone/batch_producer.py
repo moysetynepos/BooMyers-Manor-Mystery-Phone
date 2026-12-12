@@ -1599,6 +1599,7 @@ class BatchProducer:
         self._recover_orphans()
         self._recover_orphan_auditions()
         self._recover_orphan_phrase_batches()
+        self._recover_orphan_sfx_batches()
 
     def configure_options(self, options):
         if not isinstance(options, dict):
@@ -5221,8 +5222,26 @@ class BatchProducer:
                     "audio_ready_for_recovery",
                 }:
                     item["status"] = "needs_review"
+                quality_status = technical.get("quality", {}).get("status")
+                quality_is_approvable = (
+                    quality_status == "valid"
+                    or (
+                        isinstance(quality_status, str)
+                        and quality_status.endswith("_review")
+                        and quality_status not in {
+                            "clipping_review",
+                            "silent_or_near_silent_review",
+                            "failed_review",
+                            "invalid_review",
+                            "unplayable_review",
+                        }
+                    )
+                )
                 item["can_approve"] = (
-                    technical.get("quality", {}).get("status") == "valid"
+                    technical.get("validation_status") == "valid"
+                    and technical.get("telephone_conversion_status") == "valid"
+                    and technical.get("approval_status") == "needs_review"
+                    and quality_is_approvable
                 )
                 if type(item.get("revision")) is int:
                     item["audio_endpoint"] = (
@@ -5269,6 +5288,64 @@ class BatchProducer:
             if job:
                 jobs.append(job)
         return jobs
+
+    def _recover_orphan_sfx_batches(self):
+        if self._sfx_batch_worker and self._sfx_batch_worker.is_alive():
+            return
+        for path in self.sfx_jobs_root.glob("*.json"):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(job, dict)
+                or not re_full_job_id(job.get("job_id"))
+                or path.stem != job.get("job_id")
+                or job.get("status") not in {"queued", "running"}
+            ):
+                continue
+            uncertain = job.get("in_flight") is not None
+            status = "billing_uncertain" if uncertain else "failed"
+            error_code = (
+                "billing_uncertain_after_restart"
+                if uncertain
+                else "sfx_batch_interrupted_by_restart"
+            )
+            for item in job.get("items", []):
+                if isinstance(item, dict) and item.get("status") == "in_progress":
+                    item["status"] = status
+                    item["error_code"] = error_code
+            job.update({
+                "status": status,
+                "outcome": (
+                    "permanent_failure" if uncertain else "recoverable"
+                ),
+                "stage": "restart_recovery",
+                "in_flight": None,
+                "next_action": (
+                    "A request was in progress when BooMyers restarted, so it "
+                    "may have been billed. Do not retry it. Check ElevenLabs "
+                    "usage and review saved effects in The Sound Archive before "
+                    "creating a fresh plan."
+                    if uncertain
+                    else "The batch stopped before another request started. "
+                    "Review saved disabled effects in The Sound Archive and "
+                    "use Approve & Enable to keep and skip an effect, or Delete "
+                    "to remove it so it can be created again; then create a fresh plan."
+                ),
+            })
+            failures = job.get("failures")
+            if not isinstance(failures, list):
+                failures = []
+                job["failures"] = failures
+            failures.append({
+                "code": error_code,
+                "stage": "restart_recovery",
+                "error_type": "process_restart",
+                "billing_uncertain": uncertain,
+            })
+            self._save_sfx_batch_job(job)
+            self._write_sfx_batch_report(job, {})
 
     def get_sfx_batch_report(self, job_id):
         if not re_full_job_id(job_id):
@@ -5446,7 +5523,7 @@ class BatchProducer:
                     "-i",
                     os.fspath(source),
                     "-t",
-                    "30",
+                    "35",
                     "-map",
                     "0:a:0",
                     "-vn",
@@ -5490,11 +5567,11 @@ class BatchProducer:
                     or wav.getsampwidth() != 2
                     or wav.getframerate() != 48000
                     or wav.getnframes() <= 0
-                    or not 0.5 <= duration <= 30.0
+                    or not 0.15 <= duration <= 32.0
                 ):
                     raise BatchProductionError(
                         "sfx_master_invalid",
-                        "The converted master is not clean 48 kHz stereo 16-bit PCM between 0.5 and 30 seconds.",
+                        "The converted master is not clean 48 kHz stereo 16-bit PCM between 0.15 and 32 seconds.",
                         stage="audio_validation",
                     )
         except (OSError, EOFError, wave.Error, ZeroDivisionError):
@@ -5837,8 +5914,10 @@ class BatchProducer:
                 outcome = "recoverable"
                 next_action = (
                     "ElevenLabs returned HTTP 429. No automatic retry was made. "
-                    "Wait for the provider limit to clear, create a fresh plan, "
-                    "and approve only effects still missing from The Sound Archive."
+                    "First review saved disabled effects in The Sound Archive. "
+                    "Use Approve & Enable to keep and skip an effect, or Delete "
+                    "to remove it so it can be created again. After the provider "
+                    "limit clears, create a fresh plan for the remaining effects."
                 )
             elif error.billing_uncertain:
                 status = "billing_uncertain"

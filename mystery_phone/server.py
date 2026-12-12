@@ -68,6 +68,8 @@ def load_options(options_path=OPTIONS_PATH):
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", token):
         raise RuntimeError("Set a 32-to-128-character random alphanumeric request token in the add-on options.")
     options.setdefault("elevenlabs_api_key", "")
+    if options["elevenlabs_api_key"] is None:
+        options["elevenlabs_api_key"] = ""
     if not isinstance(options["elevenlabs_api_key"], str):
         raise RuntimeError("ElevenLabs API key must be a string.")
     options.setdefault("gemini_request_timeout_seconds", 180)
