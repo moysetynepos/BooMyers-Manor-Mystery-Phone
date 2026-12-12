@@ -471,6 +471,12 @@ def _character_table(adventure):
                 "A character record is invalid.",
             )
         character = copy.deepcopy(character)
+        character_id = character.get("id")
+        if "voice_effect" in character:
+            _validated_voice_effect(
+                character["voice_effect"],
+                f"characters.{character_id or 'unknown'}.voice_effect",
+            )
         name = character.get("name", character.get("id", ""))
         keys = {
             re.sub(r"[^a-z0-9]+", "", str(value).casefold())
@@ -489,14 +495,8 @@ def _character_table(adventure):
                 character["voice_id"] = supplied_voice
             if "voice_effect" in direction_entry:
                 character["voice_effect"] = direction_entry["voice_effect"]
-        character_id = character.get("id")
         role = character.get("role")
         voice = character.get("voice_id")
-        if "voice_effect" in character:
-            _validated_voice_effect(
-                character["voice_effect"],
-                f"characters.{character_id or 'unknown'}.voice_effect",
-            )
         if (
             not isinstance(character_id, str)
             or not character_id
@@ -8093,9 +8093,6 @@ class BatchProducer:
 
     def _build_package(self, job, descriptor, products):
         adventure = copy.deepcopy(descriptor["adventure"])
-        adventure["wrong_answer_event_contract"] = (
-            prepared_adventures.WRONG_ANSWER_EVENT_CONTRACT
-        )
         files = {}
         for name, content in products["audio"].items():
             files[name] = content

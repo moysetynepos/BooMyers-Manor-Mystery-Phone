@@ -213,7 +213,7 @@ function setCustomSelectValue(control, values, dispatchChange = false) {
       candidate.value === value || candidate.aliases?.includes(value)
     ));
     return options.length ? option?.value : value;
-  }).filter(Boolean);
+  }).filter((value) => value !== undefined);
   control._archiveValues = control._archiveMultiple
     ? [...new Set(selected)]
     : selected.slice(0, 1);

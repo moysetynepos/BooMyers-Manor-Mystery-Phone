@@ -2,7 +2,7 @@
 
 ## 0.1.40
 
-- Fix wrong-answer reaction order, add natural scene tails and optional local voice effects, and deduplicate character picker entries.
+- Fix wrong-answer reaction order, add natural scene tails and optional local voice effects, remove duplicate character entries, and rename cat filters to Male Cat and Female Cat.
 
 ## 0.1.39
 

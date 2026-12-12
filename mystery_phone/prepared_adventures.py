@@ -31,6 +31,7 @@ MAX_COVER_BYTES = 10 * 1024 * 1024
 ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 EVENT_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9:_-]{0,95}\Z")
+VOICE_EFFECTS = ("none", "tannoy", "intercom", "radio")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -56,9 +57,7 @@ _OPTIONAL_TOP_LEVEL = {
     "season",
     "episode",
     "collection",
-    "wrong_answer_event_contract",
 }
-WRONG_ANSWER_EVENT_CONTRACT = "attempt_numbered_v1"
 _ALLOWED_ROOT_FILES = {"manifest.json", "adventure.json"}
 _ALLOWED_DIRECTORIES = {"audio", "artwork", "sources", "masters"}
 _ALLOWED_SOURCE_SUFFIXES = {".csv", ".json", ".md", ".txt"}
@@ -719,6 +718,32 @@ def _validate_case(adventure, adventure_id, revision):
             revision=revision,
             affected_file="adventure.json",
         )
+    voice_directions = case.get("character_voice_directions", [])
+    for index, direction in enumerate(
+        voice_directions if isinstance(voice_directions, list) else [],
+        start=1,
+    ):
+        if (
+            isinstance(direction, dict)
+            and "voice_effect" in direction
+            and (
+                not isinstance(direction["voice_effect"], str)
+                or direction["voice_effect"] not in VOICE_EFFECTS
+            )
+        ):
+            raise PreparedAdventureError(
+                "voice_effect_invalid",
+                (
+                    "A character voice effect must be one of: "
+                    "none, tannoy, intercom, radio."
+                ),
+                field=f"case.character_voice_directions.{index}.voice_effect",
+                expected="none, tannoy, intercom, or radio",
+                actual="unsupported voice effect",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
     metadata = adventure.get("metadata")
     try:
         from . import engine
@@ -926,19 +951,6 @@ def _validate_metadata(adventure):
             actual="missing or unexpected fields",
             affected_file="adventure.json",
         )
-    if (
-        "wrong_answer_event_contract" in adventure
-        and adventure["wrong_answer_event_contract"]
-        != WRONG_ANSWER_EVENT_CONTRACT
-    ):
-        raise PreparedAdventureError(
-            "wrong_answer_event_contract_invalid",
-            "The wrong-answer playback event contract is not supported.",
-            field="wrong_answer_event_contract",
-            expected=WRONG_ANSWER_EVENT_CONTRACT,
-            actual="invalid event contract",
-            affected_file="adventure.json",
-        )
     adventure_id = adventure.get("adventure_id")
     revision = adventure.get("revision")
     if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
@@ -1128,9 +1140,31 @@ def _validate_characters(adventure, adventure_id, revision):
     operator_count = 0
     for index, character in enumerate(characters):
         if (
+            isinstance(character, dict)
+            and "voice_effect" in character
+            and (
+                not isinstance(character["voice_effect"], str)
+                or character["voice_effect"] not in VOICE_EFFECTS
+            )
+        ):
+            raise PreparedAdventureError(
+                "voice_effect_invalid",
+                (
+                    "A character voice effect must be one of: "
+                    "none, tannoy, intercom, radio."
+                ),
+                field=f"characters.{index + 1}.voice_effect",
+                expected="none, tannoy, intercom, or radio",
+                actual="unsupported voice effect",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        if (
             not isinstance(character, dict)
             or set(character) - {
-                "id", "name", "role", "performance_direction", "voice_id"
+                "id", "name", "role", "performance_direction", "voice_id",
+                "voice_effect",
             }
             or not {"id", "name", "role", "performance_direction"}.issubset(character)
             or not isinstance(character.get("id"), str)
@@ -1190,6 +1224,76 @@ def _validate_characters(adventure, adventure_id, revision):
             revision=revision,
             affected_file="adventure.json",
         )
+
+
+def _validate_source_audio_script(files, adventure_id, revision):
+    source_name = "sources/audio_script.json"
+    content = files.get(source_name)
+    if content is None:
+        return
+    script = _strict_json(content, field=source_name)
+    events = script.get("events") if isinstance(script, dict) else None
+    if (
+        not isinstance(script, dict)
+        or type(script.get("schema_version", 1)) is not int
+        or script.get("schema_version", 1) != 1
+        or not isinstance(events, dict)
+    ):
+        raise PreparedAdventureError(
+            "audio_script_invalid",
+            "The authored audio script has an unsupported structure.",
+            field=source_name,
+            expected="schema version 1 with an events object",
+            actual="invalid audio script",
+            adventure_id=adventure_id,
+            revision=revision,
+            affected_file=source_name,
+        )
+    for turns in events.values():
+        if not isinstance(turns, list):
+            raise PreparedAdventureError(
+                "audio_script_invalid",
+                "An authored audio-script event must contain a list of turns.",
+                field=f"{source_name}.events",
+                expected="a list of authored turns",
+                actual="invalid event",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file=source_name,
+            )
+        for index, turn in enumerate(turns, start=1):
+            if not isinstance(turn, dict):
+                raise PreparedAdventureError(
+                    "audio_script_invalid",
+                    "An authored audio-script turn must be an object.",
+                    field=f"{source_name}.events[].{index}",
+                    expected="a dialogue or inline sound-effect object",
+                    actual="invalid turn",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file=source_name,
+                )
+            if (
+                "voice_effect" in turn
+                and (
+                    not {"speaker", "text"}.issubset(turn)
+                    or not isinstance(turn["voice_effect"], str)
+                    or turn["voice_effect"] not in VOICE_EFFECTS
+                )
+            ):
+                raise PreparedAdventureError(
+                    "voice_effect_invalid",
+                    (
+                        "A spoken-turn voice effect must be one of: "
+                        "none, tannoy, intercom, radio."
+                    ),
+                    field=f"{source_name}.events[].{index}.voice_effect",
+                    expected="none, tannoy, intercom, or radio",
+                    actual="unsupported voice effect",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file=source_name,
+                )
 
 
 def _validate_reviews(adventure, adventure_id, revision):
@@ -1871,6 +1975,7 @@ class PreparedAdventureStore:
         _, _, metadata = _validate_metadata(adventure)
         _validate_characters(adventure, adventure_id, revision)
         _validate_case(adventure, adventure_id, revision)
+        _validate_source_audio_script(files, adventure_id, revision)
         _validate_original_masters(
             adventure, files, adventure_id, revision
         )
@@ -2326,23 +2431,7 @@ class PreparedAdventureStore:
         revision_root, manifest, adventure = self._read_installed_adventure(
             adventure_id, revision, version
         )
-        resolved_event_id = event_id
-        wrong_attempt = re.fullmatch(r"wrong:([1-9][0-9]*)", event_id)
-        if (
-            wrong_attempt
-            and adventure.get("wrong_answer_event_contract")
-            != WRONG_ANSWER_EVENT_CONTRACT
-        ):
-            attempt_number = int(wrong_attempt.group(1))
-            legacy_wrong_count = sum(
-                item.startswith("wrong:")
-                for item in required_playback_events(adventure["case"])
-            )
-            if 1 <= attempt_number <= legacy_wrong_count:
-                resolved_event_id = (
-                    f"wrong:{legacy_wrong_count - attempt_number + 1}"
-                )
-        event = adventure.get("playback_events", {}).get(resolved_event_id)
+        event = adventure.get("playback_events", {}).get(event_id)
         if not isinstance(event, dict):
             raise PreparedAdventureError(
                 "playback_event_missing",

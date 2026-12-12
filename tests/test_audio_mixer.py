@@ -570,22 +570,33 @@ class AuthoredScriptMixerTests(unittest.TestCase):
 
     def test_underscore_music_fades_only_during_trailing_music_tail(self):
         speech = _wav(0.4, amplitude=6000)
+        cue = {
+            "audio": _wav(0.2, frequency=220, amplitude=9000),
+            "anchor_id": "underscore",
+            "duration_seconds": 0.4,
+            "loop": True,
+            "speech_overlap_behavior": "duck_under_dialogue",
+        }
         diagnostics = {}
         output = mix_authored_script(
             [{"audio": speech}],
-            music_cues=[{
-                "audio": _wav(0.2, frequency=220, amplitude=9000),
-                "anchor_id": "underscore",
-                "duration_seconds": 0.4,
-                "loop": True,
-                "speech_overlap_behavior": "duck_under_dialogue",
-            }],
+            music_cues=[cue],
             diagnostics=diagnostics,
         )
         samples = _read_samples(output)
+        speech_samples = _read_samples(speech)
+        music_only = _read_samples(mix_authored_script(
+            [{"audio": _silence_wav(0.4)}],
+            music_cues=[cue],
+        ))
         tail_start = round(0.4 * MASTER_SAMPLE_RATE)
         tail = samples[tail_start:]
 
+        for index in range(tail_start - 480, tail_start):
+            self.assertEqual(
+                samples[index] - music_only[index],
+                speech_samples[index],
+            )
         self.assertAlmostEqual(
             diagnostics["trailing_tail_seconds"], 1.8, places=3
         )
@@ -596,6 +607,118 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             _rms(tail[-round(0.1 * MASTER_SAMPLE_RATE):]),
         )
         self.assertEqual(tail[-1], 0)
+
+    def test_sequential_underscores_keep_their_own_durations(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _silence_wav(1.0)}],
+            music_cues=[
+                {
+                    "audio": _wav(0.3, frequency=220, amplitude=9000),
+                    "anchor_id": "underscore",
+                    "duration_seconds": 0.3,
+                    "start_seconds": 0,
+                    "loop": False,
+                    "fade_in_seconds": 0,
+                    "fade_out_seconds": 0,
+                    "speech_overlap_behavior": "duck_under_dialogue",
+                },
+                {
+                    "audio": _wav(0.7, frequency=440, amplitude=9000),
+                    "anchor_id": "underscore",
+                    "duration_seconds": 0.7,
+                    "start_seconds": 0.3,
+                    "loop": False,
+                    "fade_in_seconds": 0,
+                    "fade_out_seconds": 0,
+                    "speech_overlap_behavior": "duck_under_dialogue",
+                },
+            ],
+            diagnostics=diagnostics,
+        )
+        cues = diagnostics["cues"]
+        first, second = cues
+        self.assertAlmostEqual(first["duration_seconds"], 0.3, places=3)
+        self.assertFalse(first["looped"])
+        self.assertAlmostEqual(second["start_seconds"], 0.3, places=3)
+        self.assertAlmostEqual(second["duration_seconds"], 2.5, places=3)
+        self.assertEqual(diagnostics["trailing_tail_kind"], "music_fade_out")
+        self.assertAlmostEqual(diagnostics["trailing_tail_seconds"], 1.8, places=3)
+        self.assertGreater(_rms(_read_samples(output)), 0)
+
+    def test_underscore_stops_before_post_dialogue_closing_music(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _silence_wav(1.0)}],
+            music_cues=[
+                {
+                    "audio": _wav(0.2, frequency=220, amplitude=9000),
+                    "anchor_id": "underscore",
+                    "loop": True,
+                    "speech_overlap_behavior": "duck_under_dialogue",
+                },
+                {
+                    "audio": _wav(0.3, frequency=440, amplitude=9000),
+                    "anchor_id": "success_closing",
+                    "speech_overlap_behavior": "between_dialogue_only",
+                },
+            ],
+            diagnostics=diagnostics,
+        )
+        underscore, closing = diagnostics["cues"]
+
+        self.assertAlmostEqual(underscore["duration_seconds"], 1.0, places=3)
+        self.assertAlmostEqual(closing["start_seconds"], 1.12, places=3)
+        self.assertLess(
+            underscore["start_seconds"] + underscore["duration_seconds"],
+            closing["start_seconds"],
+        )
+        self.assertEqual(diagnostics["trailing_tail_kind"], "silence")
+        self.assertAlmostEqual(diagnostics["trailing_tail_seconds"], 0.65, places=3)
+        self.assertGreater(_rms(_read_samples(output)), 0)
+
+    def test_disabling_music_uses_the_speech_silence_tail(self):
+        speech = _wav(0.2, amplitude=6000)
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": speech}],
+            music_cues=[{
+                "audio": _wav(0.2, frequency=220, amplitude=9000),
+                "anchor_id": "underscore",
+                "loop": True,
+            }],
+            music_enabled=False,
+            diagnostics=diagnostics,
+        )
+        samples = _read_samples(output)
+        source_samples = _read_samples(speech)
+
+        self.assertEqual(samples[:len(source_samples)], source_samples)
+        self.assertEqual(set(samples[len(source_samples):]), {0})
+        self.assertEqual(diagnostics["trailing_tail_kind"], "silence")
+        self.assertAlmostEqual(diagnostics["trailing_tail_seconds"], 0.65, places=3)
+
+    def test_ambience_fades_smoothly_through_the_trailing_tail(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _silence_wav(0.2)}],
+            ambience={
+                "audio": _wav(0.2, frequency=220, amplitude=9000),
+                "essential": True,
+            },
+            ambience_gain_db=0,
+            diagnostics=diagnostics,
+        )
+        samples = _read_samples(output)
+        tail_start = len(samples) - round(
+            diagnostics["trailing_tail_seconds"] * MASTER_SAMPLE_RATE
+        )
+        first_tail = samples[tail_start:tail_start + round(0.05 * MASTER_SAMPLE_RATE)]
+        last_tail = samples[-round(0.05 * MASTER_SAMPLE_RATE):]
+
+        self.assertGreater(_rms(first_tail), 0)
+        self.assertGreater(_rms(first_tail), _rms(last_tail))
+        self.assertEqual(samples[-1], 0)
 
 
 if __name__ == "__main__":

@@ -198,6 +198,102 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         self.assertIn("create a fresh network-free plan", failed["next_action"])
         self.assertNotIn("download", failed["next_action"].lower())
 
+    def test_voice_effects_validate_and_import_from_all_prepared_sources(self):
+        def build_voice_effect_package(name, invalid_field=None):
+            source = self.package(
+                f"{name}-source.zip",
+                adventure_id=f"voice-effect-{name}",
+            )
+            files = _read_package_files(source)
+            adventure = json.loads(files["adventure.json"])
+            caller = next(
+                character
+                for character in adventure["characters"]
+                if character["role"] != "operator"
+            )
+            caller["voice_effect"] = "tannoy"
+            adventure["case"]["character_voice_directions"] = [{
+                "speaker": "Mara Vale",
+                "direction": "A calm, clearly articulated delivery.",
+                "voice_effect": "intercom",
+            }]
+            audio_script = {
+                "schema_version": 1,
+                "events": {
+                    "wrong:1": [{
+                        "speaker": "Mara Vale",
+                        "text": "The caller speaks through a radio.",
+                        "voice_effect": "radio",
+                    }]
+                },
+            }
+            if invalid_field == "character":
+                caller["voice_effect"] = "megaphone"
+            elif invalid_field == "direction":
+                adventure["case"]["character_voice_directions"][0][
+                    "voice_effect"
+                ] = "megaphone"
+            elif invalid_field == "turn":
+                audio_script["events"]["wrong:1"][0][
+                    "voice_effect"
+                ] = "megaphone"
+            files["adventure.json"] = json.dumps(
+                adventure, ensure_ascii=False, sort_keys=True, indent=2
+            ).encode("utf-8")
+            files["sources/audio_script.json"] = json.dumps(
+                audio_script, ensure_ascii=False, sort_keys=True, indent=2
+            ).encode("utf-8")
+            manifest = json.loads(files["manifest.json"])
+            manifest["files"] = {
+                filename: hashlib.sha256(content).hexdigest()
+                for filename, content in sorted(files.items())
+                if filename != "manifest.json"
+            }
+            files["manifest.json"] = json.dumps(
+                manifest, sort_keys=True, indent=2
+            ).encode("utf-8")
+            return _write_package(
+                self.root / f"{name}.zip",
+                files,
+            )
+
+        valid = self.store.import_packages([
+            build_voice_effect_package("voice-effect-valid")
+        ])[0]
+        self.assertEqual(valid["validation_status"], "ready")
+        self.assertEqual(valid["import_operation_status"], "imported")
+
+        for invalid_field in ("character", "direction", "turn"):
+            with self.subTest(invalid_field=invalid_field):
+                result = self.store.import_packages([
+                    build_voice_effect_package(
+                        f"voice-effect-invalid-{invalid_field}",
+                        invalid_field=invalid_field,
+                    )
+                ])[0]
+                self.assertEqual(
+                    self.failure_code(result),
+                    "voice_effect_invalid",
+                )
+                self.assertIn(
+                    "none, tannoy, intercom, radio",
+                    result["failed_condition"]["reason"],
+                )
+
+        schema = json.loads(
+            (
+                Path(__file__).parents[1]
+                / "schemas"
+                / "prepared-adventure-v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            "voice_effect",
+            schema["$defs"]["case"]["properties"][
+                "character_voice_directions"
+            ]["items"]["properties"],
+        )
+
     def test_archive_path_duplicate_hash_and_schema_versions_fail_closed(self):
         valid = self.package()
         files = _read_package_files(valid)
@@ -771,6 +867,8 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
 
     def test_five_life_wrong_answers_play_reactions_in_attempt_order_then_failure(self):
         package = build_fixture_package(self.root / "wrong-order.zip")
+        package_files = _read_package_files(package)
+        adventure = json.loads(package_files["adventure.json"])
         self.store.import_packages([package])
         for provider_patch in self._provider_boundaries():
             provider_patch.start()
@@ -780,23 +878,22 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(engine.load_state()["max_lives"], 5)
 
         for attempt_number in range(1, 5):
-            expected = _read_wav(
-                self.store.resolve_event(
-                    FIXTURE_ID, 1, f"wrong:{attempt_number}"
-                )
-            )
+            event_id = f"wrong:{attempt_number}"
+            mapped_file = adventure["playback_events"][event_id]["file"]
+            self.assertEqual(mapped_file, f"audio/wrong-{attempt_number}.wav")
             self.assertTrue(engine.handle_dial("1111", str(self.output)))
-            self.assertEqual(_read_wav(self.output), expected)
+            self.assertEqual(
+                self.output.read_bytes(),
+                package_files[mapped_file],
+            )
             self.assertEqual(
                 engine.load_state()["lives_left"], 5 - attempt_number
             )
 
-        expected_failure = _read_wav(
-            self.store.resolve_event(FIXTURE_ID, 1, "ending:failure:1")
-        )
+        failure_file = adventure["playback_events"]["ending:failure:1"]["file"]
         self.assertTrue(engine.handle_dial("1111", str(self.output)))
         final_state = engine.load_state()
-        self.assertEqual(_read_wav(self.output), expected_failure)
+        self.assertEqual(self.output.read_bytes(), package_files[failure_file])
         self.assertEqual(final_state["lives_left"], 0)
         self.assertFalse(final_state["active"])
         self.assertEqual(final_state["terminal_outcome"], "failure")
@@ -994,7 +1091,7 @@ class PreparedGameplayIntegrationTests(unittest.TestCase):
             state_before = engine.load_state()
             pinned_audio = (
                 self.root / "prepared_adventures" / FIXTURE_ID / "revisions"
-                / str(state_before["prepared_revision"]) / "audio" / "wrong-4.wav"
+                / str(state_before["prepared_revision"]) / "audio" / "wrong-1.wav"
             )
             pinned_audio.write_bytes(b"corrupt")
 

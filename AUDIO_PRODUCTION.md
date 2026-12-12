@@ -99,10 +99,12 @@ playback or between-dialogue-only playback in gaps longer than 600 ms.
 asset revision, placement, and gain before the prepared package is imported.
 
 Every authored event ends with an unclipped speech ending: dialogue itself is
-not faded out. An underscore or `cover_scene` music bed continues into a
-1.8-second music-only fade-out tail; events without such a bed receive 0.65
-seconds of clean silence after their final speech or inline effect. The tail
-counts toward the 360-second event limit.
+not faded out. An underscore or `cover_scene` bed that reaches the end of
+dialogue, with no later closing-music cue, continues into a 1.8-second
+music-only fade-out tail. Finite early and sequential underscore cues keep
+their own durations. Events without an eligible music bed receive 0.65 seconds
+of clean silence after their final sound, and ambience fades smoothly through
+the tail. The tail counts toward the 360-second event limit.
 
 Spoken turns in `production.audio_script.events` may set `voice_effect` to
 `"none"`, `"tannoy"`, `"intercom"`, or `"radio"`; omitted values default to
@@ -113,10 +115,10 @@ to the normalized master during mixing, after cache lookup, so the raw speech
 cache remains reusable across plans and effects do not add provider requests.
 Unsupported values are rejected during plan validation.
 
-Newly produced packages mark their wrong-answer event contract as
-`attempt_numbered_v1`: `wrong:1` is the first incorrect answer and
-`wrong:4` is the fourth. Existing unmarked packages retain their historical
-event recordings through a compatibility mapping when gameplay resolves them.
+Wrong-answer recording IDs are attempt-numbered across all packages:
+`wrong:1` is the first incorrect answer and `wrong:4` is the fourth. Existing
+authored packages use the same event IDs directly; no package marker or
+compatibility remapping is required.
 
 ### Reusable voice phrases
 

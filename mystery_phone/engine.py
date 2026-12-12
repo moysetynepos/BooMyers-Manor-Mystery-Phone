@@ -4200,6 +4200,7 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                         {
                             "speaker": turn.get("speaker"),
                             "text": clean_spoken(turn.get("text", "")),
+                            "voice_effect": turn.get("voice_effect", "none"),
                         }
                         for turn in turns
                     ],
@@ -7043,9 +7044,20 @@ def validate_case_data(
             or len(voice_directions) > 12
             or any(
                 not isinstance(entry, dict)
-                or set(entry) != {"speaker", "direction"}
+                or set(entry) not in (
+                    {"speaker", "direction"},
+                    {"speaker", "direction", "voice_effect"},
+                )
                 or not _profile_string(entry.get("speaker"), 120)
                 or not _profile_string(entry.get("direction"), 240)
+                or (
+                    "voice_effect" in entry
+                    and (
+                        not isinstance(entry.get("voice_effect"), str)
+                        or entry["voice_effect"]
+                        not in {"none", "tannoy", "intercom", "radio"}
+                    )
+                )
                 for entry in voice_directions
             )
         ):

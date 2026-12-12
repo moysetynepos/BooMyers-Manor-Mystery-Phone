@@ -760,6 +760,22 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "voice_effect_invalid")
         self.assertIn("none, tannoy, intercom, radio", str(raised.exception))
 
+        invalid_masked_character = json.loads(json.dumps(self.adventure))
+        masked_caller = next(
+            item
+            for item in invalid_masked_character["characters"]
+            if item.get("role") != "operator"
+        )
+        masked_caller["voice_effect"] = "megaphone"
+        invalid_masked_character["case"]["character_voice_directions"] = [{
+            "speaker": masked_caller["id"],
+            "direction": "A valid overriding production direction.",
+            "voice_effect": "radio",
+        }]
+        with self.assertRaises(BatchProductionError) as raised:
+            _case_script(invalid_masked_character, {}, ["wrong:1"])
+        self.assertEqual(raised.exception.code, "voice_effect_invalid")
+
         invalid_direction = json.loads(json.dumps(self.adventure))
         invalid_direction["case"]["character_voice_directions"] = [{
             "speaker": speaker["id"],
@@ -815,6 +831,41 @@ class BatchProducerTests(unittest.TestCase):
             for effect in audio_mixer.VOICE_EFFECTS
         }
         self.assertEqual(len(cache_keys), 1)
+        mix_keys = {
+            audio_mixer.mix_cache_key(
+                {
+                    "dialogue": [{
+                        "speaker": "Mara Vale",
+                        "text": turn["text"],
+                        "voice_effect": effect,
+                    }],
+                },
+                {},
+                [],
+                {},
+                audio_mixer.DEFAULT_MIX_SETTINGS,
+            )
+            for effect in audio_mixer.VOICE_EFFECTS
+        }
+        self.assertEqual(len(mix_keys), len(audio_mixer.VOICE_EFFECTS))
+
+        radio_silence = audio_mixer.mix_authored_script([{
+            "audio": _test_wav(amplitude=0, frames=24000),
+            "voice_effect": "radio",
+        }])
+        telephone_static = self.producer._fallback_telephone(radio_silence, 0)
+        with wave.open(io.BytesIO(telephone_static), "rb") as rendered:
+            telephone_samples = struct.unpack(
+                f"<{rendered.getnframes()}h",
+                rendered.readframes(rendered.getnframes()),
+            )
+        static_rms = math.sqrt(
+            sum(sample * sample for sample in telephone_samples[:8000])
+            / 8000
+        )
+        static_dbfs = 20 * math.log10(static_rms / 32768)
+        self.assertGreaterEqual(static_dbfs, -46.0)
+        self.assertLessEqual(static_dbfs, -39.0)
 
     def test_planner_reports_precise_source_validation_errors(self):
         source = json.loads(
@@ -1393,10 +1444,7 @@ class BatchProducerTests(unittest.TestCase):
             manifest = json.loads(archive.read("manifest.json"))
             adventure = json.loads(archive.read("adventure.json"))
             self.assertEqual(len(adventure["playback_events"]), 27)
-            self.assertEqual(
-                adventure["wrong_answer_event_contract"],
-                prepared_adventures.WRONG_ANSWER_EVENT_CONTRACT,
-            )
+            self.assertNotIn("wrong_answer_event_contract", adventure)
             self.assertEqual(set(manifest["files"]), set(archive.namelist()) - {"manifest.json"})
             self.assertEqual(adventure["original_masters"][0].split("/")[0], "masters")
         for attempt_number in range(1, 5):

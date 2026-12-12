@@ -777,6 +777,30 @@ def _bandpass(samples, low_hz, high_hz):
     )
 
 
+def _radio_static_samples(frame_count):
+    low_alpha = math.exp(
+        -2.0 * math.pi * 350 / MASTER_SAMPLE_RATE
+    )
+    high_alpha = math.exp(
+        -2.0 * math.pi * 3000 / MASTER_SAMPLE_RATE
+    )
+    noise_state = 0x5EED
+    previous_input = 0.0
+    previous_highpass = 0.0
+    previous_lowpass = 0.0
+    for _ in range(frame_count):
+        noise_state = (1664525 * noise_state + 1013904223) & 0xFFFFFFFF
+        value = float(((noise_state >> 16) & 0x7FFF) - 16384)
+        highpass = low_alpha * (
+            previous_highpass + value - previous_input
+        )
+        previous_input = value
+        previous_highpass = highpass
+        lowpass = (1.0 - high_alpha) * highpass + high_alpha * previous_lowpass
+        previous_lowpass = lowpass
+        yield lowpass
+
+
 def _apply_voice_effect(samples, effect):
     if not isinstance(effect, str) or effect not in VOICE_EFFECTS:
         raise AudioMixError(
@@ -827,12 +851,28 @@ def _apply_voice_effect(samples, effect):
         ))
 
     filtered = _bandpass(samples, 350, 3000)
-    noise_state = 0x5EED
+    static_rms = math.sqrt(
+        sum(sample * sample for sample in _radio_static_samples(len(filtered)))
+        / max(1, len(filtered))
+    )
+    static_gain = 260.0 / static_rms if static_rms else 0.0
+    edge_fade_frames = round(0.010 * MASTER_SAMPLE_RATE)
     output = array("h")
-    for sample in filtered:
-        noise_state = (1664525 * noise_state + 1013904223) & 0xFFFFFFFF
-        static = ((noise_state >> 16) & 0x7FFF) - 16384
-        output.append(max(-30000, min(30000, round(sample + static * 0.0015))))
+    drive = 1.1
+    normalization = math.tanh(drive)
+    for index, (sample, static) in enumerate(
+        zip(filtered, _radio_static_samples(len(filtered)))
+    ):
+        envelope = min(
+            1.0,
+            (index + 1) / max(1, edge_fade_frames),
+            (len(filtered) - index) / max(1, edge_fade_frames),
+        )
+        mixed = sample + static * static_gain * envelope
+        compressed = (
+            math.tanh(mixed / 32768.0 * drive) / normalization * 32768
+        )
+        output.append(max(-30000, min(30000, round(compressed))))
     return output
 
 
@@ -842,6 +882,7 @@ def mix_authored_script(
     ambience=None,
     sound_effects=(),
     music_cues=(),
+    music_enabled=True,
     turn_gap_ms=300,
     turn_pause_ms=None,
     ambience_crossfade_ms=150,
@@ -854,6 +895,10 @@ def mix_authored_script(
     turns = list(turns or ())
     sound_effects = list(sound_effects or ())
     music_cues = list(music_cues or ())
+    if type(music_enabled) is not bool:
+        raise AudioMixError("The music-enabled setting must be true or false.")
+    if not music_enabled:
+        music_cues = []
     if not turns or len(turns) > MAX_AUTHORED_TURNS:
         raise AudioMixError("An authored event must contain 1 to 128 speech turns.")
     if len(sound_effects) > MAX_AUTHORED_CUES or len(music_cues) > MAX_AUTHORED_CUES:
@@ -1135,18 +1180,78 @@ def mix_authored_script(
         if post_dialogue_end
         else 0
     )
+    dialogue_timeline_end = pre_dialogue_frames + len(samples)
+    has_post_dialogue_closing_music = False
+    for cue in music_cues:
+        if (
+            not isinstance(cue, dict)
+            or str(cue.get("anchor_id") or cue.get("placement") or "")
+            not in {"success_closing", "failure_closing"}
+            or not isinstance(cue.get("audio"), bytes)
+        ):
+            continue
+        try:
+            if _read_master_wav(cue["audio"]):
+                has_post_dialogue_closing_music = True
+                break
+        except AudioMixError:
+            continue
     music_tail_cue_ids = set()
     for cue in music_cues:
         if not isinstance(cue, dict) or not isinstance(cue.get("audio"), bytes):
             continue
         anchor = str(cue.get("anchor_id") or cue.get("placement") or "")
-        if anchor != "underscore" and cue.get("cover_scene") is not True:
+        cover_scene = cue.get("cover_scene") is True
+        if (
+            (anchor != "underscore" and not cover_scene)
+            or has_post_dialogue_closing_music
+        ):
             continue
         try:
-            if _read_master_wav(cue["audio"]):
-                music_tail_cue_ids.add(id(cue))
+            cue_samples = _read_master_wav(cue["audio"])
         except AudioMixError:
             continue
+        if not cue_samples:
+            continue
+        offset = cue.get("start_seconds", 0.0)
+        duration = cue.get("duration_seconds")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, (int, float))
+            or not math.isfinite(offset)
+            or offset < 0
+            or isinstance(duration, bool)
+            or (duration is not None and (
+                not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration <= 0
+            ))
+        ):
+            continue
+        cue_offset = round(float(offset) * MASTER_SAMPLE_RATE)
+        if anchor in pre_dialogue_anchors:
+            cue_start = cue_offset
+        elif anchor in post_dialogue_anchors:
+            cue_start = post_dialogue_start + cue_offset
+        else:
+            cue_start = pre_dialogue_frames + cue_offset
+        if cue_start > dialogue_timeline_end:
+            continue
+        cue_end = (
+            cue_start + round(float(duration) * MASTER_SAMPLE_RATE)
+            if duration is not None
+            else cue_start + len(cue_samples)
+        )
+        reaches_dialogue_end = (
+            cue.get("loop") is True
+            and (duration is None or cue_end >= dialogue_timeline_end)
+        ) or (
+            anchor == "underscore"
+            and duration is not None
+            and cue_end >= dialogue_timeline_end
+        )
+        if cover_scene or (anchor == "underscore" and reaches_dialogue_end):
+            music_tail_cue_ids.add(id(cue))
     tail_kind = "music_fade_out" if music_tail_cue_ids else "silence"
     tail_seconds = (
         MUSIC_TAIL_SECONDS
@@ -1206,10 +1311,9 @@ def mix_authored_script(
                 ambience_samples = None
                 ambience_warning = "optional_silent"
         if ambience_samples:
-            ambience_frames = max(0, len(mixed) - tail_frames)
             loop = _equal_power_loop(
                 ambience_samples,
-                ambience_frames,
+                len(mixed),
                 round(ambience_crossfade_ms * MASTER_SAMPLE_RATE / 1000),
             )
             quiet_gain = gain_from_db(float(ambience_gain_db))
@@ -1236,9 +1340,22 @@ def mix_authored_script(
                             duck_envelope[frame],
                             duck_ratio + (1.0 - duck_ratio) * position,
                         )
+                tail_start = len(mixed) - tail_frames
                 for sample_index, sample in enumerate(loop):
+                    if sample_index >= tail_start:
+                        tail_position = (
+                            sample_index - tail_start + 1
+                        ) / max(1, tail_frames)
+                        tail_gain = math.cos(
+                            min(1.0, tail_position) * math.pi / 2
+                        )
+                    else:
+                        tail_gain = 1.0
                     mixed[sample_index] += (
-                        sample * quiet_gain * duck_envelope[sample_index]
+                        sample
+                        * quiet_gain
+                        * duck_envelope[sample_index]
+                        * tail_gain
                     )
                 ambience_details = {
                     "mode": ambience_mode,
@@ -1479,14 +1596,27 @@ def mix_authored_script(
             should_loop = (is_underscore or cover_scene) and (
                 cue.get("loop") is True
                 or cover_scene
-                or requested_frames > len(cue_samples)
                 or extends_through_tail
             )
             available_frames = max(0, len(mixed) - start)
             if extends_through_tail:
                 requested_frames = available_frames
                 fade_out_seconds = MUSIC_TAIL_SECONDS
-            elif (cover_scene or (cue.get("loop") is True and duration is None)):
+            elif has_post_dialogue_closing_music and (
+                is_underscore or cover_scene
+            ):
+                dialogue_frames = min(
+                    available_frames,
+                    max(0, dialogue_timeline_end - start),
+                )
+                requested_frames = (
+                    dialogue_frames
+                    if cue.get("loop") is True or cover_scene
+                    else min(requested_frames, dialogue_frames)
+                )
+            elif cover_scene or (
+                is_underscore and cue.get("loop") is True and duration is None
+            ):
                 requested_frames = available_frames
             count = min(requested_frames, available_frames)
             if should_loop and count > 0:
