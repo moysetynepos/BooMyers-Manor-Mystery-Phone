@@ -194,6 +194,14 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('card("Record Voice Phrases"', phrases)
         self.assertLess(production.index("renderBatchProduction()"), production.index("renderReusableVoicePhraseCard()"))
         self.assertLess(production.index("renderReusableVoicePhraseCard()"), production.index("More Tools & Exports"))
+        self.assertLess(
+            production.index("renderReusableVoicePhraseCard()"),
+            production.index("renderSoundEffectsCard()"),
+        )
+        self.assertLess(
+            production.index("renderSoundEffectsCard()"),
+            production.index("More Tools & Exports"),
+        )
         for retired in (
             "Audition Operator Voice",
             "Mock Run",
@@ -202,8 +210,8 @@ class MobileFrontendTests(unittest.TestCase):
             'card("Prepared library"',
             "3.8 Flash-Lite",
             "Authored-Script Audio Production",
-            "Create Network-Free Plan",
             "Create Network-Free Phrase Plan",
+            "Create Network-Free Plan",
             "Hard request ceiling",
             "Start Approved Phrase Batch",
             "The operating-system file picker is used only to select files.",
@@ -247,6 +255,327 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('"If-Match"', _function_source("approveVoicePhrase"))
         self.assertIn('overflow-wrap: anywhere', STYLESHEET)
         self.assertIn('word-break: break-word', STYLESHEET)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_sound_effect_card_renders_plan_approval_and_report_controls_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const app = new Element("main");
+const apiCalls = [];
+const context = {
+  app,
+  state: {
+    production_office: {
+      elevenlabs_api_key_configured: true,
+      sfx_provider_execution_enabled: true,
+    },
+  },
+  sfxBatchFile: { name: "effects.json" },
+  sfxBatchPlan: {
+    effect_count: 1,
+    request_count: 1,
+    billable_request_count: 1,
+    skipped_count: 0,
+    invalid_count: 0,
+    estimated_elevenlabs_credits: 200,
+    plan_hash: "abcdef0123456789".repeat(4),
+    items: [{
+      effect_index: 0,
+      title: "Sleigh Bells",
+      asset_id: "custom.sfx.sleigh_bells",
+      status: "pending",
+    }],
+    validation_errors: [],
+  },
+  sfxBatchJob: null,
+  sfxBatchError: "",
+  sfxBatchRestoreError: "",
+  sfxBatchBusy: false,
+  sfxBatchJobsLoaded: true,
+  createSfxBatchPlan: () => {},
+  startSfxBatch: () => {},
+  refreshSfxBatchJob: () => {},
+  approveSfxAsset: () => {},
+  disableSfxAsset: () => {},
+  cancelSfxBatch: () => {},
+  recoverSfxBatch: () => {},
+  api: async (path, options = {}) => {
+    apiCalls.push({ path, options });
+    if (path.endsWith("/enable")) return { enabled: true };
+    return { job_id: "a".repeat(32), status: "completed", items: [] };
+  },
+  rememberSfxBatchJob: (job) => { context.sfxBatchJob = job; },
+  renderProduction: () => {},
+  formatErrorForDisplay: (_error, fallback) => fallback,
+  card: (title) => new Element("section", "surface-card", title),
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  jsonFilePicker: (title) => new Element("div", "file-picker", title),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.disabled = Boolean(options.disabled);
+    element.action = action;
+    return element;
+  },
+  statusRow: (label, value) => new Element("div", "status-row", `${label}: ${value}`),
+  downloadLink: (label, path, filename) => new Element("a", "download", label),
+  reportActionRow: (download, path, title) => {
+    const row = new Element("div", "report-actions");
+    row.append(download, new Element("button", "button-secondary", "View Report"));
+    return row;
+  },
+};
+vm.runInNewContext(__SFX_RENDER__, context);
+vm.runInNewContext(__SFX_ENABLE__, context);
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const labels = walk(app).map((element) => element.textContent);
+assert(labels.includes("Create Sound Effects"));
+assert(labels.includes("Check Sound Effects (Free)"));
+assert(labels.some((label) => label.includes("Free-tier-compatible MP3 format")));
+assert(labels.includes("Approve up to 1 ElevenLabs sound-effect requests."));
+assert(labels.includes("Estimated ElevenLabs credits: 200"));
+assert(labels.includes("Request limit"));
+assert(labels.includes("View planned effects (1)"));
+assert(labels.includes("Download Sound Effects Plan Report"));
+assert(labels.includes("View Report"));
+assert(!walk(app).some((element) => element.tagName === "select"));
+
+context.sfxBatchPlan = {
+  effect_count: 1,
+  request_count: 0,
+  billable_request_count: 0,
+  skipped_count: 0,
+  invalid_count: 1,
+  estimated_elevenlabs_credits: 0,
+  plan_hash: "abcdef0123456789".repeat(4),
+  items: [{
+    effect_index: 0,
+    title: "Bad Effect",
+    status: "invalid",
+    errors: ["Invalid title."],
+  }],
+  validation_errors: ["Invalid title."],
+};
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+assert(!walk(context.app).some((element) => (
+  element.textContent.includes("No new requests are needed")
+)));
+
+context.sfxBatchPlan = null;
+context.state.production_office.elevenlabs_api_key_configured = false;
+context.state.production_office.sfx_provider_execution_enabled = false;
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const noKeyLabels = walk(context.app).map((element) => element.textContent);
+assert(noKeyLabels.some((label) => (
+  label.includes("BooMyers Mystery Phone → Configuration")
+)));
+assert(!noKeyLabels.some((label) => (
+  label.includes("BooMyers Manor Mystery Phone")
+)));
+
+context.state.production_office.elevenlabs_api_key_configured = true;
+context.state.production_office.sfx_provider_execution_enabled = true;
+context.sfxBatchJob = {
+  job_id: "a".repeat(32),
+  status: "needs_review",
+  total_items: 1,
+  requests_counted: 1,
+  hard_request_limit: 1,
+  estimated_elevenlabs_credits: 200,
+  report_available: false,
+  items: [{
+    effect_index: 0,
+    title: "Quiet Ambience",
+    asset_id: "custom.ambience.quiet_ambience",
+    status: "needs_review",
+    enabled: false,
+    can_approve: true,
+    metadata_revision: 1,
+    revision: 1,
+    approval_status: "needs_review",
+    quality: { status: "ambience_review" },
+    audio_endpoint: "api/assets/custom.ambience.quiet_ambience/telephone",
+  }],
+};
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const softReviewElements = walk(context.app);
+const softReviewLabels = softReviewElements.map((element) => element.textContent);
+assert(softReviewLabels.includes("Status: needs_review"));
+assert(softReviewLabels.includes("Telephone quality: ambience_review"));
+assert(softReviewLabels.includes("Approve & Enable"));
+assert(softReviewElements.some((element) => element.tagName === "audio"));
+
+context.sfxBatchJob.items = [
+  {
+    effect_index: 0,
+    title: "Pending Gust",
+    asset_id: "custom.ambience.pending_gust",
+    status: "pending",
+    can_approve: false,
+  },
+  {
+    effect_index: 1,
+    title: "Rate Limited Rain",
+    asset_id: "custom.ambience.rate_limited_rain",
+    status: "rate_limited",
+    can_approve: false,
+  },
+];
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const unsavedLabels = walk(context.app).map((element) => element.textContent);
+assert(!unsavedLabels.some((label) => label.includes("failed audio checks")));
+
+context.sfxBatchJob.items = [{
+  effect_index: 0,
+  title: "Approved Bell",
+  asset_id: "custom.sfx.approved_bell",
+  status: "disabled",
+  enabled: false,
+  can_approve: false,
+  approval_status: "approved",
+  revision: 1,
+  metadata_revision: 7,
+  enable_endpoint: "api/assets/custom.sfx.approved_bell/enable",
+}];
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const disabledElements = walk(context.app);
+const disabledLabels = disabledElements.map((element) => element.textContent);
+assert(disabledLabels.includes("Enable"));
+assert(!disabledLabels.some((label) => label.includes("failed audio checks")));
+const enableButton = disabledElements.find((element) => (
+  element.tagName === "button" && element.textContent === "Enable"
+));
+assert(enableButton);
+
+context.sfxBatchJob.items[0].can_approve = false;
+context.sfxBatchJob.items[0].quality = { status: "silent_or_near_silent" };
+context.sfxBatchJob.items[0].status = "needs_review";
+context.sfxBatchJob.items[0].approval_status = "needs_review";
+context.sfxBatchJob.items[0].revision = 1;
+context.app = new Element("main");
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const failedQualityLabels = walk(context.app).map((element) => element.textContent);
+assert(failedQualityLabels.some((label) => (
+  label.includes("failed audio checks")
+  && label.includes("Delete it in The Sound Archive")
+)));
+Promise.resolve(enableButton.action()).then(() => {
+  assert.deepEqual(
+    apiCalls.map((call) => call.path),
+    [
+      "api/assets/custom.sfx.approved_bell/enable",
+      `api/batch-production/sfx-batches/jobs/${"a".repeat(32)}`,
+    ],
+  );
+  assert.equal(apiCalls[0].options.headers["If-Match"], '"7"');
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__SFX_RENDER__",
+            json.dumps(_function_source("renderSoundEffectsCard")),
+        )
+        source = source.replace(
+            "__SFX_ENABLE__",
+            json.dumps(_function_source("enableSfxAsset")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-sfx-render-") as directory:
+            script_path = Path(directory) / "sfx-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"\b(?:alert|confirm|prompt)\s*\(|<\s*select\b|"
+            r"URL\.createObjectURL|new\s+Blob",
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_start_sfx_batch_clears_plan_after_success_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const calls = [];
+let renders = 0;
+const context = {
+  sfxBatchPlan: {
+    plan_hash: "abcdef0123456789".repeat(4),
+    request_count: 1,
+    invalid_count: 0,
+  },
+  sfxBatchBusy: false,
+  sfxBatchError: "",
+  sfxBatchJob: null,
+  document: {
+    getElementById(id) {
+      return id === "sfx-paid-approval"
+        ? { checked: true }
+        : { value: "1" };
+    },
+  },
+  api: async (path, options) => {
+    calls.push({ path, options });
+    return { job_id: "b".repeat(32), status: "queued" };
+  },
+  rememberSfxBatchJob(job) { context.sfxBatchJob = job; },
+  renderProduction() { renders += 1; },
+  formatErrorForDisplay: (_error, fallback) => fallback,
+};
+vm.runInNewContext(__SFX_START__, context);
+vm.runInNewContext("startSfxBatch()", context).then(() => {
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "api/batch-production/sfx-batches/jobs");
+  assert.equal(context.sfxBatchPlan, null);
+  assert.equal(context.sfxBatchJob.job_id, "b".repeat(32));
+  assert.equal(renders, 2);
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__SFX_START__",
+            json.dumps(_function_source("startSfxBatch")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-sfx-start-") as directory:
+            script_path = Path(directory) / "sfx-start-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_reusable_phrase_card_renders_and_loads_latest_job_in_node(self):

@@ -137,6 +137,15 @@
   let voicePhraseBatchBusy = false;
   let voicePhraseBatchJobsLoaded = false;
   let voicePhraseBatchPollingTimer = null;
+  let sfxBatchFile = null;
+  let sfxBatchPlan = null;
+  let sfxBatchJob = null;
+  let sfxBatchRecentJobs = [];
+  let sfxBatchError = "";
+  let sfxBatchRestoreError = "";
+  let sfxBatchBusy = false;
+  let sfxBatchJobsLoaded = false;
+  let sfxBatchPollingTimer = null;
   let busy = false;
   let currentPage = "dashboard";
   let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
@@ -3582,6 +3591,7 @@
     app.append(sectionHeading("package", "The Production Office", "Make story recordings and manage prepared story packages."));
     renderBatchProduction();
     renderReusableVoicePhraseCard();
+    renderSoundEffectsCard();
 
     const tools = node("details", "production-drawer production-tools-drawer");
     tools.append(node("summary", "", "More Tools & Exports"));
@@ -4509,6 +4519,352 @@
     }
   }
 
+  function renderSoundEffectsCard() {
+    const info = state?.production_office || {};
+    const panel = card("Create Sound Effects", null);
+    panel.append(node(
+      "p",
+      "body-copy",
+      "Create original effects with ElevenLabs SFX v3 using its Free-tier-compatible MP3 format. Your API key comes from Home Assistant add-on Configuration. Finished effects save straight into The Sound Archive automatically.",
+    ));
+    if (info.elevenlabs_api_key_configured !== true) {
+      panel.append(node(
+        "p",
+        "availability-note",
+        "What to do next: Add your ElevenLabs API key in Home Assistant → Settings → Add-ons → BooMyers Mystery Phone → Configuration, then save and restart the add-on.",
+      ));
+    } else if (info.sfx_provider_execution_enabled !== true) {
+      panel.append(node(
+        "p",
+        "availability-note",
+        "Sound Effects generation is currently turned off. Enable Audio production and Batch audio execution in BooMyers add-on Configuration.",
+      ));
+    }
+    panel.append(jsonFilePicker(
+      "Sound effects batch file (.json)",
+      ".json,application/json,text/json,text/plain,application/octet-stream",
+      sfxBatchFile,
+      sfxBatchBusy || ["queued", "running"].includes(sfxBatchJob?.status),
+      (file) => {
+        sfxBatchFile = file;
+        sfxBatchPlan = null;
+        sfxBatchError = "";
+      },
+    ));
+    panel.append(button(
+      sfxBatchBusy ? "Checking sound effects…" : "Check Sound Effects (Free)",
+      "button-primary button-wide",
+      createSfxBatchPlan,
+      { disabled: sfxBatchBusy || !sfxBatchFile },
+    ));
+    if (sfxBatchError) {
+      panel.append(node(
+        "p",
+        "error-message",
+        formatErrorForDisplay(
+          sfxBatchError,
+          "The sound-effects operation failed.",
+        ),
+      ));
+    }
+    if (sfxBatchRestoreError) {
+      panel.append(
+        node(
+          "p",
+          "error-message",
+          formatErrorForDisplay(
+            sfxBatchRestoreError,
+            "Saved sound-effects progress is unavailable.",
+          ),
+        ),
+        button(
+          "Retry loading saved sound-effects batch",
+          "button-secondary button-wide",
+          () => {
+            sfxBatchJobsLoaded = false;
+            sfxBatchRestoreError = "";
+            renderProduction();
+          },
+        ),
+      );
+    }
+    if (sfxBatchPlan) {
+      panel.append(
+        statusRow("Effects in file", String(sfxBatchPlan.effect_count)),
+        statusRow(
+          "Effects to create",
+          String(sfxBatchPlan.billable_request_count),
+        ),
+        statusRow("Duplicates skipped", String(sfxBatchPlan.skipped_count)),
+        statusRow(
+          "Estimated ElevenLabs credits",
+          String(sfxBatchPlan.estimated_elevenlabs_credits),
+        ),
+      );
+      if (sfxBatchPlan.validation_errors?.length) {
+        const validationList = node("ul", "selected-files");
+        validationList.setAttribute(
+          "aria-label",
+          "Sound-effects plan validation errors",
+        );
+        for (const error of sfxBatchPlan.validation_errors) {
+          validationList.append(node("li", "error-message", error));
+        }
+        panel.append(validationList);
+      }
+      if (
+        sfxBatchPlan.request_count > 0
+        && sfxBatchPlan.invalid_count === 0
+      ) {
+        const approvalLabel = node("label", "checkbox-row");
+        const approval = node("input");
+        approval.type = "checkbox";
+        approval.id = "sfx-paid-approval";
+        approvalLabel.append(
+          approval,
+          node(
+            "span",
+            "",
+            `Approve up to ${sfxBatchPlan.request_count} ElevenLabs sound-effect requests.`,
+          ),
+        );
+        const maxRequests = node("input", "form-input");
+        maxRequests.type = "number";
+        maxRequests.min = String(sfxBatchPlan.request_count);
+        maxRequests.max = "40";
+        maxRequests.step = "1";
+        maxRequests.value = String(sfxBatchPlan.request_count);
+        maxRequests.id = "sfx-max-requests";
+        maxRequests.setAttribute("aria-label", "Request limit");
+        const maxLabel = node("label", "field-label", "Request limit");
+        maxLabel.append(maxRequests);
+        const startButton = button(
+          sfxBatchBusy ? "Creating sound effects…" : "Create Sound Effects",
+          "button-primary button-wide",
+          startSfxBatch,
+          { disabled: true },
+        );
+        const refreshStartState = () => {
+          const maximum = Number(maxRequests.value);
+          startButton.disabled = sfxBatchBusy
+            || info.sfx_provider_execution_enabled !== true
+            || !approval.checked
+            || !Number.isInteger(maximum)
+            || maximum < sfxBatchPlan.request_count
+            || maximum > 40;
+        };
+        approval.addEventListener("change", refreshStartState);
+        maxRequests.addEventListener("input", refreshStartState);
+        panel.append(approvalLabel, maxLabel, startButton);
+      } else if (
+        sfxBatchPlan.request_count === 0
+        && sfxBatchPlan.invalid_count === 0
+      ) {
+        panel.append(node(
+          "p",
+          "availability-note",
+          "No new requests are needed; every valid effect is already in The Sound Archive.",
+        ));
+      }
+      const planReportPath = (
+        `api/batch-production/sfx-batches/plans/${sfxBatchPlan.plan_hash}/report`
+      );
+      panel.append(reportActionRow(
+        downloadLink(
+          "Download Sound Effects Plan Report",
+          planReportPath,
+          `sound-effects-plan-${sfxBatchPlan.plan_hash.slice(0, 12)}.txt`,
+        ),
+        planReportPath,
+        "Sound Effects Plan Report",
+      ));
+      const plannedDrawer = node("details", "production-drawer");
+      const plannedList = node("ul", "selected-files");
+      plannedList.setAttribute("aria-label", "Planned sound effects");
+      for (const item of sfxBatchPlan.items || []) {
+        const row = node("li", "phrase-asset-row");
+        row.append(
+          node(
+            "span",
+            "selected-file-name",
+            `${item.title || `Effect ${item.effect_index + 1}`} · ${item.status}`,
+          ),
+          node("span", "phrase-asset-id", `Asset ID: ${item.asset_id || "not assigned"}`),
+        );
+        if (item.skip_reason) {
+          row.append(node("span", "muted-copy", item.skip_reason));
+        }
+        for (const error of item.errors || []) {
+          row.append(node("span", "error-message", error));
+        }
+        plannedList.append(row);
+      }
+      plannedDrawer.append(
+        node("summary", "", `View planned effects (${sfxBatchPlan.effect_count})`),
+        node("p", "muted-copy plan-hash", `Plan reference: ${sfxBatchPlan.plan_hash}`),
+        plannedList,
+      );
+      panel.append(plannedDrawer);
+    }
+    if (sfxBatchJob?.job_id) {
+      const job = sfxBatchJob;
+      const items = job.items || [];
+      const savedCount = items.filter((item) => (
+        ["completed", "disabled", "needs_review", "skip_existing"].includes(item.status)
+      )).length;
+      panel.append(
+        statusRow("Status", String(job.status || "unknown")),
+        statusRow("Saved or skipped", `${savedCount} / ${job.total_items || 0}`),
+        statusRow(
+          "Requests used",
+          `${job.requests_counted || 0} / ${job.hard_request_limit || 0}`,
+        ),
+        statusRow(
+          "Estimated ElevenLabs credits",
+          String(job.estimated_elevenlabs_credits || 0),
+        ),
+        node(
+          "p",
+          "muted-copy",
+          job.next_action ? `What to do next: ${job.next_action}` : "",
+        ),
+        button(
+          "Refresh Sound Archive Status",
+          "button-secondary button-wide",
+          refreshSfxBatchJob,
+          { disabled: sfxBatchBusy },
+        ),
+      );
+      if (job.report_available) {
+        const reportPath = job.report_endpoint
+          || `api/batch-production/sfx-batches/jobs/${job.job_id}/report`;
+        panel.append(reportActionRow(
+          downloadLink(
+            "Download Plain-English Batch Report",
+            reportPath,
+            `sound-effects-batch-${job.job_id}-report.txt`,
+          ),
+          reportPath,
+          "Sound Effects Batch Report",
+        ));
+      }
+      const resultsDrawer = node("details", "production-drawer");
+      const resultCards = node("div", "phrase-review-list");
+      for (const item of items) {
+        const result = node("div", "audition-recording phrase-review-card");
+        result.append(
+          node(
+            "p",
+            "body-copy",
+            `${item.title || `Effect ${(item.effect_index || 0) + 1}`} · ${item.status}`,
+          ),
+          node("p", "phrase-asset-id", `Asset ID: ${item.asset_id || "not saved"}`),
+        );
+        if (item.quality?.status) {
+          result.append(node(
+            "p",
+            "muted-copy",
+            `Telephone quality: ${item.quality.status}`,
+          ));
+        }
+        if (item.audio_endpoint) {
+          const player = node("audio", "operator-audition-player");
+          player.controls = true;
+          player.preload = "none";
+          player.src = item.audio_endpoint;
+          player.setAttribute(
+            "aria-label",
+            `Telephone preview ${item.title || `effect ${(item.effect_index || 0) + 1}`}`,
+          );
+          result.append(player);
+        }
+        if (
+          item.enabled !== true
+          && item.status === "disabled"
+          && item.enable_endpoint
+        ) {
+          result.append(button(
+            "Enable",
+            "button-primary button-wide",
+            () => enableSfxAsset(item),
+            {
+              disabled: sfxBatchBusy
+                || !Number.isInteger(item.metadata_revision),
+            },
+          ));
+        } else if (
+          item.enabled !== true
+          && item.status !== "deleted"
+          && item.can_approve === true
+        ) {
+          result.append(button(
+            "Approve & Enable",
+            "button-primary button-wide",
+            () => approveSfxAsset(item),
+            {
+              disabled: sfxBatchBusy
+                || !item.asset_id
+                || !Number.isInteger(item.metadata_revision),
+            },
+          ));
+        } else if (
+          Number.isInteger(item.revision)
+          && item.enabled !== true
+          && item.status !== "deleted"
+          && item.approval_status !== "approved"
+          && item.can_approve !== true
+        ) {
+          result.append(node(
+            "p",
+            "availability-note",
+            "This recording failed audio checks, such as silence or clipping. Delete it in The Sound Archive and create it again before enabling a recording.",
+          ));
+        }
+        if (item.enabled === true && item.disable_endpoint) {
+          result.append(button(
+            "Disable",
+            "button-quiet",
+            () => disableSfxAsset(item),
+            { disabled: sfxBatchBusy },
+          ));
+        }
+        if (item.skip_reason) {
+          result.append(node("p", "muted-copy", item.skip_reason));
+        }
+        resultCards.append(result);
+      }
+      resultsDrawer.append(
+        node("summary", "", `Review saved effects (${items.length})`),
+        resultCards,
+      );
+      panel.append(resultsDrawer);
+      if (["queued", "running"].includes(job.status)) {
+        panel.append(button(
+          "Cancel Sound Effects Batch Safely",
+          "button-secondary button-wide",
+          cancelSfxBatch,
+          { disabled: sfxBatchBusy },
+        ));
+      }
+      if (items.some((item) => item.status === "audio_ready_for_recovery")) {
+        panel.append(button(
+          "Retry Local Save (No New Request)",
+          "button-secondary button-wide",
+          recoverSfxBatch,
+          { disabled: sfxBatchBusy },
+        ));
+      }
+    }
+    app.append(panel);
+    if (!sfxBatchJobsLoaded) loadLatestSfxBatchJob();
+    if (
+      sfxBatchJob
+      && ["queued", "running"].includes(sfxBatchJob.status)
+    ) {
+      scheduleSfxBatchProgress();
+    }
+  }
+
   function rememberVoicePhraseBatchJob(job) {
     if (!job || !job.job_id) return;
     voicePhraseBatchJob = job;
@@ -4784,6 +5140,324 @@
       );
     } finally {
       voicePhraseBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  function rememberSfxBatchJob(job) {
+    if (!job || !job.job_id) return;
+    sfxBatchJob = job;
+    sfxBatchRecentJobs = [
+      job,
+      ...sfxBatchRecentJobs.filter(
+        (previous) => previous.job_id !== job.job_id,
+      ),
+    ].slice(0, 10);
+    try {
+      window.localStorage.setItem("boomyers.sfxBatchId", job.job_id);
+    } catch (_error) {
+      // The current page retains the job ID when browser storage is unavailable.
+    }
+  }
+
+  async function createSfxBatchPlan() {
+    if (sfxBatchBusy || !sfxBatchFile) return;
+    sfxBatchBusy = true;
+    sfxBatchPlan = null;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const batch = await readBatchJson(sfxBatchFile);
+      if (Object.keys(batch).some((key) => key !== "effects")) {
+        throw new Error("The sound-effects JSON must contain only an effects array.");
+      }
+      if (!Array.isArray(batch.effects) || batch.effects.length === 0) {
+        throw new Error("The sound-effects JSON must contain one or more entries in its effects array.");
+      }
+      if (batch.effects.length > 40) {
+        throw new Error("A batch can contain no more than 40 effects. Split the JSON into smaller batches.");
+      }
+      sfxBatchPlan = await api(
+        "api/batch-production/sfx-batches/plan",
+        {
+          method: "POST",
+          body: JSON.stringify({ effects: batch.effects }),
+        },
+      );
+      sfxBatchJob = null;
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound-effects file could not be checked.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function startSfxBatch() {
+    if (sfxBatchBusy || !sfxBatchPlan) return;
+    const approve = document.getElementById("sfx-paid-approval")?.checked === true;
+    const maxRequests = Number(
+      document.getElementById("sfx-max-requests")?.value,
+    );
+    if (
+      !approve
+      || sfxBatchPlan.invalid_count !== 0
+      || !Number.isInteger(maxRequests)
+      || maxRequests < sfxBatchPlan.request_count
+      || maxRequests > 40
+    ) {
+      sfxBatchError = "Correct every plan error, approve this batch, and set a request limit from the number needed through 40.";
+      renderProduction();
+      return;
+    }
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const job = await api(
+        "api/batch-production/sfx-batches/jobs",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            plan_hash: sfxBatchPlan.plan_hash,
+            approve_paid_spend: true,
+            max_provider_requests: maxRequests,
+          }),
+        },
+      );
+      sfxBatchPlan = null;
+      rememberSfxBatchJob(job);
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The explicitly approved sound-effects batch could not be started.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function loadLatestSfxBatchJob() {
+    if (sfxBatchJobsLoaded) return;
+    sfxBatchJobsLoaded = true;
+    sfxBatchRestoreError = "";
+    try {
+      const jobs = await api("api/batch-production/sfx-batches/jobs");
+      sfxBatchRecentJobs = Array.isArray(jobs) ? jobs : [];
+      let savedId = "";
+      try {
+        savedId = window.localStorage.getItem("boomyers.sfxBatchId") || "";
+      } catch (_error) {
+        savedId = "";
+      }
+      const saved = sfxBatchRecentJobs.find((job) => job.job_id === savedId);
+      if (saved) {
+        sfxBatchJob = saved;
+      } else if (sfxBatchRecentJobs.length) {
+        sfxBatchJob = sfxBatchRecentJobs[0];
+      }
+      renderProduction();
+    } catch (error) {
+      sfxBatchRestoreError = formatErrorForDisplay(
+        error,
+        "Saved sound-effects batch progress could not be loaded.",
+      );
+      renderProduction();
+    }
+  }
+
+  async function refreshSfxBatchJob() {
+    if (!sfxBatchJob?.job_id || sfxBatchBusy) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "Sound Archive status could not be refreshed.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  function scheduleSfxBatchProgress() {
+    if (
+      !sfxBatchJob?.job_id
+      || currentPage !== "production"
+      || !["queued", "running"].includes(sfxBatchJob.status)
+    ) return;
+    clearTimeout(sfxBatchPollingTimer);
+    sfxBatchPollingTimer = setTimeout(async () => {
+      const jobId = sfxBatchJob?.job_id;
+      if (!jobId) return;
+      try {
+        rememberSfxBatchJob(await api(
+          `api/batch-production/sfx-batches/jobs/${jobId}`,
+        ));
+        sfxBatchError = "";
+      } catch (error) {
+        sfxBatchError = formatErrorForDisplay(
+          error,
+          "Sound-effects batch progress could not be refreshed.",
+        );
+      }
+      renderProduction();
+    }, 1500);
+  }
+
+  async function cancelSfxBatch() {
+    if (!sfxBatchJob?.job_id || sfxBatchBusy) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}/cancel`,
+        { method: "POST", body: "{}" },
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound-effects batch could not be cancelled safely.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function recoverSfxBatch() {
+    if (!sfxBatchJob?.job_id || sfxBatchBusy) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}/recover`,
+        { method: "POST", body: "{}" },
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The saved sound-effect audio could not be recovered locally.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function approveSfxAsset(item) {
+    if (
+      sfxBatchBusy
+      || !item?.asset_id
+      || !Number.isInteger(item.metadata_revision)
+    ) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const approved = await api(
+        `api/assets/${encodeURIComponent(item.asset_id)}/approve`,
+        {
+          method: "POST",
+          body: "{}",
+          headers: {
+            "If-Match": `"${item.metadata_revision}"`,
+          },
+        },
+      );
+      if (approved.id !== item.asset_id || approved.enabled !== true) {
+        throw new Error("The Sound Archive did not confirm that the effect was approved and enabled.");
+      }
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound effect could not be approved.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function disableSfxAsset(item) {
+    if (
+      sfxBatchBusy
+      || !item?.disable_endpoint
+      || !Number.isInteger(item.metadata_revision)
+    ) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const disabled = await api(item.disable_endpoint, {
+        method: "POST",
+        body: "{}",
+        headers: {
+          "If-Match": `"${item.metadata_revision}"`,
+        },
+      });
+      if (disabled.enabled === true) {
+        throw new Error("The Sound Archive did not confirm that the effect was disabled.");
+      }
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound effect could not be disabled.",
+      );
+    } finally {
+      sfxBatchBusy = false;
+      renderProduction();
+    }
+  }
+
+  async function enableSfxAsset(item) {
+    if (
+      sfxBatchBusy
+      || !item?.enable_endpoint
+      || !Number.isInteger(item.metadata_revision)
+    ) return;
+    sfxBatchBusy = true;
+    sfxBatchError = "";
+    renderProduction();
+    try {
+      const enabled = await api(item.enable_endpoint, {
+        method: "POST",
+        body: "{}",
+        headers: {
+          "If-Match": `"${item.metadata_revision}"`,
+        },
+      });
+      if (enabled.enabled !== true) {
+        throw new Error("The Sound Archive did not confirm that the effect was enabled.");
+      }
+      rememberSfxBatchJob(await api(
+        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
+      ));
+    } catch (error) {
+      sfxBatchError = formatErrorForDisplay(
+        error,
+        "The sound effect could not be enabled.",
+      );
+    } finally {
+      sfxBatchBusy = false;
       renderProduction();
     }
   }

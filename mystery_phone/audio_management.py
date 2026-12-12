@@ -30,6 +30,7 @@ if __package__:
         BooMyersApplication,
         MobileInterfaceError,
         provider_execution_enabled,
+        sfx_provider_execution_enabled,
     )
     from . import prepared_adventures
     from .audio_collections import (
@@ -57,6 +58,8 @@ if __package__:
     from .audio_preparation import AudioPreparationError, AudioPreparationManager
     from .batch_producer import (
         MAX_VOICE_PHRASES_PER_BATCH,
+        MAX_SOUND_EFFECTS_PER_BATCH,
+        MAX_SOUND_EFFECT_BATCH_BYTES,
         BatchProducer,
         BatchProductionError,
         _atomic_replace,
@@ -65,6 +68,7 @@ if __package__:
         AudioProviderClient,
         BillingUncertainTimeoutError,
         GeminiAudioProvider,
+        ElevenLabsSfxProvider,
         ProviderAudioError,
     )
 else:
@@ -75,6 +79,7 @@ else:
         BooMyersApplication,
         MobileInterfaceError,
         provider_execution_enabled,
+        sfx_provider_execution_enabled,
     )
     import prepared_adventures
     from audio_collections import (
@@ -102,6 +107,8 @@ else:
     from audio_preparation import AudioPreparationError, AudioPreparationManager
     from batch_producer import (
         MAX_VOICE_PHRASES_PER_BATCH,
+        MAX_SOUND_EFFECTS_PER_BATCH,
+        MAX_SOUND_EFFECT_BATCH_BYTES,
         BatchProducer,
         BatchProductionError,
         _atomic_replace,
@@ -110,6 +117,7 @@ else:
         AudioProviderClient,
         BillingUncertainTimeoutError,
         GeminiAudioProvider,
+        ElevenLabsSfxProvider,
         ProviderAudioError,
     )
 
@@ -1511,11 +1519,15 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                     else None
                 ),
                 execute_provider_factory=self._create_execute_provider,
+                sfx_execute_provider_factory=self._create_sfx_execute_provider,
                 options=options,
             )
         elif isinstance(self.batch_producer, BatchProducer):
             self.batch_producer.execute_provider_factory = (
                 self._create_execute_provider
+            )
+            self.batch_producer.sfx_execute_provider_factory = (
+                self._create_sfx_execute_provider
             )
             self.batch_producer.configure_options(options)
             if isinstance(
@@ -1554,6 +1566,12 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
     def _create_execute_provider(self):
         return GeminiAudioProvider(
             api_key_provider=lambda: self.options.get("gemini_api_key"),
+            options=self.options,
+        )
+
+    def _create_sfx_execute_provider(self):
+        return ElevenLabsSfxProvider(
+            api_key_provider=lambda: self.options.get("elevenlabs_api_key"),
             options=self.options,
         )
 
@@ -2872,6 +2890,61 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if job is None:
                 return self._send_error(404, "Reusable phrase batch not found.")
             return self._send_json(200, job)
+        if path == "/api/batch-production/sfx-batches/jobs":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            return self._send_json(200, producer.list_sfx_batch_jobs())
+        sfx_batch_report = re.fullmatch(
+            r"/api/batch-production/sfx-batches/jobs/([a-f0-9]{32})/report",
+            path,
+        )
+        if sfx_batch_report:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = producer.get_sfx_batch_report(sfx_batch_report.group(1))
+            if report is None:
+                return self._send_error(
+                    404,
+                    "No sound-effects batch report is available.",
+                )
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"sound-effects-batch-{sfx_batch_report.group(1)}-report.txt",
+            )
+        sfx_plan_report = re.fullmatch(
+            r"/api/batch-production/sfx-batches/plans/([a-f0-9]{64})/report",
+            path,
+        )
+        if sfx_plan_report:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            report = producer.get_sfx_plan_report(sfx_plan_report.group(1))
+            if report is None:
+                return self._send_error(
+                    404,
+                    "No sound-effects plan report is available.",
+                )
+            return self._send_download(
+                report,
+                "text/plain; charset=utf-8",
+                f"sound-effects-plan-{sfx_plan_report.group(1)[:12]}.txt",
+            )
+        sfx_batch_status = re.fullmatch(
+            r"/api/batch-production/sfx-batches/jobs/([a-f0-9]{32})",
+            path,
+        )
+        if sfx_batch_status:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job = producer.get_sfx_batch_job(sfx_batch_status.group(1))
+            if job is None:
+                return self._send_error(404, "Sound-effects batch not found.")
+            return self._send_json(200, job)
         audition_audio = re.fullmatch(
             r"/api/batch-production/operator-auditions/"
             r"([a-f0-9]{32})/audio/([0-5])",
@@ -3462,6 +3535,131 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_error(
                     503,
                     "The phrase batch action could not be completed safely.",
+                )
+            return self._send_json(202, result)
+        if path == "/api/batch-production/sfx-batches/plan":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(
+                    maximum=MAX_SOUND_EFFECT_BATCH_BYTES
+                )
+                if set(body) != {"effects"}:
+                    raise BatchProductionError(
+                        "sfx_batch_request_invalid",
+                        "The sound-effects JSON must contain only an effects array.",
+                        stage="validation",
+                    )
+                plan = producer.create_sfx_plan(body.get("effects"))
+            except BatchProductionError as error:
+                return self._send_json(400, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    400,
+                    "The sound-effects plan could not be validated.",
+                )
+            return self._send_json(200, plan)
+        if path == "/api/batch-production/sfx-batches/jobs":
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(maximum=16 * 1024)
+                if set(body) != {
+                    "plan_hash",
+                    "approve_paid_spend",
+                    "max_provider_requests",
+                }:
+                    raise BatchProductionError(
+                        "sfx_job_request_invalid",
+                        "The sound-effects batch needs an exact plan hash, spend approval, and request ceiling.",
+                        stage="preflight",
+                    )
+                if not sfx_provider_execution_enabled(self.server.options):
+                    raise BatchProductionError(
+                        "sfx_provider_unavailable",
+                        "Sound Effects v3 generation is disabled or its ElevenLabs API key is not configured.",
+                        stage="preflight",
+                    )
+                job = producer.start_sfx_batch_job(
+                    body.get("plan_hash"),
+                    confirm_spend=body.get("approve_paid_spend"),
+                    approved_plan_hash=body.get("plan_hash"),
+                    hard_request_limit=body.get("max_provider_requests"),
+                )
+            except BatchProductionError as error:
+                status = (
+                    409
+                    if error.code
+                    in {
+                        "worker_busy",
+                        "spend_approval_required",
+                        "provider_execution_disabled",
+                        "sfx_provider_unavailable",
+                        "sfx_no_requests",
+                    }
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, ValueError):
+                return self._send_error(
+                    400,
+                    "The sound-effects batch could not be started.",
+                )
+            return self._send_json(202, job)
+        sfx_batch_action = re.fullmatch(
+            r"/api/batch-production/sfx-batches/jobs/([a-f0-9]{32})/(cancel|recover)",
+            path,
+        )
+        if sfx_batch_action:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            job_id, action = sfx_batch_action.groups()
+            try:
+                result = (
+                    producer.cancel_sfx_batch_job(job_id)
+                    if action == "cancel"
+                    else producer.recover_sfx_batch_job(job_id)
+                )
+            except BatchProductionError as error:
+                status = (
+                    404
+                    if error.code
+                    in {"sfx_job_id_invalid", "sfx_job_unavailable"}
+                    else 409
+                    if error.code
+                    in {
+                        "worker_busy",
+                        "sfx_job_not_cancellable",
+                        "sfx_audio_not_recoverable",
+                    }
+                    else 503
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except OSError:
+                return self._send_error(
+                    503,
+                    "The sound-effects batch action could not be completed safely.",
                 )
             return self._send_json(202, result)
         if path == "/api/batch-production/operator-auditions":
@@ -4059,6 +4257,48 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     code="recording_not_approvable",
                     next_action="Replace the recording or review its telephone-quality details before approving it.",
                 )
+            return self._send_json(200, _jsonable_asset(asset))
+
+        enable_match = re.fullmatch(
+            r"/api/assets/([a-z0-9._-]{1,100})/enable",
+            path,
+        )
+        if enable_match:
+            try:
+                expected_revision = self._expected_metadata_revision()
+            except ValueError as error:
+                return self._send_error(428, str(error))
+            asset_id = enable_match.group(1)
+            try:
+                current = self.server.library.get_asset(asset_id)
+                if current is None:
+                    return self._send_error(404, "Recording not found.")
+                technical = current.get("technical_metadata", {})
+                if (
+                    current.get("enabled") is not False
+                    or not isinstance(technical, dict)
+                    or technical.get("approval_status") != "approved"
+                ):
+                    return self._send_error(
+                        409,
+                        "Only previously approved, disabled recordings can be enabled here.",
+                        code="recording_not_reenableable",
+                        next_action="Refresh the recording and verify it is approved and disabled before enabling it.",
+                    )
+                asset = self.server.library.update_metadata(
+                    asset_id,
+                    {"enabled": True},
+                    expected_metadata_revision=expected_revision,
+                )
+            except AudioLibraryConflict as error:
+                return self._send_error(
+                    409,
+                    str(error),
+                    code="recording_changed",
+                    next_action="Refresh the recording and review its current status before enabling it.",
+                )
+            except AudioLibraryError as error:
+                return self._send_error(404, str(error))
             return self._send_json(200, _jsonable_asset(asset))
 
         disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)

@@ -23,6 +23,7 @@ if __package__:
     from .provider_audio import (
         AudioProviderClient,
         BillingUncertainTimeoutError,
+        ElevenLabsSfxProvider,
         GeminiAudioProvider,
         LYRIA_MODELS,
         MockAudioProvider,
@@ -37,6 +38,7 @@ else:
     from provider_audio import (
         AudioProviderClient,
         BillingUncertainTimeoutError,
+        ElevenLabsSfxProvider,
         GeminiAudioProvider,
         LYRIA_MODELS,
         MockAudioProvider,
@@ -48,6 +50,8 @@ else:
 MIN_FREE_DISK_BYTES = 2 * 1024**3
 MAX_PROVIDER_REQUESTS = 10000
 MAX_VOICE_PHRASES_PER_BATCH = 40
+MAX_SOUND_EFFECTS_PER_BATCH = 40
+MAX_SOUND_EFFECT_BATCH_BYTES = 256 * 1024
 DEFAULT_TTS_REQUEST_INTERVAL_SECONDS = 6.5
 TTS_PACING_CHECK_INTERVAL_SECONDS = 0.25
 DEFAULT_CHARACTER_TTS_MODEL = "gemini-3.8-flash-tts"
@@ -1519,6 +1523,7 @@ class BatchProducer:
         store=None,
         provider=None,
         execute_provider_factory=None,
+        sfx_execute_provider_factory=None,
         disk_usage=shutil.disk_usage,
         ffmpeg_path=None,
         options=None,
@@ -1534,6 +1539,9 @@ class BatchProducer:
         self.phrase_plans_root = self.batch_root / "phrase-plans"
         self.phrase_jobs_root = self.batch_root / "phrase-jobs"
         self.phrase_reports_root = self.root / "test-results" / "voice-phrases"
+        self.sfx_plans_root = self.batch_root / "sfx-plans"
+        self.sfx_jobs_root = self.batch_root / "sfx-jobs"
+        self.sfx_reports_root = self.root / "test-results" / "sound-effects"
         self.jobs_root = self.root / "preparation-progress"
         self.cache_root = self.batch_root / "cache"
         self.speech_cache_root = self.batch_root / "speech_cache"
@@ -1549,6 +1557,9 @@ class BatchProducer:
             self.phrase_plans_root,
             self.phrase_jobs_root,
             self.phrase_reports_root,
+            self.sfx_plans_root,
+            self.sfx_jobs_root,
+            self.sfx_reports_root,
             self.jobs_root,
             self.cache_root,
             self.speech_cache_root,
@@ -1570,6 +1581,7 @@ class BatchProducer:
         self.store = store
         self.provider = provider
         self.execute_provider_factory = execute_provider_factory
+        self.sfx_execute_provider_factory = sfx_execute_provider_factory
         self.disk_usage = disk_usage
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
         self._lock = threading.RLock()
@@ -1578,6 +1590,8 @@ class BatchProducer:
         self._audition_worker = None
         self._phrase_batch_lock = threading.RLock()
         self._phrase_batch_worker = None
+        self._sfx_batch_lock = threading.RLock()
+        self._sfx_batch_worker = None
         self._process_lock_descriptor = None
         self._pause_requested = threading.Event()
         self._cancel_requested = threading.Event()
@@ -1585,6 +1599,7 @@ class BatchProducer:
         self._recover_orphans()
         self._recover_orphan_auditions()
         self._recover_orphan_phrase_batches()
+        self._recover_orphan_sfx_batches()
 
     def configure_options(self, options):
         if not isinstance(options, dict):
@@ -4448,6 +4463,1642 @@ class BatchProducer:
         _atomic_write(report_path, "\n".join(lines).encode("utf-8"))
         job["report_path"] = str(report_path)
         self._save_phrase_batch_job(job)
+
+    def create_sfx_plan(self, effects):
+        try:
+            descriptor, public = self._create_sfx_plan(effects)
+            _atomic_write(
+                self.sfx_plans_root / f"{public['plan_hash']}.json",
+                _canonical_json(descriptor),
+            )
+            self._write_sfx_plan_report(public)
+            return public
+        except BatchProductionError as error:
+            self._write_sfx_batch_failure(error.code, error.stage)
+            raise
+        except Exception as error:
+            self._write_sfx_batch_failure(
+                "sfx_plan_local_failure",
+                "plan",
+                error_type=type(error).__name__,
+            )
+            raise BatchProductionError(
+                "sfx_plan_local_failure",
+                "The local sound-effects plan could not be validated or saved.",
+                stage="plan",
+            ) from None
+
+    def _create_sfx_plan(self, effects):
+        if not isinstance(effects, list) or not effects:
+            raise BatchProductionError(
+                "sfx_batch_invalid",
+                "Choose a JSON batch containing one or more sound effects.",
+                stage="validation",
+            )
+        if len(effects) > MAX_SOUND_EFFECTS_PER_BATCH:
+            raise BatchProductionError(
+                "sfx_batch_too_large",
+                "A batch can contain no more than 40 sound effects. Split the JSON into smaller batches.",
+                stage="validation",
+                details={"maximum_effects": MAX_SOUND_EFFECTS_PER_BATCH},
+            )
+        active_themes = {
+            theme_id
+            for theme_id, profile in audio_library.creative_resources.THEME_PROFILES.items()
+            if isinstance(profile, dict) and profile.get("selectable") is True
+        }
+        all_assets = {
+            asset["id"]: asset
+            for asset in self.library.list_assets(include_disabled=True)
+            if isinstance(asset, dict) and isinstance(asset.get("id"), str)
+        }
+        required_fields = {"slug", "title", "category", "prompt"}
+        allowed_fields = required_fields | {
+            "theme_scope",
+            "duration_seconds",
+            "loop",
+            "prompt_influence",
+            "tags",
+        }
+        items = []
+        seen_ids = {}
+        for index, raw in enumerate(effects):
+            effect_number = index + 1
+            errors = []
+            if not isinstance(raw, dict):
+                items.append({
+                    "effect_index": index,
+                    "status": "invalid",
+                    "errors": [
+                        f"Effect {effect_number} must be a JSON object."
+                    ],
+                })
+                continue
+            if required_fields - set(raw):
+                for field in sorted(required_fields - set(raw)):
+                    errors.append(
+                        f"Effect {effect_number} is missing required field `{field}`."
+                    )
+            if set(raw) - allowed_fields:
+                errors.append(
+                    f"Effect {effect_number} contains unsupported fields."
+                )
+
+            slug = raw.get("slug")
+            if (
+                not isinstance(slug, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slug)
+            ):
+                errors.append(
+                    f"Effect {effect_number} `slug` must start with a lowercase letter or number and contain only lowercase letters, numbers, underscores, or hyphens."
+                )
+            title = raw.get("title")
+            if (
+                not isinstance(title, str)
+                or not title
+                or len(title) > 120
+                or title.strip() != title
+                or audio_library.title_case_display_name(title) != title
+            ):
+                errors.append(
+                    f"Effect {effect_number} `title` must be Title Case and contain 1 to 120 characters."
+                )
+            category = raw.get("category")
+            if not isinstance(category, str) or category not in {
+                "sfx",
+                "ambience",
+            }:
+                errors.append(
+                    f"Effect {effect_number} `category` must be `sfx` or `ambience`."
+                )
+            prompt = raw.get("prompt")
+            if (
+                not isinstance(prompt, str)
+                or not prompt.strip()
+                or len(prompt.strip()) > 450
+            ):
+                errors.append(
+                    f"Effect {effect_number} `prompt` must contain 1 to 450 characters."
+                )
+            theme_scope = raw.get("theme_scope", "generic")
+            if (
+                not isinstance(theme_scope, str)
+                or (
+                    theme_scope != "generic"
+                    and theme_scope not in active_themes
+                )
+            ):
+                errors.append(
+                    f"Effect {effect_number} `theme_scope` must be `generic` or an active canonical theme ID."
+                )
+            duration_seconds = raw.get("duration_seconds")
+            if duration_seconds is not None and (
+                isinstance(duration_seconds, bool)
+                or not isinstance(duration_seconds, (int, float))
+                or not math.isfinite(duration_seconds)
+                or not 0.5 <= duration_seconds <= 30.0
+            ):
+                errors.append(
+                    f"Effect {effect_number} `duration_seconds` must be null or a number from 0.5 to 30.0."
+                )
+            loop = raw.get("loop", False)
+            if type(loop) is not bool:
+                errors.append(
+                    f"Effect {effect_number} `loop` must be true or false."
+                )
+            prompt_influence = raw.get("prompt_influence", 0.35)
+            if (
+                isinstance(prompt_influence, bool)
+                or not isinstance(prompt_influence, (int, float))
+                or not math.isfinite(prompt_influence)
+                or not 0.0 <= prompt_influence <= 1.0
+            ):
+                errors.append(
+                    f"Effect {effect_number} `prompt_influence` must be a number from 0.0 to 1.0."
+                )
+            raw_tags = raw.get("tags", [])
+            tags = []
+            if not isinstance(raw_tags, list) or len(raw_tags) > 20:
+                errors.append(
+                    f"Effect {effect_number} `tags` must be a list of no more than 20 short strings."
+                )
+            else:
+                for tag_index, tag in enumerate(raw_tags, start=1):
+                    if (
+                        not isinstance(tag, str)
+                        or not tag.strip()
+                        or len(tag.strip()) > 40
+                        or any(ord(char) < 32 for char in tag)
+                    ):
+                        errors.append(
+                            f"Effect {effect_number} tag {tag_index} must contain 1 to 40 printable characters."
+                        )
+                    else:
+                        tags.append(tag.strip())
+                tags = list(dict.fromkeys(tags))
+
+            if errors:
+                items.append({
+                    "effect_index": index,
+                    "title": title if isinstance(title, str) and len(title) <= 120 else "",
+                    "status": "invalid",
+                    "errors": errors,
+                })
+                continue
+
+            prompt = prompt.strip()
+            asset_id = f"custom.{category}.{slug}"
+            if not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id):
+                items.append({
+                    "effect_index": index,
+                    "title": title,
+                    "status": "invalid",
+                    "errors": [
+                        f"Effect {effect_number} does not produce a valid Sound Archive ID."
+                    ],
+                })
+                continue
+            normalized = {
+                "effect_index": index,
+                "title": title,
+                "asset_id": asset_id,
+                "category": category,
+                "theme_scope": theme_scope,
+                "prompt": prompt,
+                "duration_seconds": (
+                    float(duration_seconds)
+                    if duration_seconds is not None
+                    else None
+                ),
+                "loop": loop,
+                "prompt_influence": float(prompt_influence),
+                "tags": tags,
+                "metadata": {
+                    "display_name": title,
+                    "category": category,
+                    "themes": (
+                        [theme_scope] if theme_scope != "generic" else []
+                    ),
+                    "tags": tags,
+                    "description": (
+                        "A generated sound effect prepared for review in "
+                        "The Sound Archive."
+                    ),
+                    "intended_use": (
+                        "Review and explicitly approve before using in a "
+                        "prepared adventure."
+                    ),
+                    "default_gain_db": -16.0 if category == "ambience" else -10.0,
+                    "loop_suitable": loop,
+                    "enabled": False,
+                    "source": "ElevenLabs SFX v3",
+                    "source_provider": "elevenlabs_sfx_v3",
+                    "source_description": (
+                        "Generated with an explicitly approved ElevenLabs "
+                        "Sound Effects v3 request."
+                    ),
+                    "source_creator": "ElevenLabs",
+                    "source_licence": (
+                        "Owner-managed generated recording; review applicable "
+                        "provider terms."
+                    ),
+                    "source_prompt": prompt,
+                    "source_prompt_sha256": _sha256(prompt.encode("utf-8")),
+                    "attribution": (
+                        "Generated using an explicitly approved ElevenLabs "
+                        "Sound Effects v3 request."
+                    ),
+                    "licence": (
+                        "Owner-managed generated recording; review applicable "
+                        "provider terms."
+                    ),
+                    "owner_supplied": False,
+                },
+            }
+            existing = all_assets.get(asset_id)
+            if existing is not None:
+                if existing.get("enabled") is True:
+                    normalized.update({
+                        "status": "skip_existing",
+                        "skip_reason": (
+                            "An enabled Sound Archive asset already uses this ID."
+                        ),
+                        "existing_revision": existing.get("revision"),
+                        "existing_metadata_revision": existing.get(
+                            "metadata_revision"
+                        ),
+                        "estimated_credits": 0,
+                    })
+                else:
+                    items.append({
+                        "effect_index": index,
+                        "title": title,
+                        "status": "invalid",
+                        "errors": [
+                            f"Effect {effect_number} uses an ID already occupied by a disabled Sound Archive asset. Review that asset instead of overwriting it."
+                        ],
+                    })
+                    continue
+            elif asset_id in seen_ids:
+                previous = seen_ids[asset_id]
+                signature = (
+                    normalized["title"],
+                    normalized["category"],
+                    normalized["theme_scope"],
+                    normalized["prompt"],
+                    normalized["duration_seconds"],
+                    normalized["loop"],
+                    normalized["prompt_influence"],
+                    normalized["tags"],
+                )
+                if signature != previous["signature"]:
+                    items.append({
+                        "effect_index": index,
+                        "title": title,
+                        "status": "invalid",
+                        "errors": [
+                            f"Effect {effect_number} conflicts with another effect using the same Sound Archive ID. Use a distinct slug."
+                        ],
+                    })
+                    continue
+                normalized.update({
+                    "status": "skip_existing",
+                    "skip_reason": (
+                        "The same effect already appears earlier in this batch."
+                    ),
+                    "duplicate_item_index": previous["effect_index"],
+                    "estimated_credits": 0,
+                })
+            else:
+                estimated_credits = (
+                    200
+                    if normalized["duration_seconds"] is None
+                    else round(normalized["duration_seconds"] * 40)
+                )
+                normalized.update({
+                    "status": "pending",
+                    "skip_reason": None,
+                    "estimated_credits": estimated_credits,
+                })
+                seen_ids[asset_id] = {
+                    "effect_index": index,
+                    "signature": (
+                        normalized["title"],
+                        normalized["category"],
+                        normalized["theme_scope"],
+                        normalized["prompt"],
+                        normalized["duration_seconds"],
+                        normalized["loop"],
+                        normalized["prompt_influence"],
+                        normalized["tags"],
+                    ),
+                }
+            items.append(normalized)
+
+        request_count = sum(item.get("status") == "pending" for item in items)
+        skipped_count = sum(
+            item.get("status") == "skip_existing" for item in items
+        )
+        invalid_count = sum(item.get("status") == "invalid" for item in items)
+        estimated_credits = sum(
+            item.get("estimated_credits", 0) for item in items
+        )
+        validation_errors = [
+            error
+            for item in items
+            for error in item.get("errors", [])
+        ]
+        descriptor = {
+            "schema_version": 1,
+            "items": items,
+            "request_count": request_count,
+            "skipped_count": skipped_count,
+            "invalid_count": invalid_count,
+            "estimated_elevenlabs_credits": estimated_credits,
+            "validation_errors": validation_errors,
+        }
+        plan_hash = _sha256(_canonical_json(descriptor))
+        descriptor["plan_hash"] = plan_hash
+        public_items = [
+            {
+                key: item[key]
+                for key in (
+                    "effect_index",
+                    "title",
+                    "asset_id",
+                    "category",
+                    "theme_scope",
+                    "duration_seconds",
+                    "loop",
+                    "status",
+                    "skip_reason",
+                    "estimated_credits",
+                    "errors",
+                )
+                if key in item
+            }
+            for item in items
+        ]
+        return descriptor, {
+            "status": "invalid" if invalid_count else "plan",
+            "plan_hash": plan_hash,
+            "effect_count": len(items),
+            "request_count": request_count,
+            "billable_request_count": request_count,
+            "skipped_count": skipped_count,
+            "invalid_count": invalid_count,
+            "estimated_elevenlabs_credits": estimated_credits,
+            "items": public_items,
+            "validation_errors": validation_errors,
+            "summary": (
+                f"{len(items)} effect(s) checked: {request_count} billable "
+                f"request(s), {skipped_count} duplicate(s) skipped, and "
+                f"{invalid_count} item(s) needing correction. Estimated cost: "
+                f"{estimated_credits} ElevenLabs credits."
+            ),
+            "provider_calls": 0,
+            "network_free": True,
+            "report_available": True,
+        }
+
+    def _load_sfx_plan(self, plan_hash):
+        if not isinstance(plan_hash, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", plan_hash
+        ):
+            raise BatchProductionError(
+                "sfx_plan_hash_invalid",
+                "A valid sound-effects plan hash is required.",
+                stage="preflight",
+            )
+        try:
+            descriptor = json.loads(
+                (self.sfx_plans_root / f"{plan_hash}.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "sfx_plan_unavailable",
+                "The saved sound-effects plan is unavailable; create a fresh plan.",
+                stage="preflight",
+            ) from None
+        expected_hash = _sha256(_canonical_json({
+            key: value
+            for key, value in descriptor.items()
+            if key != "plan_hash"
+        }))
+        if descriptor.get("plan_hash") != plan_hash or expected_hash != plan_hash:
+            raise BatchProductionError(
+                "sfx_plan_hash_mismatch",
+                "The saved sound-effects plan failed its integrity check.",
+                stage="preflight",
+            )
+        return descriptor
+
+    def get_sfx_plan_report(self, plan_hash):
+        if not isinstance(plan_hash, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", plan_hash
+        ):
+            return None
+        try:
+            return (
+                self.sfx_reports_root / f"plan-{plan_hash}.txt"
+            ).read_bytes()
+        except OSError:
+            return None
+
+    def start_sfx_batch_job(
+        self,
+        plan_hash,
+        *,
+        confirm_spend=False,
+        approved_plan_hash=None,
+        hard_request_limit=None,
+    ):
+        try:
+            return self._start_sfx_batch_job(
+                plan_hash,
+                confirm_spend=confirm_spend,
+                approved_plan_hash=approved_plan_hash,
+                hard_request_limit=hard_request_limit,
+            )
+        except BatchProductionError as error:
+            self._write_sfx_batch_failure(error.code, error.stage)
+            raise
+        except Exception as error:
+            self._write_sfx_batch_failure(
+                "sfx_job_start_local_failure",
+                "job_start",
+                error_type=type(error).__name__,
+            )
+            raise BatchProductionError(
+                "sfx_job_start_local_failure",
+                "The sound-effects job could not be started locally.",
+                stage="job_start",
+            ) from None
+
+    def _start_sfx_batch_job(
+        self,
+        plan_hash,
+        *,
+        confirm_spend,
+        approved_plan_hash,
+        hard_request_limit,
+    ):
+        descriptor = self._load_sfx_plan(plan_hash)
+        request_count = descriptor["request_count"]
+        if descriptor.get("invalid_count") or descriptor.get("validation_errors"):
+            raise BatchProductionError(
+                "sfx_plan_invalid",
+                "Correct every item-level error in the network-free plan before requesting audio.",
+                stage="preflight",
+            )
+        if self.options.get("batch_audio_execution_enabled") is not True:
+            raise BatchProductionError(
+                "provider_execution_disabled",
+                "Sound Effects v3 generation is off. Enable Batch audio execution in add-on Configuration.",
+                stage="preflight",
+            )
+        if not self._sfx_provider_execution_available():
+            raise BatchProductionError(
+                "sfx_provider_unavailable",
+                "Sound Effects v3 needs enabled audio production and a configured ElevenLabs API key.",
+                stage="preflight",
+            )
+        if request_count == 0:
+            raise BatchProductionError(
+                "sfx_no_requests",
+                "Every valid effect is already available in The Sound Archive; no paid job is needed.",
+                stage="preflight",
+            )
+        if (
+            confirm_spend is not True
+            or approved_plan_hash != plan_hash
+            or type(hard_request_limit) is not int
+            or not request_count <= hard_request_limit <= MAX_SOUND_EFFECTS_PER_BATCH
+        ):
+            raise BatchProductionError(
+                "spend_approval_required",
+                "Sound Effects v3 requires explicit approval for this exact plan and a hard request ceiling from the planned count through 40.",
+                stage="preflight",
+            )
+        with self._sfx_batch_lock:
+            if self._sfx_batch_worker and self._sfx_batch_worker.is_alive():
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another sound-effects batch is already running.",
+                    stage="job_start",
+                )
+            if not _WORKER_GUARD.acquire(blocking=False):
+                raise BatchProductionError(
+                    "worker_busy",
+                    "Another audio production task is already running.",
+                    stage="job_start",
+                )
+            job_id = uuid.uuid4().hex
+            job = {
+                "job_id": job_id,
+                "plan_hash": plan_hash,
+                "status": "queued",
+                "stage": "queued",
+                "request_count": request_count,
+                "estimated_elevenlabs_credits": descriptor[
+                    "estimated_elevenlabs_credits"
+                ],
+                "requests_started": 0,
+                "requests_counted": 0,
+                "hard_request_limit": hard_request_limit,
+                "approved_plan_hash": plan_hash,
+                "completed_items": 0,
+                "total_items": len(descriptor["items"]),
+                "items": [
+                    {
+                        "effect_index": item["effect_index"],
+                        "title": item["title"],
+                        "asset_id": item["asset_id"],
+                        "category": item["category"],
+                        "theme_scope": item["theme_scope"],
+                        "duration_seconds": item["duration_seconds"],
+                        "loop": item["loop"],
+                        "status": item["status"],
+                        "skip_reason": item.get("skip_reason"),
+                        "estimated_credits": item.get("estimated_credits", 0),
+                        "revision": item.get("existing_revision"),
+                        "metadata_revision": item.get(
+                            "existing_metadata_revision"
+                        ),
+                        "duplicate_item_index": item.get(
+                            "duplicate_item_index"
+                        ),
+                    }
+                    for item in descriptor["items"]
+                ],
+                "in_flight": None,
+                "cancel_requested": False,
+                "failures": [],
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "outcome": None,
+                "next_action": "The approved sound-effects batch is queued.",
+            }
+            self._save_sfx_batch_job(job)
+            self._write_sfx_batch_report(job, descriptor)
+            try:
+                self._sfx_batch_worker = threading.Thread(
+                    target=self._run_sfx_batch_job,
+                    args=(job_id, descriptor),
+                    name=f"sfx-batch-{job_id[:8]}",
+                    daemon=True,
+                )
+                self._sfx_batch_worker.start()
+            except Exception:
+                job.update({
+                    "status": "failed",
+                    "stage": "job_start",
+                    "outcome": "recoverable",
+                    "next_action": (
+                        "No provider request was started. Check local storage, "
+                        "then create a fresh network-free plan."
+                    ),
+                })
+                self._save_sfx_batch_job(job)
+                self._write_sfx_batch_report(job, descriptor)
+                _WORKER_GUARD.release()
+                raise BatchProductionError(
+                    "sfx_job_start_failed",
+                    "The sound-effects batch could not be started locally; no provider request was started.",
+                    stage="job_start",
+                ) from None
+        return self.get_sfx_batch_job(job_id)
+
+    def _sfx_provider_execution_available(self):
+        api_key = self.options.get("elevenlabs_api_key")
+        if not isinstance(api_key, str) or not api_key.strip():
+            api_key = os.environ.get("ELEVENLABS_API_KEY", "")
+        return (
+            self.options.get("audio_production_enabled") is True
+            and self.options.get("batch_audio_execution_enabled") is True
+            and isinstance(api_key, str)
+            and bool(api_key.strip())
+            and self.options.get("silent_test_mode") is not True
+        )
+
+    def _resolve_execute_sfx_provider(self):
+        if self.sfx_execute_provider_factory is not None:
+            if not callable(self.sfx_execute_provider_factory):
+                raise BatchProductionError(
+                    "sfx_provider_invalid",
+                    "The configured Sound Effects v3 provider factory is unavailable.",
+                    stage="provider_setup",
+                )
+            try:
+                provider = self.sfx_execute_provider_factory()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                raise BatchProductionError(
+                    "sfx_provider_unavailable",
+                    "The configured ElevenLabs Sound Effects v3 provider could not be initialized.",
+                    stage="provider_setup",
+                ) from None
+        else:
+            provider = self.provider
+            if isinstance(provider, AudioProviderClient):
+                provider = provider.provider
+        if not isinstance(provider, ElevenLabsSfxProvider):
+            raise BatchProductionError(
+                "sfx_provider_invalid",
+                "Sound-effect production requires the built-in ElevenLabs SFX v3 provider.",
+                stage="provider_setup",
+            )
+        return provider
+
+    def _sfx_job_path(self, job_id):
+        return self.sfx_jobs_root / f"{job_id}.json"
+
+    def _load_sfx_batch_job(self, job_id):
+        if not re_full_job_id(job_id):
+            raise BatchProductionError(
+                "sfx_job_id_invalid",
+                "The sound-effects job identifier is invalid.",
+                stage="job_read",
+            )
+        try:
+            job = json.loads(
+                self._sfx_job_path(job_id).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "sfx_job_unavailable",
+                "The saved sound-effects job is unavailable.",
+                stage="job_read",
+            ) from None
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            raise BatchProductionError(
+                "sfx_job_unavailable",
+                "The saved sound-effects job is unavailable.",
+                stage="job_read",
+            )
+        return job
+
+    def _save_sfx_batch_job(self, job):
+        job["updated_at"] = time.time()
+        _atomic_write(self._sfx_job_path(job["job_id"]), _canonical_json(job))
+
+    def _public_sfx_batch_job(self, job):
+        public_fields = (
+            "job_id",
+            "plan_hash",
+            "status",
+            "stage",
+            "request_count",
+            "estimated_elevenlabs_credits",
+            "requests_started",
+            "requests_counted",
+            "hard_request_limit",
+            "completed_items",
+            "total_items",
+            "started_at",
+            "updated_at",
+            "outcome",
+            "next_action",
+        )
+        result = {
+            field: copy.deepcopy(job.get(field))
+            for field in public_fields
+            if field in job
+        }
+        result["items"] = [
+            {
+                key: copy.deepcopy(item[key])
+                for key in (
+                    "effect_index",
+                    "title",
+                    "asset_id",
+                    "category",
+                    "theme_scope",
+                    "duration_seconds",
+                    "loop",
+                    "status",
+                    "skip_reason",
+                    "estimated_credits",
+                    "revision",
+                    "metadata_revision",
+                    "enabled",
+                    "approval_status",
+                    "quality",
+                    "error_code",
+                )
+                if key in item
+            }
+            for item in job.get("items", [])
+        ]
+        for item in result["items"]:
+            asset_id = item.get("asset_id")
+            asset = (
+                self.library.get_asset(asset_id)
+                if isinstance(asset_id, str) and asset_id
+                else None
+            )
+            if item.get("revision") is not None and asset is None:
+                item["status"] = "deleted"
+                item["enabled"] = False
+                item["approval_status"] = "deleted"
+                item["metadata_revision"] = None
+                continue
+            if asset and asset.get("category") in {"sfx", "ambience"}:
+                technical = asset.get("technical_metadata", {})
+                item["enabled"] = asset.get("enabled") is True
+                item["metadata_revision"] = asset.get("metadata_revision")
+                item["approval_status"] = technical.get("approval_status")
+                item["quality"] = copy.deepcopy(
+                    technical.get("quality", {})
+                )
+                if asset.get("revision") is not None:
+                    item["revision"] = asset["revision"]
+                if item["enabled"]:
+                    item["status"] = "completed"
+                elif technical.get("approval_status") == "approved":
+                    item["status"] = "disabled"
+                    item["enable_endpoint"] = (
+                        f"api/assets/{item['asset_id']}/enable"
+                    )
+                elif item.get("status") not in {
+                    "skip_existing",
+                    "deleted",
+                    "audio_ready_for_recovery",
+                }:
+                    item["status"] = "needs_review"
+                quality_status = technical.get("quality", {}).get("status")
+                quality_is_approvable = (
+                    quality_status == "valid"
+                    or (
+                        isinstance(quality_status, str)
+                        and quality_status.endswith("_review")
+                        and quality_status not in {
+                            "clipping_review",
+                            "silent_or_near_silent_review",
+                            "failed_review",
+                            "invalid_review",
+                            "unplayable_review",
+                        }
+                    )
+                )
+                item["can_approve"] = (
+                    technical.get("validation_status") == "valid"
+                    and technical.get("telephone_conversion_status") == "valid"
+                    and technical.get("approval_status") == "needs_review"
+                    and quality_is_approvable
+                )
+                if type(item.get("revision")) is int:
+                    item["audio_endpoint"] = (
+                        f"api/assets/{item['asset_id']}/telephone"
+                        f"?revision={item['revision']}"
+                    )
+                    item["disable_endpoint"] = (
+                        f"api/assets/{item['asset_id']}/disable"
+                    )
+        report_path = None
+        try:
+            report_path = Path(job.get("report_path", ""))
+        except (TypeError, ValueError):
+            pass
+        result["report_available"] = bool(
+            report_path and report_path.is_file()
+        )
+        if result["report_available"]:
+            result["report_endpoint"] = (
+                "api/batch-production/sfx-batches/jobs/"
+                f"{job['job_id']}/report"
+            )
+        result["billing_uncertain"] = (
+            job.get("status") == "billing_uncertain"
+        )
+        return result
+
+    def get_sfx_batch_job(self, job_id):
+        try:
+            job = self._load_sfx_batch_job(job_id)
+        except BatchProductionError:
+            return None
+        return self._public_sfx_batch_job(job)
+
+    def list_sfx_batch_jobs(self, limit=10):
+        jobs = []
+        paths = sorted(
+            self.sfx_jobs_root.glob("*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for path in paths[:limit]:
+            job = self.get_sfx_batch_job(path.stem)
+            if job:
+                jobs.append(job)
+        return jobs
+
+    def _recover_orphan_sfx_batches(self):
+        if self._sfx_batch_worker and self._sfx_batch_worker.is_alive():
+            return
+        for path in self.sfx_jobs_root.glob("*.json"):
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(job, dict)
+                or not re_full_job_id(job.get("job_id"))
+                or path.stem != job.get("job_id")
+                or job.get("status") not in {"queued", "running"}
+            ):
+                continue
+            uncertain = job.get("in_flight") is not None
+            status = "billing_uncertain" if uncertain else "failed"
+            error_code = (
+                "billing_uncertain_after_restart"
+                if uncertain
+                else "sfx_batch_interrupted_by_restart"
+            )
+            for item in job.get("items", []):
+                if isinstance(item, dict) and item.get("status") == "in_progress":
+                    item["status"] = status
+                    item["error_code"] = error_code
+            job.update({
+                "status": status,
+                "outcome": (
+                    "permanent_failure" if uncertain else "recoverable"
+                ),
+                "stage": "restart_recovery",
+                "in_flight": None,
+                "next_action": (
+                    "A request was in progress when BooMyers restarted, so it "
+                    "may have been billed. Do not retry it. Check ElevenLabs "
+                    "usage and review saved effects in The Sound Archive before "
+                    "creating a fresh plan."
+                    if uncertain
+                    else "The batch stopped before another request started. "
+                    "Review saved disabled effects in The Sound Archive and "
+                    "use Approve & Enable to keep and skip an effect, or Delete "
+                    "to remove it so it can be created again; then create a fresh plan."
+                ),
+            })
+            failures = job.get("failures")
+            if not isinstance(failures, list):
+                failures = []
+                job["failures"] = failures
+            failures.append({
+                "code": error_code,
+                "stage": "restart_recovery",
+                "error_type": "process_restart",
+                "billing_uncertain": uncertain,
+            })
+            self._save_sfx_batch_job(job)
+            self._write_sfx_batch_report(job, {})
+
+    def get_sfx_batch_report(self, job_id):
+        if not re_full_job_id(job_id):
+            return None
+        try:
+            return (self.sfx_reports_root / f"{job_id}.txt").read_bytes()
+        except OSError:
+            return None
+
+    def cancel_sfx_batch_job(self, job_id):
+        job = self._load_sfx_batch_job(job_id)
+        if job.get("status") not in {"queued", "running"}:
+            raise BatchProductionError(
+                "sfx_job_not_cancellable",
+                "Only a queued or running sound-effects batch can be cancelled.",
+                stage="cancel",
+            )
+        job["cancel_requested"] = True
+        job["stage"] = "cancel_requested"
+        job["next_action"] = (
+            "The batch will stop between requests; completed effects remain in The Sound Archive."
+        )
+        self._save_sfx_batch_job(job)
+        descriptor = self._load_sfx_plan(job["plan_hash"])
+        self._write_sfx_batch_report(job, descriptor)
+        return self._public_sfx_batch_job(job)
+
+    def recover_sfx_batch_job(self, job_id):
+        job = self._load_sfx_batch_job(job_id)
+        descriptor = self._load_sfx_plan(job.get("plan_hash"))
+        recoverable = [
+            item
+            for item in job.get("items", [])
+            if item.get("status") == "audio_ready_for_recovery"
+        ]
+        if not recoverable:
+            raise BatchProductionError(
+                "sfx_audio_not_recoverable",
+                "This sound-effects batch has no safely saved provider audio to recover locally.",
+                stage="recovery",
+            )
+        if not _WORKER_GUARD.acquire(blocking=False):
+            raise BatchProductionError(
+                "worker_busy",
+                "Wait for the other audio production task before recovering saved sound-effect audio.",
+                stage="recovery",
+            )
+        job["status"] = "running"
+        job["stage"] = "local_audio_recovery"
+        job["next_action"] = (
+            "Saved provider audio is being converted and added to The Sound Archive."
+        )
+        self._save_sfx_batch_job(job)
+        try:
+            for item in recoverable:
+                try:
+                    self._recover_sfx_item_audio(job, descriptor, item)
+                except BatchProductionError as error:
+                    self._record_sfx_local_failure(
+                        job,
+                        item,
+                        error.code,
+                        error.stage,
+                    )
+                    job["status"] = "failed"
+                    job["outcome"] = "recoverable"
+                    job["stage"] = error.stage
+                    job["next_action"] = (
+                        "The original provider audio is preserved locally. Correct "
+                        "the FFmpeg, archive, or storage issue, then retry local save "
+                        "without making another provider request."
+                    )
+                    self._save_sfx_batch_job(job)
+                    self._write_sfx_batch_report(job, descriptor)
+                    return self._public_sfx_batch_job(job)
+            remaining = any(
+                item.get("status") in {"pending", "audio_ready_for_recovery"}
+                for item in job.get("items", [])
+            )
+            has_review = any(
+                item.get("status") == "needs_review"
+                for item in job.get("items", [])
+            )
+            job["status"] = (
+                "failed" if remaining else "needs_review" if has_review else "completed"
+            )
+            job["outcome"] = "local_audio_recovered"
+            job["stage"] = "recovery_complete"
+            job["next_action"] = (
+                "Saved effects are in The Sound Archive. Review their telephone "
+                "previews and approve only the recordings you want to enable."
+                if has_review
+                else "Saved sound effects are in The Sound Archive."
+            )
+            self._save_sfx_batch_job(job)
+            self._write_sfx_batch_report(job, descriptor)
+            return self._public_sfx_batch_job(job)
+        finally:
+            _WORKER_GUARD.release()
+
+    def _sfx_batch_cancel_requested(self, job_id):
+        try:
+            return (
+                self._load_sfx_batch_job(job_id).get("cancel_requested")
+                is True
+            )
+        except BatchProductionError:
+            return True
+
+    def _checkpoint_sfx_request(self, job_id, request_count):
+        job = self._load_sfx_batch_job(job_id)
+        if job.get("cancel_requested") is True:
+            raise ProviderAudioError(
+                "sfx_batch_cancelled",
+                "The sound-effects batch was cancelled before another request started.",
+            )
+        item = next(
+            (
+                value
+                for value in job["items"]
+                if value.get("status") == "in_progress"
+            ),
+            None,
+        )
+        if item is None or request_count > job["hard_request_limit"]:
+            raise ProviderAudioError(
+                "sfx_request_limit_invalid",
+                "The approved sound-effects request ceiling was reached.",
+            )
+        job["requests_started"] = request_count
+        job["requests_counted"] = request_count
+        job["in_flight"] = {
+            "effect_index": item["effect_index"],
+            "started_at": time.time(),
+        }
+        job["stage"] = f"provider_request:{item['effect_index'] + 1}"
+        self._save_sfx_batch_job(job)
+
+    def _save_returned_sfx_audio(self, job_id, item, content):
+        directory = self.sfx_jobs_root / job_id / "returned-audio"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"{item['effect_index']:02d}.mp3"
+        _atomic_write(path, content)
+        item["returned_audio_sha256"] = _sha256(content)
+
+    def _convert_sfx_mp3_to_master_wav(self, content):
+        if not isinstance(content, bytes) or not content:
+            raise BatchProductionError(
+                "sfx_audio_invalid",
+                "The returned sound-effect audio is empty.",
+                stage="audio_decode",
+            )
+        if not self.ffmpeg_path:
+            raise BatchProductionError(
+                "sfx_ffmpeg_unavailable",
+                "The returned MP3 is preserved, but FFmpeg is not available for local conversion.",
+                stage="audio_decode",
+            )
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="sfx-convert-",
+                dir=self.batch_root,
+            ) as directory:
+                source = Path(directory) / "provider-audio.mp3"
+                destination = Path(directory) / "master.wav"
+                source.write_bytes(content)
+                command = [
+                    self.ffmpeg_path,
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-i",
+                    os.fspath(source),
+                    "-t",
+                    "35",
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "pcm_s16le",
+                    os.fspath(destination),
+                ]
+                result = subprocess.run(
+                    command,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=90,
+                )
+                if result.returncode != 0:
+                    raise BatchProductionError(
+                        "sfx_audio_decode_failed",
+                        "FFmpeg could not decode the returned MP3; the original audio is preserved.",
+                        stage="audio_decode",
+                    )
+                master = destination.read_bytes()
+        except BatchProductionError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BatchProductionError(
+                "sfx_audio_decode_failed",
+                "FFmpeg could not convert the returned MP3 within the local time limit.",
+                stage="audio_decode",
+                details={"error_type": type(error).__name__},
+            ) from None
+        try:
+            with wave.open(io.BytesIO(master), "rb") as wav:
+                duration = wav.getnframes() / float(wav.getframerate())
+                if (
+                    wav.getcomptype() != "NONE"
+                    or wav.getnchannels() != 2
+                    or wav.getsampwidth() != 2
+                    or wav.getframerate() != 48000
+                    or wav.getnframes() <= 0
+                    or not 0.15 <= duration <= 32.0
+                ):
+                    raise BatchProductionError(
+                        "sfx_master_invalid",
+                        "The converted master is not clean 48 kHz stereo 16-bit PCM between 0.15 and 32 seconds.",
+                        stage="audio_validation",
+                    )
+        except (OSError, EOFError, wave.Error, ZeroDivisionError):
+            raise BatchProductionError(
+                "sfx_master_invalid",
+                "FFmpeg output failed clean PCM WAV validation.",
+                stage="audio_validation",
+            ) from None
+        try:
+            self.library.validate_audio_candidate(
+                master,
+                "sound-effect-master.wav",
+                resource_bounded=True,
+            )
+        except (audio_library.AudioLibraryError, OSError) as error:
+            raise BatchProductionError(
+                "sfx_master_invalid",
+                "The converted sound-effect master failed Sound Archive audio validation.",
+                stage="audio_validation",
+                details={"error_type": type(error).__name__},
+            ) from None
+        return master
+
+    def _recover_sfx_item_audio(self, job, descriptor, item):
+        plan_item = descriptor["items"][item["effect_index"]]
+        path = (
+            self.sfx_jobs_root
+            / job["job_id"]
+            / "returned-audio"
+            / f"{item['effect_index']:02d}.mp3"
+        )
+        try:
+            content = path.read_bytes()
+        except OSError:
+            raise BatchProductionError(
+                "sfx_audio_unavailable",
+                "The returned sound-effect MP3 could not be read for local recovery.",
+                stage="audio_recovery",
+            ) from None
+        if (
+            not isinstance(item.get("returned_audio_sha256"), str)
+            or _sha256(content) != item["returned_audio_sha256"]
+        ):
+            raise BatchProductionError(
+                "sfx_audio_hash_mismatch",
+                "The returned sound-effect MP3 failed its integrity check.",
+                stage="audio_recovery",
+            )
+        master = self._convert_sfx_mp3_to_master_wav(content)
+        if self.library.get_asset(plan_item["asset_id"]) is not None:
+            raise BatchProductionError(
+                "sfx_asset_conflict",
+                "The Sound Archive ID is now occupied. The paid MP3 remains preserved and no existing recording was replaced.",
+                stage="audio_library_save",
+            )
+        try:
+            saved = self.library.add_generated_sound_effect(
+                plan_item["asset_id"],
+                master,
+                f"{plan_item['asset_id']}.wav",
+                plan_item["metadata"],
+            )
+        except (audio_library.AudioLibraryError, OSError) as error:
+            raise BatchProductionError(
+                "sfx_archive_save_failed",
+                "The converted sound effect is intact, but it could not be saved to The Sound Archive.",
+                stage="audio_library_save",
+                details={"error_type": type(error).__name__},
+            ) from None
+        technical = saved.get("technical_metadata", {})
+        quality = technical.get("quality", {})
+        item.update({
+            "asset_id": saved["id"],
+            "revision": saved["revision"],
+            "metadata_revision": saved.get("metadata_revision"),
+            "enabled": saved.get("enabled") is True,
+            "approval_status": technical.get("approval_status"),
+            "quality": {
+                key: quality.get(key)
+                for key in (
+                    "status",
+                    "peak_dbfs",
+                    "rms_dbfs",
+                    "clipped_fraction",
+                    "source_clipped_fraction",
+                )
+            },
+            "status": "needs_review",
+        })
+        self._mark_sfx_item_complete(job)
+        self._save_sfx_batch_job(job)
+        try:
+            path.unlink()
+        except OSError:
+            item["raw_cleanup_warning"] = True
+            self._save_sfx_batch_job(job)
+
+    @staticmethod
+    def _mark_sfx_item_complete(job):
+        job["completed_items"] = sum(
+            item.get("status")
+            in {"completed", "needs_review", "skip_existing"}
+            for item in job.get("items", [])
+        )
+
+    def _record_sfx_provider_failure(self, job, error, descriptor):
+        item_index = (
+            job.get("in_flight", {}).get("effect_index")
+            if isinstance(job.get("in_flight"), dict)
+            else None
+        )
+        if type(item_index) is int and 0 <= item_index < len(job.get("items", [])):
+            job["items"][item_index]["status"] = (
+                "billing_uncertain"
+                if error.billing_uncertain
+                else "rate_limited"
+                if error.code == "rate_limited"
+                else "failed"
+            )
+            job["items"][item_index]["error_code"] = error.code
+        message = str(error)
+        for secret in (
+            self.options.get("elevenlabs_api_key"),
+            os.environ.get("ELEVENLABS_API_KEY"),
+        ):
+            if isinstance(secret, str) and secret:
+                message = message.replace(secret, "[REDACTED]")
+        for effect in descriptor.get("items", []):
+            prompt = effect.get("prompt")
+            if isinstance(prompt, str) and prompt:
+                message = message.replace(prompt, "[REDACTED PROMPT]")
+        job.setdefault("failures", []).append({
+            "code": str(error.code)[:80],
+            "stage": "provider_request",
+            "error_type": type(error).__name__,
+            "provider_http_status": error.status_code,
+            "billing_uncertain": error.billing_uncertain,
+            "message": message[:300],
+        })
+
+    def _record_sfx_local_failure(self, job, item, code, stage):
+        item["status"] = "audio_ready_for_recovery"
+        item["error_code"] = code
+        job.setdefault("failures", []).append({
+            "code": code,
+            "stage": stage,
+            "error_type": "local_processing_failure",
+            "billing_uncertain": False,
+        })
+
+    def _finish_sfx_batch(
+        self,
+        job_id,
+        descriptor,
+        status,
+        outcome,
+        next_action,
+    ):
+        job = self._load_sfx_batch_job(job_id)
+        job["status"] = status
+        job["outcome"] = outcome
+        job["stage"] = status
+        job["in_flight"] = None
+        job["next_action"] = next_action
+        self._save_sfx_batch_job(job)
+        self._write_sfx_batch_report(job, descriptor)
+
+    def _run_sfx_batch_job(self, job_id, descriptor):
+        acquired = False
+        try:
+            if not self._acquire_process_lock():
+                raise BatchProductionError(
+                    "worker_lock",
+                    "Another audio production process holds the local worker lock.",
+                    stage="worker_lock",
+                )
+            acquired = True
+            provider = self._resolve_execute_sfx_provider()
+            job = self._load_sfx_batch_job(job_id)
+            job["status"] = "running"
+            job["stage"] = "provider_setup"
+            job["next_action"] = (
+                "The approved sound effects are being generated and saved one at a time."
+            )
+            self._save_sfx_batch_job(job)
+            client = AudioProviderClient(
+                provider,
+                max_requests=job["hard_request_limit"],
+                on_request_start=lambda count: self._checkpoint_sfx_request(
+                    job_id,
+                    count,
+                ),
+            )
+            for plan_item in descriptor["items"]:
+                job = self._load_sfx_batch_job(job_id)
+                current = job["items"][plan_item["effect_index"]]
+                if current.get("status") == "skip_existing":
+                    duplicate_index = current.get("duplicate_item_index")
+                    if (
+                        type(duplicate_index) is int
+                        and 0 <= duplicate_index < len(job["items"])
+                    ):
+                        earlier = job["items"][duplicate_index]
+                        current["asset_id"] = earlier.get("asset_id")
+                        current["revision"] = earlier.get("revision")
+                        current["metadata_revision"] = earlier.get(
+                            "metadata_revision"
+                        )
+                        current["enabled"] = earlier.get("enabled")
+                    self._mark_sfx_item_complete(job)
+                    self._save_sfx_batch_job(job)
+                    continue
+                if current.get("status") in {
+                    "completed",
+                    "needs_review",
+                    "audio_ready_for_recovery",
+                }:
+                    continue
+                if self._sfx_batch_cancel_requested(job_id):
+                    self._finish_sfx_batch(
+                        job_id,
+                        descriptor,
+                        "cancelled",
+                        "cancelled",
+                        "The batch was cancelled safely; completed effects remain saved.",
+                    )
+                    return
+                existing = self.library.get_asset(plan_item["asset_id"])
+                if existing is not None:
+                    if existing.get("enabled") is True:
+                        current.update({
+                            "status": "skip_existing",
+                            "revision": existing.get("revision"),
+                            "metadata_revision": existing.get(
+                                "metadata_revision"
+                            ),
+                            "enabled": True,
+                            "skip_reason": (
+                                "An enabled Sound Archive asset appeared after the plan was created."
+                            ),
+                        })
+                        self._mark_sfx_item_complete(job)
+                        self._save_sfx_batch_job(job)
+                        self._write_sfx_batch_report(job, descriptor)
+                        continue
+                    raise BatchProductionError(
+                        "sfx_asset_conflict",
+                        "A disabled Sound Archive asset now uses this ID; it was not overwritten and no request was sent.",
+                        stage="preflight",
+                    )
+                current["status"] = "in_progress"
+                job["stage"] = f"synthesis:{plan_item['effect_index'] + 1}"
+                self._save_sfx_batch_job(job)
+                try:
+                    content = client.generate_sound_effect(
+                        plan_item["prompt"],
+                        duration_seconds=plan_item["duration_seconds"],
+                        loop=plan_item["loop"],
+                        prompt_influence=plan_item["prompt_influence"],
+                    )
+                except ProviderAudioError:
+                    raise
+                except Exception:
+                    raise BillingUncertainTimeoutError(
+                        "The provider adapter failed after a request may have been sent; do not retry.",
+                        code="provider_error",
+                    ) from None
+                if not isinstance(content, bytes) or not content:
+                    raise BillingUncertainTimeoutError(
+                        "The provider returned no complete sound-effect audio; do not retry.",
+                        code="incomplete_stream",
+                    )
+                job = self._load_sfx_batch_job(job_id)
+                current = job["items"][plan_item["effect_index"]]
+                self._save_returned_sfx_audio(job_id, current, content)
+                job["in_flight"] = None
+                current["status"] = "audio_ready_for_recovery"
+                job["stage"] = (
+                    f"audio_validation:{plan_item['effect_index'] + 1}"
+                )
+                self._save_sfx_batch_job(job)
+                self._write_sfx_batch_report(job, descriptor)
+                try:
+                    self._recover_sfx_item_audio(job, descriptor, current)
+                except BatchProductionError as error:
+                    self._record_sfx_local_failure(
+                        job,
+                        current,
+                        error.code,
+                        error.stage,
+                    )
+                    job["status"] = "failed"
+                    job["outcome"] = "recoverable"
+                    job["stage"] = error.stage
+                    job["next_action"] = (
+                        "The paid MP3 is preserved locally. Correct the FFmpeg, "
+                        "audio-quality, archive, or storage issue, then use Retry "
+                        "local save; do not pay to generate this effect again."
+                    )
+                    self._save_sfx_batch_job(job)
+                    self._write_sfx_batch_report(job, descriptor)
+                    return
+                job = self._load_sfx_batch_job(job_id)
+                if self._sfx_batch_cancel_requested(job_id):
+                    self._finish_sfx_batch(
+                        job_id,
+                        descriptor,
+                        "cancelled",
+                        "cancelled",
+                        "The batch was cancelled safely; the effect just saved remains in The Sound Archive.",
+                    )
+                    return
+            job = self._load_sfx_batch_job(job_id)
+            has_review = any(
+                item.get("status") == "needs_review"
+                for item in job.get("items", [])
+            )
+            self._finish_sfx_batch(
+                job_id,
+                descriptor,
+                "needs_review" if has_review else "completed",
+                "needs_review" if has_review else "completed",
+                (
+                    "Generated effects are saved disabled in The Sound Archive. "
+                    "Preview and approve only the recordings you want to enable."
+                    if has_review
+                    else "All generated sound effects are saved in The Sound Archive."
+                ),
+            )
+        except ProviderAudioError as error:
+            job = self._load_sfx_batch_job(job_id)
+            if error.code == "sfx_batch_cancelled":
+                status = "cancelled"
+                outcome = "cancelled"
+                next_action = (
+                    "The batch was cancelled safely; completed effects remain saved."
+                )
+            elif error.code == "rate_limited" and error.status_code == 429:
+                status = "rate_limited"
+                outcome = "recoverable"
+                next_action = (
+                    "ElevenLabs returned HTTP 429. No automatic retry was made. "
+                    "First review saved disabled effects in The Sound Archive. "
+                    "Use Approve & Enable to keep and skip an effect, or Delete "
+                    "to remove it so it can be created again. After the provider "
+                    "limit clears, create a fresh plan for the remaining effects."
+                )
+            elif error.billing_uncertain:
+                status = "billing_uncertain"
+                outcome = "permanent_failure"
+                next_action = (
+                    "Do not repeat this uncertain request. Review the report and "
+                    "preserve all previously saved effects."
+                )
+            else:
+                status = "failed"
+                outcome = "recoverable"
+                next_action = (
+                    "Review the report and correct the ElevenLabs API key or "
+                    "account permission before creating a fresh approved plan."
+                )
+            self._record_sfx_provider_failure(job, error, descriptor)
+            job["status"] = status
+            job["outcome"] = outcome
+            job["stage"] = "provider_request"
+            job["in_flight"] = None
+            job["next_action"] = next_action
+            self._save_sfx_batch_job(job)
+            self._write_sfx_batch_report(job, descriptor)
+        except BatchProductionError as error:
+            try:
+                job = self._load_sfx_batch_job(job_id)
+                job["status"] = "failed"
+                job["outcome"] = "recoverable"
+                job["stage"] = error.stage
+                job["in_flight"] = None
+                job.setdefault("failures", []).append({
+                    "code": error.code,
+                    "stage": error.stage,
+                    "error_type": type(error).__name__,
+                    "message": str(error)[:300],
+                })
+                job["next_action"] = error.next_action
+                self._save_sfx_batch_job(job)
+                self._write_sfx_batch_report(job, descriptor)
+            except (BatchProductionError, OSError):
+                pass
+        except Exception as error:
+            try:
+                job = self._load_sfx_batch_job(job_id)
+                in_flight = job.get("in_flight") is not None
+                job["status"] = "billing_uncertain" if in_flight else "failed"
+                job["outcome"] = (
+                    "permanent_failure" if in_flight else "recoverable"
+                )
+                job["stage"] = "local_processing"
+                job.setdefault("failures", []).append({
+                    "code": "local_sfx_batch_failure",
+                    "stage": "local_processing",
+                    "error_type": type(error).__name__,
+                    "billing_uncertain": in_flight,
+                })
+                job["next_action"] = (
+                    "Do not repeat the in-flight provider request. Download the "
+                    "report and preserve all completed effects."
+                    if in_flight
+                    else "Download the report and check local storage before trying again."
+                )
+                self._save_sfx_batch_job(job)
+                self._write_sfx_batch_report(job, descriptor)
+            except (BatchProductionError, OSError):
+                pass
+        finally:
+            if acquired:
+                self._release_process_lock()
+            with self._sfx_batch_lock:
+                self._sfx_batch_worker = None
+            _WORKER_GUARD.release()
+
+    def _write_sfx_plan_report(self, plan):
+        lines = [
+            (
+                "Outcome: SOUND EFFECTS PLAN READY"
+                if plan["status"] == "plan"
+                else "Outcome: SOUND EFFECTS PLAN NEEDS CORRECTION"
+            ),
+            f"Plan SHA-256: {plan['plan_hash']}",
+            f"Effects in batch: {plan['effect_count']}",
+            f"Billable ElevenLabs requests: {plan['billable_request_count']}",
+            f"Duplicate effects skipped: {plan['skipped_count']}",
+            f"Items needing correction: {plan['invalid_count']}",
+            f"Estimated ElevenLabs credits: {plan['estimated_elevenlabs_credits']}",
+            "Network requests made: 0",
+            plan["summary"],
+        ]
+        if plan["validation_errors"]:
+            lines.append("Item-level validation:")
+            lines.extend(f"  {error}" for error in plan["validation_errors"])
+        lines.extend([
+            "Prompts and story text: excluded.",
+            (
+                "Next action: Correct the listed fields and create another "
+                "network-free plan."
+                if plan["invalid_count"]
+                else "Next action: Review the request and credit counts before explicitly approving paid generation."
+            ),
+            "",
+        ])
+        _atomic_write(
+            self.sfx_reports_root / f"plan-{plan['plan_hash']}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _write_sfx_batch_failure(self, code, stage, *, error_type=None):
+        lines = [
+            "Outcome: SOUND EFFECTS OPERATION FAILED",
+            f"Stage: {stage}",
+            f"Failure code: {code}",
+            *([f"Local error type: {error_type}"] if error_type else []),
+            "Prompts, credentials, and story text: excluded.",
+            "Next action: Correct the reported configuration or local issue, then create a fresh network-free plan.",
+            "",
+        ]
+        _atomic_write(
+            self.sfx_reports_root
+            / f"operation-failure-{uuid.uuid4().hex}.txt",
+            "\n".join(lines).encode("utf-8"),
+        )
+
+    def _write_sfx_batch_report(self, job, descriptor):
+        lines = [
+            f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
+            f"Job: {job['job_id']}",
+            f"Status: {job.get('status')}",
+            f"Stage: {job.get('stage')}",
+            f"Plan SHA-256: {job.get('plan_hash')}",
+            f"Planned provider requests: {job.get('request_count', 0)}",
+            f"Estimated ElevenLabs credits: {job.get('estimated_elevenlabs_credits', 0)}",
+            f"Provider requests started: {job.get('requests_started', 0)}",
+            f"Hard request ceiling: {job.get('hard_request_limit', 0)}",
+            f"Completed or skipped effects: {job.get('completed_items', 0)} / {job.get('total_items', 0)}",
+            "Provider: ElevenLabs Sound Effects v3; output: MP3 44.1 kHz, 128 kbps.",
+            "Archive output: clean PCM master WAV and 8 kHz mono 16-bit telephone WAV.",
+            "Prompts, credentials, and story text: excluded.",
+            "Effect results:",
+        ]
+        for item in job.get("items", []):
+            quality = item.get("quality", {})
+            lines.append(
+                f"  Effect {item.get('effect_index', -1) + 1}: "
+                f"{item.get('status')}; quality={quality.get('status', 'not available')}"
+                + (
+                    f"; failure={item['error_code']}"
+                    if item.get("error_code")
+                    else ""
+                )
+            )
+        if job.get("failures"):
+            lines.append("Failures:")
+            for failure in job["failures"]:
+                lines.append(
+                    "  "
+                    + f"{failure.get('stage')}:{failure.get('code')}"
+                    + (
+                        f" (HTTP {failure['provider_http_status']})"
+                        if type(failure.get("provider_http_status")) is int
+                        else ""
+                    )
+                    + (
+                        f": {failure['message']}"
+                        if failure.get("message")
+                        else ""
+                    )
+                )
+        lines.extend([
+            f"Next action: {job.get('next_action') or 'Review saved effects in The Sound Archive.'}",
+            "",
+        ])
+        report_path = self.sfx_reports_root / f"{job['job_id']}.txt"
+        _atomic_write(report_path, "\n".join(lines).encode("utf-8"))
+        job["report_path"] = str(report_path)
+        self._save_sfx_batch_job(job)
 
     def start_job(
         self,

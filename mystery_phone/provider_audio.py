@@ -140,10 +140,241 @@ class AudioProviderClient:
             self._record_provider_error(error)
             raise
 
+    def generate_sound_effect(self, *args, **kwargs):
+        self._before_send()
+        try:
+            return self.provider.generate_sound_effect(*args, **kwargs)
+        except ProviderAudioError as error:
+            self._record_provider_error(error)
+            raise
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
+
+
+class ElevenLabsSfxProvider:
+    """Single-attempt ElevenLabs Sound Effects v3 client for advance production."""
+
+    ENDPOINT = (
+        "https://api.elevenlabs.io/v1/sound-generation"
+        "?output_format=mp3_44100_128"
+    )
+    MODEL_ID = "eleven_text_to_sound_v3"
+
+    def __init__(
+        self,
+        opener=None,
+        timeout_seconds=None,
+        api_key_provider=None,
+        options=None,
+    ):
+        if api_key_provider is not None and not callable(api_key_provider):
+            raise TypeError("The provider credential source must be callable.")
+        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+        configured_timeout = timeout_seconds
+        if configured_timeout is None:
+            configured_timeout = (
+                options.get("gemini_request_timeout_seconds")
+                if isinstance(options, dict)
+                else None
+            )
+        if configured_timeout is None:
+            configured_timeout = os.environ.get(
+                "GEMINI_REQUEST_TIMEOUT_SECONDS"
+            )
+        self.timeout_seconds = _request_timeout_seconds(configured_timeout)
+        self.api_key_provider = api_key_provider
+
+    def generate_sound_effect(
+        self,
+        prompt,
+        *,
+        duration_seconds=None,
+        loop=False,
+        prompt_influence=0.35,
+    ):
+        if (
+            not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt.strip()) > 450
+        ):
+            raise ProviderAudioError(
+                "invalid_prompt",
+                "The sound-effect prompt must contain 1 to 450 characters.",
+            )
+        if type(loop) is not bool:
+            raise ProviderAudioError(
+                "invalid_loop",
+                "The sound-effect loop setting must be enabled or disabled.",
+            )
+        if (
+            isinstance(prompt_influence, bool)
+            or not isinstance(prompt_influence, (int, float))
+            or not math.isfinite(prompt_influence)
+            or not 0.0 <= prompt_influence <= 1.0
+        ):
+            raise ProviderAudioError(
+                "invalid_prompt_influence",
+                "Prompt influence must be from 0.0 to 1.0.",
+            )
+        payload = {
+            "text": prompt.strip(),
+            "model_id": self.MODEL_ID,
+            "loop": loop,
+            "prompt_influence": float(prompt_influence),
+        }
+        if duration_seconds is not None:
+            if (
+                isinstance(duration_seconds, bool)
+                or not isinstance(duration_seconds, (int, float))
+                or not math.isfinite(duration_seconds)
+                or not 0.5 <= duration_seconds <= 30.0
+            ):
+                raise ProviderAudioError(
+                    "invalid_duration",
+                    "Sound-effect duration must be from 0.5 to 30.0 seconds.",
+                )
+            payload["duration_seconds"] = float(duration_seconds)
+        request = urllib.request.Request(
+            self.ENDPOINT,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "xi-api-key": self._api_key(),
+                "Content-Type": "application/json",
+                "Accept": "audio/mpeg",
+            },
+            method="POST",
+        )
+        return self._open(request)
+
+    def _api_key(self):
+        try:
+            value = (
+                self.api_key_provider()
+                if self.api_key_provider is not None
+                else None
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            value = None
+        if isinstance(value, str):
+            value = value.strip()
+        if not isinstance(value, str) or not value:
+            value = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        if not value:
+            raise ProviderAudioError(
+                "credential_unavailable",
+                "The ElevenLabs API key is not configured; no request was sent.",
+            )
+        return value
+
+    @staticmethod
+    def _http_error(error):
+        if error.code == 429:
+            return ProviderAudioError(
+                "rate_limited",
+                "ElevenLabs rate-limited the request (HTTP 429). No retry was made.",
+                status_code=error.code,
+            )
+        if error.code == 401:
+            return ProviderAudioError(
+                "api_key_rejected",
+                "ElevenLabs rejected the API key (HTTP 401). Check the add-on Configuration.",
+                status_code=error.code,
+            )
+        if error.code == 403:
+            return ProviderAudioError(
+                "permission_denied",
+                "The ElevenLabs account does not have permission for Sound Effects v3 (HTTP 403).",
+                status_code=error.code,
+            )
+        if error.code == 408 or error.code >= 500:
+            return BillingUncertainTimeoutError(
+                f"ElevenLabs returned HTTP {error.code}; do not repeat this request.",
+                status_code=error.code,
+                code="provider_rejected",
+            )
+        return ProviderAudioError(
+            "provider_rejected",
+            f"ElevenLabs rejected the sound-effect request (HTTP {error.code}).",
+            status_code=error.code,
+        )
+
+    def _open(self, request):
+        try:
+            with self.opener.open(
+                request,
+                timeout=self.timeout_seconds,
+            ) as response:
+                final = urllib.parse.urlsplit(response.geturl())
+                if (
+                    final.scheme != "https"
+                    or final.hostname != "api.elevenlabs.io"
+                    or final.port not in (None, 443)
+                ):
+                    raise BillingUncertainTimeoutError(
+                        "ElevenLabs redirected outside its approved HTTPS endpoint.",
+                        code="unsafe_redirect",
+                    )
+                status_code = response.getcode()
+                if status_code < 200 or status_code >= 300:
+                    error = urllib.error.HTTPError(
+                        request.full_url,
+                        status_code,
+                        "Provider rejected request",
+                        response.headers,
+                        None,
+                    )
+                    raise self._http_error(error)
+                content_length = response.headers.get("Content-Length")
+                expected_length = None
+                if content_length is not None:
+                    try:
+                        expected_length = int(content_length)
+                    except (TypeError, ValueError):
+                        raise BillingUncertainTimeoutError(
+                            "ElevenLabs returned an invalid audio length; do not retry.",
+                            code="incomplete_stream",
+                        ) from None
+                    if expected_length < 1 or expected_length > MAX_RESPONSE_BYTES:
+                        raise BillingUncertainTimeoutError(
+                            "ElevenLabs returned an invalid or oversized audio response; do not retry.",
+                            code="incomplete_stream",
+                        )
+                content = response.read(MAX_RESPONSE_BYTES + 1)
+                if expected_length is not None and len(content) != expected_length:
+                    raise BillingUncertainTimeoutError(
+                        "The ElevenLabs audio response was truncated; do not repeat this request.",
+                        code="incomplete_stream",
+                    )
+        except urllib.error.HTTPError as error:
+            raise self._http_error(error) from None
+        except (TimeoutError, socket.timeout):
+            raise BillingUncertainTimeoutError(
+                "The ElevenLabs request timed out or its response was incomplete; do not retry.",
+            ) from None
+        except http.client.IncompleteRead:
+            raise BillingUncertainTimeoutError(
+                "The ElevenLabs audio response was incomplete; do not retry.",
+                code="incomplete_stream",
+            ) from None
+        except (OSError, urllib.error.URLError):
+            raise BillingUncertainTimeoutError(
+                "The ElevenLabs connection ended unexpectedly; do not retry.",
+                code="billing_uncertain",
+            ) from None
+        if len(content) > MAX_RESPONSE_BYTES:
+            raise BillingUncertainTimeoutError(
+                "The ElevenLabs audio response exceeded the safe size limit; do not retry.",
+                code="incomplete_stream",
+            )
+        if not content:
+            raise BillingUncertainTimeoutError(
+                "ElevenLabs returned no usable sound-effect audio; do not retry.",
+                code="incomplete_stream",
+            )
+        return content
 
 
 class MockAudioProvider:
@@ -458,6 +689,7 @@ __all__ = [
     "AudioProviderClient",
     "BillingUncertainTimeoutError",
     "DEFAULT_REQUEST_TIMEOUT_SECONDS",
+    "ElevenLabsSfxProvider",
     "GeminiAudioProvider",
     "LYRIA_MODELS",
     "MockAudioProvider",

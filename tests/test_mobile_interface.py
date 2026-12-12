@@ -576,6 +576,24 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 )
                 self.application.options[name] = original
 
+    def test_sfx_provider_status_exposes_only_key_configuration_boolean(self):
+        secret = "test-elevenlabs-secret"
+        self.application.options.update({
+            "audio_production_enabled": True,
+            "batch_audio_execution_enabled": True,
+            "elevenlabs_api_key": secret,
+            "silent_test_mode": False,
+        })
+        office = self.application.state()["production_office"]
+        self.assertTrue(office["elevenlabs_api_key_configured"])
+        self.assertTrue(office["sfx_provider_execution_enabled"])
+        self.assertNotIn(secret, json.dumps(office))
+
+        self.application.options["batch_audio_execution_enabled"] = False
+        disabled = self.application.state()["production_office"]
+        self.assertTrue(disabled["elevenlabs_api_key_configured"])
+        self.assertFalse(disabled["sfx_provider_execution_enabled"])
+
     def configure_delivery(self, options=None):
         journal = DeliveryJournal(self.root / "delivery_attempts.json")
         dispatched = []
