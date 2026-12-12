@@ -1,6 +1,20 @@
 "use strict";
 
 const byId = (id) => document.getElementById(id);
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ARCHIVE_ICON_SHAPES = {
+  home: [["path", { d: "m3 10 9-7 9 7M5 9v11h14V9M9 20v-6h6v6" }]],
+  phone: [["path", { d: "M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z" }]],
+  library: [["path", { d: "M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5zM4 5.5v12M8 7h8M8 10h8M8 13h5" }]],
+  waveform: [["path", { d: "M3 12h2l2-6 4 12 3-9 2 6 2-3h3" }]],
+  package: [["path", { d: "m12 3 9 5-9 5-9-5zM3 8v9l9 5 9-5V8M12 13v9M7.5 5.5l9 5" }]],
+  gift: [["path", { d: "M20 12v9H4v-9M2 7h20v5H2zM12 7v14" }], ["path", { d: "M12 7H8.5a2.5 2.5 0 1 1 2.5-2.5V7ZM12 7h3.5A2.5 2.5 0 1 0 13 4.5V7Z" }]],
+  settings: [["path", { d: "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" }], ["path", { d: "m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7L6.3 16l1.4-1.1a8 8 0 0 1 0-1.8L6.3 12l1.4-2.4 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8H14l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a8 8 0 0 1-.1 1.9Z" }]],
+  menu: [["path", { d: "M4 6h16M4 12h16M4 18h16" }]],
+  caretDown: [["path", { d: "m6 9 6 6 6-6" }]],
+  chevronLeft: [["path", { d: "m15 18-6-6 6-6" }]],
+  archive: [["path", { d: "M3 4h18v5H3zM5 9v11h14V9M9 13h6M10 16h4" }]],
+};
 let selectedAssetId = "";
 let currentAsset = null;
 let deletionUsageAvailable = false;
@@ -13,6 +27,32 @@ let lastJobStateSignature = "";
 let collections = [];
 let currentSpeechPlan = null;
 let usageSort = "least_used";
+
+function archiveIcon(name, size = 22, className = "button-icon") {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.7");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  if (className) svg.setAttribute("class", className);
+  for (const [tag, attributes] of ARCHIVE_ICON_SHAPES[name] || []) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [attribute, value] of Object.entries(attributes)) {
+      shape.setAttribute(attribute, value);
+    }
+    svg.append(shape);
+  }
+  return svg;
+}
+
+function setArchiveDialogIcon(name) {
+  byId("archive-dialog-icon").replaceChildren(archiveIcon(name, 30));
+}
 
 function ingressUrl(path) {
   return new URL(path, new URL("../", window.location.href)).toString();
@@ -144,42 +184,65 @@ async function request(path, options = {}) {
   return body;
 }
 
-function fillOptions(select, items, includeShared = false) {
-  select.replaceChildren();
-  if (includeShared) {
-    const allLabel = select.id === "theme-filter"
-      ? "All themes"
-      : "All characters";
-    select.add(new Option(allLabel, ""));
-    select.add(new Option("Shared / general purpose", "shared"));
-  }
-  for (const item of items) {
-    select.add(new Option(item.name, item.id));
-  }
-  refreshCustomSelect(select);
-}
-
 const archiveDialog = byId("archive-dialog");
 
-function refreshCustomSelect(select) {
-  if (!select || !select._archiveControl) return;
-  const control = select._archiveControl;
-  const selected = Array.from(select.selectedOptions, (option) => option.textContent);
-  control.textContent = select.multiple
-    ? selected.length
-      ? `${selected.length} selected: ${selected.join(", ")}`
-      : "None selected"
-    : selected[0] || "Choose";
-  control.setAttribute("aria-label", `${select._archiveLabel}: ${control.textContent}`);
+function pickerValues(control) {
+  if (!control?._archivePicker) return [];
+  return control._archiveValues || [];
 }
 
-function setCustomSelectValue(select, values) {
-  const selected = new Set(values);
-  for (const option of select.options) {
-    option.selected = selected.has(option.value);
+function refreshCustomSelect(control) {
+  if (!control?._archivePicker) return;
+  const selectedValues = pickerValues(control);
+  const selected = selectedValues.map((value) => (
+    control._archiveOptions.find((option) => option.value === value)?.label || value
+  ));
+  const text = control._archiveMultiple
+    ? selected.length ? `${selected.length} selected` : "None selected"
+    : selected[0] || control._archivePlaceholder || "Choose";
+  control.textContent = text;
+  control.title = selected.join(", ");
+  control.setAttribute("aria-label", `${control._archiveLabel}: ${text}`);
+}
+
+function setCustomSelectValue(control, values, dispatchChange = false) {
+  const requested = Array.isArray(values) ? values.map(String) : [];
+  const allowed = new Set(control._archiveOptions.map((option) => option.value));
+  const selected = requested.filter((value) => (
+    !allowed.size || allowed.has(value)
+  ));
+  control._archiveValues = control._archiveMultiple
+    ? [...new Set(selected)]
+    : selected.slice(0, 1);
+  control.value = control._archiveMultiple ? "" : (control._archiveValues[0] || "");
+  refreshCustomSelect(control);
+  if (dispatchChange) {
+    control.dispatchEvent(new Event("change", { bubbles: true }));
   }
-  refreshCustomSelect(select);
-  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function fillOptions(control, items, includeShared = false) {
+  const current = pickerValues(control);
+  const allLabel = control.id === "theme-filter"
+    ? "All themes"
+    : control.id === "character-filter"
+      ? "All characters"
+      : control.id === "category-filter"
+        ? "All categories"
+        : "Choose";
+  const options = control.id.endsWith("-filter")
+    ? [{ value: "", label: allLabel }]
+    : [];
+  if (includeShared) {
+    options.push({ value: "shared", label: "Shared / general purpose" });
+  }
+  options.push(...items.map((item) => ({
+    value: String(item.id),
+    label: String(item.label || item.name),
+  })));
+  control._archiveOptions = options;
+  control._archivePlaceholder = allLabel;
+  setCustomSelectValue(control, current);
 }
 
 function formatAudioTime(seconds) {
@@ -242,31 +305,29 @@ function installCustomAudioPlayer(audio, label) {
   }
 }
 
-function openCustomSelect(select) {
-  const values = new Set(
-    Array.from(select.selectedOptions, (option) => option.value),
-  );
+function openCustomSelect(control) {
+  const values = new Set(pickerValues(control));
   const options = document.createElement("div");
   options.className = "dialog-options archive-select-options";
   options.setAttribute("role", "listbox");
-  options.setAttribute("aria-label", select._archiveLabel);
-  options.setAttribute("aria-multiselectable", String(select.multiple));
+  options.setAttribute("aria-label", control._archiveLabel);
+  options.setAttribute("aria-multiselectable", String(control._archiveMultiple));
   const selectable = [];
-  for (const item of select.options) {
+  for (const item of control._archiveOptions) {
     const option = document.createElement("button");
     option.type = "button";
     option.className = "dialog-option";
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", String(values.has(item.value)));
-    option.textContent = item.textContent;
+    option.textContent = item.label;
     option.addEventListener("click", () => {
-      if (select.multiple) {
+      if (control._archiveMultiple) {
         if (values.has(item.value)) values.delete(item.value);
         else values.add(item.value);
         option.setAttribute("aria-selected", String(values.has(item.value)));
         option.classList.toggle("is-selected", values.has(item.value));
       } else {
-        setCustomSelectValue(select, [item.value]);
+        setCustomSelectValue(control, [item.value], true);
         archiveDialog.close();
       }
     });
@@ -274,8 +335,8 @@ function openCustomSelect(select) {
     options.append(option);
     selectable.push(option);
   }
-  byId("archive-dialog-icon").textContent = select.multiple ? "☷" : "⌄";
-  byId("archive-dialog-title").textContent = select._archiveLabel;
+  setArchiveDialogIcon(control._archiveMultiple ? "menu" : "caretDown");
+  byId("archive-dialog-title").textContent = control._archiveLabel;
   byId("archive-dialog-content").replaceChildren(options);
   const actions = byId("archive-dialog-actions");
   actions.replaceChildren();
@@ -285,13 +346,13 @@ function openCustomSelect(select) {
   cancel.textContent = "Cancel";
   cancel.addEventListener("click", () => archiveDialog.close());
   actions.append(cancel);
-  if (select.multiple) {
+  if (control._archiveMultiple) {
     const apply = document.createElement("button");
     apply.type = "button";
     apply.className = "button button-primary";
     apply.textContent = "Apply Selection";
     apply.addEventListener("click", () => {
-      setCustomSelectValue(select, [...values]);
+      setCustomSelectValue(control, [...values], true);
       archiveDialog.close();
     });
     actions.append(apply);
@@ -301,28 +362,64 @@ function openCustomSelect(select) {
 }
 
 function installCustomSelectors(root = document) {
-  for (const select of root.querySelectorAll("select")) {
-    if (select._archiveControl) continue;
-    const label = select.closest("label");
-    const labelText = label?.firstChild?.textContent?.trim() || "Choose an option";
-    select._archiveLabel = labelText;
-    select.classList.add("archive-native-select");
-    select.tabIndex = -1;
-    select.setAttribute("aria-hidden", "true");
-    const control = document.createElement("button");
-    control.type = "button";
-    control.className = "button button-secondary archive-select-trigger";
+  const speechKeys = [
+    ["", "Not an Operator message"],
+    ["technical_failure", "Technical connection failure"],
+    ["switchboard_greeting", "Switchboard greeting"],
+    ["connection_failure", "Connection failure"],
+    ["no_active_adventure", "No active adventure"],
+    ["progress_saved", "Progress saved"],
+    ["hint_introduction", "Hint introduction"],
+    ["replay_introduction", "Replay introduction"],
+    ["recovery_message", "Recovery message"],
+    ["invalid_number", "Invalid number"],
+    ["maintenance_message", "Maintenance message"],
+    ["incorrect_answer_4", "Incorrect answer — four lives"],
+    ["incorrect_answer_3", "Incorrect answer — three lives"],
+    ["incorrect_answer_2", "Incorrect answer — two lives"],
+    ["final_life_warning", "Final-life warning"],
+    ["directory_instructions", "Directory instructions"],
+  ].map(([value, label]) => ({ value, label }));
+  const overlapChoices = [
+    ["duck_under_dialogue", "Quieter beneath speech"],
+    ["between_dialogue_only", "Only between spoken lines"],
+    ["never_overlap_dialogue", "Never over speech"],
+    ["allow_overlap", "May overlap speech"],
+  ].map(([value, label]) => ({ value, label }));
+  const puzzleChoices = [
+    ["not_verified", "Not checked for sound puzzles"],
+    ["owner_approved_single_event", "I verified one clear audible event"],
+  ].map(([value, label]) => ({ value, label }));
+  const staticOptions = {
+    "state-filter": [
+      ["all", "All recordings"],
+      ["enabled", "Enabled"],
+      ["disabled", "Disabled"],
+      ["needs_review", "Needs review"],
+    ].map(([value, label]) => ({ value, label })),
+    "edit-speech-overlap": overlapChoices,
+    "new-speech-overlap": overlapChoices,
+    "edit-puzzle-safety": puzzleChoices,
+    "new-puzzle-safety": puzzleChoices,
+    "edit-speech-key": speechKeys,
+    "upload-speech-key": speechKeys,
+    "speech-form-key": speechKeys.filter((option) => option.value),
+  };
+  for (const control of root.querySelectorAll("[data-archive-picker]")) {
+    if (control._archivePicker) continue;
+    control._archivePicker = true;
+    control._archiveLabel = control.getAttribute("aria-label")
+      || control.closest("label")?.firstChild?.textContent?.trim()
+      || "Choose an option";
+    control._archiveMultiple = control.dataset.multiple === "true";
+    control._archiveOptions = staticOptions[control.id] || [];
+    control._archivePlaceholder = control.textContent.trim();
     control.setAttribute("aria-haspopup", "dialog");
-    control.addEventListener("click", () => openCustomSelect(select));
-    label?.addEventListener("click", (event) => {
-      if (event.target === control) return;
-      event.preventDefault();
-      control.focus();
-      openCustomSelect(select);
-    });
-    select.insertAdjacentElement("afterend", control);
-    select._archiveControl = control;
-    refreshCustomSelect(select);
+    control.addEventListener("click", () => openCustomSelect(control));
+    setCustomSelectValue(
+      control,
+      control.value ? [control.value] : [],
+    );
   }
 }
 
@@ -338,23 +435,32 @@ byId("archive-open-navigation").addEventListener("click", () => {
   const content = document.createElement("div");
   content.className = "dialog-options";
   for (const [page, label, icon] of [
-    ["dashboard", "Main Dashboard", "⌂"],
-    ["library", "Adventure Library", "▤"],
-    ["telephone", "The Telephone", "☎"],
-    ["sound-archive", "The Sound Archive", "♫"],
-    ["production", "The Production Office", "⌁"],
-    ["christmas", "Christmas Eve", "✦"],
-    ["control-room", "The Control Room", "⚙"],
+    ["dashboard", "Main Dashboard", "home"],
+    ["telephone", "The Telephone", "phone"],
+    ["library", "Adventure Library", "library"],
+    ["sound-archive", "The Sound Archive", "waveform"],
+    ["production", "The Production Office", "package"],
+    ["christmas", "Christmas Eve", "gift"],
+    ["control-room", "The Control Room", "settings"],
   ]) {
     const link = document.createElement("a");
     link.className = "dialog-option";
     link.href = `../#${page}`;
-    link.textContent = `${icon}  ${label}`;
     link.setAttribute("aria-current", String(page === "sound-archive"));
+    const labelContent = document.createElement("span");
+    labelContent.className = "dialog-option-label";
+    labelContent.append(archiveIcon(icon, 22), document.createTextNode(label));
+    link.append(labelContent);
+    if (page === "sound-archive") {
+      const current = document.createElement("span");
+      current.className = "dialog-current-badge";
+      current.textContent = "Current";
+      link.append(current);
+    }
     link.addEventListener("click", () => archiveDialog.close());
     content.append(link);
   }
-  byId("archive-dialog-icon").textContent = "☷";
+  setArchiveDialogIcon("menu");
   byId("archive-dialog-title").textContent = "BooMyers Sections";
   byId("archive-dialog-content").replaceChildren(content);
   byId("archive-dialog-actions").replaceChildren();
@@ -496,7 +602,7 @@ function updateDeleteControl(asset = currentAsset) {
 }
 
 function selectedValues(select) {
-  return Array.from(select.selectedOptions, (option) => option.value).filter(Boolean);
+  return pickerValues(select).filter(Boolean);
 }
 
 function selectedCommaValues(value) {
@@ -591,17 +697,15 @@ function appendProvenance(container, asset) {
 }
 
 function fillSelectValues(select, values) {
-  const selected = new Set(values || []);
-  for (const option of select.options) {
-    option.selected = selected.has(option.value);
-  }
-  refreshCustomSelect(select);
+  setCustomSelectValue(select, values || []);
 }
 
 function setFormValue(form, name, value) {
   const input = form.elements.namedItem(name);
   if (!input) return;
-  if (input.type === "checkbox") {
+  if (input._archivePicker) {
+    setCustomSelectValue(input, value == null || value === "" ? [] : [String(value)]);
+  } else if (input.type === "checkbox") {
     input.checked = value === true;
   } else {
     input.value = value ?? "";
@@ -899,8 +1003,10 @@ function formMetadata(form) {
       String(data.get("default_playback_duration_seconds") || "").trim()
         ? Number(data.get("default_playback_duration_seconds"))
         : null,
-    speech_overlap_behavior: String(data.get("speech_overlap_behavior") || "duck_under_dialogue"),
-    puzzle_safety: String(data.get("puzzle_safety") || "not_verified"),
+    speech_overlap_behavior: pickerValues(byId("edit-speech-overlap"))[0]
+      || "duck_under_dialogue",
+    puzzle_safety: pickerValues(byId("edit-puzzle-safety"))[0]
+      || "not_verified",
     alternative_group: String(data.get("alternative_group") || ""),
     selection_weight: Number(data.get("selection_weight") || 1),
     overrides: selectedCommaValues(String(data.get("overrides") || "")),
@@ -919,7 +1025,7 @@ function formMetadata(form) {
     owner_supplied: data.get("owner_supplied") === "on",
     enabled: data.get("enabled") === "on",
     speech_text: String(data.get("speech_text") || ""),
-    speech_key: String(data.get("speech_key") || ""),
+    speech_key: pickerValues(byId("edit-speech-key"))[0] || "",
     expected_metadata_revision: Number(form.dataset.metadataRevision),
   };
   if (!metadata.speech_text) delete metadata.speech_text;
@@ -949,11 +1055,23 @@ byId("upload-form").addEventListener("submit", async (event) => {
   const data = new FormData(form);
   data.set("themes", JSON.stringify(selectedValues(byId("new-themes"))));
   data.set("characters", JSON.stringify(selectedValues(byId("new-characters"))));
+  data.set(
+    "speech_overlap_behavior",
+    pickerValues(byId("new-speech-overlap"))[0] || "duck_under_dialogue",
+  );
+  data.set(
+    "puzzle_safety",
+    pickerValues(byId("new-puzzle-safety"))[0] || "not_verified",
+  );
+  data.set("speech_key", pickerValues(byId("upload-speech-key"))[0] || "");
   try {
     const asset = await request("api/assets", { method: "POST", body: data });
     form.reset();
-    refreshCustomSelect(byId("new-themes"));
-    refreshCustomSelect(byId("new-characters"));
+    fillSelectValues(byId("new-themes"), []);
+    fillSelectValues(byId("new-characters"), []);
+    setCustomSelectValue(byId("new-speech-overlap"), ["duck_under_dialogue"]);
+    setCustomSelectValue(byId("new-puzzle-safety"), ["not_verified"]);
+    setCustomSelectValue(byId("upload-speech-key"), []);
     if (!await refreshAfterMutation(asset.id, `Uploaded and validated ${asset.display_name}.`)) return;
     showStatus(`Uploaded and validated ${asset.display_name}.`);
   } catch (error) {
@@ -1600,7 +1718,7 @@ byId("speech-form").addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         text: data.get("text"),
-        speech_key: data.get("speech_key"),
+        speech_key: pickerValues(byId("speech-form-key"))[0],
         display_name: data.get("display_name"),
         confirm_paid_synthesis: data.get("confirm_paid_synthesis") === "on",
       }),
@@ -1636,12 +1754,13 @@ async function start() {
     fillOptions(byId("character-filter"), characters, true);
     fillOptions(byId("characters"), characters);
     fillOptions(byId("new-characters"), characters);
-    for (const category of options.categories || []) {
-      byId("category-filter").add(
-        new Option(friendlyCategory(category), category),
-      );
-    }
-    refreshCustomSelect(byId("category-filter"));
+    fillOptions(
+      byId("category-filter"),
+      (options.categories || []).map((category) => ({
+        id: category,
+        label: friendlyCategory(category),
+      })),
+    );
     updateStorageSummary(diagnostics);
     await Promise.all([
       refreshAssets(),

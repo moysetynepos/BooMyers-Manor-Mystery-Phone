@@ -11,20 +11,27 @@
  <div class="app-shell">
   <header class="application-navigation">
     <a class="brand-mark" href="../#dashboard" aria-label="BooMyers main dashboard">
-      <span class="brand-icon" aria-hidden="true">☎</span>
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5 8.2 3a1.5 1.5 0 0 1 2 .7l1.3 2.8a1.5 1.5 0 0 1-.4 1.8l-1.6 1.3a14 14 0 0 0 4.9 4.9l1.3-1.6a1.5 1.5 0 0 1 1.8-.4l2.8 1.3a1.5 1.5 0 0 1 .7 2L19.5 19a2 2 0 0 1-2.2 1.1A17 17 0 0 1 3.9 6.7 2 2 0 0 1 5 4.5Z"/></svg>
+      </span>
       <span class="brand-wordmark">BOOMYERS</span>
     </a>
     <div class="archive-navigation-actions">
-      <a class="button button-secondary nav-trigger" href="../#archives">‹  The Archives</a>
+      <a class="button button-secondary nav-trigger" href="../#archives">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        <span>The Archives</span>
+      </a>
       <button id="archive-open-navigation" class="button button-secondary nav-trigger" type="button" aria-haspopup="dialog">
-        <span aria-hidden="true">☷</span>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
         <span>Sections</span>
       </button>
     </div>
   </header>
   <main class="archive-page">
   <header class="page-title-card">
-    <span class="page-title-icon" aria-hidden="true">♫</span>
+    <span class="page-title-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h2l2-6 4 12 3-9 2 6 2-3h3"/></svg>
+    </span>
     <div class="page-title-copy">
       <h1>The Sound Archive</h1>
       <p>Manage local recordings. Audio files stay in persistent storage.</p>
@@ -48,25 +55,20 @@
           <input id="search" type="search" placeholder="Name, theme, category, character or description">
         </label>
         <label>Status
-          <select id="state-filter">
-            <option value="all">All</option>
-            <option value="enabled">Enabled</option>
-            <option value="disabled">Disabled</option>
-            <option value="needs_review">Needs review</option>
-          </select>
+          <button id="state-filter" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="all" aria-label="Status">All recordings</button>
         </label>
       </div>
       <details class="archive-drawer">
         <summary>More filters</summary>
         <div class="filters">
           <label>Theme
-            <select id="theme-filter"><option value="">All themes</option></select>
+            <button id="theme-filter" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Theme">All themes</button>
           </label>
           <label>Category
-            <select id="category-filter"><option value="">All categories</option></select>
+            <button id="category-filter" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Category">All categories</button>
           </label>
           <label>Character
-            <select id="character-filter"><option value="">All characters</option></select>
+            <button id="character-filter" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Character">All characters</button>
           </label>
           <label>Sort recordings
             <button id="usage-sort-trigger" class="button button-secondary archive-select-trigger" type="button" aria-haspopup="dialog">
@@ -108,10 +110,10 @@
               <input name="category" maxlength="48" required>
             </label>
             <label>Theme associations (leave empty for shared use)
-              <select id="themes" name="themes" multiple></select>
+              <button id="themes" name="themes" class="button button-secondary archive-select-trigger" type="button" data-archive-picker data-multiple="true" value="" aria-label="Theme associations">None selected</button>
             </label>
             <label>Character associations
-              <select id="characters" name="characters" multiple></select>
+              <button id="characters" name="characters" class="button button-secondary archive-select-trigger" type="button" data-archive-picker data-multiple="true" value="" aria-label="Character associations">None selected</button>
             </label>
             <label>Story versions allowed (optional; separate names with commas)
               <input name="interpretations" type="text" maxlength="300">
@@ -129,18 +131,10 @@
               <input name="default_gain_db" type="number" min="-36" max="6" step="0.5">
             </label>
             <label>How should this sound fit around speech?
-              <select name="speech_overlap_behavior">
-                <option value="duck_under_dialogue">Quieter beneath speech</option>
-                <option value="between_dialogue_only">Only between spoken lines</option>
-                <option value="never_overlap_dialogue">Never over speech</option>
-                <option value="allow_overlap">May overlap speech</option>
-              </select>
+              <button id="edit-speech-overlap" name="speech_overlap_behavior" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="duck_under_dialogue" aria-label="How this sound fits around speech">Quieter beneath speech</button>
             </label>
             <label>Can this recording be used as evidence in a sound puzzle?
-              <select name="puzzle_safety">
-                <option value="not_verified">No — not checked for sound puzzles</option>
-                <option value="owner_approved_single_event">Yes — I verified one clear audible event</option>
-              </select>
+              <button id="edit-puzzle-safety" name="puzzle_safety" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="not_verified" aria-label="Sound puzzle safety">No — not checked for sound puzzles</button>
             </label>
             <label><input name="loop_suitable" type="checkbox"> May repeat for a limited time</label>
             <div class="filters">
@@ -162,24 +156,7 @@
               <textarea name="speech_text" maxlength="800"></textarea>
             </label>
             <label>Operator message this recording matches
-              <select name="speech_key">
-                <option value="">Not an Operator message</option>
-                <option value="technical_failure">Technical connection failure</option>
-                <option value="switchboard_greeting">Switchboard greeting</option>
-                <option value="connection_failure">Connection failure</option>
-                <option value="no_active_adventure">No active adventure</option>
-                <option value="progress_saved">Progress saved</option>
-                <option value="hint_introduction">Hint introduction</option>
-                <option value="replay_introduction">Replay introduction</option>
-                <option value="recovery_message">Recovery message</option>
-                <option value="invalid_number">Invalid number</option>
-                <option value="maintenance_message">Maintenance message</option>
-                <option value="incorrect_answer_4">Incorrect answer — four lives</option>
-                <option value="incorrect_answer_3">Incorrect answer — three lives</option>
-                <option value="incorrect_answer_2">Incorrect answer — two lives</option>
-                <option value="final_life_warning">Final-life warning</option>
-                <option value="directory_instructions">Directory instructions</option>
-              </select>
+              <button id="edit-speech-key" name="speech_key" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Operator message">Not an Operator message</button>
             </label>
             <label><input name="enabled" type="checkbox"> Enabled for new playback</label>
             <div class="actions">
@@ -222,7 +199,7 @@
       <p class="muted">Collections are prepared only when you start a batch. Original procedural assets can be prepared offline. Commons recordings are candidates until source metadata, licence, duration and telephone quality pass validation. Free/procedural and Commons preparation is separate from paid music. To generate Lyria music, check the specific clips below and approve exactly that many requests. A paid job contains only those clips. Optional Christmas Lyria music uses the configured Gemini API key, costs US$0.04 per 30-second clip at the published list price, and is never requested during preview. The bounded request approval is not a guaranteed billing cap.</p>
       <div class="filters">
         <label>Collection
-          <select id="collection-select"></select>
+          <button id="collection-select" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Audio collection">Choose a collection</button>
         </label>
         <button id="collection-preview-button" type="button">Preview collection</button>
       </div>
@@ -277,23 +254,7 @@
       <form id="speech-form">
         <label>Exact spoken wording<textarea name="text" maxlength="800" required></textarea></label>
         <label>Use
-          <select name="speech_key">
-            <option value="technical_failure">Technical connection failure</option>
-            <option value="switchboard_greeting">Switchboard greeting</option>
-            <option value="connection_failure">Connection failure</option>
-            <option value="no_active_adventure">No active adventure</option>
-            <option value="progress_saved">Progress saved</option>
-            <option value="hint_introduction">Hint introduction</option>
-            <option value="replay_introduction">Replay introduction</option>
-            <option value="recovery_message">Recovery message</option>
-            <option value="invalid_number">Invalid number</option>
-            <option value="maintenance_message">Maintenance message</option>
-            <option value="incorrect_answer_4">Incorrect answer — four lives</option>
-            <option value="incorrect_answer_3">Incorrect answer — three lives</option>
-            <option value="incorrect_answer_2">Incorrect answer — two lives</option>
-            <option value="final_life_warning">Final-life warning</option>
-            <option value="directory_instructions">Directory instructions</option>
-          </select>
+          <button id="speech-form-key" name="speech_key" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="technical_failure" aria-label="Operator phrase use">Technical connection failure</button>
         </label>
         <label>Display name<input name="display_name" maxlength="120" required></label>
         <label><input name="confirm_paid_synthesis" type="checkbox" required> I explicitly approve this one-time TTS preparation request.</label>
@@ -317,10 +278,10 @@
         <label>Display name<input name="display_name" type="text" maxlength="120" required></label>
         <label>Recording type<input name="category" type="text" maxlength="48" value="ambience" required></label>
         <label>Theme associations (leave empty for shared use)
-          <select id="new-themes" name="themes" multiple></select>
+          <button id="new-themes" name="themes" class="button button-secondary archive-select-trigger" type="button" data-archive-picker data-multiple="true" value="" aria-label="Theme associations">None selected</button>
         </label>
         <label>Character associations
-          <select id="new-characters" name="characters" multiple></select>
+          <button id="new-characters" name="characters" class="button button-secondary archive-select-trigger" type="button" data-archive-picker data-multiple="true" value="" aria-label="Character associations">None selected</button>
         </label>
         <label>What can someone hear?<textarea name="description" maxlength="500"></textarea></label>
         <label>When should this sound be used?<textarea name="intended_use" maxlength="500"></textarea></label>
@@ -329,45 +290,21 @@
         <label>Usage rights<input name="licence" type="text" maxlength="200" value="Owner supplied"></label>
         <label><input name="owner_supplied" type="checkbox" checked> I supplied this recording</label>
         <label>How should this sound fit around speech?
-          <select name="speech_overlap_behavior">
-            <option value="duck_under_dialogue">Quieter beneath speech</option>
-            <option value="between_dialogue_only">Only between spoken lines</option>
-            <option value="never_overlap_dialogue">Never over speech</option>
-            <option value="allow_overlap">May overlap speech</option>
-          </select>
+          <button id="new-speech-overlap" name="speech_overlap_behavior" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="duck_under_dialogue" aria-label="How this sound fits around speech">Quieter beneath speech</button>
         </label>
         <label>Can this recording be used as evidence in a sound puzzle?
-          <select name="puzzle_safety">
-            <option value="not_verified">Not checked for sound puzzles</option>
-            <option value="owner_approved_single_event">I verified one clear audible event</option>
-          </select>
+          <button id="new-puzzle-safety" name="puzzle_safety" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="not_verified" aria-label="Sound puzzle safety">Not checked for sound puzzles</button>
         </label>
         <fieldset>
           <legend>Optional reusable Operator wording</legend>
           <p class="muted">Use only for an existing recording of The Operator speaking the exact wording in Kore. This does not synthesize audio.</p>
           <label>Exact spoken wording<textarea name="speech_text" maxlength="800"></textarea></label>
           <label>Operator message this recording matches
-            <select name="speech_key">
-              <option value="">Not an Operator message</option>
-              <option value="technical_failure">Technical connection failure</option>
-              <option value="switchboard_greeting">Switchboard greeting</option>
-              <option value="connection_failure">Connection failure</option>
-              <option value="no_active_adventure">No active adventure</option>
-              <option value="progress_saved">Progress saved</option>
-              <option value="hint_introduction">Hint introduction</option>
-              <option value="replay_introduction">Replay introduction</option>
-              <option value="recovery_message">Recovery message</option>
-              <option value="invalid_number">Invalid number</option>
-              <option value="maintenance_message">Maintenance message</option>
-              <option value="incorrect_answer_4">Incorrect answer — four lives</option>
-              <option value="incorrect_answer_3">Incorrect answer — three lives</option>
-              <option value="incorrect_answer_2">Incorrect answer — two lives</option>
-              <option value="final_life_warning">Final-life warning</option>
-              <option value="directory_instructions">Directory instructions</option>
-            </select>
+            <button id="upload-speech-key" name="speech_key" class="button button-secondary archive-select-trigger" type="button" data-archive-picker value="" aria-label="Operator message">Not an Operator message</button>
           </label>
           <label>Voice assignment
-            <select name="speech_voice"><option value="Kore">The Operator — Kore</option></select>
+            <span class="archive-fixed-value">The Operator — Kore</span>
+            <input type="hidden" name="speech_voice" value="Kore">
           </label>
         </fieldset>
         <div class="actions"><button type="submit">Upload and validate</button></div>
@@ -383,7 +320,9 @@
  </div>
  <dialog id="archive-dialog" class="application-dialog" aria-labelledby="archive-dialog-title">
    <form method="dialog" class="dialog-frame">
-     <span id="archive-dialog-icon" class="dialog-icon" aria-hidden="true">✦</span>
+     <span id="archive-dialog-icon" class="dialog-icon" aria-hidden="true">
+       <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+     </span>
      <h2 id="archive-dialog-title" class="dialog-title"></h2>
      <div id="archive-dialog-content" class="dialog-content"></div>
      <div id="archive-dialog-actions" class="dialog-actions"></div>

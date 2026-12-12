@@ -69,9 +69,9 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.38"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.38")
-        for version in ("0.1.38", "0.1.37", "0.1.36", "0.1.35"):
+        self.assertRegex(config, r'(?m)^version: "0\.1\.39"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.39")
+        for version in ("0.1.39", "0.1.38", "0.1.37", "0.1.36"):
             with self.subTest(version=version):
                 section = re.search(
                     rf"(?s)## {re.escape(version)}\n.*?(?=\n## |\Z)",
@@ -113,7 +113,15 @@ class ReleaseAssetTests(unittest.TestCase):
             mobile,
             rf'operator_model = "{re.escape(flash)}"',
         )
-        self.assertIn(f'info.character_tts_model || "{flash}"', frontend)
-        self.assertIn(f'info.operator_tts_model || "{flash}"', frontend)
-        self.assertIn(f'["{flash}", "3.8 Flash"]', frontend)
-        self.assertIn(f'["{lite}", "3.8 Flash-Lite"]', frontend)
+        self.assertIn(f'production.character_tts_model ||= "{flash}"', frontend)
+        self.assertIn(f'production.operator_tts_model ||= "{flash}"', frontend)
+        self.assertIn(f'tts_model: "{flash}"', frontend)
+        self.assertNotIn("Flash-Lite", frontend)
+        self.assertRegex(
+            config,
+            rf"(?m)^\s+character_tts_model: list\({re.escape(flash)}\|{re.escape(lite)}\)$",
+        )
+        self.assertRegex(
+            config,
+            rf"(?m)^\s+operator_tts_model: list\({re.escape(flash)}\|{re.escape(lite)}\)$",
+        )
