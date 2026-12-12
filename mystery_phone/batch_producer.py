@@ -6688,6 +6688,7 @@ class BatchProducer:
             "masters": {},
             "quality": {},
             "mix_cues": {},
+            "rendered_speaker_diagnostics": {},
             "turn_assets": {},
         }
         event_ids = descriptor["events"]
@@ -7037,6 +7038,13 @@ class BatchProducer:
                     str(error),
                     stage="mix",
                 ) from None
+            products["rendered_speaker_diagnostics"][event_id] = [
+                {
+                    "speaker_id": speaker.get("speaker_id", ""),
+                    "voice_effect": speaker.get("voice_effect", "none"),
+                }
+                for speaker in mix_diagnostics.get("speakers", [])
+            ]
             products["mix_cues"][event_id] = [
                 {
                     key: cue.get(key)
@@ -8151,6 +8159,10 @@ class BatchProducer:
             ),
             "quality_measurements": products["quality"],
             "mixed_cues": products.get("mix_cues", {}),
+            "rendered_speaker_diagnostics": products.get(
+                "rendered_speaker_diagnostics",
+                {},
+            ),
             "shared_assets": descriptor.get("shared_assets", []),
             "selected_reusable_phrases": descriptor.get(
                 "selected_reusable_phrases",

@@ -646,6 +646,55 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         self.assertAlmostEqual(diagnostics["trailing_tail_seconds"], 1.8, places=3)
         self.assertGreater(_rms(_read_samples(output)), 0)
 
+    def test_full_length_non_looping_underscore_gets_music_fade_tail(self):
+        diagnostics = {}
+        output = mix_authored_script(
+            [{"audio": _silence_wav(0.4)}],
+            music_cues=[{
+                "audio": _wav(0.4, frequency=220, amplitude=9000),
+                "anchor_id": "underscore",
+                "loop": False,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+
+        self.assertGreater(_rms(_read_samples(output)), 0)
+        self.assertEqual(diagnostics["trailing_tail_kind"], "music_fade_out")
+        self.assertAlmostEqual(diagnostics["trailing_tail_seconds"], 1.8, places=3)
+
+    def test_underscore_duration_loops_unless_explicitly_disabled(self):
+        speech = _silence_wav(2.0)
+        cue_audio = _wav(0.2, frequency=220, amplitude=9000)
+        diagnostics = {}
+        mix_authored_script(
+            [{"audio": speech}],
+            music_cues=[{
+                "audio": cue_audio,
+                "anchor_id": "underscore",
+                "duration_seconds": 1.0,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+        self.assertTrue(diagnostics["cues"][0]["looped"])
+        self.assertAlmostEqual(diagnostics["cues"][0]["duration_seconds"], 1.0, places=3)
+
+        diagnostics = {}
+        mix_authored_script(
+            [{"audio": speech}],
+            music_cues=[{
+                "audio": cue_audio,
+                "anchor_id": "underscore",
+                "duration_seconds": 1.0,
+                "loop": False,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+        self.assertFalse(diagnostics["cues"][0]["looped"])
+        self.assertAlmostEqual(diagnostics["cues"][0]["duration_seconds"], 0.2, places=3)
+
     def test_underscore_stops_before_post_dialogue_closing_music(self):
         diagnostics = {}
         output = mix_authored_script(

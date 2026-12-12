@@ -1247,7 +1247,6 @@ def mix_authored_script(
             and (duration is None or cue_end >= dialogue_timeline_end)
         ) or (
             anchor == "underscore"
-            and duration is not None
             and cue_end >= dialogue_timeline_end
         )
         if cover_scene or (anchor == "underscore" and reaches_dialogue_end):
@@ -1597,6 +1596,10 @@ def mix_authored_script(
                 cue.get("loop") is True
                 or cover_scene
                 or extends_through_tail
+                or (
+                    cue.get("loop") is not False
+                    and requested_frames > len(cue_samples)
+                )
             )
             available_frames = max(0, len(mixed) - start)
             if extends_through_tail:

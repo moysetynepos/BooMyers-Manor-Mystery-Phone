@@ -796,6 +796,118 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "voice_effect_invalid")
         self.assertIn("none, tannoy, intercom, radio", str(raised.exception))
 
+    def test_mock_production_applies_voice_effects_and_reports_rendered_speakers(self):
+        caller_id = "mara_vale"
+        operator_id = "switchboard_operator"
+        authored_script = {
+            "schema_version": 1,
+            "events": {
+                "opening": [
+                    {
+                        "speaker": operator_id,
+                        "text": "The line is open. Please tell us what happened.",
+                    },
+                    {
+                        "speaker": caller_id,
+                        "text": "I found the lantern burning beside the gate.",
+                        "voice_effect": "radio",
+                    },
+                ],
+            },
+        }
+
+        def produce(adventure_id, default_effect, direction_effect, turn_effect):
+            adventure = json.loads(json.dumps(self.adventure))
+            adventure["adventure_id"] = adventure_id
+            caller = next(
+                item for item in adventure["characters"]
+                if item["id"] == caller_id
+            )
+            caller["voice_effect"] = default_effect
+            operator = next(
+                item for item in adventure["characters"]
+                if item["id"] == operator_id
+            )
+            adventure["case"]["character_voice_directions"] = [{
+                "speaker": operator_id,
+                "direction": operator["performance_direction"],
+                "voice_effect": direction_effect,
+            }]
+            production = {
+                "audio_script": {
+                    "schema_version": 1,
+                    "events": {
+                        "opening": [
+                            dict(authored_script["events"]["opening"][0]),
+                            {
+                                **authored_script["events"]["opening"][1],
+                                "voice_effect": turn_effect,
+                            },
+                        ],
+                    },
+                },
+            }
+            plan = self.producer.create_plan(adventure, production)
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            job = self._wait(queued["job_id"])
+            self.assertEqual(
+                job["status"],
+                "completed",
+                (
+                    f"Failures: {job.get('failures')!r}\n"
+                    f"Report: {(self.producer.get_report(job['job_id']) or b'').decode('utf-8')}"
+                ),
+            )
+            package = self.producer.get_package(job["job_id"])
+            with zipfile.ZipFile(io.BytesIO(package)) as archive:
+                opening_audio = archive.read("audio/opening.wav")
+                review = json.loads(
+                    archive.read("sources/production-review-report.json")
+                )
+            registry = self.store._read_registry()["adventures"]
+            revision = registry[adventure_id]["revisions"][
+                str(registry[adventure_id]["active_revision"])
+            ]
+            self.assertEqual(revision["validation_status"], "ready")
+            self.assertEqual(review["outcome"], "ready_for_import")
+            return opening_audio, review
+
+        baseline_audio, baseline_review = produce(
+            "assignment26-voice-effect-none",
+            "none",
+            "none",
+            "none",
+        )
+        effected_audio, effected_review = produce(
+            "assignment26-voice-effect-applied",
+            "tannoy",
+            "intercom",
+            "radio",
+        )
+
+        self.assertNotEqual(effected_audio, baseline_audio)
+        baseline_speakers = baseline_review["rendered_speaker_diagnostics"]
+        effect_speakers = effected_review["rendered_speaker_diagnostics"]
+        self.assertEqual(
+            {item["voice_effect"] for item in baseline_speakers["opening"]},
+            {"none"},
+        )
+        opening_effects = {
+            item["speaker_id"]: item["voice_effect"]
+            for item in effect_speakers["opening"]
+        }
+        self.assertEqual(
+            opening_effects,
+            {
+                operator_id: "intercom",
+                caller_id: "radio",
+            },
+        )
+        self.assertEqual(
+            effect_speakers["stage:1"],
+            [{"speaker_id": caller_id, "voice_effect": "tannoy"}],
+        )
+
     def test_voice_effects_are_distinct_telephone_safe_and_cache_key_neutral(self):
         source = _test_wav(amplitude=6000, frames=24000)
         outputs = {

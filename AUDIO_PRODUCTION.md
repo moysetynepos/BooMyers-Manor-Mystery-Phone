@@ -96,7 +96,8 @@ duck, for an effective -18 dB under dialogue. Looped ambience uses an
 equal-power 150 ms crossfade and supports either ducked under-dialogue
 playback or between-dialogue-only playback in gaps longer than 600 ms.
 `sources/production-review-report.json` records per-event mixed cue status,
-asset revision, placement, and gain before the prepared package is imported.
+asset revision, placement, and gain, plus each rendered speaker's ID and
+applied voice effect, before the prepared package is imported.
 
 Every authored event ends with an unclipped speech ending: dialogue itself is
 not faded out. An underscore or `cover_scene` bed that reaches the end of
