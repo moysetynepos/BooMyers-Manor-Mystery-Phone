@@ -91,10 +91,51 @@ class MobileFrontendTests(unittest.TestCase):
             ARCHIVE_JAVASCRIPT,
             r"\b(?:URL\.createObjectURL|new\s+Blob)\s*\(",
         )
-        self.assertIn('select.classList.add("archive-native-select")', ARCHIVE_JAVASCRIPT)
-        self.assertIn("archive-native-select", STYLESHEET)
+        self.assertNotRegex(ARCHIVE_HTML, r"<\s*select\b")
+        self.assertIn('data-archive-picker', ARCHIVE_HTML)
+        self.assertIn('querySelectorAll("[data-archive-picker]")', ARCHIVE_JAVASCRIPT)
+        self.assertIn('archiveIcon(icon, 22)', ARCHIVE_JAVASCRIPT)
+        self.assertIn('dialog-current-badge', ARCHIVE_JAVASCRIPT)
+        section_order = [
+            '["dashboard", "Main Dashboard", "home"]',
+            '["telephone", "The Telephone", "phone"]',
+            '["library", "Adventure Library", "library"]',
+            '["sound-archive", "The Sound Archive", "waveform"]',
+            '["production", "The Production Office", "package"]',
+            '["christmas", "Christmas Eve", "gift"]',
+            '["control-room", "The Control Room", "settings"]',
+        ]
+        positions = [ARCHIVE_JAVASCRIPT.index(item) for item in section_order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertRegex(STYLESHEET, r"\.dialog-option\s*\{[^}]*text-decoration:\s*none")
+        self.assertNotRegex(
+            ARCHIVE_JAVASCRIPT,
+            r"(?<!\.)\.\s*options\b|\.selectedOptions\b|\bnew\s+Option\b",
+        )
+        load_collections = ARCHIVE_JAVASCRIPT.split(
+            "async function loadCollections()",
+            1,
+        )[1].split("\nfunction ", 1)[0]
+        self.assertIn('fillOptions(picker, collections)', load_collections)
+        self.assertIn(
+            'setCustomSelectValue(picker, [String(collections[0].id)])',
+            load_collections,
+        )
+        self.assertIn("if (picker.value) await refreshCollectionPlan()", load_collections)
+        self.assertNotRegex(
+            "\n".join((JAVASCRIPT, ARCHIVE_JAVASCRIPT)),
+            r"\b(?:alert|confirm|prompt)\s*\(",
+        )
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"(?:response\.blob\(\)|URL\.createObjectURL|new\s+Blob)",
+        )
         self.assertIn("dialog:not([open])", STYLESHEET)
         self.assertRegex(STYLESHEET, r"\.application-dialog\[open\]\s*\{[^}]*display:\s*flex")
+        self.assertNotRegex(
+            STYLESHEET,
+            r"\.application-dialog:not\(\[open\]\)\s*\{",
+        )
         self.assertIn("position: sticky", STYLESHEET)
         self.assertIn("overflow-wrap: anywhere", STYLESHEET)
         self.assertIn("word-break: break-word", STYLESHEET)
@@ -131,18 +172,81 @@ class MobileFrontendTests(unittest.TestCase):
             r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
         )
 
-    def test_phrase_workflows_use_segmented_controls_and_no_native_selects(self):
-        self.assertIn('card("Create Reusable Voice Phrases"', JAVASCRIPT)
+    def test_phrase_workflows_default_to_flash_and_use_no_native_selects(self):
+        self.assertIn('card("Record Voice Phrases"', JAVASCRIPT)
         self.assertIn('"Pre-recorded only"', JAVASCRIPT)
         self.assertIn('"Mix (recommended)"', JAVASCRIPT)
-        self.assertIn('"Newly created only"', JAVASCRIPT)
-        self.assertIn('"3.8 Flash-Lite"', JAVASCRIPT)
+        self.assertIn('"New recordings only"', JAVASCRIPT)
+        self.assertIn('tts_model: "gemini-3.8-flash-tts"', JAVASCRIPT)
+        self.assertNotIn("Flash-Lite", JAVASCRIPT)
         self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
         self.assertIn("api/batch-production/phrase-batches/jobs", JAVASCRIPT)
         self.assertNotRegex(
             JAVASCRIPT,
             r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
         )
+
+    def test_production_office_is_compact_and_plain_english(self):
+        production = _function_source("renderProduction")
+        story = _function_source("renderBatchProduction")
+        phrases = _function_source("renderReusableVoicePhraseCard")
+        self.assertIn('card("Produce a Story"', story)
+        self.assertIn('card("Record Voice Phrases"', phrases)
+        self.assertLess(production.index("renderBatchProduction()"), production.index("renderReusableVoicePhraseCard()"))
+        self.assertLess(production.index("renderReusableVoicePhraseCard()"), production.index("More Tools & Exports"))
+        for retired in (
+            "Audition Operator Voice",
+            "Mock Run",
+            "Offline mock rehearsal",
+            "Download Deterministic Test Fixture",
+            'card("Prepared library"',
+            "3.8 Flash-Lite",
+            "Authored-Script Audio Production",
+            "Create Network-Free Plan",
+            "Create Network-Free Phrase Plan",
+            "Hard request ceiling",
+            "Start Approved Phrase Batch",
+            "The operating-system file picker is used only to select files.",
+        ):
+            self.assertNotIn(retired, JAVASCRIPT)
+        self.assertIn('"Voice quality: 3.8 Flash"', story)
+        self.assertIn('"Voice quality: 3.8 Flash"', phrases)
+        self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
+        self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
+        self.assertIn("batch.phrases", _function_source("createVoicePhrasePlan"))
+        self.assertIn("Start Story Production", story)
+        self.assertIn("Recent Story Jobs", story)
+        self.assertIn("Recent story job", story)
+        self.assertIn("View Review Report", story)
+        self.assertIn("viewJsonReport", story)
+        self.assertIn("Remaining work", story)
+        self.assertIn("Completed / cached", story)
+        self.assertIn("Requests used", story)
+        self.assertIn("Import Saved Package", story)
+        self.assertIn("More Tools & Exports", production)
+        self.assertIn("Export Adventure & Puzzle History (JSON)", production)
+        self.assertIn("Import Story Package", production)
+        self.assertIn("512 MiB", production)
+        self.assertNotIn("64 MiB", production)
+        self.assertIn("View planned phrases", phrases)
+        self.assertIn("Review recorded phrases", phrases)
+        self.assertLess(
+            phrases.index("Approve up to ${voicePhraseBatchPlan.request_count}"),
+            phrases.index("View planned phrases"),
+        )
+        self.assertLess(
+            phrases.index("Request limit"),
+            phrases.index("Start Recording Batch"),
+        )
+        self.assertLess(
+            phrases.index("Start Recording Batch"),
+            phrases.index("View planned phrases"),
+        )
+        self.assertIn('"Approve & Enable"', phrases)
+        self.assertIn('api/assets/${encodeURIComponent(item.asset_id)}/approve', _function_source("approveVoicePhrase"))
+        self.assertIn('"If-Match"', _function_source("approveVoicePhrase"))
+        self.assertIn('overflow-wrap: anywhere', STYLESHEET)
+        self.assertIn('word-break: break-word', STYLESHEET)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_reusable_phrase_card_renders_and_loads_latest_job_in_node(self):
@@ -157,11 +261,15 @@ class Element {
     this.children = [];
     this.attributes = {};
     this.dataset = {};
+    this.open = false;
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener() {}
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
 }
 const app = new Element("main");
 const apiCalls = [];
@@ -173,28 +281,63 @@ const context = {
     production_office: {
       operator_tts_model: "gemini-3.8-flash-tts",
       tts_request_interval_seconds: 6.5,
+      provider_execution_enabled: true,
     },
   },
-  voicePhraseBatchModel: null,
-  voicePhraseBatchFile: null,
+  voicePhraseBatchFile: { name: "phrases.json" },
   voicePhraseBatchPlan: {
-    phrase_count: 1,
-    request_count: 0,
+    phrase_count: 2,
+    request_count: 1,
     skipped_count: 0,
     selected_tts_model: "gemini-3.8-flash-tts",
-    summary: "One phrase is ready for use.",
     plan_hash: "abcdef0123456789".repeat(4),
-    items: [],
+    items: [{ title: "Opening greeting", status: "new", asset_id: "voice.greeting" }],
   },
   voicePhraseBatchError: "",
   voicePhraseBatchRestoreError: "",
   voicePhraseBatchBusy: false,
   voicePhraseBatchJobsLoaded: false,
-  voicePhraseBatchJob: null,
+  voicePhraseBatchJob: {
+    job_id: "11111111111111111111111111111111",
+    status: "completed",
+    completed_items: 1,
+    total_items: 1,
+    requests_counted: 1,
+    hard_request_limit: 1,
+    items: [{
+      title: "Opening greeting",
+      status: "needs_review",
+      asset_id: "voice.greeting",
+      approval_status: "needs_review",
+      enabled: false,
+      metadata_revision: 4,
+      audio_endpoint: "api/assets/voice.greeting/telephone",
+    }, {
+      title: "Deleted phrase",
+      status: "deleted",
+      asset_id: "voice.removed",
+      approval_status: "deleted",
+      enabled: false,
+      metadata_revision: null,
+    }],
+  },
   voicePhraseBatchRecentJobs: [],
   window: { localStorage: { getItem: () => null } },
-  api: async (path) => {
+  api: async (path, options) => {
     apiCalls.push(path);
+    if (path === "api/assets/voice.greeting/approve") {
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["If-Match"], '"4"');
+      return {
+        id: "voice.greeting",
+        enabled: true,
+        metadata_revision: 5,
+        technical_metadata: {
+          approval_status: "approved",
+          quality: { status: "valid" },
+        },
+      };
+    }
     return [];
   },
   card: (title) => new Element("section", "surface-card", title),
@@ -206,7 +349,7 @@ const context = {
     return element;
   },
   statusRow: (label, value) => new Element("div", "status-row", `${label} ${value}`),
-  ttsModelPicker: () => new Element("div", "segmented-control"),
+  jsonFilePicker: (title) => new Element("div", "production-file-picker", title),
   downloadLink: (label, path, filename) => {
     const link = new Element("a", "download-link", label);
     link.href = path;
@@ -217,15 +360,20 @@ const context = {
   createVoicePhrasePlan: () => {},
   startVoicePhraseBatch: () => {},
   formatErrorForDisplay: (error) => String(error),
-  renderProduction: () => { productionRenders += 1; },
+  renderProduction: () => {
+    productionRenders += 1;
+    app.replaceChildren();
+    vm.runInContext("renderReusableVoicePhraseCard();", context, { timeout: 1000 });
+  },
 };
 vm.createContext(context);
 const renderCard = __RENDER_CARD__;
 const loadLatestJob = __LOAD_LATEST_JOB__;
 const reportActionRow = __REPORT_ACTION_ROW__;
+const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
 (async () => {
   vm.runInContext(
-    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\nrenderReusableVoicePhraseCard();`,
+    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\n${approveVoicePhrase}\nrenderReusableVoicePhraseCard();`,
     context,
     { timeout: 1000 },
   );
@@ -233,11 +381,114 @@ const reportActionRow = __REPORT_ACTION_ROW__;
   assert.deepEqual(apiCalls, ["api/batch-production/phrase-batches/jobs"]);
   assert.equal(context.voicePhraseBatchJobsLoaded, true);
   assert.equal(productionRenders, 1);
+  const tree = walk(app);
+  const drawers = tree.filter((element) => element.tagName === "details");
+  assert.deepEqual(drawers.map((element) => element.open), [false, false]);
+  const plannedDrawer = drawers.find((element) =>
+    element.children.some((child) =>
+      child.textContent === "View planned phrases (2)"
+    )
+  );
+  const reviewDrawer = drawers.find((element) =>
+    element.children.some((child) =>
+      child.textContent === "Review recorded phrases (2)"
+    )
+  );
+  assert.ok(plannedDrawer);
+  assert.ok(reviewDrawer);
+  assert.ok(tree.some((element) =>
+    element.tagName === "button" && element.textContent === "Approve & Enable"
+  ));
+  assert.ok(tree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 1"
+  ));
+  assert.ok(tree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 0"
+  ));
+  const deletedCard = tree.find((element) =>
+    element.className === "audition-recording phrase-review-card"
+    && element.children.some((child) =>
+      child.textContent === "Deleted phrase · deleted"
+    )
+  );
+  assert.ok(deletedCard);
+  assert.equal(walk(deletedCard).some((element) =>
+    element.tagName === "button"
+    && ["Approve & Enable", "Disable"].includes(element.textContent)
+  ), false);
+  const approveIndex = tree.findIndex((element) =>
+    element.textContent === "Approve up to 1 paid voice recordings."
+  );
+  const requestLimitIndex = tree.findIndex((element) =>
+    element.textContent === "Request limit"
+  );
+  const startIndex = tree.findIndex((element) =>
+    element.textContent === "Start Recording Batch"
+  );
+  const plannedIndex = tree.indexOf(plannedDrawer);
+  assert.ok(approveIndex >= 0 && approveIndex < requestLimitIndex);
+  assert.ok(requestLimitIndex < startIndex && startIndex < plannedIndex);
   assert.ok(downloadLinks.some((link) =>
     link.textContent === "Download Phrase Plan Report"
     && link.href === `api/batch-production/phrase-batches/plans/${context.voicePhraseBatchPlan.plan_hash}/report`
     && link.download === "voice-phrase-plan-abcdef012345.txt"
   ));
+  const phraseItem = context.voicePhraseBatchJob.items[0];
+  const approveButton = tree.find((element) =>
+    element.tagName === "button" && element.textContent === "Approve & Enable"
+  );
+  await approveButton.action();
+  assert.deepEqual(apiCalls, [
+    "api/batch-production/phrase-batches/jobs",
+    "api/assets/voice.greeting/approve",
+  ]);
+  assert.equal(phraseItem.status, "completed");
+  assert.equal(phraseItem.approval_status, "approved");
+  assert.equal(phraseItem.enabled, true);
+  assert.equal(phraseItem.metadata_revision, 5);
+  assert.equal(
+    phraseItem.disable_endpoint,
+    "api/assets/voice.greeting/disable",
+  );
+  const updatedTree = walk(app);
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 0"
+  ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 1"
+  ));
+  assert.equal(updatedTree.some((element) =>
+    element.tagName === "button" && element.textContent === "Approve & Enable"
+  ), false);
+  assert.ok(updatedTree.some((element) =>
+    element.tagName === "button" && element.textContent === "Disable"
+  ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Waiting for review 0"
+  ));
+  assert.ok(updatedTree.some((element) =>
+    element.className === "status-row"
+    && element.textContent === "Ready in Sound Archive 1"
+  ));
+  const updatedDeletedCard = updatedTree.find((element) =>
+    element.className === "audition-recording phrase-review-card"
+    && element.children.some((child) =>
+      child.textContent === "Deleted phrase · deleted"
+    )
+  );
+  assert.ok(updatedDeletedCard);
+  assert.equal(walk(updatedDeletedCard).some((element) =>
+    element.tagName === "button"
+    && ["Approve & Enable", "Disable"].includes(element.textContent)
+  ), false);
+  assert.equal(updatedTree.some((element) =>
+    element.textContent === "Opening greeting · needs_review"
+  ), false);
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -252,6 +503,9 @@ const reportActionRow = __REPORT_ACTION_ROW__;
         ).replace(
             "__REPORT_ACTION_ROW__",
             json.dumps(_function_source("reportActionRow")),
+        ).replace(
+            "__APPROVE_VOICE_PHRASE__",
+            json.dumps(_function_source("approveVoicePhrase")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-phrase-render-test-") as directory:
             script_path = Path(directory) / "phrase-render-test.js"
@@ -399,14 +653,24 @@ for (const status of [null, "active", "paused"]) {
         ):
             self.assertNotIn(retired_symbol, JAVASCRIPT)
 
-    def test_production_office_restores_latest_job_and_uses_native_download_links(self):
+    def test_production_office_restores_latest_job_and_uses_direct_download_links(self):
         render_batch = _function_source("renderBatchProduction")
         load_latest = _function_source("loadLatestBatchJob")
         download_link = _function_source("downloadLink")
         self.assertIn("function viewPlainTextReport", JAVASCRIPT)
         self.assertIn("navigator.clipboard.writeText(text)", JAVASCRIPT)
         self.assertIn('"Copy Report"', JAVASCRIPT)
+        self.assertIn('"Select All"', JAVASCRIPT)
+        self.assertIn('"View Review Report"', render_batch)
+        self.assertIn("function viewJsonReport", JAVASCRIPT)
         self.assertIn("function reportActionRow", JAVASCRIPT)
+        self.assertIn("dialog.append(temporary)", JAVASCRIPT)
+        self.assertNotIn("document.body.append(temporary)", JAVASCRIPT)
+        self.assertIn('document.execCommand("copy") === true', JAVASCRIPT)
+        self.assertIn(
+            "Your phone app blocked automatic copying. Tap Select All below, then tap Copy.",
+            JAVASCRIPT,
+        )
         self.assertIn("batchJob.failure_summary", render_batch)
         self.assertIn('"Remaining work"', render_batch)
         self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
@@ -422,10 +686,9 @@ for (const status of [null, "active", "paused"]) {
         self.assertIn("batchRecentJobs = Array.isArray(response.recent_jobs)", load_latest)
         self.assertIn("rememberBatchJob(response.job)", load_latest)
         self.assertIn("batchRecentJobs.length > 1", render_batch)
-        self.assertIn('themedSelector(\n          "Saved production job"', render_batch)
-        self.assertIn('chooseOne(\n            "Saved production job"', render_batch)
+        self.assertIn('themedSelector(\n          "Recent story job"', render_batch)
+        self.assertIn('chooseOne(\n            "Recent story job"', render_batch)
         self.assertIn("job.adventure_title || job.adventure_id || job.package_id", render_batch)
-        self.assertIn("job.job_id.slice(0, 8)", render_batch)
         self.assertIn('["queued", "running", "pause_requested"]', render_batch)
         self.assertIn("batchJob.import_summary", render_batch)
         self.assertIn("Download Package Import Report", render_batch)
@@ -449,6 +712,10 @@ for (const status of [null, "active", "paused"]) {
         self.assertRegex(download_link, r'node\(\s*"a"')
         self.assertIn("element.href = path", download_link)
         self.assertIn("element.download = filename", download_link)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"response\.blob\(\)|URL\.createObjectURL|new\s+Blob",
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_network_free_plan_validation_reason_is_shown_on_screen(self):
@@ -477,8 +744,6 @@ const context = {
   batchAdventureFile: { name: "adventure.json" },
   batchProductionFile: null,
   batchAudioScriptFile: null,
-  batchCharacterTtsModel: "gemini-3.8-flash-tts",
-  batchOperatorTtsModel: "gemini-3.8-flash-tts",
   voiceReuseMode: "mix",
   batchPlan: null,
   batchJob: null,
@@ -487,7 +752,7 @@ const context = {
   batchError: "",
   batchRestoreError: "",
   batchJobsLoaded: true,
-  batchMode: "mock",
+  batchMode: "offline-assets",
   Headers,
   fetch: async (path, options) => {
     assert.equal(path, "api/batch-production/plan");
@@ -519,7 +784,6 @@ const context = {
     element.disabled = Boolean(options.disabled);
     return element;
   },
-  ttsModelPicker: () => new Element("div", "segmented-control"),
   voiceReuseModePicker: () => new Element("div", "segmented-control"),
   batchJsonPicker: () => new Element("label", "file-picker"),
   prependIcon: () => {},
@@ -541,7 +805,7 @@ vm.runInContext(functions.join("\n"), context, { timeout: 1000 });
 (async () => {
   context.renderBatchProduction();
   const planButton = walk(app).find((element) =>
-    element.textContent === "Create Network-Free Plan"
+    element.textContent === "Check Story (Free)"
   );
   assert.ok(planButton);
   await planButton.action();
@@ -696,7 +960,16 @@ const review = {
   cached_items: 3,
   import_status: "needs_review",
   import_summary: "Package import needs review.",
+  mode: "execute",
+  requests_counted: 62,
+  requests_started: 62,
+  max_provider_requests: 73,
+  remaining_items: 11,
+  remaining_speech_items: 1,
+  remaining_music_items: 10,
+  report_available: true,
   import_report_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/import-report`,
+  report_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/report`,
   package_endpoint: `api/batch-production/jobs/${"22222222222222222222222222222222"}/package`,
   package_available: true,
 };
@@ -706,16 +979,14 @@ const links = [];
 let openedChoices = null;
 const context = {
   app,
-  state: { production_office: {} },
+  state: { production_office: { provider_execution_enabled: true } },
   batchAdventureFile: null,
   batchProductionFile: null,
   batchAudioScriptFile: null,
-  batchCharacterTtsModel: null,
-  batchOperatorTtsModel: null,
   batchPlan: null,
   batchJob: failed,
   batchRecentJobs: [failed, review],
-  batchMode: "mock",
+  batchMode: "offline-assets",
   voiceReuseMode: "mix",
   batchError: "",
   batchRestoreError: "",
@@ -760,7 +1031,6 @@ context.renderProduction = () => {
   vm.runInContext("renderBatchProduction();", context, { timeout: 1000 });
 };
 vm.createContext(context);
-const ttsModelPicker = __TTS_MODEL_PICKER__;
 const voiceReuseModePicker = __VOICE_REUSE_MODE_PICKER__;
 const reportActionRow = __REPORT_ACTION_ROW__;
 const batchRemainingWorkText = __BATCH_REMAINING_WORK_TEXT__;
@@ -768,21 +1038,22 @@ const batchResumeRequestBudget = __BATCH_RESUME_REQUEST_BUDGET__;
 const batchCompletedWorkText = __BATCH_COMPLETED_WORK_TEXT__;
 const selectedBatchMode = __SELECTED_BATCH_MODE__;
 const renderBatch = __RENDER_BATCH__;
-vm.runInContext(`${ttsModelPicker}\n${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${selectedBatchMode}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
+const viewJsonReport = __VIEW_JSON_REPORT__;
+vm.runInContext(`${voiceReuseModePicker}\n${reportActionRow}\n${batchRemainingWorkText}\n${batchResumeRequestBudget}\n${batchCompletedWorkText}\n${selectedBatchMode}\n${viewJsonReport}\n${renderBatch}\nrenderBatchProduction();`, context, { timeout: 1000 });
 assert.ok(walk(app).some((element) =>
   element.textContent === failed.failure_summary
 ));
-assert.equal(selectors[0].label, "Saved production job");
+assert.equal(selectors[0].label, "Recent story job");
 selectors[0].open();
-assert.equal(openedChoices.title, "Saved production job");
+assert.equal(openedChoices.title, "Recent story job");
 const choices = JSON.parse(JSON.stringify(openedChoices.choices));
 assert.deepEqual(choices.map((choice) => choice.label), [
-  "billing_uncertain · 87 / 98",
-  "paused · 87 / 98",
+  "re_arklay_quarantine_line",
+  "The Arklay Quarantine Line",
 ]);
 assert.deepEqual(choices.map((choice) => choice.meta), [
-  "re_arklay_quarantine_line · 11111111",
-  "The Arklay Quarantine Line · 22222222",
+  "billing_uncertain · 87 / 98",
+  "paused · 87 / 98",
 ]);
 assert.equal(context.batchJob.job_id, review.job_id);
 const elements = walk(app);
@@ -797,6 +1068,9 @@ assert.ok(elements.some((element) =>
   element.tagName === "button" && element.textContent === "View Report"
 ));
 assert.ok(elements.some((element) =>
+  element.tagName === "button" && element.textContent === "View Review Report"
+));
+assert.ok(elements.some((element) =>
   element.tagName === "button"
   && element.textContent === "Import Saved Package"
 ));
@@ -808,55 +1082,14 @@ assert.ok(links.some((link) =>
   link.textContent === "Download Prepared Package"
   && link.href === review.package_endpoint
 ));
-let modelGroups = walk(app).filter((element) =>
-  element.className === "segmented-control tts-model-choices"
-);
-assert.deepEqual(
-  modelGroups.map((group) => group.attributes["aria-label"]),
-  ["Story character speech model", "Operator (Kore) speech model"],
-);
-for (const [index, group] of modelGroups.entries()) {
-  assert.equal(group.attributes.role, "group");
-  assert.deepEqual(group.children.map((option) => option.textContent), [
-    "3.8 Flash",
-    "3.8 Flash-Lite",
-  ]);
-  assert.deepEqual(group.children.map((option) => option.attributes["aria-pressed"]), [
-    "true",
-    "false",
-  ]);
-  assert.ok(group.children.every((option) => option.className === "segment-button"));
-}
-context.batchPlan = { plan_hash: "stale" };
-context.batchError = "stale error";
-modelGroups[0].children[1].action();
-assert.equal(context.batchCharacterTtsModel, "gemini-3.8-flash-lite-tts");
-assert.equal(context.batchPlan, null);
-assert.equal(context.batchError, "");
-modelGroups = walk(app).filter((element) =>
-  element.className === "segmented-control tts-model-choices"
-);
-assert.equal(modelGroups[0].children[1].attributes["aria-pressed"], "true");
-context.state.production_office.provider_execution_enabled = true;
-context.batchJob = {
-  ...failed,
-  status: "paused",
-  mode: "execute",
-  requests_counted: 62,
-  requests_started: 62,
-  max_provider_requests: 73,
-};
-context.renderProduction();
-modelGroups = walk(app).filter((element) =>
-  element.className === "segmented-control tts-model-choices"
-);
-assert.ok(modelGroups.every((group) =>
-  group.children.every((option) => option.disabled)
-));
-let visible = walk(app);
+let visible = elements;
 assert.ok(visible.some((element) =>
-  element.textContent === "Speech models and reusable phrase mode are locked to match this paused job. Start a fresh plan with Create Network-Free Plan to unlock them."
+  element.textContent === "Reusable Operator phrases are locked for this saved job. Check a new story to change this choice."
 ));
+assert.equal(visible.some((element) =>
+  element.className === "segmented-control tts-model-choices"
+), false);
+assert.equal(visible.some((element) => element.textContent === "Mock Run"), false);
 assert.ok(visible.some((element) =>
   element.textContent === "Cumulative job limit: 62 already used + 11 remaining = set at least 73 to finish."
 ));
@@ -866,7 +1099,7 @@ const resumeLimitError = visible.find((element) =>
 );
 const approval = visible.find((element) => element.id === "batch-paid-approval");
 const resumeButton = visible.find((element) =>
-  element.tagName === "button" && element.textContent === "Resume Production"
+  element.tagName === "button" && element.textContent === "Resume Story Production"
 );
 assert.equal(maxRequests.value, "73");
 assert.equal(maxRequests.min, "73");
@@ -882,10 +1115,6 @@ maxRequests.listeners.input();
 assert.equal(resumeLimitError.hidden, true);
 assert.equal(resumeButton.disabled, false);
 """
-        source = source.replace(
-            "__TTS_MODEL_PICKER__",
-            json.dumps(_function_source("ttsModelPicker")),
-        )
         source = source.replace(
             "__VOICE_REUSE_MODE_PICKER__",
             json.dumps(_function_source("voiceReuseModePicker")),
@@ -909,6 +1138,10 @@ assert.equal(resumeButton.disabled, false);
         source = source.replace(
             "__SELECTED_BATCH_MODE__",
             json.dumps(_function_source("selectedBatchMode")),
+        )
+        source = source.replace(
+            "__VIEW_JSON_REPORT__",
+            json.dumps(_function_source("viewJsonReport")),
         )
         source = source.replace(
             "__RENDER_BATCH__",
@@ -948,6 +1181,7 @@ class Element {
   addEventListener() {}
   showModal() { this.open = true; }
   select() { this.selected = true; }
+  focus() { this.focused = true; }
   remove() { this.removed = true; }
 }
 function walk(element) {
@@ -956,6 +1190,13 @@ function walk(element) {
 const report = "Production stopped after a provider timeout.\\nCompleted work is preserved.";
 let copiedText = "";
 let fallbackText = "";
+let copyTargetWasDialog = false;
+let copyCommandResult = true;
+const selection = {
+  range: null,
+  removeAllRanges() { this.range = null; },
+  addRange(range) { this.range = range; },
+};
 const dialogIcon = new Element("span");
 const dialogTitle = new Element("h2");
 const dialogContent = new Element("div");
@@ -990,13 +1231,23 @@ const context = {
       writeText: async (text) => { copiedText = text; },
     },
   },
+  window: {
+    isSecureContext: true,
+    getSelection: () => selection,
+  },
   document: {
     createElement: (tag) => new Element(tag),
     body,
     execCommand: (command) => {
-      fallbackText = body.children.at(-1)?.value || "";
-      return command === "copy";
+      const temporary = dialog.children.at(-1);
+      fallbackText = temporary?.value || "";
+      copyTargetWasDialog = Boolean(temporary && dialog.children.includes(temporary));
+      return command === "copy" && copyCommandResult;
     },
+    createRange: () => ({
+      node: null,
+      selectNodeContents(node) { this.node = node; },
+    }),
   },
   notify: () => {},
   formatErrorForDisplay: (error) => String(error),
@@ -1004,10 +1255,12 @@ const context = {
 vm.createContext(context);
 const setDialog = __SET_DIALOG__;
 const copyReportText = __COPY_REPORT_TEXT__;
+const selectReportText = __SELECT_REPORT_TEXT__;
+const showReportDialog = __SHOW_REPORT_DIALOG__;
 const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
 (async () => {
   vm.runInContext(
-    `${setDialog}\n${copyReportText}\n${viewPlainTextReport}\nviewPlainTextReport("api/batch-production/jobs/example/report", "Spoiler-Free Production Report");`,
+    `${setDialog}\n${copyReportText}\n${selectReportText}\n${showReportDialog}\n${viewPlainTextReport}\nviewPlainTextReport("api/batch-production/jobs/example/report", "Spoiler-Free Production Report");`,
     context,
     { timeout: 1000 },
   );
@@ -1019,6 +1272,11 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
     "Copy Report|Close",
   );
   const visible = walk(dialogContent);
+  const reportText = visible.find((element) => element.tagName === "pre");
+  const selectAll = visible.find((element) =>
+    element.tagName === "button" && element.textContent === "Select All"
+  );
+  assert.ok(selectAll);
   assert.ok(visible.some((element) =>
     element.tagName === "pre" && element.textContent === report
   ));
@@ -1032,16 +1290,30 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
     "Report copied to the clipboard.",
   );
+  assert.equal(body.children.length, 0);
   context.navigator.clipboard.writeText = async () => {
     throw new Error("clipboard permission denied");
   };
   await dialogActions.children[0].action();
   assert.equal(fallbackText, report);
+  assert.equal(copyTargetWasDialog, true);
   assert.equal(
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
     "Report copied to the clipboard.",
   );
-  assert.ok(body.children.at(-1).removed);
+  assert.ok(dialog.children.at(-1).removed);
+  assert.equal(body.children.length, 0);
+  copyCommandResult = false;
+  await dialogActions.children[0].action();
+  const feedback = visible.find((element) => element.className.includes("report-copy-status"));
+  assert.equal(
+    feedback.textContent,
+    "Your phone app blocked automatic copying. Tap Select All below, then tap Copy.",
+  );
+  selectAll.action();
+  assert.equal(selection.range.node, reportText);
+  assert.equal(reportText.focused, true);
+  assert.match(feedback.textContent, /Report selected/);
   dialogActions.children[1].action();
   assert.equal(dialog.open, false);
 })().catch((error) => {
@@ -1055,6 +1327,12 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
         ).replace(
             "__COPY_REPORT_TEXT__",
             json.dumps(_function_source("copyReportText")),
+        ).replace(
+            "__SELECT_REPORT_TEXT__",
+            json.dumps(_function_source("selectReportText")),
+        ).replace(
+            "__SHOW_REPORT_DIALOG__",
+            json.dumps(_function_source("showReportDialog")),
         ).replace(
             "__VIEW_PLAIN_TEXT_REPORT__",
             json.dumps(_function_source("viewPlainTextReport")),
@@ -1095,7 +1373,7 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
         )
         self.assertRegex(
             STYLESHEET,
-            r"\.application-dialog:not\(\[open\]\)\s*\{\s*display:\s*none;",
+            r"dialog:not\(\[open\]\)\s*\{\s*display:\s*none;",
         )
         self.assertRegex(
             STYLESHEET,
@@ -1114,18 +1392,16 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
             r"\.report-viewer-text\s*\{[^}]*overflow:\s*auto",
         )
 
-    def test_speech_model_picker_has_no_native_select_element(self):
+    def test_production_office_has_no_model_switchers_or_native_selects(self):
         self.assertNotRegex(
             JAVASCRIPT,
             r"(?:node|document\.createElement)\(\s*['\"]select['\"]",
         )
         self.assertNotRegex(JAVASCRIPT, r"<select\b|\bnew Option\s*\(")
-        picker = _function_source("ttsModelPicker")
-        self.assertIn('"segmented-control tts-model-choices"', picker)
-        self.assertIn('"segment-button"', picker)
-        self.assertIn('"aria-pressed"', picker)
-        self.assertIn('"3.8 Flash"', picker)
-        self.assertIn('"3.8 Flash-Lite"', picker)
+        self.assertNotIn("ttsModelPicker", JAVASCRIPT)
+        self.assertNotIn("3.8 Flash-Lite", JAVASCRIPT)
+        self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
+        self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
 
     def test_mechanical_ringtone_is_offline_and_keeps_classic_cadence(self):
         bell = _function_source("playRingtoneBell")

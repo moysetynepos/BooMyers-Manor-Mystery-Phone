@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.39
+
+- Simplify the Production Office, fix Android report copying and Sound Archive navigation, and calibrate clean voice-phrase loudness.
+
 ## 0.1.38
 
 - Simplify mobile Sound Archive browsing and add safe controls for permanently deleting unused recordings.

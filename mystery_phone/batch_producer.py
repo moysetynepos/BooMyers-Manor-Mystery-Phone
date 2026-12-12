@@ -3602,12 +3602,47 @@ class BatchProducer:
                 if isinstance(asset_id, str) and asset_id
                 else None
             )
+            if (
+                item.get("status") in {"completed", "needs_review"}
+                and asset_id
+                and asset is None
+            ):
+                item["status"] = "deleted"
+                item["enabled"] = False
+                item["approval_status"] = "deleted"
+                item["metadata_revision"] = None
+                item.pop("audio_endpoint", None)
+                item.pop("disable_endpoint", None)
+                continue
+            if (
+                item.get("status") == "needs_review"
+                and asset is not None
+                and (
+                    type(asset.get("metadata_revision")) is not int
+                    or asset["metadata_revision"] < 1
+                )
+            ):
+                raise BatchProductionError(
+                    "phrase_review_revision_unavailable",
+                    "A phrase waiting for review has no valid Sound Archive revision.",
+                    stage="phrase_job_read",
+                    next_action=(
+                        "Refresh the Sound Archive and inspect the saved phrase "
+                        "before approving it."
+                    ),
+                )
             if asset and asset.get("category") == "reusable_speech":
                 item["enabled"] = asset.get("enabled") is True
                 item["metadata_revision"] = asset.get("metadata_revision")
                 item["approval_status"] = asset.get(
                     "technical_metadata", {}
                 ).get("approval_status")
+                if (
+                    item.get("status") == "needs_review"
+                    and item["approval_status"] == "approved"
+                    and item["enabled"] is True
+                ):
+                    item["status"] = "completed"
             if item.get("asset_id") and type(item.get("revision")) is int:
                 item["audio_endpoint"] = (
                     f"api/assets/{item['asset_id']}/telephone"

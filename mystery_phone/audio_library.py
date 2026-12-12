@@ -1452,6 +1452,102 @@ class AudioLibrary:
             "measurement": "Telephone derivative peak, RMS, digital silence, and full-scale sample ratio.",
         }
 
+    @staticmethod
+    def _pcm16_clipped_fraction(content, filename):
+        if Path(str(filename)).suffix.lower() != ".wav":
+            return None
+        try:
+            with wave.open(io.BytesIO(content), "rb") as wav_file:
+                if wav_file.getcomptype() != "NONE" or wav_file.getsampwidth() != 2:
+                    return None
+                sample_count = 0
+                clipped_count = 0
+                while True:
+                    frames = wav_file.readframes(8192)
+                    if not frames:
+                        break
+                    if len(frames) % 2:
+                        return None
+                    for (sample,) in struct.iter_unpack("<h", frames):
+                        sample_count += 1
+                        clipped_count += abs(sample) >= 32767
+        except (OSError, EOFError, wave.Error, struct.error):
+            return None
+        return clipped_count / sample_count if sample_count else None
+
+    def _automatic_phrase_telephone_settings(
+        self, content, filename, requested_gain_db
+    ):
+        technical = self.validate_audio_candidate(
+            content,
+            filename,
+            resource_bounded=True,
+        )
+        quality = technical.get("quality")
+        source_clipped_fraction = self._pcm16_clipped_fraction(content, filename)
+        gain_db = requested_gain_db
+        if (
+            not isinstance(requested_gain_db, bool)
+            and isinstance(requested_gain_db, (int, float))
+            and requested_gain_db == 0
+            and isinstance(quality, dict)
+            and quality.get("status") == "high_level_review"
+            and (
+                source_clipped_fraction is None
+                or source_clipped_fraction <= 0.001
+            )
+        ):
+            try:
+                peak_dbfs = float(quality["peak_dbfs"])
+                rms_dbfs = float(quality["rms_dbfs"])
+                clipped_fraction = float(quality["clipped_fraction"])
+                if not all(
+                    math.isfinite(value)
+                    for value in (peak_dbfs, rms_dbfs, clipped_fraction)
+                ):
+                    raise ValueError
+                if (
+                    not -120.0 <= peak_dbfs <= 0.0
+                    or not -120.0 <= rms_dbfs <= 0.0
+                    or not 0.0 <= clipped_fraction <= 1.0
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                if clipped_fraction <= 0.001:
+                    attenuation_db = min(
+                        -3.0 - peak_dbfs,
+                        -18.0 - rms_dbfs,
+                    )
+                    if attenuation_db < 0:
+                        gain_db = max(
+                            -24.0,
+                            min(0.0, math.floor(attenuation_db * 100) / 100),
+                        )
+        return gain_db, source_clipped_fraction
+
+    @staticmethod
+    def _record_automatic_phrase_settings(
+        technical, gain_db, source_clipped_fraction
+    ):
+        if gain_db != 0:
+            technical["telephone_gain_db"] = round(float(gain_db), 3)
+        if source_clipped_fraction is None:
+            return
+        quality = technical.get("quality")
+        if not isinstance(quality, dict):
+            return
+        quality = dict(quality)
+        quality["source_clipped_fraction"] = round(source_clipped_fraction, 6)
+        if (
+            source_clipped_fraction > 0.001
+            and quality.get("status") in {"valid", "high_level_review"}
+        ):
+            quality["telephone_derivative_status"] = quality["status"]
+            quality["status"] = "clipping_review"
+        technical["quality"] = quality
+
     def validate_audio_candidate(
         self,
         content,
@@ -2438,9 +2534,20 @@ class AudioLibrary:
                 raise AudioLibraryError("That stable asset ID is already in use.")
             if len(catalog["assets"]) >= MAX_ASSET_COUNT:
                 raise AudioLibraryError("The audio catalogue has reached its asset limit.")
+            source_clipped_fraction = None
+            if _automatic_phrase_approval:
+                telephone_gain_db, source_clipped_fraction = (
+                    self._automatic_phrase_telephone_settings(
+                        content, filename, telephone_gain_db
+                    )
+                )
             content_hash, master_ref, telephone_ref, technical = self._store_upload(
                 content, filename, telephone_gain_db
             )
+            if _automatic_phrase_approval:
+                self._record_automatic_phrase_settings(
+                    technical, telephone_gain_db, source_clipped_fraction
+                )
             quality = technical.get("quality", {})
             if (
                 not _automatic_phrase_approval
@@ -2554,9 +2661,20 @@ class AudioLibrary:
                 raise AudioLibraryConflict(
                     "This recording changed in another session. Reload it before replacing."
                 )
+            source_clipped_fraction = None
+            if _automatic_phrase_approval:
+                telephone_gain_db, source_clipped_fraction = (
+                    self._automatic_phrase_telephone_settings(
+                        content, filename, telephone_gain_db
+                    )
+                )
             content_hash, master_ref, telephone_ref, technical = self._store_upload(
                 content, filename, telephone_gain_db
             )
+            if _automatic_phrase_approval:
+                self._record_automatic_phrase_settings(
+                    technical, telephone_gain_db, source_clipped_fraction
+                )
             quality = technical.get("quality", {})
             if (
                 not _automatic_phrase_approval

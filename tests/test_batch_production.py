@@ -65,11 +65,10 @@ def _read_adventure(package_path):
         return json.loads(package.read("adventure.json"))
 
 
-def _test_wav(amplitude=2400):
+def _test_wav(amplitude=2400, frames=2400):
     import math
     import struct
 
-    frames = 2400
     samples = (
         int(amplitude * math.sin(2 * math.pi * 440 * index / 24000))
         for index in range(frames)
@@ -79,6 +78,28 @@ def _test_wav(amplitude=2400):
         target.setnchannels(1)
         target.setsampwidth(2)
         target.setframerate(24000)
+        target.writeframes(struct.pack(f"<{frames}h", *samples))
+    return stream.getvalue()
+
+
+def _clipped_test_wav():
+    sample_rate = 24000
+    frames = 2400
+    samples = [
+        max(
+            -32768,
+            min(
+                32767,
+                int(50000 * math.sin(2 * math.pi * 440 * index / sample_rate)),
+            ),
+        )
+        for index in range(frames)
+    ]
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(sample_rate)
         target.writeframes(struct.pack(f"<{frames}h", *samples))
     return stream.getvalue()
 
@@ -4403,30 +4424,48 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertTrue(saved["enabled"])
 
-        review_phrase = self._phrase_spec(
-            slug="over-level-greeting",
-            title="Over Level Greeting",
+        hot_phrase = self._phrase_spec(
+            slug="hot-clean-greeting",
+            title="Hot Clean Greeting",
             spoken_text="Please lower the receiver before the next connection.",
         )
-        review_plan = self.producer.create_phrase_plan([review_phrase])
-        review_descriptor = json.loads(
+        hot_plan = self.producer.create_phrase_plan([hot_phrase])
+        hot_descriptor = json.loads(
             (
                 self.producer.phrase_plans_root
-                / f"{review_plan['plan_hash']}.json"
+                / f"{hot_plan['plan_hash']}.json"
             ).read_text(encoding="utf-8")
         )
-        review_item = review_descriptor["items"][0]
-        needs_review = self.library.add_reusable_voice_phrase(
-            review_item["asset_id"],
-            _test_wav(amplitude=32700),
-            f"{review_item['asset_id']}.wav",
-            review_item["metadata"],
+        hot_item = hot_descriptor["items"][0]
+        hot_master = _test_wav(amplitude=32700)
+        original_quality = self.library.validate_audio_candidate(
+            hot_master, f"{hot_item['asset_id']}.wav"
+        )["quality"]
+        self.assertEqual(original_quality["status"], "high_level_review")
+        calibrated = self.library.add_reusable_voice_phrase(
+            hot_item["asset_id"],
+            hot_master,
+            f"{hot_item['asset_id']}.wav",
+            hot_item["metadata"],
         )
         self.assertEqual(
-            needs_review["technical_metadata"]["approval_status"],
-            "needs_review",
+            calibrated["technical_metadata"]["approval_status"],
+            "approved",
         )
-        self.assertFalse(needs_review["enabled"])
+        self.assertTrue(calibrated["enabled"])
+        calibrated_technical = calibrated["technical_metadata"]
+        self.assertLess(calibrated_technical["telephone_gain_db"], 0)
+        calibrated_quality = calibrated_technical["quality"]
+        self.assertEqual(calibrated_quality["status"], "valid")
+        self.assertGreaterEqual(calibrated_quality["peak_dbfs"], -54.19)
+        self.assertLess(calibrated_quality["peak_dbfs"], -0.46)
+        self.assertGreaterEqual(calibrated_quality["rms_dbfs"], -66.23)
+        self.assertLess(calibrated_quality["rms_dbfs"], -6.23)
+        self.assertLessEqual(calibrated_quality["clipped_fraction"], 0.001)
+        self.assertEqual(
+            self.library._safe_path(calibrated["file_reference"]).read_bytes(),
+            hot_master,
+        )
 
         duplicate = self.producer.create_phrase_plan([phrase])
         self.assertEqual(duplicate["request_count"], 0)
@@ -4463,6 +4502,301 @@ class BatchProducerTests(unittest.TestCase):
             plan["plan_hash"]
         ).decode("utf-8")
         self.assertNotIn(phrase["spoken_text"], plan_report)
+
+    def test_clean_hot_master_with_one_telephone_overshoot_sample_auto_approves(self):
+        phrase = self._phrase_spec(
+            slug="single-overshoot-clean-master",
+            title="Single Overshoot Clean Master",
+            spoken_text="Please hold while I connect your call.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        item = descriptor["items"][0]
+        hot_master = _test_wav(amplitude=32700, frames=24000)
+        self.assertEqual(
+            self.library._pcm16_clipped_fraction(
+                hot_master,
+                f"{item['asset_id']}.wav",
+            ),
+            0.0,
+        )
+        inspect_telephone = self.library._inspect_telephone
+        inspections = 0
+
+        def report_single_preview_overshoot(path):
+            nonlocal inspections
+            quality = inspect_telephone(path)
+            inspections += 1
+            if inspections == 1:
+                self.assertEqual(quality["status"], "high_level_review")
+                quality = dict(quality)
+                quality["clipped_fraction"] = round(
+                    1 / quality["sample_count"],
+                    6,
+                )
+                self.assertLessEqual(quality["clipped_fraction"], 0.001)
+            return quality
+
+        with patch.object(
+            self.library,
+            "_inspect_telephone",
+            side_effect=report_single_preview_overshoot,
+        ):
+            calibrated = self.library.add_reusable_voice_phrase(
+                item["asset_id"],
+                hot_master,
+                f"{item['asset_id']}.wav",
+                item["metadata"],
+            )
+
+        self.assertEqual(inspections, 2)
+        self.assertLess(calibrated["technical_metadata"]["telephone_gain_db"], 0)
+        self.assertEqual(
+            calibrated["technical_metadata"]["quality"]["status"],
+            "valid",
+        )
+        self.assertLessEqual(
+            calibrated["technical_metadata"]["quality"]["clipped_fraction"],
+            0.001,
+        )
+        self.assertEqual(
+            calibrated["technical_metadata"]["quality"]["source_clipped_fraction"],
+            0.0,
+        )
+        self.assertEqual(
+            calibrated["technical_metadata"]["approval_status"],
+            "approved",
+        )
+        self.assertTrue(calibrated["enabled"])
+
+    def test_public_phrase_job_marks_deleted_recordings_without_breaking_load(self):
+        phrase = self._phrase_spec(
+            slug="deleted-review-phrase",
+            title="Deleted Review Phrase",
+            spoken_text="A phrase removed from the Sound Archive.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_reusable_voice_phrase(
+            plan_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        self.library.delete_asset(asset["id"], asset["revision"])
+
+        public_job = self.producer._public_phrase_batch_job({
+            "job_id": "33333333333333333333333333333333",
+            "status": "needs_review",
+            "items": [{
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "metadata_revision": asset["metadata_revision"],
+                "status": "needs_review",
+            }],
+        })
+
+        removed = public_job["items"][0]
+        self.assertEqual(removed["status"], "deleted")
+        self.assertEqual(removed["approval_status"], "deleted")
+        self.assertFalse(removed["enabled"])
+        self.assertIsNone(removed["metadata_revision"])
+        self.assertNotIn("audio_endpoint", removed)
+        self.assertNotIn("disable_endpoint", removed)
+
+    def test_public_phrase_job_requires_revision_only_for_existing_review_asset(self):
+        phrase = self._phrase_spec(
+            slug="missing-review-revision",
+            title="Missing Review Revision",
+            spoken_text="An existing review phrase.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_reusable_voice_phrase(
+            plan_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        invalid_asset = dict(asset, metadata_revision=None)
+
+        with patch.object(self.library, "get_asset", return_value=invalid_asset):
+            with self.assertRaises(BatchProductionError) as missing_revision:
+                self.producer._public_phrase_batch_job({
+                    "job_id": "44444444444444444444444444444444",
+                    "status": "needs_review",
+                    "items": [{
+                        "asset_id": asset["id"],
+                        "revision": asset["revision"],
+                        "status": "needs_review",
+                    }],
+                })
+        self.assertEqual(
+            missing_revision.exception.code,
+            "phrase_review_revision_unavailable",
+        )
+
+    def test_public_phrase_job_syncs_approved_live_archive_state(self):
+        phrase = self._phrase_spec(
+            slug="approved-live-review-phrase",
+            title="Approved Live Review Phrase",
+            spoken_text="A review phrase approved in the Sound Archive.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        plan_item = descriptor["items"][0]
+        asset = self.library.add_recording(
+            plan_item["asset_id"],
+            _test_wav(amplitude=32700),
+            f"{plan_item['asset_id']}.wav",
+            plan_item["metadata"],
+        )
+        self.assertEqual(
+            asset["technical_metadata"]["approval_status"],
+            "needs_review",
+        )
+        self.assertFalse(asset["enabled"])
+        approved = self.library.approve_asset(
+            asset["id"],
+            expected_metadata_revision=asset["metadata_revision"],
+        )
+        self.assertEqual(approved["technical_metadata"]["approval_status"], "approved")
+        self.assertTrue(approved["enabled"])
+
+        public_job = self.producer._public_phrase_batch_job({
+            "job_id": "55555555555555555555555555555555",
+            "status": "needs_review",
+            "items": [{
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "metadata_revision": asset["metadata_revision"],
+                "status": "needs_review",
+                "approval_status": "needs_review",
+                "enabled": False,
+            }],
+        })
+
+        live_item = public_job["items"][0]
+        self.assertEqual(live_item["status"], "completed")
+        self.assertEqual(live_item["approval_status"], "approved")
+        self.assertTrue(live_item["enabled"])
+        self.assertTrue(live_item["disable_endpoint"])
+
+    def test_phrase_calibration_keeps_clipped_silent_and_unplayable_audio_blocked(self):
+        phrase = self._phrase_spec(
+            slug="damaged-calibration-source",
+            title="Damaged Calibration Source",
+            spoken_text="A controlled fixture phrase.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        item = descriptor["items"][0]
+        clipped = self.library.add_reusable_voice_phrase(
+            item["asset_id"],
+            _clipped_test_wav(),
+            f"{item['asset_id']}.wav",
+            item["metadata"],
+        )
+        clipped_quality = clipped["technical_metadata"]["quality"]
+        self.assertEqual(
+            clipped["technical_metadata"]["approval_status"],
+            "needs_review",
+        )
+        self.assertFalse(clipped["enabled"])
+        self.assertGreater(clipped_quality["source_clipped_fraction"], 0.001)
+        self.assertIn(clipped_quality["status"], {"clipping", "clipping_review"})
+        with self.assertRaises(audio_library.AudioQualityError):
+            self.library.approve_asset(
+                clipped["id"],
+                expected_metadata_revision=clipped["metadata_revision"],
+            )
+
+        recovered = self.library.replace_reusable_voice_phrase(
+            clipped["id"],
+            _test_wav(amplitude=32700),
+            f"{item['asset_id']}.wav",
+            clipped["metadata_revision"],
+            item["metadata"],
+        )
+        self.assertEqual(
+            recovered["technical_metadata"]["approval_status"],
+            "approved",
+        )
+        self.assertEqual(recovered["technical_metadata"]["quality"]["status"], "valid")
+        self.assertLess(recovered["technical_metadata"]["telephone_gain_db"], 0)
+
+        silent_phrase = self._phrase_spec(
+            slug="silent-calibration-source",
+            title="Silent Calibration Source",
+            spoken_text="A silent fixture phrase.",
+        )
+        silent_plan = self.producer.create_phrase_plan([silent_phrase])
+        silent_descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{silent_plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        silent_item = silent_descriptor["items"][0]
+        silent = self.library.add_reusable_voice_phrase(
+            silent_item["asset_id"],
+            _test_wav(amplitude=0),
+            f"{silent_item['asset_id']}.wav",
+            silent_item["metadata"],
+        )
+        self.assertEqual(
+            silent["technical_metadata"]["approval_status"],
+            "needs_review",
+        )
+        self.assertFalse(silent["enabled"])
+        self.assertEqual(
+            silent["technical_metadata"]["quality"]["status"],
+            "silent_or_near_silent",
+        )
+
+        invalid_phrase = self._phrase_spec(
+            slug="unplayable-calibration-source",
+            title="Unplayable Calibration Source",
+            spoken_text="An invalid fixture phrase.",
+        )
+        invalid_plan = self.producer.create_phrase_plan([invalid_phrase])
+        invalid_descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{invalid_plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        invalid_item = invalid_descriptor["items"][0]
+        with self.assertRaises(audio_library.AudioLibraryError):
+            self.library.add_reusable_voice_phrase(
+                invalid_item["asset_id"],
+                b"not a playable WAV",
+                f"{invalid_item['asset_id']}.wav",
+                invalid_item["metadata"],
+            )
+        self.assertIsNone(self.library.get_asset(invalid_item["asset_id"]))
 
     def test_deleted_reusable_phrase_slug_can_be_prepared_again(self):
         phrase = self._phrase_spec(
@@ -4828,7 +5162,7 @@ class BatchProducerTests(unittest.TestCase):
             self.assertIn(endpoint, frontend)
         self.assertIn("function pauseBatchJob", frontend)
         self.assertIn("function resumeBatchJob", frontend)
-        self.assertIn("Requests counted against approved limit", frontend)
+        self.assertIn('"Request limit"', frontend)
         self.assertIn(
             "Google AI Studio has reached its current speech-request limit.",
             frontend,
