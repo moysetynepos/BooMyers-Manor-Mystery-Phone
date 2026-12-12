@@ -194,6 +194,14 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('card("Record Voice Phrases"', phrases)
         self.assertLess(production.index("renderBatchProduction()"), production.index("renderReusableVoicePhraseCard()"))
         self.assertLess(production.index("renderReusableVoicePhraseCard()"), production.index("More Tools & Exports"))
+        self.assertLess(
+            production.index("renderReusableVoicePhraseCard()"),
+            production.index("renderSoundEffectsCard()"),
+        )
+        self.assertLess(
+            production.index("renderSoundEffectsCard()"),
+            production.index("More Tools & Exports"),
+        )
         for retired in (
             "Audition Operator Voice",
             "Mock Run",
@@ -202,7 +210,6 @@ class MobileFrontendTests(unittest.TestCase):
             'card("Prepared library"',
             "3.8 Flash-Lite",
             "Authored-Script Audio Production",
-            "Create Network-Free Plan",
             "Create Network-Free Phrase Plan",
             "Hard request ceiling",
             "Start Approved Phrase Batch",
@@ -247,6 +254,109 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('"If-Match"', _function_source("approveVoicePhrase"))
         self.assertIn('overflow-wrap: anywhere', STYLESHEET)
         self.assertIn('word-break: break-word', STYLESHEET)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_sound_effect_card_renders_plan_approval_and_report_controls_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const app = new Element("main");
+const context = {
+  app,
+  state: {
+    production_office: {
+      elevenlabs_api_key_configured: true,
+      sfx_provider_execution_enabled: true,
+    },
+  },
+  sfxBatchFile: { name: "effects.json" },
+  sfxBatchPlan: {
+    effect_count: 1,
+    request_count: 1,
+    billable_request_count: 1,
+    skipped_count: 0,
+    invalid_count: 0,
+    estimated_elevenlabs_credits: 200,
+    plan_hash: "abcdef0123456789".repeat(4),
+    items: [{
+      effect_index: 0,
+      title: "Sleigh Bells",
+      asset_id: "custom.sfx.sleigh_bells",
+      status: "pending",
+    }],
+    validation_errors: [],
+  },
+  sfxBatchJob: null,
+  sfxBatchError: "",
+  sfxBatchRestoreError: "",
+  sfxBatchBusy: false,
+  sfxBatchJobsLoaded: true,
+  createSfxBatchPlan: () => {},
+  startSfxBatch: () => {},
+  card: (title) => new Element("section", "surface-card", title),
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  jsonFilePicker: (title) => new Element("div", "file-picker", title),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  statusRow: (label, value) => new Element("div", "status-row", `${label}: ${value}`),
+  downloadLink: (label, path, filename) => new Element("a", "download", label),
+  reportActionRow: (download, path, title) => {
+    const row = new Element("div", "report-actions");
+    row.append(download, new Element("button", "button-secondary", "View Report"));
+    return row;
+  },
+};
+vm.runInNewContext(__SFX_RENDER__, context);
+vm.runInNewContext("renderSoundEffectsCard()", context);
+const labels = walk(app).map((element) => element.textContent);
+assert(labels.includes("Create Sound Effects"));
+assert(labels.includes("Create Network-Free Plan"));
+assert(labels.some((label) => label.includes("Free-tier-compatible MP3 format")));
+assert(labels.includes("Estimated ElevenLabs credits: 200"));
+assert(labels.includes("Request limit"));
+assert(labels.includes("View planned effects (1)"));
+assert(labels.includes("Download Sound Effects Plan Report"));
+assert(labels.includes("View Report"));
+assert(!walk(app).some((element) => element.tagName === "select"));
+"""
+        source = source.replace(
+            "__SFX_RENDER__",
+            json.dumps(_function_source("renderSoundEffectsCard")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-sfx-render-") as directory:
+            script_path = Path(directory) / "sfx-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"\b(?:alert|confirm|prompt)\s*\(|<\s*select\b|"
+            r"URL\.createObjectURL|new\s+Blob",
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_reusable_phrase_card_renders_and_loads_latest_job_in_node(self):

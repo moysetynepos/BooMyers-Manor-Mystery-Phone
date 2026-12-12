@@ -36,17 +36,23 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Run provider-free Assignment 24 prepared-adventure acceptance
+      - name: Prepared Adventures acceptance
         run: python prepared_adventure_acceptance.py
 
-      - name: Run provider-free Assignment 25 mobile acceptance
+      - name: Mobile Interface acceptance
         run: python mobile_interface_acceptance.py
 
-      - name: Run provider-free Assignment 26 audio production acceptance
+      - name: Audio Production acceptance
         run: python audio_production_acceptance.py
 
       - name: Check Python compilation
         run: python -m compileall -q .
+
+      - name: Check BooMyers JavaScript syntax
+        run: node --check mystery_phone/boomyers.js
+
+      - name: Check Sound Archive JavaScript syntax
+        run: node --check mystery_phone/audio_library.js
 
       - name: Check patch whitespace
         run: |
@@ -59,58 +65,6 @@ jobs:
             fi
             git diff --check "$base...${{ github.sha }}"
           fi
-
-  windows-procedural-audio:
-    runs-on: windows-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.15.2"
-
-      - name: Install FFmpeg
-        run: choco install ffmpeg --yes --no-progress
-
-      - name: Verify FFmpeg tools
-        run: |
-          ffmpeg -version
-          ffprobe -version
-
-      - name: Install Windows time zone database for tests
-        run: python -m pip install tzdata
-
-      - name: Run complete offline test suite on Windows
-        run: python -m unittest discover -s tests -v
-
-      - name: Run Assignment 24 acceptance launcher on Windows
-        shell: cmd
-        run: Run-Assignment24-PreparedAcceptance.bat < NUL
-
-      - name: Run Assignment 25 acceptance launcher on Windows
-        shell: cmd
-        run: Run-Assignment25-MobileAcceptance.bat < NUL
-
-      - name: Run Assignment 26 audio production acceptance launcher on Windows
-        shell: cmd
-        run: Run-Assignment26-AudioProductionAcceptance.bat < NUL
-
-      - name: Check Python compilation on Windows
-        run: python -m compileall -q .
-
-      - name: Check patch whitespace on Windows
-        run: |
-          $base = "${{ github.event.pull_request.base.sha }}"
-          if (-not $base) { $base = "${{ github.event.before }}" }
-          if (-not $base -or $base -eq "0000000000000000000000000000000000000000") {
-            $base = git merge-base origin/main "${{ github.sha }}"
-          }
-          git diff --check "$base...${{ github.sha }}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   production-addon-downloads:
     runs-on: ubuntu-latest

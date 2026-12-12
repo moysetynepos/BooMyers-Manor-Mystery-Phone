@@ -1680,6 +1680,12 @@ class AudioLibrary:
         if any(not isinstance(theme, str) or theme not in known_themes for theme in themes):
             raise AudioLibraryError("An asset is associated with an unknown theme.")
         themes = list(dict.fromkeys(themes))
+        tags = _bounded_string_list(
+            metadata.get("tags", previous.get("tags", [])),
+            "Tags",
+            maximum_items=20,
+            maximum_length=40,
+        )
         characters = _bounded_string_list(
             metadata.get("characters", previous.get("characters", [])),
             "Character associations",
@@ -1995,6 +2001,11 @@ class AudioLibrary:
             "Source creator",
             300,
         )
+        source_provider = _bounded_text(
+            metadata.get("source_provider", previous.get("source_provider", "")),
+            "Source provider",
+            80,
+        )
         source_licence = _bounded_text(
             metadata.get("source_licence", previous.get("source_licence", "")),
             "Source licence",
@@ -2015,6 +2026,7 @@ class AudioLibrary:
             "source_description",
             "source_categories",
             "source_creator",
+            "source_provider",
             "source_licence",
             "attribution",
             "licence",
@@ -2042,6 +2054,7 @@ class AudioLibrary:
             "display_name": display_name,
             "category": category,
             "themes": themes,
+            "tags": tags,
             "characters": characters,
             "interpretations": interpretations,
             "description": _bounded_text(
@@ -2104,6 +2117,7 @@ class AudioLibrary:
             "source_description": source_description,
             "source_categories": source_categories,
             "source_creator": source_creator,
+            "source_provider": source_provider,
             "source_licence": source_licence,
             "source_prompt": source_prompt,
             "source_prompt_sha256": source_prompt_sha256,
@@ -2445,6 +2459,7 @@ class AudioLibrary:
                 "source_description": "",
                 "source_categories": [],
                 "source_creator": "",
+                "source_provider": "",
                 "source_licence": "",
                 "source_prompt": "",
                 "source_prompt_sha256": "",
@@ -2515,6 +2530,7 @@ class AudioLibrary:
         telephone_gain_db=0.0,
         approval_status=None,
         _automatic_phrase_approval=False,
+        _automatic_telephone_calibration=False,
     ):
         if not isinstance(asset_id, str) or not ASSET_ID_PATTERN.fullmatch(asset_id):
             raise AudioLibraryError("Asset ID must use lowercase letters, numbers, dots, underscores, or hyphens.")
@@ -2528,6 +2544,10 @@ class AudioLibrary:
             raise AudioLibraryError(
                 "Automatic phrase approval requires structured reusable voice metadata."
             )
+        if type(_automatic_telephone_calibration) is not bool:
+            raise AudioLibraryError(
+                "Automatic telephone calibration must be enabled or disabled."
+            )
         with self._lock:
             catalog = self._catalog()
             if any(asset["id"] == asset_id for asset in catalog["assets"]):
@@ -2535,7 +2555,7 @@ class AudioLibrary:
             if len(catalog["assets"]) >= MAX_ASSET_COUNT:
                 raise AudioLibraryError("The audio catalogue has reached its asset limit.")
             source_clipped_fraction = None
-            if _automatic_phrase_approval:
+            if _automatic_phrase_approval or _automatic_telephone_calibration:
                 telephone_gain_db, source_clipped_fraction = (
                     self._automatic_phrase_telephone_settings(
                         content, filename, telephone_gain_db
@@ -2544,7 +2564,7 @@ class AudioLibrary:
             content_hash, master_ref, telephone_ref, technical = self._store_upload(
                 content, filename, telephone_gain_db
             )
-            if _automatic_phrase_approval:
+            if _automatic_phrase_approval or _automatic_telephone_calibration:
                 self._record_automatic_phrase_settings(
                     technical, telephone_gain_db, source_clipped_fraction
                 )
@@ -2621,6 +2641,15 @@ class AudioLibrary:
             filename,
             metadata,
             _automatic_phrase_approval=True,
+        )
+
+    def add_generated_sound_effect(self, asset_id, content, filename, metadata):
+        return self.add_recording(
+            asset_id,
+            content,
+            filename,
+            metadata,
+            _automatic_telephone_calibration=True,
         )
 
     def replace_recording(

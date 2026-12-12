@@ -54,10 +54,10 @@ locations are migrated when possible; plans, cache entries, packages, and
 human-readable reports remain under `<data-root>/batch_production`.
 
 The Gemini request timeout defaults to 180 seconds and is bounded to 30–300
-seconds. The add-on passes `gemini_request_timeout_seconds` to both TTS and
-Lyria HTTP requests. successfully generated speech is also retained in
-`batch_production/speech_cache`, keyed by a SHA-256 digest of voice, model,
-performance direction, and spoken text. The cache retains the normalized
+seconds. The add-on passes `gemini_request_timeout_seconds` to TTS, Lyria, and
+ElevenLabs Sound Effects v3 HTTP requests. Successfully generated speech is
+retained in `batch_production/speech_cache`, keyed by a SHA-256 digest of voice,
+model, performance direction, and spoken text. The cache retains the normalized
 24 kHz source master and its 8 kHz mono 16-bit PCM telephone derivative; later
 plans reuse the original-quality master only when both hashes verify and the
 telephone WAV passes the existing quality checks. Reuse is counted as
@@ -193,6 +193,38 @@ separately supplied production instructions take precedence. The instruction
 object is removed before the adventure is validated and included in a prepared
 package, so production-only fields do not weaken the prepared-adventure
 package schema.
+
+### Sound Effects v3 batches
+
+The Production Office creates local Sound Archive assets from a root-level
+`{"effects": [...]}` batch containing 1–40 entries. Each entry requires a
+lowercase `slug`, Title Case `title`, `category` (`sfx` or `ambience`), and a
+1–450 character `prompt`. Optional fields are `theme_scope` (`generic` or one
+of the 24 active theme IDs), `duration_seconds` (null/omitted for
+auto-duration, otherwise 0.5–30), `loop`, `prompt_influence` (0.0–1.0), and
+short `tags`. Stable asset IDs are `custom.<category>.<slug>`.
+
+Create Plan validates the complete batch without network access, skips IDs
+already enabled in the Sound Archive, and shows estimated credits (40 per
+fixed-duration second, or 200 for auto-duration) and billable request count.
+Execution requires `audio_production_enabled`,
+`batch_audio_execution_enabled`, Silent Test Mode off, approval of the exact
+plan hash, and a request ceiling. Configure the optional `elevenlabs_api_key`
+in the add-on options, or use `ELEVENLABS_API_KEY` for CLI/test environments;
+status exposes only whether a key is configured. Each request explicitly uses
+`eleven_text_to_sound_v3` and the Free-tier-compatible
+`mp3_44100_128` response format. Ordinary gameplay never calls this provider.
+
+The returned MP3 is decoded locally with FFmpeg, validated, and normalized to
+a PCM master and an 8 kHz mono 16-bit PCM telephone file. Each successful
+effect is saved immediately as `source_provider: "elevenlabs_sfx_v3"`, with
+its prompt and loop metadata retained for archive management; it remains
+disabled until reviewed and approved. Plans, job checkpoints, and
+spoiler-free reports are kept under `batch_production/sfx-plans/`,
+`batch_production/sfx-jobs/`, and `batch_production/sfx-reports/`. HTTP 429
+pauses the batch without retrying; timeouts and incomplete responses are
+billing-uncertain and are never retried. Completed assets remain saved if a
+later effect fails or the job is cancelled.
 
 ## What this feature does
 

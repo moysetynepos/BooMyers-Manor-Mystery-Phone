@@ -24,7 +24,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.40"
+APPLICATION_VERSION = "0.1.41"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -37,6 +37,19 @@ ADVENTURE_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 
 def provider_execution_enabled(options):
     api_key = options.get("gemini_api_key")
+    return (
+        options.get("batch_audio_execution_enabled") is True
+        and options.get("audio_production_enabled") is True
+        and isinstance(api_key, str)
+        and bool(api_key.strip())
+        and options.get("silent_test_mode") is not True
+    )
+
+
+def sfx_provider_execution_enabled(options):
+    api_key = options.get("elevenlabs_api_key")
+    if not isinstance(api_key, str) or not api_key.strip():
+        api_key = os.environ.get("ELEVENLABS_API_KEY", "")
     return (
         options.get("batch_audio_execution_enabled") is True
         and options.get("audio_production_enabled") is True
@@ -1192,6 +1205,9 @@ class BooMyersApplication:
         character_model = self.options.get("character_tts_model")
         operator_model = self.options.get("operator_tts_model")
         interval = self.options.get("tts_request_interval_seconds", 6.5)
+        elevenlabs_key = self.options.get("elevenlabs_api_key")
+        if not isinstance(elevenlabs_key, str) or not elevenlabs_key.strip():
+            elevenlabs_key = os.environ.get("ELEVENLABS_API_KEY", "")
         if not isinstance(character_model, str) or character_model not in allowed_models:
             character_model = "gemini-3.8-flash-tts"
         if not isinstance(operator_model, str) or operator_model not in allowed_models:
@@ -1238,6 +1254,13 @@ class BooMyersApplication:
                 "{audition_id}/report"
             ),
             "provider_execution_enabled": provider_execution_enabled(self.options),
+            "elevenlabs_api_key_configured": (
+                isinstance(elevenlabs_key, str)
+                and bool(elevenlabs_key.strip())
+            ),
+            "sfx_provider_execution_enabled": sfx_provider_execution_enabled(
+                self.options
+            ),
             "provider_execution_requires_approval": True,
             "approve_paid_spend_required": True,
             "plan_hash_required": True,

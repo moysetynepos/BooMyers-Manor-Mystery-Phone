@@ -69,9 +69,9 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.40"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.40")
-        for version in ("0.1.40", "0.1.39", "0.1.38", "0.1.37"):
+        self.assertRegex(config, r'(?m)^version: "0\.1\.41"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.41")
+        for version in ("0.1.41", "0.1.40", "0.1.39", "0.1.38"):
             with self.subTest(version=version):
                 section = re.search(
                     rf"(?s)## {re.escape(version)}\n.*?(?=\n## |\Z)",
@@ -79,6 +79,17 @@ class ReleaseAssetTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(section)
                 self.assertRegex(section.group(0), r"(?m)^- ")
+
+    def test_addon_description_and_optional_elevenlabs_key_are_configured(self):
+        config = (ROOT / "mystery_phone" / "config.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(
+            config,
+            r"(?m)^description: Pick up the phone and solve atmospheric mysteries at BooMyers Manor$",
+        )
+        self.assertRegex(config, r'(?m)^\s+elevenlabs_api_key: ""$')
+        self.assertRegex(config, r"(?m)^\s+elevenlabs_api_key: password\?$")
 
     def test_tts_defaults_are_flash_with_flash_lite_explicitly_available(self):
         config = (ROOT / "mystery_phone" / "config.yaml").read_text(

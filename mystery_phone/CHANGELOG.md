@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.41
+
+- Add approved ElevenLabs Sound Effects v3 batch creation, save generated
+  effects directly to The Sound Archive, and simplify CI checks.
+
 ## 0.1.40
 
 - Fix wrong-answer reaction order, add natural scene tails and optional local voice effects, remove duplicate character entries, and rename cat filters to Male Cat and Female Cat.
