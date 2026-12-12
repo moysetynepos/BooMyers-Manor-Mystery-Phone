@@ -69,9 +69,9 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.41"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.41")
-        for version in ("0.1.41", "0.1.40", "0.1.39", "0.1.38"):
+        self.assertRegex(config, r'(?m)^version: "0\.1\.42"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.42")
+        for version in ("0.1.42", "0.1.41", "0.1.40", "0.1.39"):
             with self.subTest(version=version):
                 section = re.search(
                     rf"(?s)## {re.escape(version)}\n.*?(?=\n## |\Z)",

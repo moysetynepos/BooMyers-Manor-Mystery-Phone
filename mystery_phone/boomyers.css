@@ -1181,6 +1181,21 @@ a { color: var(--brass-highlight); }
 }
 .report-copy-status { min-height: 1.4em; color: var(--text-muted); }
 .report-copy-success { color: var(--brass-highlight); }
+.archive-export-text {
+  display: block;
+  width: 100%;
+  min-height: min(55vh, 520px);
+  max-height: 55vh;
+  box-sizing: border-box;
+  resize: vertical;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--brass);
+  border-radius: 12px;
+  background: #100d0a;
+  color: var(--ivory);
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
 .report-actions { display: flex; gap: 8px; align-items: stretch; }
 .report-actions > .button { flex: 1 1 0; min-width: 0; }
 .report-actions > .button-wide { width: auto; }
@@ -1365,7 +1380,14 @@ a { color: var(--brass-highlight); }
 .archive-page #asset-list button[aria-current="true"] { border-color: var(--brass-highlight); background: var(--card-highlight); box-shadow: inset 0 0 0 1px #c8a56a22; }
 .archive-page .previews { align-items: start; }
 .archive-page .previews > label { flex: 1 1 240px; min-width: 0; }
-.archive-page .archive-topbar { display: flex; justify-content: flex-start; margin: 8px 0 12px; }
+.archive-page .archive-topbar, .archive-page .archive-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+}
+.archive-page .archive-topbar { margin: 8px 0 12px; }
 .archive-page .browse-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .archive-page .browse-toolbar h2 { margin: 0; }
 .archive-page .browse-toolbar button { min-height: 42px; }

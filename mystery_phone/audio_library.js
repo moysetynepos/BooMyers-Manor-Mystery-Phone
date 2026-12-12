@@ -119,6 +119,7 @@ function requestOperation(path) {
     "api/options": "Load Sound Archive filter options",
     "api/diagnostics": "Load Sound Archive storage diagnostics",
     "api/audio-library/recordings": "Load Sound Archive recordings",
+    "api/attributions.csv": "Load the Sound Archive attribution report",
     "api/preparations/collections": "Load audio preparation collections",
     "api/speech/batch-plan": "Load the Operator speech preparation preview",
     "api/preparations/jobs": "Load audio preparation jobs",
@@ -185,6 +186,94 @@ async function request(path, options = {}) {
 }
 
 const archiveDialog = byId("archive-dialog");
+
+function openTextExportDialog(title, text, label) {
+  const textarea = document.createElement("textarea");
+  textarea.className = "archive-export-text";
+  textarea.readOnly = true;
+  textarea.rows = 16;
+  textarea.value = text;
+  textarea.setAttribute("aria-label", label);
+
+  const feedback = document.createElement("p");
+  feedback.className = "report-copy-status";
+  feedback.setAttribute("role", "status");
+  feedback.setAttribute("aria-live", "polite");
+  feedback.textContent = "If copying is blocked, use Select All and choose Copy from your phone's selection menu.";
+
+  const actions = byId("archive-dialog-actions");
+  actions.replaceChildren();
+  const makeAction = (text, className, onClick) => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = `button ${className}`;
+    control.textContent = text;
+    control.addEventListener("click", onClick);
+    actions.append(control);
+    return control;
+  };
+  const selectAll = () => {
+    textarea.focus();
+    textarea.select();
+    feedback.textContent = `${label} selected. Tap Copy in your phone app's selection menu.`;
+    feedback.className = "report-copy-status";
+  };
+
+  byId("archive-dialog-content").replaceChildren(textarea, feedback);
+  setArchiveDialogIcon("archive");
+  byId("archive-dialog-title").textContent = title;
+  makeAction("Copy", "button-secondary", async () => {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("Clipboard access is unavailable.");
+      }
+      await navigator.clipboard.writeText(textarea.value);
+      feedback.textContent = `${label} copied to the clipboard.`;
+      feedback.className = "report-copy-status report-copy-success";
+    } catch (_error) {
+      selectAll();
+      feedback.textContent = "Automatic copying is unavailable. The text is selected; choose Copy from your phone app's selection menu.";
+    }
+  });
+  makeAction("Select All", "button-secondary", selectAll);
+  makeAction("Close", "button-primary", () => archiveDialog.close());
+  if (!archiveDialog.open) archiveDialog.showModal();
+  textarea.focus();
+}
+
+async function viewTextExport(path, title, label) {
+  try {
+    const exported = await request(path);
+    const text = typeof exported === "string"
+      ? exported
+      : JSON.stringify(exported, null, 2);
+    if (typeof text !== "string") {
+      throw new Error("The requested export could not be displayed as text.");
+    }
+    openTextExportDialog(title, text, label);
+  } catch (error) {
+    showStatus(error?.message || "The requested export could not be opened.", true);
+  }
+}
+
+async function viewCatalogueExport() {
+  await viewTextExport(
+    "api/audio-library/catalogue.json",
+    "Sound Archive Catalogue",
+    "Sound Archive catalogue JSON",
+  );
+}
+
+async function viewAttributionExport() {
+  await viewTextExport(
+    "api/attributions.csv",
+    "Sound Archive Attribution Report",
+    "Sound Archive attribution CSV",
+  );
+}
+
+byId("view-catalogue-button").addEventListener("click", viewCatalogueExport);
+byId("view-attributions-button").addEventListener("click", viewAttributionExport);
 
 function pickerValues(control) {
   if (!control?._archivePicker) return [];

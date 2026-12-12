@@ -41,6 +41,7 @@
   <p id="status" class="archive-status" role="status" aria-live="polite"></p>
   <div class="archive-topbar">
     <a class="button button-secondary" href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json">Export Sound Archive Catalogue (JSON)</a>
+    <button id="view-catalogue-button" class="button button-secondary" type="button" aria-haspopup="dialog" aria-controls="archive-dialog">View / Copy Catalogue</button>
   </div>
   <div class="layout">
     <section aria-labelledby="browse-heading">
@@ -216,7 +217,10 @@
       <details>
         <summary>Attribution and source-status export</summary>
         <p class="muted">The export includes source title and description, creator, source URL, licence, attribution, modifications, relevance, validation, and generation prompt details for every current and prior recording revision, including disabled assets.</p>
-        <a href="../api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
+        <div class="archive-export-actions">
+          <a class="button button-secondary" href="../api/attributions.csv" download="audio-library-attributions.csv">Download CSV attribution report</a>
+          <button id="view-attributions-button" class="button button-secondary" type="button" aria-haspopup="dialog" aria-controls="archive-dialog">View / Copy Attribution Report</button>
+        </div>
       </details>
       <h3>Preparation jobs</h3>
       <p class="muted">Jobs are saved locally and can be resumed after an add-on restart. Check each waiting Lyria clip you want before resuming; unselected clips remain untouched. Paid request attempts are journalled before provider calls. If a paid result is interrupted or lost, it is marked uncertain and is never repeated automatically; retries require separate approval.</p>

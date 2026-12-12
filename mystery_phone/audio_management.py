@@ -3177,15 +3177,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_error(503, "The audio catalogue is unavailable.")
             except OSError as error:
                 return _library_io_error(self, error)
-            self.send_response(200)
-            self._headers("text/csv; charset=utf-8", len(content))
-            self.send_header(
-                "Content-Disposition",
-                'attachment; filename="audio-library-attributions.csv"',
+            return self._send_download(
+                content,
+                "text/csv; charset=utf-8",
+                "audio-library-attributions.csv",
             )
-            self.end_headers()
-            self.wfile.write(content)
-            return
         if path == "/api/preparations/collections":
             try:
                 return self._send_json(

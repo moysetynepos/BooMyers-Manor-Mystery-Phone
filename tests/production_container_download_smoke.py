@@ -127,6 +127,18 @@ def main():
             assert b"private fixture generation detail" not in failed_body
             assert json.loads(failed_body)["code"] == "fixture_export_failed"
 
+            status, headers, body = request(
+                server, "/api/audio-library/catalogue.json"
+            )
+            assert status == 200
+            assert headers.get("Content-Type") == "application/json; charset=utf-8"
+            assert headers.get("Content-Disposition") == (
+                'attachment; filename="boomyers-sound-archive-catalogue.json"'
+            )
+            catalogue = json.loads(body)
+            assert catalogue["schema_version"] == 1
+            assert isinstance(catalogue["recordings"], list)
+
             server.mobile_application.record_report = lambda: (
                 root_path / "boomyers-support-report.txt",
                 "Production-container support report.\n",
