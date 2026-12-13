@@ -32,6 +32,26 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
 MIN_REQUEST_TIMEOUT_SECONDS = 30
 MAX_REQUEST_TIMEOUT_SECONDS = 300
+MAX_RENDERED_TTS_DIRECTION_CHARS = 4096
+
+
+def render_tts_prompt(spoken_text, direction=""):
+    transcript = spoken_text.strip()
+    acting_direction = direction.strip()
+    if not acting_direction:
+        acting_direction = "No additional accent or acting direction is supplied."
+    style = (
+        "STRICT ACTING DIRECTION (NOT SPOKEN):\n"
+        "Treat the direction below as strict guidance for accent, regional "
+        "pronunciation, pitch, cadence, vocal texture, age, and emotion. Commit "
+        "fully to the specified performance; do not neutralize or standardize it.\n"
+        f"{acting_direction}\n\n"
+        "TRANSCRIPT RULE (NOT SPOKEN):\n"
+        "Speak only the supplied transcript verbatim. Preserve its punctuation, "
+        "contractions, and dialect spellings. Never read labels, acting directions, "
+        "stage directions, or commentary aloud."
+    )
+    return {"spoken_text": transcript, "style": style}
 
 
 class ProviderAudioError(RuntimeError):
@@ -435,9 +455,19 @@ class GeminiAudioProvider:
             raise ProviderAudioError("invalid_speech", "The authored speech item is invalid.")
         if not isinstance(voice, str) or not voice.strip() or len(voice) > 120:
             raise ProviderAudioError("invalid_voice", "The selected voice is invalid.")
-        part = {"text": text.strip()}
-        if direction:
-            part["speechMetadata"] = {"style": str(direction)[:500]}
+        if (
+            not isinstance(direction, str)
+            or len(direction) > MAX_RENDERED_TTS_DIRECTION_CHARS
+        ):
+            raise ProviderAudioError(
+                "invalid_direction",
+                "The acting direction exceeds the supported prompt length.",
+            )
+        prompt = render_tts_prompt(text, direction)
+        part = {
+            "text": prompt["spoken_text"],
+            "speechMetadata": {"style": prompt["style"]},
+        }
         payload = {
             "contents": [{"role": "user", "parts": [part]}],
             "generationConfig": {

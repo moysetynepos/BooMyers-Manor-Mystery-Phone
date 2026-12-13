@@ -3489,6 +3489,79 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "The reusable phrase batch could not be started.",
                 )
             return self._send_json(202, job)
+        phrase_batch_review = re.fullmatch(
+            r"/api/batch-production/phrase-batches/jobs/"
+            r"([a-f0-9]{32})/review",
+            path,
+        )
+        if phrase_batch_review:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(maximum=16 * 1024)
+                if set(body) != {
+                    "action",
+                    "asset_ids",
+                    "expected_metadata_revisions",
+                }:
+                    raise BatchProductionError(
+                        "review_request_invalid",
+                        "The phrase review action needs an action, selected recording IDs, and current metadata revisions.",
+                        stage="review_queue",
+                    )
+                result = producer.review_phrase_batch_assets(
+                    phrase_batch_review.group(1),
+                    body.get("asset_ids"),
+                    action=body.get("action"),
+                    expected_metadata_revisions=body.get(
+                        "expected_metadata_revisions"
+                    ),
+                )
+            except BatchProductionError as error:
+                status = (
+                    503
+                    if error.code
+                    in {
+                        "review_archive_unavailable",
+                        "review_queue_checkpoint_invalid",
+                    }
+                    else
+                    404
+                    if error.code
+                    in {"phrase_job_id_invalid", "phrase_job_unavailable"}
+                    else 409
+                    if error.code
+                    in {"review_asset_not_in_job", "review_revisions_invalid"}
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, audio_library.AudioLibraryError):
+                return self._send_error(
+                    503,
+                    "The phrase review action could not be completed safely.",
+                    code="review_queue_unavailable",
+                    next_action=(
+                        "Keep the Sound Archive unchanged, refresh the batch, "
+                        "and check the Support Report before retrying."
+                    ),
+                    stage="review_queue",
+                )
+            except (TypeError, ValueError):
+                return self._send_error(
+                    400,
+                    "The phrase review request could not be validated.",
+                    code="review_request_invalid",
+                    next_action="Refresh the phrase batch and select recordings from its review list.",
+                    stage="review_queue",
+                )
+            return self._send_json(200, result)
         phrase_batch_action = re.fullmatch(
             r"/api/batch-production/phrase-batches/jobs/([a-f0-9]{32})/(cancel|recover)",
             path,
@@ -3616,6 +3689,78 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "The sound-effects batch could not be started.",
                 )
             return self._send_json(202, job)
+        sfx_batch_review = re.fullmatch(
+            r"/api/batch-production/sfx-batches/jobs/"
+            r"([a-f0-9]{32})/review",
+            path,
+        )
+        if sfx_batch_review:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(503, "Batch production is unavailable.")
+            try:
+                body = self._json_body(maximum=16 * 1024)
+                if set(body) != {
+                    "action",
+                    "asset_ids",
+                    "expected_metadata_revisions",
+                }:
+                    raise BatchProductionError(
+                        "review_request_invalid",
+                        "The sound-effects review action needs an action, selected recording IDs, and current metadata revisions.",
+                        stage="review_queue",
+                    )
+                result = producer.review_sfx_batch_assets(
+                    sfx_batch_review.group(1),
+                    body.get("asset_ids"),
+                    action=body.get("action"),
+                    expected_metadata_revisions=body.get(
+                        "expected_metadata_revisions"
+                    ),
+                )
+            except BatchProductionError as error:
+                status = (
+                    503
+                    if error.code
+                    in {
+                        "review_archive_unavailable",
+                        "review_queue_checkpoint_invalid",
+                    }
+                    else
+                    404
+                    if error.code in {"sfx_job_id_invalid", "sfx_job_unavailable"}
+                    else 409
+                    if error.code
+                    in {"review_asset_not_in_job", "review_revisions_invalid"}
+                    else 400
+                )
+                return self._send_json(status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "details": error.details,
+                    "next_action": error.next_action,
+                })
+            except (OSError, audio_library.AudioLibraryError):
+                return self._send_error(
+                    503,
+                    "The sound-effects review action could not be completed safely.",
+                    code="review_queue_unavailable",
+                    next_action=(
+                        "Keep the Sound Archive unchanged, refresh the batch, "
+                        "and check the Support Report before retrying."
+                    ),
+                    stage="review_queue",
+                )
+            except (TypeError, ValueError):
+                return self._send_error(
+                    400,
+                    "The sound-effects review request could not be validated.",
+                    code="review_request_invalid",
+                    next_action="Refresh the sound-effects batch and select recordings from its review list.",
+                    stage="review_queue",
+                )
+            return self._send_json(200, result)
         sfx_batch_action = re.fullmatch(
             r"/api/batch-production/sfx-batches/jobs/([a-f0-9]{32})/(cancel|recover)",
             path,

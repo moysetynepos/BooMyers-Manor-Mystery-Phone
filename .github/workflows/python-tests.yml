@@ -66,6 +66,51 @@ jobs:
             git diff --check "$base...${{ github.sha }}"
           fi
 
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows time-zone database
+        run: python -m pip install --disable-pip-version-check tzdata
+
+      - name: Install FFmpeg
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Verify FFmpeg tools
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Prepared Adventures acceptance
+        run: python prepared_adventure_acceptance.py
+
+      - name: Mobile Interface acceptance
+        run: python mobile_interface_acceptance.py
+
+      - name: Audio Production acceptance
+        run: python audio_production_acceptance.py
+
+      - name: Check Python compilation
+        run: python -m compileall -q .
+
+      - name: Check BooMyers JavaScript syntax
+        run: node --check mystery_phone/boomyers.js
+
+      - name: Check Sound Archive JavaScript syntax
+        run: node --check mystery_phone/audio_library.js
+
   production-addon-downloads:
     runs-on: ubuntu-latest
     steps:

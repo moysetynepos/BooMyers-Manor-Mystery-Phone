@@ -7049,7 +7049,7 @@ def validate_case_data(
                     {"speaker", "direction", "voice_effect"},
                 )
                 or not _profile_string(entry.get("speaker"), 120)
-                or not _profile_string(entry.get("direction"), 240)
+                or not _profile_string(entry.get("direction"), 2000)
                 or (
                     "voice_effect" in entry
                     and (
@@ -7061,7 +7061,9 @@ def validate_case_data(
                 for entry in voice_directions
             )
         ):
-            raise ValueError("character voice directions are invalid")
+            raise ValueError(
+                "character voice directions must be valid and no longer than 2,000 characters"
+            )
         direction_speakers = [
             entry["speaker"].casefold() for entry in voice_directions
         ]

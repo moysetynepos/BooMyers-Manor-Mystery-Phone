@@ -58,6 +58,33 @@ function ingressUrl(path) {
   return new URL(path, new URL("../", window.location.href)).toString();
 }
 
+function downloadServerFile(path, filename) {
+  const link = document.createElement("a");
+  link.href = ingressUrl(path);
+  link.download = filename;
+  link.rel = "noopener";
+  link.hidden = true;
+  document.body.append(link);
+  try {
+    link.click();
+    showStatus("Download requested. Check your browser's download list.");
+  } catch (error) {
+    showStatus(
+      error?.message || "The Sound Archive download could not be started.",
+      true,
+    );
+  } finally {
+    link.remove();
+  }
+}
+
+function bindServerDownload(id, path, filename) {
+  byId(id).addEventListener("click", (event) => {
+    event.preventDefault();
+    downloadServerFile(path, filename);
+  });
+}
+
 function showStatus(message, isError = false) {
   const element = byId("status");
   element.textContent = isError ? formatErrorForDisplay(message) : message;
@@ -274,6 +301,16 @@ async function viewAttributionExport() {
 
 byId("view-catalogue-button").addEventListener("click", viewCatalogueExport);
 byId("view-attributions-button").addEventListener("click", viewAttributionExport);
+bindServerDownload(
+  "download-catalogue-button",
+  "api/audio-library/catalogue.json",
+  "boomyers-sound-archive-catalogue.json",
+);
+bindServerDownload(
+  "download-attributions-button",
+  "api/attributions.csv",
+  "audio-library-attributions.csv",
+);
 
 function pickerValues(control) {
   if (!control?._archivePicker) return [];
@@ -741,6 +778,9 @@ function appendPhraseMetadata(container, asset) {
   container.hidden = entries.length === 0;
   for (const [label, value] of entries) {
     const cell = document.createElement("div");
+    if (label === "Performance notes") {
+      cell.className = "technical-multiline";
+    }
     const strong = document.createElement("strong");
     strong.textContent = `${label}: `;
     cell.append(strong, document.createTextNode(String(value)));

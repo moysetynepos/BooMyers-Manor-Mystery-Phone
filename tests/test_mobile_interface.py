@@ -328,6 +328,8 @@ class SoundArchiveIngressTests(unittest.TestCase):
             'attachment; filename="boomyers-sound-archive-catalogue.json"',
         )
         self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         catalogue = json.loads(body)
         self.assertIn("naming_convention", catalogue)
         self.assertTrue(catalogue["recordings"])
@@ -364,6 +366,8 @@ class SoundArchiveIngressTests(unittest.TestCase):
             'attachment; filename="audio-library-attributions.csv"',
         )
         self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertTrue(body.removeprefix(b"\xef\xbb\xbf").startswith(b"asset_id,"))
         asset = self.library.get_asset(first["asset_id"])
         self.assertEqual(first["revision"], asset["revision"])

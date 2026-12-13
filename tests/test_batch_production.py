@@ -28,6 +28,7 @@ from mystery_phone import (
 from mystery_phone.batch_producer import (
     BatchProducer,
     BatchProductionError,
+    DEFAULT_OPERATOR_PERFORMANCE_DIRECTION,
     SFX_ANCHORS,
     _atomic_replace,
     _canonical_json,
@@ -35,6 +36,7 @@ from mystery_phone.batch_producer import (
     _case_script,
     _sha256,
     _safe_asset_audio,
+    _turn_tts_direction,
     _WORKER_GUARD,
 )
 from mystery_phone.prepared_fixture import build_fixture_package
@@ -46,6 +48,7 @@ from mystery_phone.provider_audio import (
     MockAudioProvider,
     ProviderAudioError,
     TTS_MODELS,
+    render_tts_prompt,
 )
 from mystery_phone.audio_management import (
     AudioLibraryManagementHandler,
@@ -341,6 +344,7 @@ class BatchProducerTests(unittest.TestCase):
         voice_id="Kore",
         spoken_text="Good evening. Please hold the line.",
         tts_model=None,
+        performance_direction=None,
     ):
         phrase = {
             "slug": slug,
@@ -354,6 +358,8 @@ class BatchProducerTests(unittest.TestCase):
         }
         if tts_model is not None:
             phrase["tts_model"] = tts_model
+        if performance_direction is not None:
+            phrase["performance_direction"] = performance_direction
         return phrase
 
     def _add_reusable_phrase(self, **phrase_options):
@@ -1532,6 +1538,344 @@ class BatchProducerTests(unittest.TestCase):
                 {"audio_script": {"events": {"not-a-playback-event": []}}},
             )
 
+    def test_phrase_directions_are_role_scoped_and_allow_two_thousand_characters(self):
+        direction_prefix = (
+            "Voice Profile:\n"
+            "A specific Yorkshire accent with dry, unhurried phrasing.\n"
+            "Delivery & Pacing:\n"
+            "Let the final words fall naturally; keep the local vowels distinct.\n"
+            "Vocal Texture:\n"
+        )
+        long_direction = direction_prefix + (
+            "x" * (2000 - len(direction_prefix))
+        )
+        self.assertEqual(len(long_direction), 2000)
+        narrator_direction = (
+            "Voice Profile:\nA light Atlantic Canadian accent.\n"
+            "Delivery & Pacing:\nBright, quick, and conversational."
+        )
+        phrases = [
+            self._phrase_spec(
+                slug="mara-long-performance",
+                title="Mara Long Performance",
+                role="character",
+                character_id="mara_vale",
+                voice_id="Achernar",
+                spoken_text="'Ell... I'm messin' with the old latch—aren't I?!",
+                performance_direction=long_direction,
+            ),
+            self._phrase_spec(
+                slug="narrator-natural-performance",
+                title="Narrator Natural Performance",
+                role="narrator",
+                character_id="manor_narrator",
+                voice_id="Puck",
+                spoken_text="The hallway went quiet.",
+                performance_direction=narrator_direction,
+            ),
+            self._phrase_spec(),
+        ]
+
+        plan = self.producer.create_phrase_plan(phrases)
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        items = {item["role"]: item for item in descriptor["items"]}
+        character_item = items["character"]
+        narrator_item = items["narrator"]
+        operator_item = items["operator"]
+
+        self.assertEqual(character_item["performance_direction"], long_direction)
+        self.assertEqual(
+            character_item["metadata"]["performance_direction"],
+            long_direction,
+        )
+        self.assertEqual(
+            narrator_item["performance_direction"],
+            narrator_direction,
+        )
+        for item in (character_item, narrator_item):
+            self.assertNotIn(
+                "1930s/1940s British GPO",
+                item["performance_direction"],
+            )
+        self.assertIn(
+            "1930s/1940s British GPO",
+            operator_item["performance_direction"],
+        )
+
+        saved = self.library.add_reusable_voice_phrase(
+            character_item["asset_id"],
+            _pcm_to_wav(_test_speech_pcm()),
+            f"{character_item['asset_id']}.wav",
+            character_item["metadata"],
+        )
+        self.assertEqual(saved["performance_direction"], long_direction)
+        self.assertNotIn("1930s/1940s British GPO", saved["performance_direction"])
+
+        with self.assertRaises(BatchProductionError) as overlong_phrase:
+            self.producer.create_phrase_plan([{
+                **phrases[0],
+                "slug": "mara-overlong-performance",
+                "title": "Mara Overlong Performance",
+                "performance_direction": long_direction + "x",
+            }])
+        self.assertEqual(
+            overlong_phrase.exception.code,
+            "phrase_direction_invalid",
+        )
+        self.assertIn("2,000 characters", str(overlong_phrase.exception))
+
+        overlong_metadata = {
+            **character_item["metadata"],
+            "performance_direction": long_direction + "x",
+        }
+        with self.assertRaisesRegex(
+            audio_library.AudioLibraryError,
+            "no more than 2,000 characters",
+        ):
+            self.library.add_reusable_voice_phrase(
+                "character.mara_vale.opening.generic.metadata-overlong",
+                _pcm_to_wav(_test_speech_pcm()),
+                "metadata-overlong.wav",
+                overlong_metadata,
+            )
+
+    def test_story_turn_direction_is_optional_structured_and_cache_sensitive(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        direction_prefix = (
+            "Voice Profile:\n"
+            "A distinctly regional Hull accent; keep the vowels broad and lived-in.\n"
+            "Delivery & Pacing:\n"
+            "Start guarded, then let the last phrase turn quietly amused.\n"
+            "Vocal Texture:\n"
+        )
+        long_direction = direction_prefix + (
+            "x" * (2000 - len(direction_prefix))
+        )
+        self.assertEqual(len(long_direction), 2000)
+        scene_prefix = (
+            "A sudden, private realization; lower the voice, then let the ending "
+            "lift with restrained disbelief.\n"
+        )
+        scene_direction = scene_prefix + "x" * (1000 - len(scene_prefix))
+        self.assertEqual(len(scene_direction), 1000)
+        adventure["characters"][1]["performance_direction"] = long_direction
+        adventure["characters"].append({
+            "id": "manor_narrator",
+            "name": "The Narrator",
+            "role": "narrator",
+            "performance_direction": "A conversational, lightly amused narrator.",
+            "voice_id": "Puck",
+        })
+        adventure["case"]["character_voice_directions"] = [{
+            "speaker": "Mara Vale",
+            "direction": long_direction,
+        }]
+        transcript = "'Ell... I'm messin' with the latch—did you hear that?!"
+        production = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "wrong:1": [
+                        {
+                            "speaker": "Mara Vale",
+                            "text": transcript,
+                            "direction": scene_direction,
+                        },
+                        {
+                            "speaker": "The Narrator",
+                            "text": "The pause lasted only a moment...",
+                        },
+                    ],
+                },
+            },
+        }
+        scripts, _characters, _operator = _case_script(
+            adventure,
+            production,
+            ["opening", "wrong:1", "wrong:2"],
+        )
+        character_turn, narrator_turn = scripts["wrong:1"]
+        self.assertEqual(character_turn["performance_direction"], long_direction)
+        self.assertEqual(character_turn["direction"], scene_direction)
+        self.assertNotIn(
+            "1930s/1940s British GPO",
+            character_turn["performance_direction"],
+        )
+        self.assertNotIn(
+            "1930s/1940s British GPO",
+            narrator_turn["performance_direction"],
+        )
+        self.assertNotIn("direction", narrator_turn)
+        self.assertNotIn("direction", scripts["wrong:2"][0])
+
+        final_direction = _turn_tts_direction(character_turn)
+        self.assertTrue(final_direction.startswith(long_direction))
+        self.assertIn(
+            f"\n\nScene / Line Delivery:\n{scene_direction}",
+            final_direction,
+        )
+        rendered = render_tts_prompt(transcript, final_direction)
+        self.assertEqual(rendered["spoken_text"], transcript)
+        self.assertIn("Voice Profile:\n", rendered["style"])
+        self.assertIn("Scene / Line Delivery:\n", rendered["style"])
+        self.assertIn("Vocal Texture:\n", rendered["style"])
+        self.assertIn(transcript, rendered["spoken_text"])
+
+        model = "gemini-3.8-flash-tts"
+        base_key = self.producer._speech_cache_key(character_turn, model)
+        expected_key = _sha256(_canonical_json({
+            "voice_id": character_turn["voice_id"],
+            "tts_model": model,
+            "rendered_prompt": rendered,
+        }))
+        self.assertEqual(base_key, expected_key)
+        without_scene_direction = dict(character_turn)
+        without_scene_direction.pop("direction")
+        self.assertNotEqual(
+            base_key,
+            self.producer._speech_cache_key(
+                without_scene_direction,
+                model,
+            ),
+        )
+        old_operator_wrapped_direction = dict(character_turn)
+        old_operator_wrapped_direction["performance_direction"] = (
+            DEFAULT_OPERATOR_PERFORMANCE_DIRECTION
+            + "\n\n"
+            + long_direction
+        )
+        self.assertNotEqual(
+            base_key,
+            self.producer._speech_cache_key(
+                old_operator_wrapped_direction,
+                model,
+            ),
+        )
+        changed_text = {**character_turn, "text": transcript + "!"}
+        changed_voice = {**character_turn, "voice_id": "Achernar"}
+        self.assertNotEqual(
+            base_key,
+            self.producer._speech_cache_key(changed_text, model),
+        )
+        self.assertNotEqual(
+            base_key,
+            self.producer._speech_cache_key(changed_voice, model),
+        )
+        self.assertNotEqual(
+            base_key,
+            self.producer._speech_cache_key(
+                character_turn,
+                "gemini-3.8-flash-lite-tts",
+            ),
+        )
+
+        overlong_scene = json.loads(json.dumps(production))
+        overlong_scene["audio_script"]["events"]["wrong:1"][0][
+            "direction"
+        ] += "x"
+        with self.assertRaises(BatchProductionError) as overlong_turn:
+            _case_script(
+                adventure,
+                overlong_scene,
+                ["wrong:1"],
+            )
+        self.assertEqual(overlong_turn.exception.code, "event_direction_invalid")
+        self.assertIn("1000 characters", str(overlong_turn.exception))
+
+        overlong_character = json.loads(json.dumps(adventure))
+        overlong_character["case"].pop("character_voice_directions")
+        overlong_character["characters"][1][
+            "performance_direction"
+        ] = long_direction + "x"
+        with self.assertRaises(BatchProductionError) as overlong_profile:
+            _case_script(overlong_character, {}, ["opening"])
+        self.assertEqual(
+            overlong_profile.exception.code,
+            "character_direction_invalid",
+        )
+        self.assertIn("2,000 characters", str(overlong_profile.exception))
+
+        overlong_case_direction = json.loads(json.dumps(adventure))
+        overlong_case_direction["case"]["character_voice_directions"][0][
+            "direction"
+        ] += "x"
+        with self.assertRaises(BatchProductionError) as overlong_case:
+            _case_script(overlong_case_direction, {}, ["opening"])
+        self.assertEqual(
+            overlong_case.exception.code,
+            "character_direction_invalid",
+        )
+        self.assertIn("2,000 characters", str(overlong_case.exception))
+
+    def test_legacy_operator_style_is_stripped_from_non_operator_turns(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        caller = next(
+            item
+            for item in adventure["characters"]
+            if item.get("role") != "operator"
+        )
+        operator = next(
+            item
+            for item in adventure["characters"]
+            if item.get("role") == "operator"
+        )
+        operator_direction = operator["performance_direction"]
+        caller_direction = "A broad Hull accent with a blunt, dry delivery."
+        narrator_direction = "A conversational, lightly amused narrator."
+        operator_prefix = DEFAULT_OPERATOR_PERFORMANCE_DIRECTION + "\n\n"
+        caller["performance_direction"] = operator_prefix + caller_direction
+        narrator = {
+            "id": "test_narrator",
+            "name": "The Narrator",
+            "role": "narrator",
+            "voice_id": "Puck",
+            "performance_direction": operator_prefix + narrator_direction,
+        }
+        adventure["characters"].append(narrator)
+        production = {
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "wrong:1": [
+                        {
+                            "speaker": caller["name"],
+                            "text": "That latch is stuck.",
+                        },
+                        {
+                            "speaker": narrator["name"],
+                            "text": "The room fell quiet.",
+                        },
+                    ],
+                },
+            },
+        }
+
+        scripts, characters, prepared_operator = _case_script(
+            adventure,
+            production,
+            ["wrong:1"],
+        )
+
+        caller_turn, narrator_turn = scripts["wrong:1"]
+        self.assertEqual(caller_turn["performance_direction"], caller_direction)
+        self.assertEqual(
+            narrator_turn["performance_direction"],
+            narrator_direction,
+        )
+        self.assertEqual(
+            characters[operator["id"]]["performance_direction"],
+            operator_direction,
+        )
+        self.assertEqual(
+            prepared_operator["performance_direction"],
+            operator_direction,
+        )
+
     def test_mock_production_imports_ready_package_without_network_or_spoilers(self):
         plan = self.producer.create_plan(self.adventure)
         with (
@@ -2334,9 +2678,11 @@ class BatchProducerTests(unittest.TestCase):
             def __init__(self, responses):
                 self.responses = iter(responses)
                 self.timeouts = []
+                self.requests = []
 
             def open(self, request, timeout):
                 self.timeouts.append(timeout)
+                self.requests.append(request)
                 return next(self.responses)
 
         speech_response = json.dumps({
@@ -2360,7 +2706,7 @@ class BatchProducerTests(unittest.TestCase):
         opener = CapturingOpener([
             FakeResponse(
                 "https://generativelanguage.googleapis.com/v1beta/models/"
-                "gemini-3.8-flash-tts:generateContent",
+                "gemini-3.8-flash-lite-tts:generateContent",
                 speech_response,
             ),
             FakeResponse(
@@ -2378,13 +2724,41 @@ class BatchProducerTests(unittest.TestCase):
             get_api_key=lambda: "offline-test-key"
         )
         provider.opener = opener
-        provider.synthesize_speech("Offline test speech.", "Kore")
+        transcript = "'Ell... I'm messin' with it—aren't I?!"
+        direction = (
+            "Voice Profile:\n"
+            "Yorkshire vowels, gravelly low register, and an unhurried cadence.\n"
+            "Delivery & Pacing:\n"
+            "Whisper the opening, then bark the final word."
+        )
+        provider.synthesize_speech(
+            transcript,
+            "Achernar",
+            direction=direction,
+            model="gemini-3.8-flash-lite-tts",
+        )
         provider.generate_music(
             "Original instrumental test cue.",
             next(iter(LYRIA_MODELS)),
             3,
         )
         self.assertEqual(opener.timeouts, [180.0, 180.0])
+        request_payload = json.loads(opener.requests[0].data)
+        speech_part = request_payload["contents"][0]["parts"][0]
+        self.assertEqual(speech_part["text"], transcript)
+        self.assertIn("Voice Profile:\n", speech_part["speechMetadata"]["style"])
+        self.assertIn(direction, speech_part["speechMetadata"]["style"])
+        self.assertIn(
+            "Speak only the supplied transcript verbatim.",
+            speech_part["speechMetadata"]["style"],
+        )
+        self.assertEqual(
+            request_payload["generationConfig"]["speechConfig"]["voiceConfig"][
+                "prebuiltVoiceConfig"
+            ]["voiceName"],
+            "Achernar",
+        )
+        self.assertNotIn("temperature", request_payload["generationConfig"])
 
     def test_gemini_timeout_defaults_to_180_and_clamps_environment_values(self):
         with patch.dict(os.environ):
@@ -4394,14 +4768,24 @@ class BatchProducerTests(unittest.TestCase):
                 title="Api Greeting",
                 spoken_text="Good evening. I will connect your call.",
             )
+            character_phrase = self._phrase_spec(
+                slug="api-character-greeting",
+                title="Api Character Greeting",
+                role="character",
+                character_id="mara_vale",
+                voice_id="Achernar",
+                spoken_text="The lantern is still burning.",
+            )
             status, phrase_plan_body = request(
                 "api/batch-production/phrase-batches/plan",
                 "POST",
-                json.dumps({"phrases": [phrase]}).encode("utf-8"),
+                json.dumps({
+                    "phrases": [phrase, character_phrase],
+                }).encode("utf-8"),
             )
             self.assertEqual(status, 200, phrase_plan_body.decode("utf-8"))
             phrase_plan = json.loads(phrase_plan_body)
-            self.assertEqual(phrase_plan["request_count"], 1)
+            self.assertEqual(phrase_plan["request_count"], 2)
             self.assertTrue(phrase_plan["network_free"])
             status, phrase_plan_report = request(
                 "api/batch-production/phrase-batches/plans/"
@@ -4413,7 +4797,7 @@ class BatchProducerTests(unittest.TestCase):
             phrase_job_request = json.dumps({
                 "plan_hash": phrase_plan["plan_hash"],
                 "approve_paid_spend": True,
-                "max_provider_requests": 1,
+                "max_provider_requests": 2,
             }).encode("utf-8")
             server.options["batch_audio_execution_enabled"] = False
             status, disabled_body = request(
@@ -4451,8 +4835,17 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             phrase_status = json.loads(phrase_status_body)
             self.assertEqual(phrase_status["status"], "completed")
-            self.assertEqual(len(phrase_status["items"]), 1)
-            phrase_item = phrase_status["items"][0]
+            self.assertEqual(len(phrase_status["items"]), 2)
+            phrase_item = next(
+                item
+                for item in phrase_status["items"]
+                if item["role"] == "operator"
+            )
+            character_item = next(
+                item
+                for item in phrase_status["items"]
+                if item["role"] == "character"
+            )
             self.assertTrue(phrase_item["audio_endpoint"])
             self.assertTrue(phrase_item["disable_endpoint"])
             status, phrase_audio = request(phrase_item["audio_endpoint"])
@@ -4469,6 +4862,72 @@ class BatchProducerTests(unittest.TestCase):
                 saved["job_id"] == phrase_job["job_id"]
                 for saved in json.loads(phrase_jobs_body)
             ))
+
+            status, accepted_body = request(
+                f"api/batch-production/phrase-batches/jobs/"
+                f"{phrase_job['job_id']}/review",
+                "POST",
+                json.dumps({
+                    "action": "accept",
+                    "asset_ids": [
+                        phrase_item["asset_id"],
+                        character_item["asset_id"],
+                    ],
+                    "expected_metadata_revisions": {
+                        phrase_item["asset_id"]: phrase_item["metadata_revision"],
+                        character_item["asset_id"]: character_item[
+                            "metadata_revision"
+                        ],
+                    },
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, accepted_body.decode("utf-8"))
+            accepted = json.loads(accepted_body)
+            self.assertEqual(accepted["completed"], 2)
+            self.assertIn(
+                phrase_item["asset_id"],
+                accepted["job"]["dismissed_review_asset_ids"],
+            )
+            self.assertIn(
+                character_item["asset_id"],
+                accepted["job"]["dismissed_review_asset_ids"],
+            )
+            self.assertTrue(
+                api_library.get_asset(phrase_item["asset_id"])["enabled"]
+            )
+            self.assertTrue(
+                api_library.get_asset(character_item["asset_id"])["enabled"]
+            )
+
+            status, disabled_review_body = request(
+                f"api/batch-production/phrase-batches/jobs/"
+                f"{phrase_job['job_id']}/review",
+                "POST",
+                json.dumps({
+                    "action": "disable",
+                    "asset_ids": [character_item["asset_id"]],
+                    "expected_metadata_revisions": {
+                        character_item["asset_id"]: character_item[
+                            "metadata_revision"
+                        ],
+                    },
+                }).encode("utf-8"),
+            )
+            self.assertEqual(
+                status,
+                200,
+                disabled_review_body.decode("utf-8"),
+            )
+            disabled_review = json.loads(disabled_review_body)
+            self.assertEqual(disabled_review["completed"], 1)
+            self.assertIn(
+                character_item["asset_id"],
+                disabled_review["job"]["dismissed_review_asset_ids"],
+            )
+            self.assertFalse(
+                api_library.get_asset(character_item["asset_id"])["enabled"]
+            )
+
             status, disabled_phrase = request(
                 phrase_item["disable_endpoint"],
                 "POST",
@@ -4894,16 +5353,21 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.library.delete_asset(asset["id"], asset["revision"])
 
-        public_job = self.producer._public_phrase_batch_job({
-            "job_id": "33333333333333333333333333333333",
+        job_id = "33333333333333333333333333333333"
+        self.producer._save_phrase_batch_job({
+            "job_id": job_id,
+            "plan_hash": plan["plan_hash"],
             "status": "needs_review",
+            "dismissed_review_asset_ids": [],
             "items": [{
+                "title": phrase["title"],
                 "asset_id": asset["id"],
                 "revision": asset["revision"],
                 "metadata_revision": asset["metadata_revision"],
                 "status": "needs_review",
             }],
         })
+        public_job = self.producer.get_phrase_batch_job(job_id)
 
         removed = public_job["items"][0]
         self.assertEqual(removed["status"], "deleted")
@@ -4912,6 +5376,19 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIsNone(removed["metadata_revision"])
         self.assertNotIn("audio_endpoint", removed)
         self.assertNotIn("disable_endpoint", removed)
+        dismissal = self.producer.review_phrase_batch_assets(
+            job_id,
+            [asset["id"]],
+            action="dismiss_deleted",
+        )
+        self.assertEqual(dismissal["completed"], 1)
+        self.assertIn(asset["id"], dismissal["job"]["dismissed_review_asset_ids"])
+        self.assertIn(
+            asset["id"],
+            self.producer._load_phrase_batch_job(job_id)[
+                "dismissed_review_asset_ids"
+            ],
+        )
 
     def test_public_phrase_job_requires_revision_only_for_existing_review_asset(self):
         phrase = self._phrase_spec(
@@ -5097,6 +5574,82 @@ class BatchProducerTests(unittest.TestCase):
                 invalid_item["metadata"],
             )
         self.assertIsNone(self.library.get_asset(invalid_item["asset_id"]))
+
+    def test_phrase_calibration_accepts_whispers_barks_and_shrill_dynamic_takes(self):
+        sample_rate = 24000
+
+        def dynamic_acting_wav():
+            samples = []
+            for amplitude, frequency in (
+                (200, 440),
+                (32000, 440),
+                (12000, 2800),
+            ):
+                frames = sample_rate * 2 // 5
+                samples.extend(
+                    int(
+                        amplitude
+                        * math.sin(2 * math.pi * frequency * index / sample_rate)
+                    )
+                    for index in range(frames)
+                )
+            stream = io.BytesIO()
+            with wave.open(stream, "wb") as target:
+                target.setnchannels(1)
+                target.setsampwidth(2)
+                target.setframerate(sample_rate)
+                target.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+            return stream.getvalue()
+
+        takes = (
+            ("quiet-whisper", _test_wav(amplitude=200)),
+            ("loud-bark", _test_wav(amplitude=32000)),
+            ("shrill-comic-voice", dynamic_acting_wav()),
+        )
+        for slug, source in takes:
+            with self.subTest(slug=slug):
+                phrase = self._phrase_spec(
+                    slug=slug,
+                    title=slug.replace("-", " ").title(),
+                    role="character",
+                    character_id=f"mara_{slug.replace('-', '_')}",
+                    voice_id="Achernar",
+                    spoken_text="A controlled expressive test line.",
+                    performance_direction=(
+                        "Voice Profile:\n"
+                        "Use the specified regional accent and full vocal texture.\n"
+                        "Delivery & Pacing:\n"
+                        "Keep quiet phrases quiet and let the bark stay forceful."
+                    ),
+                )
+                plan = self.producer.create_phrase_plan([phrase])
+                descriptor = json.loads(
+                    (
+                        self.producer.phrase_plans_root
+                        / f"{plan['plan_hash']}.json"
+                    ).read_text(encoding="utf-8")
+                )
+                item = descriptor["items"][0]
+                saved = self.library.add_reusable_voice_phrase(
+                    item["asset_id"],
+                    source,
+                    f"{item['asset_id']}.wav",
+                    item["metadata"],
+                )
+                technical = saved["technical_metadata"]
+                self.assertEqual(technical["approval_status"], "approved")
+                self.assertTrue(saved["enabled"])
+                self.assertEqual(technical["quality"]["status"], "valid")
+                self.assertLessEqual(
+                    technical["quality"]["clipped_fraction"],
+                    0.001,
+                )
+                self.assertEqual(
+                    technical["quality"]["source_clipped_fraction"],
+                    0.0,
+                )
+                if slug == "loud-bark":
+                    self.assertLess(technical["telephone_gain_db"], 0)
 
     def test_deleted_reusable_phrase_slug_can_be_prepared_again(self):
         phrase = self._phrase_spec(
