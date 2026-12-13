@@ -6777,14 +6777,14 @@
             },
             {
               value: "owner",
-              label: "Andy's phone",
+              label: "Owner phone",
               meta: state.mobile_notification_targets?.owner
                 ? "Notify only the configured owner phone."
                 : "Owner incoming-call notification is not configured.",
             },
             {
               value: "partner",
-              label: "Vicky's phone",
+              label: "Partner phone",
               meta: state.mobile_notification_targets?.partner
                 ? "Notify only the configured partner phone."
                 : "Partner incoming-call notification is not configured.",
@@ -6822,6 +6822,41 @@
         "p",
         "muted-copy",
         "Android creates each channel on its first notification. Configure BooMyers Telephone's sound on-device; the Silent Test channel must be set to silent. An audio file in Home Assistant is not automatically an Android notification sound.",
+      ),
+    );
+    const ringtoneGuide = node("details", "production-drawer");
+    ringtoneGuide.append(
+      node("summary", "", "Android ringtone setup"),
+      node(
+        "p",
+        "body-copy",
+        "What to do next: Set Home Assistant's battery use to Unrestricted on your phone. Download the ringtone and copy it to the phone's Notifications or Ringtones folder.",
+      ),
+      node(
+        "p",
+        "body-copy",
+        "Send an ordinary incoming-call notification and decline it without answering to create its Android channel. In Home Assistant's Android notification settings, choose the twin-bell sound and vibration for that channel. Android controls notification permission and sound; delivery and background behaviour still need testing on your phone.",
+      ),
+    );
+    notification.append(
+      button(
+        "Download Mobile Ringtone",
+        "button-secondary button-wide",
+        () => downloadFile(
+          "api/boomyers/mobile-ringtone.wav",
+          "boomyers-mobile-ringtone.wav",
+          "Check the twin-bell recording in the Sound Archive is enabled and approved, or replace it if damaged.",
+        ),
+      ),
+      ringtoneGuide,
+      reportActionRow(
+        button(
+          "Download Ringtone Report",
+          "button-secondary button-wide",
+          () => downloadFile("api/boomyers/mobile-ringtone/report", "boomyers-ringtone-report.txt"),
+        ),
+        "api/boomyers/mobile-ringtone/report",
+        "Mobile Ringtone Report",
       ),
     );
     app.append(notification);
@@ -6937,7 +6972,7 @@
     await downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
   }
 
-  async function downloadFile(path, filename) {
+  async function downloadFile(path, filename, nextAction = "Refresh the page and try again.") {
     try {
       const response = await fetch(path, {
         cache: "no-store",
@@ -6945,7 +6980,7 @@
       });
       if (!response.ok) {
         throw new Error(
-          `The download failed (HTTP ${response.status}). Refresh the page and try again.`,
+          `The download failed (HTTP ${response.status}). What to do next: ${nextAction}`,
         );
       }
       const responseBlob = await response.blob();

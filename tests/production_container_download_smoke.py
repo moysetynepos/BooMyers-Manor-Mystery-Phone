@@ -7,6 +7,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import wave
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -56,6 +57,12 @@ def main():
             seed=False,
             low_space_min_bytes=0,
         )
+        library.add_recording(
+            "shared.ringtone.rotary_twin_bell",
+            prepared_fixture.rotary_twin_bell_wav(),
+            "twin-bell.wav",
+            audio_library._offline_ringtone_metadata(),
+        )
         engine = EngineStub(root_path)
         engine.MEDIA_DIR = str(media_path)
         server = audio_management.create_server(
@@ -69,6 +76,25 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            status, headers, ringtone = request(
+                server, "/api/boomyers/mobile-ringtone.wav"
+            )
+            assert status == 200
+            assert headers.get_content_type() == "audio/wav"
+            assert "boomyers-mobile-ringtone.wav" in headers["Content-Disposition"]
+            assert headers["Cache-Control"] == "no-store"
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            with wave.open(io.BytesIO(ringtone), "rb") as audio:
+                assert audio.getnchannels() == 1
+                assert audio.getsampwidth() == 2
+                assert 16 <= audio.getnframes() / audio.getframerate() <= 20.5
+            status, _, _ = request(
+                server,
+                "/api/boomyers/mobile-ringtone.wav",
+                authenticated_ingress=False,
+            )
+            assert status == 403
+
             temporary_directories = []
             real_temporary_directory = tempfile.TemporaryDirectory
 

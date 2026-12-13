@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.45
+
+- Add a downloadable twin-bell mobile ringtone and Android setup guidance.
+
 ## 0.1.44
 
 - Restore authenticated mobile downloads and one-tap report copying, and improve spacing above the review bar.

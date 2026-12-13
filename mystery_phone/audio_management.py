@@ -1891,11 +1891,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         usage_counts = self.server.lyria_presets._usage_counts()
         results = []
         for asset in self.server.library.list_assets():
-            if (
-                asset["id"] == "shared.ringtone.rotary_twin_bell"
-                and asset.get("owner_supplied") is False
-            ):
-                continue
             approval_status = asset.get("technical_metadata", {}).get(
                 "approval_status"
             )
@@ -2375,6 +2370,115 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     503, "The local telephone ringtone could not be synthesized."
                 )
             return self._send_bytes(200, content, "audio/wav")
+        if path == "/api/boomyers/mobile-ringtone.wav":
+            report_path = (
+                Path(
+                    getattr(
+                        self.server.engine,
+                        "BASE_DIR",
+                        self.server.library.root.parent,
+                    )
+                )
+                / "test-results" / "mobile-ringtone" / "latest.txt"
+            )
+            timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                content = self.server.library.mobile_ringtone_wav()
+            except (AudioLibraryError, OSError, ValueError) as error:
+                LOG.warning(
+                    "Mobile ringtone preparation failed stage=local_audio error_type=%s.",
+                    type(error).__name__,
+                )
+                report_saved = False
+                try:
+                    prepared_adventures._write_atomic(
+                        report_path,
+                        (
+                            "Mobile ringtone preparation: failed\n"
+                            f"Time (UTC): {timestamp}\n"
+                            "Stage: local recording validation\n"
+                            "Expected: enabled, approved, complete twin-bell audio\n"
+                            f"Actual: {str(error) if isinstance(error, AudioLibraryError) else 'local processing error'}\n"
+                            f"Failure type: {type(error).__name__}\n"
+                            "What to do next: Check that the twin-bell recording "
+                            "in the Sound Archive is enabled and approved, or replace "
+                            "a damaged recording, then try again.\n"
+                        ).encode("utf-8"),
+                    )
+                    report_saved = True
+                except OSError as report_error:
+                    LOG.error(
+                        "Mobile ringtone report could not be saved error_type=%s.",
+                        type(report_error).__name__,
+                    )
+                return self._send_error(
+                    503,
+                    (
+                        "The mobile ringtone could not be prepared."
+                        if report_saved
+                        else "The mobile ringtone and its local report could not be prepared."
+                    ),
+                    code="mobile_ringtone_unavailable",
+                    next_action=(
+                        "Check the twin-bell recording in the Sound Archive is enabled "
+                        "and approved, or replace a damaged recording, then try again."
+                    ),
+                    stage="local_audio",
+                )
+            try:
+                prepared_adventures._write_atomic(
+                    report_path,
+                    (
+                        "Mobile ringtone preparation: successful\n"
+                        f"Time (UTC): {timestamp}\n"
+                        "Stage: WAV rendering and validation\n"
+                        "Source: enabled, approved local twin-bell recording\n"
+                        "What to do next: Copy the downloaded file to the phone "
+                        "and choose it in Android notification settings.\n"
+                    ).encode("utf-8"),
+                )
+            except OSError as error:
+                LOG.error(
+                    "Mobile ringtone report could not be saved error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The ringtone was prepared, but its local report could not be saved.",
+                    code="mobile_ringtone_report_unavailable",
+                    next_action="Check the add-on's storage and try the download again.",
+                )
+            return self._send_download(
+                content, "audio/wav", "boomyers-mobile-ringtone.wav"
+            )
+        if path == "/api/boomyers/mobile-ringtone/report":
+            report_path = (
+                Path(
+                    getattr(
+                        self.server.engine,
+                        "BASE_DIR",
+                        self.server.library.root.parent,
+                    )
+                )
+                / "test-results" / "mobile-ringtone" / "latest.txt"
+            )
+            try:
+                report = report_path.read_bytes()
+            except FileNotFoundError:
+                return self._send_error(
+                    404,
+                    "There is no ringtone report yet.",
+                    next_action="Try Download Mobile Ringtone first.",
+                )
+            except OSError:
+                return self._send_error(
+                    503,
+                    "The ringtone report could not be read.",
+                    next_action="Check the add-on's storage and try again.",
+                )
+            return self._send_download(
+                report, "text/plain; charset=utf-8", "boomyers-ringtone-report.txt"
+            )
         if path == "/api/boomyers/christmas/readiness":
             application = self._mobile_application()
             if application is None:
@@ -3279,11 +3383,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             asset_id, audio_kind = match.groups()
             asset = self.server.library.get_asset(asset_id)
             if not asset:
-                return self._send_error(404, "Recording not found.")
-            if (
-                asset_id == "shared.ringtone.rotary_twin_bell"
-                and asset.get("owner_supplied") is False
-            ):
                 return self._send_error(404, "Recording not found.")
             if not audio_kind:
                 try:

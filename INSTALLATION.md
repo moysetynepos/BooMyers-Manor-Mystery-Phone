@@ -363,6 +363,15 @@ Before enabling it:
    setting; BooMyers cannot override notification permission, sound controls,
    Do Not Disturb, or battery/background policy.
 
+The Control Room's **Download Mobile Ringtone** prepares a looping WAV from
+the enabled, approved twin-bell recording in the Sound Archive. If it is
+disabled or damaged, check the recording in the archive and use **Download
+Ringtone Report** for local diagnostics. Copy the file to the phone's
+Notifications or Ringtones folder, then select it in Android's notification
+channel settings. Set the Home Assistant app's battery use to Unrestricted;
+Android channel settings and actual background delivery still require testing
+on the phone.
+
 No Answer or Decline notification buttons are included; notification tapping
 opens the themed screen and requires an explicit in-app choice. No full-screen
 intent, Do Not Disturb bypass, or unsupported native-phone behavior is used.

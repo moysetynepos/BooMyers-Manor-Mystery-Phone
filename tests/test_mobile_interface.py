@@ -1,6 +1,8 @@
 import hashlib
+import io
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -247,6 +249,101 @@ class SoundArchiveIngressTests(unittest.TestCase):
         with urlopen(request, timeout=15) as response:
             body = response.read()
             return response.status, body, response.headers
+
+    def _add_ringtone(self):
+        return self.library.get_asset("shared.ringtone.rotary_twin_bell")
+
+    def test_mobile_ringtone_download_has_local_audio_cadence_and_safe_headers(self):
+        self._add_ringtone()
+        status, content, headers = self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "audio/wav")
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="boomyers-mobile-ringtone.wav"',
+        )
+        self.assertEqual(int(headers["Content-Length"]), len(content))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        with wave.open(io.BytesIO(content), "rb") as ringtone:
+            self.assertEqual((ringtone.getnchannels(), ringtone.getsampwidth()), (1, 2))
+            rate = ringtone.getframerate()
+            self.assertEqual(rate, 8000)
+            self.assertGreaterEqual(ringtone.getnframes() / rate, 16)
+            self.assertLessEqual(ringtone.getnframes() / rate, 20.5)
+            samples = [
+                value for (value,) in struct.iter_unpack(
+                    "<h", ringtone.readframes(ringtone.getnframes())
+                )
+            ]
+        zero_runs = []
+        run = 0
+        for sample in samples:
+            if sample == 0:
+                run += 1
+            elif run:
+                zero_runs.append(run)
+                run = 0
+        zero_runs.append(run)
+        self.assertGreaterEqual(sum(run >= rate * 1.7 for run in zero_runs), 5)
+        self.assertGreater(max(abs(sample) for sample in samples), 1000)
+        report = self.root / "test-results" / "mobile-ringtone" / "latest.txt"
+        self.assertIn("successful", report.read_text(encoding="utf-8"))
+        status, content, headers = self._get("/api/boomyers/mobile-ringtone/report")
+        self.assertEqual(status, 200)
+        self.assertIn("successful", content.decode("utf-8"))
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="boomyers-ringtone-report.txt"',
+        )
+
+    def test_mobile_ringtone_download_fails_closed_for_missing_disabled_and_bad_audio(self):
+        path = "/api/boomyers/mobile-ringtone.wav"
+        get_asset = self.library.get_asset
+        with patch.object(
+            self.library,
+            "get_asset",
+            side_effect=lambda asset_id: (
+                None if asset_id == "shared.ringtone.rotary_twin_bell"
+                else get_asset(asset_id)
+            ),
+        ):
+            with self.assertRaises(HTTPError) as missing:
+                self._get(path)
+        self.assertEqual(missing.exception.code, 503)
+        self.assertEqual(json.loads(missing.exception.read())["code"], "mobile_ringtone_unavailable")
+        report = self.root / "test-results" / "mobile-ringtone" / "latest.txt"
+        self.assertIn("failed", report.read_text(encoding="utf-8"))
+
+        asset = self._add_ringtone()
+        self.library.disable_asset(asset["id"], asset["metadata_revision"])
+        with self.assertRaises(HTTPError) as disabled:
+            self._get(path)
+        self.assertEqual(disabled.exception.code, 503)
+
+        self.library.update_metadata(asset["id"], {"enabled": True})
+        asset = self.library.get_asset(asset["id"])
+        self.library._safe_path(asset["telephone_file_reference"]).write_bytes(
+            b"not a valid WAV file" * 4
+        )
+        with self.assertRaises(HTTPError) as damaged:
+            self._get(path)
+        self.assertEqual(damaged.exception.code, 503)
+        self.assertIn("failed", report.read_text(encoding="utf-8"))
+
+    def test_mobile_ringtone_reports_a_failed_report_write(self):
+        self._get("/api/boomyers/mobile-ringtone.wav")
+        with patch.object(
+            audio_management.prepared_adventures,
+            "_write_atomic",
+            side_effect=OSError("private storage detail"),
+        ):
+            with self.assertRaises(HTTPError) as failed:
+                self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(failed.exception.code, 503)
+        body = json.loads(failed.exception.read())
+        self.assertEqual(body["code"], "mobile_ringtone_report_unavailable")
+        self.assertNotIn("private storage detail", json.dumps(body))
 
     def test_sound_archive_page_load_get_burst_completes_through_ingress(self):
         status, collection_body, _ = self._get(

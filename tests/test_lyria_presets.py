@@ -463,7 +463,7 @@ class OfflineFoleyTests(unittest.TestCase):
             True,
         )
 
-    def test_system_ringtone_is_removed_from_archive_and_paid_foley_api_is_disabled(self):
+    def test_system_ringtone_is_available_and_paid_foley_api_is_disabled(self):
         self.library.add_recording(
             RINGTONE_ID,
             _wav(8000, 3.0),
@@ -475,7 +475,7 @@ class OfflineFoleyTests(unittest.TestCase):
             "/api/audio-library/recordings",
         )
         self.assertEqual(status, 200)
-        self.assertNotIn(
+        self.assertIn(
             RINGTONE_ID,
             {asset["id"] for asset in json.loads(content)},
         )
@@ -483,7 +483,7 @@ class OfflineFoleyTests(unittest.TestCase):
             "GET",
             f"/api/assets/{RINGTONE_ID}",
         )
-        self.assertEqual(status, 404)
+        self.assertEqual(status, 200)
 
         with patch.object(
             audio_management.GeminiAudioProvider,
