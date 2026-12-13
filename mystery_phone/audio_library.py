@@ -2196,11 +2196,18 @@ class AudioLibrary:
         spoken_text = _bounded_text(
             values["spoken_text"], "Phrase spoken text", 800, required=True
         )
+        raw_direction = values["performance_direction"]
+        if (
+            isinstance(raw_direction, str)
+            and len(raw_direction.strip()) > 2000
+        ):
+            raise AudioLibraryError(
+                "Phrase performance direction must contain no more than 2,000 characters."
+            )
         performance_direction = _bounded_text(
-            values["performance_direction"],
+            raw_direction,
             "Phrase performance direction",
-            500,
-            required=True,
+            2000,
         )
         if phrase_slot not in VOICE_PHRASE_SLOTS:
             raise AudioLibraryError("Choose a supported reusable voice phrase slot.")
@@ -2213,8 +2220,14 @@ class AudioLibrary:
             raise AudioLibraryError(
                 "Choose generic scope or an active canonical theme."
             )
-        if role not in {"operator", "character"}:
-            raise AudioLibraryError("Phrase role must be operator or character.")
+        if role not in {"operator", "character", "narrator"}:
+            raise AudioLibraryError(
+                "Phrase role must be operator, character, or narrator."
+            )
+        if role == "operator" and not performance_direction:
+            raise AudioLibraryError(
+                "Operator phrases require a performance direction."
+            )
         if tts_model not in VOICE_PHRASE_MODELS:
             raise AudioLibraryError("Choose one of the supported Gemini 3.8 TTS models.")
         if role == "operator":
@@ -2239,7 +2252,7 @@ class AudioLibrary:
             f"operator.{phrase_slot}.{scope_segment}.{slug}"
             if role == "operator"
             else (
-                f"character.{character_id}.{phrase_slot}."
+                f"{role}.{character_id}.{phrase_slot}."
                 f"{scope_segment}.{slug}"
             )
         )

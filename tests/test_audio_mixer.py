@@ -117,6 +117,44 @@ class AuthoredScriptMixerTests(unittest.TestCase):
             self.assertAlmostEqual(rendered.getnframes() / 24000, 1.325, places=3)
         self.assertEqual(diagnostics["turn_gap_ms"], 475)
 
+    def test_expressive_whisper_bark_and_shrill_mix_keeps_levels_and_peak_safe(self):
+        seconds = 0.35
+        turns = [
+            {
+                "audio": _wav(seconds, amplitude=200),
+                "speaker_id": "mara",
+                "role": "character",
+                "voice_id": "Achernar",
+                "performance_direction": "A near-whisper.",
+            },
+            {
+                "audio": _wav(seconds, frequency=350, amplitude=32000),
+                "speaker_id": "mara",
+                "role": "character",
+                "voice_id": "Achernar",
+                "performance_direction": "A forceful bark.",
+            },
+            {
+                "audio": _wav(seconds, frequency=2800, amplitude=12000),
+                "speaker_id": "mara",
+                "role": "character",
+                "voice_id": "Achernar",
+                "performance_direction": "A shrill comic delivery.",
+            },
+        ]
+
+        output = mix_authored_script(turns, turn_gap_ms=0)
+
+        frames_per_turn = round(seconds * MASTER_SAMPLE_RATE)
+        samples = _read_samples(output)
+        whisper_rms = _rms(samples[:frames_per_turn])
+        bark_rms = _rms(samples[frames_per_turn:2 * frames_per_turn])
+        shrill_rms = _rms(samples[2 * frames_per_turn:3 * frames_per_turn])
+        self.assertGreater(whisper_rms, 16)
+        self.assertGreater(bark_rms, shrill_rms)
+        self.assertGreater(shrill_rms, whisper_rms)
+        self.assertLess(max(abs(sample) for sample in samples), 32767)
+
     def test_ambience_loops_with_equal_power_crossfade_and_is_ducked(self):
         diagnostics = {}
         output = mix_authored_script(

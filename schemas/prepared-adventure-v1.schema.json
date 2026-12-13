@@ -119,7 +119,7 @@
           },
           "performance_direction": {
             "type": "string",
-            "maxLength": 500
+            "maxLength": 2000
           },
           "voice_id": {
             "type": "string",
@@ -319,7 +319,7 @@
               "direction": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 240
+                "maxLength": 2000
               },
               "voice_effect": {
                 "enum": [

@@ -1065,7 +1065,7 @@ def mix_authored_script(
             "speaker_id": str(turn.get("speaker_id", ""))[:80],
             "role": str(turn.get("role", ""))[:32],
             "voice_id": str(turn.get("voice_id", ""))[:80],
-            "performance_direction": str(turn.get("performance_direction", ""))[:500],
+            "performance_direction": str(turn.get("performance_direction", ""))[:2000],
             "voice_effect": voice_effect,
         })
         if pending_underlays:

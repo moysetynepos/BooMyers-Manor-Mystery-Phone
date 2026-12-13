@@ -28,6 +28,7 @@ if __package__:
         LYRIA_MODELS,
         MockAudioProvider,
         ProviderAudioError,
+        render_tts_prompt,
         TTS_MODELS,
     )
 else:
@@ -43,6 +44,7 @@ else:
         LYRIA_MODELS,
         MockAudioProvider,
         ProviderAudioError,
+        render_tts_prompt,
         TTS_MODELS,
     )
 
@@ -69,10 +71,8 @@ DEFAULT_OPERATOR_PERFORMANCE_DIRECTION = (
     "Authentic 1930s/1940s British GPO switchboard Received Pronunciation; "
     "warm, composed, crisp diction, with a polite vintage switchboard cadence."
 )
-DEFAULT_CHARACTER_PHRASE_DIRECTION = (
-    "Clear, natural dialogue with crisp diction and pacing suited to an "
-    "8 kHz telephone line."
-)
+MAX_PERFORMANCE_DIRECTION_CHARS = 2000
+MAX_SCENE_DIRECTION_CHARS = 1000
 VOICE_REUSE_MODES = {
     "pre_recorded_only",
     "mix",
@@ -124,6 +124,88 @@ MUSIC_DURATION_RANGES = {
     "failure_closing": (3.0, 10.0),
 }
 _WORKER_GUARD = threading.Lock()
+
+
+def _without_operator_direction(direction, role):
+    direction = direction.strip()
+    if role == "operator":
+        return direction
+    if direction.startswith(DEFAULT_OPERATOR_PERFORMANCE_DIRECTION):
+        return direction[len(DEFAULT_OPERATOR_PERFORMANCE_DIRECTION):].lstrip(
+            " \t\r\n;,.:"
+        )
+    return direction
+
+
+def _turn_tts_direction(turn):
+    base_direction = turn.get("performance_direction", "")
+    scene_direction = turn.get("direction", "")
+    if not scene_direction:
+        return base_direction
+    scene_section = f"Scene / Line Delivery:\n{scene_direction}"
+    return (
+        f"{base_direction}\n\n{scene_section}"
+        if base_direction
+        else scene_section
+    )
+
+
+def _merge_review_dismissals(path, job):
+    dismissed_values = job.get("dismissed_review_asset_ids", [])
+    if not isinstance(dismissed_values, list) or any(
+        not isinstance(asset_id, str)
+        or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+        for asset_id in dismissed_values
+    ):
+        raise BatchProductionError(
+            "review_queue_checkpoint_invalid",
+            "The review-queue dismissal list is invalid.",
+            stage="review_queue",
+        )
+    dismissed = set(dismissed_values)
+    if path.exists():
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raise BatchProductionError(
+                "review_queue_checkpoint_invalid",
+                "The saved review-queue state could not be verified.",
+                stage="review_queue",
+                next_action=(
+                    "Keep The Sound Archive unchanged, download the Support "
+                    "Report, and restore the saved batch checkpoint before "
+                    "reviewing these recordings."
+                ),
+            ) from None
+        if not isinstance(current, dict) or current.get("job_id") != job.get("job_id"):
+            raise BatchProductionError(
+                "review_queue_checkpoint_invalid",
+                "The saved review-queue state does not match this batch.",
+                stage="review_queue",
+            )
+        current_dismissed = current.get("dismissed_review_asset_ids", [])
+        if not isinstance(current_dismissed, list) or any(
+            not isinstance(asset_id, str)
+            or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+            for asset_id in current_dismissed
+        ):
+            raise BatchProductionError(
+                "review_queue_checkpoint_invalid",
+                "The saved review-queue dismissal list is invalid.",
+                stage="review_queue",
+            )
+        dismissed.update(current_dismissed)
+    if any(
+        not isinstance(asset_id, str)
+        or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+        for asset_id in dismissed
+    ):
+        raise BatchProductionError(
+            "review_queue_checkpoint_invalid",
+            "The review-queue dismissal list contains an invalid recording ID.",
+            stage="review_queue",
+        )
+    job["dismissed_review_asset_ids"] = sorted(dismissed)
 
 
 def _batch_next_action(code):
@@ -442,12 +524,24 @@ def _character_table(adventure):
     directions = {}
     for entry in direction_entries or []:
         if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("direction"), str)
+            and len(entry["direction"].strip()) > MAX_PERFORMANCE_DIRECTION_CHARS
+        ):
+            raise BatchProductionError(
+                "character_direction_invalid",
+                (
+                    "A per-character voice direction may contain no more "
+                    f"than {MAX_PERFORMANCE_DIRECTION_CHARS:,} characters."
+                ),
+            )
+        if (
             not isinstance(entry, dict)
             or not isinstance(entry.get("speaker"), str)
             or not entry["speaker"].strip()
             or not isinstance(entry.get("direction"), str)
             or not entry["direction"].strip()
-            or len(entry["direction"]) > 500
+            or len(entry["direction"].strip()) > MAX_PERFORMANCE_DIRECTION_CHARS
         ):
             raise BatchProductionError(
                 "character_direction_invalid",
@@ -500,6 +594,25 @@ def _character_table(adventure):
             if "voice_effect" in direction_entry:
                 character["voice_effect"] = direction_entry["voice_effect"]
         role = character.get("role")
+        raw_performance_direction = character.get("performance_direction")
+        if (
+            isinstance(raw_performance_direction, str)
+            and len(raw_performance_direction) > MAX_PERFORMANCE_DIRECTION_CHARS
+        ):
+            raise BatchProductionError(
+                "character_direction_invalid",
+                (
+                    "A character performance direction may contain no more "
+                    f"than {MAX_PERFORMANCE_DIRECTION_CHARS:,} characters."
+                ),
+            )
+        if role != "operator" and isinstance(
+            character.get("performance_direction"), str
+        ):
+            character["performance_direction"] = _without_operator_direction(
+                character["performance_direction"],
+                role,
+            )
         voice = character.get("voice_id")
         if (
             not isinstance(character_id, str)
@@ -510,7 +623,8 @@ def _character_table(adventure):
             or not voice.strip()
             or len(voice) > 120
             or not isinstance(character.get("performance_direction"), str)
-            or len(character.get("performance_direction", "")) > 500
+            or len(character.get("performance_direction", ""))
+            > MAX_PERFORMANCE_DIRECTION_CHARS
         ):
             raise BatchProductionError(
                 "character_invalid",
@@ -651,6 +765,7 @@ def _case_script(adventure, production, required_events):
         *,
         field="authored dialogue",
         voice_effect=None,
+        direction="",
     ):
         if isinstance(speaker, str):
             matches = [
@@ -670,12 +785,24 @@ def _case_script(adventure, production, required_events):
                 f"{field}.text must contain 1 to 4000 characters.",
                 details={"field": f"{field}.text"},
             )
+        if (
+            not isinstance(direction, str)
+            or len(direction.strip()) > MAX_SCENE_DIRECTION_CHARS
+        ):
+            raise BatchProductionError(
+                "event_direction_invalid",
+                (
+                    f"{field}.direction must contain no more than "
+                    f"{MAX_SCENE_DIRECTION_CHARS} characters."
+                ),
+                details={"field": f"{field}.direction"},
+            )
         selected_voice_effect = (
             speaker.get("voice_effect", "none")
             if voice_effect is None
             else voice_effect
         )
-        return {
+        result = {
             "speaker_id": speaker["id"],
             "role": speaker["role"],
             "voice_id": speaker["voice_id"],
@@ -683,6 +810,9 @@ def _case_script(adventure, production, required_events):
             "voice_effect": selected_voice_effect,
             "text": text.strip(),
         }
+        if direction.strip():
+            result["direction"] = direction.strip()
+        return result
 
     def inline_sfx(item):
         allowed = {
@@ -807,7 +937,8 @@ def _case_script(adventure, production, required_events):
                         ) from error
                 elif (
                     {"speaker", "text"}.issubset(item)
-                    and set(item) <= {"speaker", "text", "voice_effect"}
+                    and set(item)
+                    <= {"speaker", "text", "voice_effect", "direction"}
                 ):
                     voice_effect = None
                     if "voice_effect" in item:
@@ -821,6 +952,7 @@ def _case_script(adventure, production, required_events):
                             item.get("text"),
                             field=turn_field,
                             voice_effect=voice_effect,
+                            direction=item.get("direction", ""),
                         )
                     )
                 else:
@@ -1004,7 +1136,7 @@ def _normalize_phrase_slot_requests(
             not isinstance(slot, str)
             or slot not in audio_library.VOICE_PHRASE_SLOTS
             or not isinstance(role, str)
-            or role not in {"operator", "character"}
+            or role not in {"operator", "character", "narrator"}
             or type(prefer_theme) is not bool
         ):
             raise BatchProductionError(
@@ -1046,7 +1178,10 @@ def _normalize_phrase_slot_requests(
                 continue
             if character_id and turn.get("speaker_id") != character_id:
                 continue
-            if role == "character" and turn.get("speaker_id") not in character_ids:
+            if (
+                role in {"character", "narrator"}
+                and turn.get("speaker_id") not in character_ids
+            ):
                 continue
             matching.append(index)
         if not matching:
@@ -1686,7 +1821,11 @@ class BatchProducer:
                 or asset.get("theme_scope") != "generic"
                 and asset.get("theme_scope")
                 not in active_theme_ids
-                or asset.get("role") not in {"operator", "character"}
+                or asset.get("role") not in {
+                    "operator",
+                    "character",
+                    "narrator",
+                }
                 or not self.library.is_revision_available(
                     asset["id"],
                     asset.get("revision"),
@@ -1694,7 +1833,7 @@ class BatchProducer:
             ):
                 continue
             if (
-                asset.get("role") == "character"
+                asset.get("role") in {"character", "narrator"}
                 and asset.get("character_id") not in story_character_ids
             ):
                 continue
@@ -1742,7 +1881,7 @@ class BatchProducer:
                 or asset.get("role") != slot_request["role"]
                 or asset.get("voice_id") != turn.get("voice_id")
                 or (
-                    slot_request["role"] == "character"
+                    slot_request["role"] in {"character", "narrator"}
                     and (
                         asset.get("character_id") != character_id
                         or character_id != slot_request["character_id"]
@@ -3128,17 +3267,21 @@ class BatchProducer:
             if not isinstance(role, str) or role not in {
                 "operator",
                 "character",
+                "narrator",
             }:
                 raise BatchProductionError(
                     "phrase_role_invalid",
-                    f"Phrase {index + 1} role must be operator or character.",
+                    (
+                        f"Phrase {index + 1} role must be operator, character, "
+                        "or narrator."
+                    ),
                     details={"phrase_index": index},
                 )
             if (
                 not isinstance(voice_id, str)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", voice_id)
                 or (role == "operator" and voice_id != "Kore")
-                or (role == "character" and voice_id == "Kore")
+                or (role != "operator" and voice_id == "Kore")
             ):
                 raise BatchProductionError(
                     "phrase_voice_invalid",
@@ -3178,11 +3321,15 @@ class BatchProducer:
             custom_direction = phrase.get("performance_direction", "")
             if (
                 not isinstance(custom_direction, str)
-                or len(custom_direction.strip()) > 300
+                or len(custom_direction.strip()) > MAX_PERFORMANCE_DIRECTION_CHARS
             ):
                 raise BatchProductionError(
                     "phrase_direction_invalid",
-                    f"Phrase {index + 1} performance_direction may contain no more than 300 characters.",
+                    (
+                        f"Phrase {index + 1} performance_direction may contain "
+                        "no more than "
+                        f"{MAX_PERFORMANCE_DIRECTION_CHARS:,} characters."
+                    ),
                     details={"phrase_index": index},
                 )
             model = phrase.get("tts_model", selected_model)
@@ -3195,26 +3342,20 @@ class BatchProducer:
                     f"Phrase {index + 1} selects an unsupported Gemini 3.8 TTS model.",
                     details={"phrase_index": index},
                 )
-            default_direction = (
-                DEFAULT_OPERATOR_PERFORMANCE_DIRECTION
-                if role == "operator"
-                else DEFAULT_CHARACTER_PHRASE_DIRECTION
-            )
-            direction = default_direction
-            if custom_direction.strip():
-                direction = f"{default_direction} {custom_direction.strip()}"
-            if len(direction) > 500:
-                raise BatchProductionError(
-                    "phrase_direction_invalid",
-                    f"Phrase {index + 1} performance direction exceeds 500 characters after applying the safe default.",
-                    details={"phrase_index": index},
-                )
+            direction = _without_operator_direction(custom_direction, role)
+            if role == "operator" and not direction:
+                direction = DEFAULT_OPERATOR_PERFORMANCE_DIRECTION
             scope_segment = "generic" if theme_scope == "generic" else theme_scope
+            asset_prefix = {
+                "operator": "operator",
+                "character": "character",
+                "narrator": "narrator",
+            }[role]
             asset_id = (
                 f"operator.{slot}.{scope_segment}.{slug}"
                 if role == "operator"
                 else (
-                    f"character.{character_id}.{slot}."
+                    f"{asset_prefix}.{character_id}.{slot}."
                     f"{scope_segment}.{slug}"
                 )
             )
@@ -3228,9 +3369,7 @@ class BatchProducer:
                 "display_name": title.strip(),
                 "category": "reusable_speech",
                 "themes": [theme_scope] if theme_scope != "generic" else [],
-                "characters": (
-                    [character_id] if role == "character" else []
-                ),
+                "characters": [character_id] if role != "operator" else [],
                 "description": (
                     "Reusable, telephone-ready voice phrase prepared for "
                     f"the {slot.replace('_', ' ')} slot."
@@ -3279,7 +3418,7 @@ class BatchProducer:
             for asset in all_assets.values()
             if asset.get("enabled") is True
             and asset.get("phrase_slot")
-            and asset.get("role") in {"operator", "character"}
+            and asset.get("role") in {"operator", "character", "narrator"}
         ]
         existing_by_tuple = {}
         for asset in enabled_phrases:
@@ -3523,6 +3662,7 @@ class BatchProducer:
                 "approved_plan_hash": plan_hash,
                 "completed_items": 0,
                 "total_items": len(descriptor["items"]),
+                "dismissed_review_asset_ids": [],
                 "items": [
                     {
                         "phrase_index": item["phrase_index"],
@@ -3609,8 +3749,11 @@ class BatchProducer:
         return job
 
     def _save_phrase_batch_job(self, job):
-        job["updated_at"] = time.time()
-        _atomic_write(self._phrase_job_path(job["job_id"]), _canonical_json(job))
+        with self._phrase_batch_lock:
+            path = self._phrase_job_path(job["job_id"])
+            _merge_review_dismissals(path, job)
+            job["updated_at"] = time.time()
+            _atomic_write(path, _canonical_json(job))
 
     def _public_phrase_batch_job(self, job):
         public_fields = (
@@ -3628,6 +3771,7 @@ class BatchProducer:
             "updated_at",
             "outcome",
             "next_action",
+            "dismissed_review_asset_ids",
         )
         result = {
             field: copy.deepcopy(job.get(field))
@@ -3653,14 +3797,28 @@ class BatchProducer:
                     "enabled",
                     "approval_status",
                     "quality",
+                    "can_approve",
                     "error_code",
                 )
                 if key in item
             }
             for item in job.get("items", [])
         ]
+        dismissed_values = result.get("dismissed_review_asset_ids", [])
+        if not isinstance(dismissed_values, list) or any(
+            not isinstance(asset_id, str)
+            or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+            for asset_id in dismissed_values
+        ):
+            raise BatchProductionError(
+                "review_queue_checkpoint_invalid",
+                "The saved phrase review-queue state is invalid.",
+                stage="phrase_job_read",
+            )
+        dismissed = set(dismissed_values)
         for item in result["items"]:
             asset_id = item.get("asset_id")
+            item["review_dismissed"] = asset_id in dismissed
             asset = (
                 self.library.get_asset(asset_id)
                 if isinstance(asset_id, str) and asset_id
@@ -3696,17 +3854,58 @@ class BatchProducer:
                     ),
                 )
             if asset and asset.get("category") == "reusable_speech":
+                technical = asset.get("technical_metadata", {})
+                if not isinstance(technical, dict):
+                    technical = {}
                 item["enabled"] = asset.get("enabled") is True
                 item["metadata_revision"] = asset.get("metadata_revision")
-                item["approval_status"] = asset.get(
-                    "technical_metadata", {}
-                ).get("approval_status")
+                item["approval_status"] = technical.get("approval_status")
+                quality_details = technical.get("quality", {})
+                if not isinstance(quality_details, dict):
+                    quality_details = {}
+                item["quality"] = copy.deepcopy(quality_details)
+                quality_status = item["quality"].get("status")
+                source_clipped_fraction = item["quality"].get(
+                    "source_clipped_fraction"
+                )
+                quality_is_approvable = (
+                    quality_status == "valid"
+                    or (
+                        isinstance(quality_status, str)
+                        and quality_status.endswith("_review")
+                        and quality_status
+                        not in {
+                            "clipping_review",
+                            "silent_or_near_silent_review",
+                            "failed_review",
+                            "invalid_review",
+                            "unplayable_review",
+                        }
+                    )
+                )
+                if (
+                    isinstance(source_clipped_fraction, (int, float))
+                    and not isinstance(source_clipped_fraction, bool)
+                    and source_clipped_fraction > 0.001
+                ):
+                    quality_is_approvable = False
+                item["can_approve"] = (
+                    technical.get("validation_status") == "valid"
+                    and technical.get("telephone_conversion_status") == "valid"
+                    and technical.get("approval_status") == "needs_review"
+                    and quality_is_approvable
+                )
                 if (
                     item.get("status") == "needs_review"
                     and item["approval_status"] == "approved"
                     and item["enabled"] is True
                 ):
                     item["status"] = "completed"
+                elif (
+                    item["approval_status"] == "approved"
+                    and item["enabled"] is False
+                ):
+                    item["status"] = "disabled"
             if item.get("asset_id") and type(item.get("revision")) is int:
                 item["audio_endpoint"] = (
                     f"api/assets/{item['asset_id']}/telephone"
@@ -3735,6 +3934,22 @@ class BatchProducer:
         except BatchProductionError:
             return None
         return self._public_phrase_batch_job(job)
+
+    def review_phrase_batch_assets(
+        self,
+        job_id,
+        asset_ids,
+        *,
+        action,
+        expected_metadata_revisions=None,
+    ):
+        return self._review_batch_assets(
+            "phrase",
+            job_id,
+            asset_ids,
+            action=action,
+            expected_metadata_revisions=expected_metadata_revisions,
+        )
 
     def list_phrase_batch_jobs(self, limit=10):
         jobs = []
@@ -4238,6 +4453,7 @@ class BatchProducer:
                     "peak_dbfs",
                     "rms_dbfs",
                     "clipped_fraction",
+                    "source_clipped_fraction",
                 )
             },
             "status": (
@@ -5011,6 +5227,7 @@ class BatchProducer:
                 "approved_plan_hash": plan_hash,
                 "completed_items": 0,
                 "total_items": len(descriptor["items"]),
+                "dismissed_review_asset_ids": [],
                 "items": [
                     {
                         "effect_index": item["effect_index"],
@@ -5140,8 +5357,11 @@ class BatchProducer:
         return job
 
     def _save_sfx_batch_job(self, job):
-        job["updated_at"] = time.time()
-        _atomic_write(self._sfx_job_path(job["job_id"]), _canonical_json(job))
+        with self._sfx_batch_lock:
+            path = self._sfx_job_path(job["job_id"])
+            _merge_review_dismissals(path, job)
+            job["updated_at"] = time.time()
+            _atomic_write(path, _canonical_json(job))
 
     def _public_sfx_batch_job(self, job):
         public_fields = (
@@ -5160,6 +5380,7 @@ class BatchProducer:
             "updated_at",
             "outcome",
             "next_action",
+            "dismissed_review_asset_ids",
         )
         result = {
             field: copy.deepcopy(job.get(field))
@@ -5185,14 +5406,28 @@ class BatchProducer:
                     "enabled",
                     "approval_status",
                     "quality",
+                    "can_approve",
                     "error_code",
                 )
                 if key in item
             }
             for item in job.get("items", [])
         ]
+        dismissed_values = result.get("dismissed_review_asset_ids", [])
+        if not isinstance(dismissed_values, list) or any(
+            not isinstance(asset_id, str)
+            or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+            for asset_id in dismissed_values
+        ):
+            raise BatchProductionError(
+                "review_queue_checkpoint_invalid",
+                "The saved sound-effects review-queue state is invalid.",
+                stage="sfx_job_read",
+            )
+        dismissed = set(dismissed_values)
         for item in result["items"]:
             asset_id = item.get("asset_id")
+            item["review_dismissed"] = asset_id in dismissed
             asset = (
                 self.library.get_asset(asset_id)
                 if isinstance(asset_id, str) and asset_id
@@ -5280,6 +5515,358 @@ class BatchProducer:
         except BatchProductionError:
             return None
         return self._public_sfx_batch_job(job)
+
+    def review_sfx_batch_assets(
+        self,
+        job_id,
+        asset_ids,
+        *,
+        action,
+        expected_metadata_revisions=None,
+    ):
+        return self._review_batch_assets(
+            "sfx",
+            job_id,
+            asset_ids,
+            action=action,
+            expected_metadata_revisions=expected_metadata_revisions,
+        )
+
+    def _review_batch_assets(
+        self,
+        batch_kind,
+        job_id,
+        asset_ids,
+        *,
+        action,
+        expected_metadata_revisions=None,
+    ):
+        if batch_kind == "phrase":
+            lock = self._phrase_batch_lock
+            loader = self._load_phrase_batch_job
+            saver = self._save_phrase_batch_job
+            public = self._public_phrase_batch_job
+            category_filter = {"reusable_speech"}
+        elif batch_kind == "sfx":
+            lock = self._sfx_batch_lock
+            loader = self._load_sfx_batch_job
+            saver = self._save_sfx_batch_job
+            public = self._public_sfx_batch_job
+            category_filter = {"sfx", "ambience"}
+        else:
+            raise ValueError("Unsupported batch review type.")
+
+        if action not in {"accept", "disable", "dismiss_deleted"}:
+            raise BatchProductionError(
+                "review_action_invalid",
+                "Choose Accept, Disable, or confirm that a deleted recording is missing.",
+                stage="review_queue",
+            )
+        if (
+            not isinstance(asset_ids, list)
+            or not asset_ids
+            or len(asset_ids) > MAX_VOICE_PHRASES_PER_BATCH
+            or any(
+                not isinstance(asset_id, str)
+                or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+                for asset_id in asset_ids
+            )
+            or len(asset_ids) != len(set(asset_ids))
+        ):
+            raise BatchProductionError(
+                "review_asset_ids_invalid",
+                "Select one to 40 distinct saved recording IDs from this batch.",
+                stage="review_queue",
+            )
+        expected_metadata_revisions = expected_metadata_revisions or {}
+        if action != "dismiss_deleted" and (
+            not isinstance(expected_metadata_revisions, dict)
+            or set(expected_metadata_revisions) != set(asset_ids)
+            or any(
+                type(revision) is not int or revision < 1
+                for revision in expected_metadata_revisions.values()
+            )
+        ):
+            raise BatchProductionError(
+                "review_revisions_invalid",
+                "Refresh the batch before acting; each selected recording needs its current metadata revision.",
+                stage="review_queue",
+            )
+
+        with lock:
+            job = loader(job_id)
+            batch_items = job.get("items")
+            if not isinstance(batch_items, list):
+                raise BatchProductionError(
+                    "review_queue_checkpoint_invalid",
+                    "The saved batch has no reviewable recording list.",
+                    stage="review_queue",
+                )
+            item_by_id = {
+                item.get("asset_id"): item
+                for item in batch_items
+                if isinstance(item, dict)
+                and isinstance(item.get("asset_id"), str)
+            }
+            if any(asset_id not in item_by_id for asset_id in asset_ids):
+                raise BatchProductionError(
+                    "review_asset_not_in_job",
+                    "One or more selected recordings do not belong to this batch.",
+                    stage="review_queue",
+                )
+
+            dismissed_values = job.get("dismissed_review_asset_ids", [])
+            if not isinstance(dismissed_values, list) or any(
+                not isinstance(asset_id, str)
+                or not audio_library.ASSET_ID_PATTERN.fullmatch(asset_id)
+                for asset_id in dismissed_values
+            ):
+                raise BatchProductionError(
+                    "review_queue_checkpoint_invalid",
+                    "The saved review-queue dismissal list is invalid.",
+                    stage="review_queue",
+                )
+            dismissed = set(dismissed_values)
+            results = []
+            for asset_id in asset_ids:
+                item = item_by_id[asset_id]
+                result = {
+                    "asset_id": asset_id,
+                    "title": item.get("title", "Recording"),
+                    "status": "skipped",
+                }
+                try:
+                    asset = self.library.get_asset(asset_id)
+                except (audio_library.AudioLibraryError, OSError):
+                    raise BatchProductionError(
+                        "review_archive_unavailable",
+                        "The Sound Archive could not be verified, so no review action was completed.",
+                        stage="review_queue",
+                        next_action=(
+                            "Keep the Sound Archive unchanged, refresh the batch, "
+                            "and check the Support Report before retrying."
+                        ),
+                    ) from None
+                if action == "dismiss_deleted":
+                    if asset is None:
+                        dismissed.add(asset_id)
+                        result.update({
+                            "status": "completed",
+                            "message": (
+                                "The recording was permanently deleted and "
+                                "removed from this review list."
+                            ),
+                        })
+                    else:
+                        result["message"] = (
+                            "The recording is still in The Sound Archive, so "
+                            "it was not cleared from this review list."
+                        )
+                    results.append(result)
+                    continue
+                if asset is None:
+                    result["message"] = (
+                        "This recording is not saved in The Sound Archive; it "
+                        "was kept in the review list."
+                    )
+                    results.append(result)
+                    continue
+                if asset.get("category") not in category_filter:
+                    result["message"] = (
+                        "This recording no longer matches the batch type; "
+                        "refresh the batch before taking action."
+                    )
+                    results.append(result)
+                    continue
+                expected_revision = expected_metadata_revisions[asset_id]
+                if asset.get("metadata_revision") != expected_revision:
+                    result["message"] = (
+                        "This recording changed in The Sound Archive; refresh "
+                        "the batch before taking action."
+                    )
+                    results.append(result)
+                    continue
+                technical = asset.get("technical_metadata", {})
+                approval_status = (
+                    technical.get("approval_status")
+                    if isinstance(technical, dict)
+                    else None
+                )
+                if action == "disable":
+                    try:
+                        disabled = (
+                            asset
+                            if asset.get("enabled") is False
+                            else self.library.disable_asset(
+                                asset_id,
+                                expected_metadata_revision=expected_revision,
+                            )
+                        )
+                    except audio_library.AudioLibraryConflict as error:
+                        result["message"] = str(error)
+                    except (audio_library.AudioLibraryError, OSError):
+                        result["message"] = (
+                            "The Sound Archive could not safely disable this "
+                            "recording. Refresh it and try again."
+                        )
+                    else:
+                        if disabled.get("enabled") is False:
+                            dismissed.add(asset_id)
+                            result.update({
+                                "status": "completed",
+                                "message": (
+                                    "Disabled and removed from this review list. "
+                                    "It remains safely disabled in The Sound Archive."
+                                ),
+                            })
+                        else:
+                            result["message"] = (
+                                "The Sound Archive did not confirm that this "
+                                "recording was disabled."
+                            )
+                    results.append(result)
+                    continue
+
+                quality = (
+                    technical.get("quality", {})
+                    if isinstance(technical, dict)
+                    else {}
+                )
+                quality_status = (
+                    quality.get("status")
+                    if isinstance(quality, dict)
+                    else None
+                )
+                source_clipped_fraction = (
+                    quality.get("source_clipped_fraction")
+                    if isinstance(quality, dict)
+                    else None
+                )
+                hard_quality_failure = (
+                    quality_status
+                    in {
+                        "clipping",
+                        "clipping_review",
+                        "silent_or_near_silent",
+                        "silent_or_near_silent_review",
+                        "failed",
+                        "failed_review",
+                        "invalid",
+                        "invalid_review",
+                        "unplayable",
+                        "unplayable_review",
+                    }
+                    or (
+                        isinstance(source_clipped_fraction, (int, float))
+                        and not isinstance(source_clipped_fraction, bool)
+                        and source_clipped_fraction > 0.001
+                    )
+                )
+                if hard_quality_failure:
+                    result["message"] = (
+                        "This recording failed clipping, silence, or other "
+                        "hard quality checks; it was kept in the list for "
+                        "deletion or retry."
+                    )
+                    results.append(result)
+                    continue
+                if asset.get("enabled") is True and approval_status == "approved":
+                    dismissed.add(asset_id)
+                    result.update({
+                        "status": "completed",
+                        "message": (
+                            "Already approved and enabled; removed from this "
+                            "review list and left enabled in The Sound Archive."
+                        ),
+                    })
+                    results.append(result)
+                    continue
+                if approval_status != "needs_review":
+                    result["message"] = (
+                        "This recording is not eligible for approval; it was "
+                        "kept in the review list."
+                    )
+                    results.append(result)
+                    continue
+                try:
+                    approved = self.library.approve_asset(
+                        asset_id,
+                        expected_metadata_revision=expected_revision,
+                    )
+                except audio_library.AudioLibraryConflict as error:
+                    result["message"] = str(error)
+                except (audio_library.AudioLibraryError, OSError):
+                    result["message"] = (
+                        "This recording did not pass the Sound Archive approval "
+                        "checks; it was kept in the list for deletion or retry."
+                    )
+                else:
+                    if (
+                        approved.get("enabled") is True
+                        and approved.get("technical_metadata", {}).get(
+                            "approval_status"
+                        ) == "approved"
+                    ):
+                        dismissed.add(asset_id)
+                        result.update({
+                            "status": "completed",
+                            "message": (
+                                "Approved and enabled; removed from this "
+                                "review list."
+                            ),
+                        })
+                    else:
+                        result["message"] = (
+                            "The Sound Archive did not confirm approval; this "
+                            "recording was kept in the review list."
+                        )
+                results.append(result)
+
+            job["dismissed_review_asset_ids"] = sorted(dismissed)
+            saver(job)
+            completed = sum(
+                result["status"] == "completed" for result in results
+            )
+            skipped = len(results) - completed
+            if action == "accept":
+                summary = (
+                    f"Accepted {completed} recording(s) and removed them from "
+                    "this review list."
+                )
+                if skipped:
+                    summary += (
+                        f" {skipped} recording(s) were kept in the list because "
+                        "they changed, were unavailable, or failed approval checks."
+                    )
+            elif action == "disable":
+                summary = (
+                    f"Disabled {completed} recording(s) and removed them from "
+                    "this review list. Disabled recordings remain in The Sound Archive."
+                )
+                if skipped:
+                    summary += (
+                        f" {skipped} recording(s) could not be safely disabled "
+                        "and were kept in the list."
+                    )
+            else:
+                summary = (
+                    f"Removed {completed} permanently deleted recording(s) "
+                    "from this review list."
+                )
+                if skipped:
+                    summary += (
+                        f" {skipped} recording(s) are still in The Sound Archive "
+                        "and were not cleared."
+                    )
+            return {
+                "action": action,
+                "completed": completed,
+                "skipped": skipped,
+                "dismissed_asset_ids": sorted(dismissed),
+                "summary": summary,
+                "results": results,
+                "job": public(job),
+            }
 
     def list_sfx_batch_jobs(self, limit=10):
         jobs = []
@@ -6433,7 +7020,7 @@ class BatchProducer:
                         model,
                         turn["text"],
                         turn.get("voice_id"),
-                        turn.get("performance_direction", ""),
+                        _turn_tts_direction(turn),
                         None,
                     )
                 if locally_available:
@@ -8631,7 +9218,7 @@ class BatchProducer:
                             model,
                             turn["text"],
                             turn["voice_id"],
-                            direction=turn["performance_direction"],
+                            direction=_turn_tts_direction(turn),
                             job_provider=job_provider,
                         )
                         if (
@@ -8746,6 +9333,7 @@ class BatchProducer:
                     "peak_dbfs",
                     "rms_dbfs",
                     "clipped_fraction",
+                    "source_clipped_fraction",
                     "telephone_gain_db",
                 )
                 if key in quality
@@ -9245,11 +9833,14 @@ class BatchProducer:
 
     @staticmethod
     def _speech_cache_key(turn, model):
+        direction = _turn_tts_direction(turn)
         return _sha256(_canonical_json({
             "voice_id": turn["voice_id"],
-            "model": model,
-            "performance_direction": turn["performance_direction"],
-            "text": turn["text"],
+            "tts_model": model,
+            "rendered_prompt": render_tts_prompt(
+                turn["text"],
+                direction,
+            ),
         }))
 
     def _cache_generated_speech(self, job, model, text, voice, direction, audio):
@@ -9499,6 +10090,20 @@ class BatchProducer:
             ) from None
 
     def _telephone_derivative(self, master):
+        source_clipped_fraction = audio_library.AudioLibrary._pcm16_clipped_fraction(
+            master,
+            "authored-master.wav",
+        )
+        if source_clipped_fraction is None:
+            raise BatchProductionError(
+                "source_audio_quality_unavailable",
+                "The source recording could not be inspected for clipping.",
+                stage="audio_quality",
+                next_action=(
+                    "Preserve the authored audio, review the preparation report, "
+                    "and correct the source recording before continuing."
+                ),
+            )
         chosen = 0
         candidate_quality = {
             "status": "needs_review",
@@ -9602,13 +10207,18 @@ class BatchProducer:
             conversion_error = conversion_error or "invalid_final_derivative"
         quality_status = (
             "valid"
-            if self._quality_is_acceptable(actual_quality) and conversion_error is None
+            if (
+                self._quality_is_acceptable(actual_quality)
+                and conversion_error is None
+                and source_clipped_fraction <= 0.001
+            )
             else "needs_review"
         )
         return telephone, {
             **candidate_quality,
             **actual_quality,
             "status": quality_status,
+            "source_clipped_fraction": round(source_clipped_fraction, 6),
             "telephone_gain_db": chosen,
             "gain_search_db": [-24, 24],
             "gain_refinements": refinement_count,
@@ -9621,6 +10231,17 @@ class BatchProducer:
                 )
             ),
             **({"reason": conversion_error} if conversion_error else {}),
+            **(
+                {
+                    "reason": "source_clipped",
+                    "next_action": (
+                        "Correct the clipped source recording and create a fresh "
+                        "audio preparation; attenuation cannot restore lost peaks."
+                    ),
+                }
+                if source_clipped_fraction > 0.001
+                else {}
+            ),
             **(
                 {}
                 if quality_status == "valid"
@@ -9823,6 +10444,7 @@ class BatchProducer:
                 "peak_dbfs": "at least -54.19 and below -0.46",
                 "rms_dbfs": "at least -66.23 and below -6.23",
                 "clipped_fraction": "at most 0.001",
+                "source_clipped_fraction": "at most 0.001 before conversion",
                 "format": "8 kHz mono 16-bit PCM WAV",
             },
             "spoiler_policy": "No answers or authored story text included.",
@@ -10045,12 +10667,13 @@ class BatchProducer:
                 else "only explicitly approved requests"
             ),
             "Audio quality measurements (expected peak -54.19 to below -0.46 dBFS; "
-            "RMS -66.23 to -6.23 dBFS; clipping <=0.001):",
+            "RMS -66.23 to -6.23 dBFS; derivative and source clipping <=0.001):",
             *(
                 f"  {event_id}: status={item.get('status')}; "
                 f"peak_dbfs={item.get('peak_dbfs', 'not measured')}; "
                 f"rms_dbfs={item.get('rms_dbfs', 'not measured')}; "
                 f"clipped_fraction={item.get('clipped_fraction', 'not measured')}; "
+                f"source_clipped_fraction={item.get('source_clipped_fraction', 'not measured')}; "
                 f"telephone_gain_db={item.get('telephone_gain_db', 'not selected')}"
                 for event_id, item in sorted(job.get("quality_summary", {}).items())
             ),

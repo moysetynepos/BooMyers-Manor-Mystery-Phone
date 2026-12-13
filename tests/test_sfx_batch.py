@@ -199,7 +199,14 @@ class SoundEffectsBatchTests(unittest.TestCase):
         while time.monotonic() < deadline:
             job = self.producer.get_sfx_batch_job(job_id)
             if job and job["status"] not in {"queued", "running"}:
-                return job
+                worker = self.producer._sfx_batch_worker
+                if worker is not None:
+                    worker.join(timeout=max(0, deadline - time.monotonic()))
+                    if worker.is_alive():
+                        self.fail(
+                            f"Sound-effects job {job_id} did not finish its local cleanup."
+                        )
+                return self.producer.get_sfx_batch_job(job_id)
             time.sleep(0.01)
         self.fail(f"Sound-effects job {job_id} did not reach a terminal status.")
 
@@ -658,6 +665,14 @@ class SoundEffectsBatchTests(unittest.TestCase):
         )
         self.assertTrue(approved["enabled"])
 
+        review_job_id = "f" * 32
+        self.producer._save_sfx_batch_job({
+            "job_id": review_job_id,
+            "plan_hash": "e" * 64,
+            "status": "needs_review",
+            "items": [item],
+            "dismissed_review_asset_ids": [],
+        })
         for quality_status in (
             "clipping_review",
             "silent_or_near_silent_review",
@@ -688,6 +703,35 @@ class SoundEffectsBatchTests(unittest.TestCase):
                         "items": [item],
                     })
                 self.assertFalse(public["items"][0]["can_approve"])
+                with patch.object(
+                    self.library,
+                    "get_asset",
+                    return_value=failed_asset,
+                ), patch.object(
+                    self.library,
+                    "approve_asset",
+                ) as approve_asset:
+                    reviewed = self.producer.review_sfx_batch_assets(
+                        review_job_id,
+                        [asset_id],
+                        action="accept",
+                        expected_metadata_revisions={
+                            asset_id: asset["metadata_revision"],
+                        },
+                    )
+                self.assertEqual(reviewed["completed"], 0)
+                self.assertEqual(reviewed["skipped"], 1)
+                self.assertNotIn(
+                    asset_id,
+                    reviewed["job"]["dismissed_review_asset_ids"],
+                )
+                self.assertIn("failed", reviewed["results"][0]["message"])
+                approve_asset.assert_not_called()
+                self.assertFalse(
+                    self.producer._load_sfx_batch_job(review_job_id)[
+                        "dismissed_review_asset_ids"
+                    ]
+                )
 
     def test_public_job_marks_approved_disabled_assets_and_keeps_unsaved_unrevised(self):
         asset_id = "custom.sfx.disabled_bell"
@@ -886,13 +930,36 @@ class SoundEffectsBatchTests(unittest.TestCase):
             self.assertNotIn(prompt.encode(), report)
             self.assertNotIn(b"test-elevenlabs-key", report)
 
-            status, approved_body = request(
-                f"api/assets/{saved['id']}/approve",
+            status, accepted_review_body = request(
+                f"api/batch-production/sfx-batches/jobs/"
+                f"{queued['job_id']}/review",
                 "POST",
-                headers={"If-Match": f'"{saved["metadata_revision"]}"'},
+                json.dumps({
+                    "action": "accept",
+                    "asset_ids": [saved["id"]],
+                    "expected_metadata_revisions": {
+                        saved["id"]: saved["metadata_revision"],
+                    },
+                }).encode(),
             )
-            self.assertEqual(status, 200, approved_body.decode())
-            approved = json.loads(approved_body)
+            self.assertEqual(
+                status,
+                200,
+                accepted_review_body.decode(),
+            )
+            accepted_review = json.loads(accepted_review_body)
+            self.assertEqual(accepted_review["completed"], 1)
+            self.assertIn(
+                saved["id"],
+                accepted_review["job"]["dismissed_review_asset_ids"],
+            )
+            approved = self.library.get_asset(saved["id"])
+            self.assertTrue(approved["enabled"])
+            self.assertEqual(
+                approved["technical_metadata"]["approval_status"],
+                "approved",
+            )
+
             status, disabled_body = request(
                 f"api/assets/{saved['id']}/disable",
                 "POST",

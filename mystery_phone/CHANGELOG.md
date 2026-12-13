@@ -1,5 +1,11 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.43
+
+- Improve role-specific character TTS, per-line acting directions, and long voice profiles.
+- Add persistent bulk review, approval, disable, and deletion for recorded phrases and sound effects.
+- Make Sound Archive downloads reliable in the Android Companion App WebView.
+
 ## 0.1.42
 
 - Make Sound Archive catalogue and attribution exports viewable and copyable in mobile WebViews, and add an in-app history export fallback.

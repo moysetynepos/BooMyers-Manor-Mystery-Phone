@@ -146,6 +146,14 @@
   let sfxBatchBusy = false;
   let sfxBatchJobsLoaded = false;
   let sfxBatchPollingTimer = null;
+  let phraseReviewSelection = new Set();
+  let sfxReviewSelection = new Set();
+  let showReviewedPhraseItems = false;
+  let showReviewedSfxItems = false;
+  let phraseReviewActionBusy = false;
+  let sfxReviewActionBusy = false;
+  let phraseReviewActionMessage = "";
+  let sfxReviewActionMessage = "";
   let busy = false;
   let currentPage = "dashboard";
   let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
@@ -3603,6 +3611,12 @@
   }
 
   function renderProduction() {
+    const reviewViewState = {
+      phraseOpen: app.querySelector('[data-review-drawer="phrases"]')?.open === true,
+      sfxOpen: app.querySelector('[data-review-drawer="sfx"]')?.open === true,
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+    };
     app.replaceChildren();
     app.append(sectionHeading("package", "The Production Office", "Make story recordings and manage prepared story packages."));
     renderBatchProduction();
@@ -3704,6 +3718,17 @@
     }
     tools.append(importCard);
     app.append(tools);
+    const phraseDrawer = app.querySelector('[data-review-drawer="phrases"]');
+    const sfxDrawer = app.querySelector('[data-review-drawer="sfx"]');
+    if (phraseDrawer) phraseDrawer.open = reviewViewState.phraseOpen;
+    if (sfxDrawer) sfxDrawer.open = reviewViewState.sfxOpen;
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        window.scrollTo(reviewViewState.scrollX, reviewViewState.scrollY);
+      });
+    } else {
+      window.scrollTo(reviewViewState.scrollX, reviewViewState.scrollY);
+    }
   }
 
   function jsonFilePicker(title, accept, selectedFile, disabled, onChange) {
@@ -4416,9 +4441,10 @@
         item.enabled === true && item.approval_status !== "needs_review"
       )).length;
       const reviewCount = items.filter((item) => (
-        item.approval_status
+        !isReviewDismissed(job, item)
+        && (item.approval_status
           ? item.approval_status === "needs_review"
-          : item.status === "needs_review"
+          : item.status === "needs_review")
       )).length;
       panel.append(
         statusRow(
@@ -4455,62 +4481,7 @@
           "Reusable Phrase Batch Report",
         ));
       }
-      const resultsDrawer = node("details", "production-drawer");
-      const resultCards = node("div", "phrase-review-list");
-      for (const item of items) {
-        const result = node("div", "audition-recording phrase-review-card");
-        result.append(
-          node("p", "body-copy", `${item.title} · ${item.status}`),
-          node("p", "phrase-asset-id", `Asset ID: ${item.asset_id || "not saved"}`),
-        );
-        if (item.approval_status) {
-          result.append(node(
-            "p",
-            "muted-copy",
-            `Archive approval: ${item.approval_status}${item.quality?.status ? ` · quality: ${item.quality.status}` : ""}`,
-          ));
-        }
-        if (item.audio_endpoint) {
-          const player = node("audio", "operator-audition-player");
-          player.controls = true;
-          player.preload = "none";
-          player.src = item.audio_endpoint;
-          player.setAttribute("aria-label", `Play reusable phrase ${item.title}`);
-          result.append(player);
-        }
-        const waitingForReview = item.approval_status
-          ? item.approval_status === "needs_review"
-          : item.status === "needs_review";
-        if (waitingForReview) {
-          result.append(button(
-            "Approve & Enable",
-            "button-primary button-wide",
-            () => approveVoicePhrase(item),
-            {
-              disabled: voicePhraseBatchBusy
-                || !item.asset_id
-                || !Number.isInteger(item.metadata_revision),
-            },
-          ));
-        }
-        if (item.enabled === true && item.disable_endpoint) {
-          result.append(button(
-            "Disable",
-            "button-quiet",
-            () => disableVoicePhrase(item),
-            { disabled: voicePhraseBatchBusy },
-          ));
-        }
-        if (item.skip_reason) {
-          result.append(node("p", "muted-copy", item.skip_reason));
-        }
-        resultCards.append(result);
-      }
-      resultsDrawer.append(
-        node("summary", "", `Review recorded phrases (${items.length})`),
-        resultCards,
-      );
-      panel.append(resultsDrawer);
+      panel.append(buildPhraseReviewDrawer(job));
       if (["queued", "running"].includes(job.status)) {
         panel.append(button(
           "Cancel Recording Batch Safely",
@@ -4769,96 +4740,7 @@
           "Sound Effects Batch Report",
         ));
       }
-      const resultsDrawer = node("details", "production-drawer");
-      const resultCards = node("div", "phrase-review-list");
-      for (const item of items) {
-        const result = node("div", "audition-recording phrase-review-card");
-        result.append(
-          node(
-            "p",
-            "body-copy",
-            `${item.title || `Effect ${(item.effect_index || 0) + 1}`} · ${item.status}`,
-          ),
-          node("p", "phrase-asset-id", `Asset ID: ${item.asset_id || "not saved"}`),
-        );
-        if (item.quality?.status) {
-          result.append(node(
-            "p",
-            "muted-copy",
-            `Telephone quality: ${item.quality.status}`,
-          ));
-        }
-        if (item.audio_endpoint) {
-          const player = node("audio", "operator-audition-player");
-          player.controls = true;
-          player.preload = "none";
-          player.src = item.audio_endpoint;
-          player.setAttribute(
-            "aria-label",
-            `Telephone preview ${item.title || `effect ${(item.effect_index || 0) + 1}`}`,
-          );
-          result.append(player);
-        }
-        if (
-          item.enabled !== true
-          && item.status === "disabled"
-          && item.enable_endpoint
-        ) {
-          result.append(button(
-            "Enable",
-            "button-primary button-wide",
-            () => enableSfxAsset(item),
-            {
-              disabled: sfxBatchBusy
-                || !Number.isInteger(item.metadata_revision),
-            },
-          ));
-        } else if (
-          item.enabled !== true
-          && item.status !== "deleted"
-          && item.can_approve === true
-        ) {
-          result.append(button(
-            "Approve & Enable",
-            "button-primary button-wide",
-            () => approveSfxAsset(item),
-            {
-              disabled: sfxBatchBusy
-                || !item.asset_id
-                || !Number.isInteger(item.metadata_revision),
-            },
-          ));
-        } else if (
-          Number.isInteger(item.revision)
-          && item.enabled !== true
-          && item.status !== "deleted"
-          && item.approval_status !== "approved"
-          && item.can_approve !== true
-        ) {
-          result.append(node(
-            "p",
-            "availability-note",
-            "This recording failed audio checks, such as silence or clipping. Delete it in The Sound Archive and create it again before enabling a recording.",
-          ));
-        }
-        if (item.enabled === true && item.disable_endpoint) {
-          result.append(button(
-            "Disable",
-            "button-quiet",
-            () => disableSfxAsset(item),
-            { disabled: sfxBatchBusy },
-          ));
-        }
-        if (item.skip_reason) {
-          result.append(node("p", "muted-copy", item.skip_reason));
-        }
-        resultCards.append(result);
-      }
-      resultsDrawer.append(
-        node("summary", "", `Review saved effects (${items.length})`),
-        resultCards,
-      );
-      panel.append(resultsDrawer);
+      panel.append(buildSfxReviewDrawer(job));
       if (["queued", "running"].includes(job.status)) {
         panel.append(button(
           "Cancel Sound Effects Batch Safely",
@@ -4886,8 +4768,672 @@
     }
   }
 
+  function reviewStateFor(kind) {
+    if (kind === "phrases") {
+      return {
+        job: voicePhraseBatchJob,
+        selected: phraseReviewSelection,
+        showReviewed: showReviewedPhraseItems,
+        busy: phraseReviewActionBusy,
+        message: phraseReviewActionMessage,
+      };
+    }
+    return {
+      job: sfxBatchJob,
+      selected: sfxReviewSelection,
+      showReviewed: showReviewedSfxItems,
+      busy: sfxReviewActionBusy,
+      message: sfxReviewActionMessage,
+    };
+  }
+
+  function isReviewDismissed(job, item) {
+    return item.review_dismissed === true
+      || (Array.isArray(job.dismissed_review_asset_ids)
+        && job.dismissed_review_asset_ids.includes(item.asset_id));
+  }
+
+  function reviewItemsFor(kind, job) {
+    const allItems = (job.items || []).filter(
+      (item) => item && item.status !== "deleted",
+    );
+    const active = allItems.filter((item) => !isReviewDismissed(job, item));
+    const reviewed = allItems.filter((item) => isReviewDismissed(job, item));
+    return {
+      active,
+      reviewed,
+      visible: reviewStateFor(kind).showReviewed
+        ? [...active, ...reviewed]
+        : active,
+    };
+  }
+
+  function reviewItemLabel(kind, item) {
+    return kind === "phrases"
+      ? item.title || "Voice phrase"
+      : item.title || `Effect ${(item.effect_index || 0) + 1}`;
+  }
+
+  function hasHardReviewQualityFailure(item) {
+    const status = item.quality?.status;
+    const sourceClipped = item.quality?.source_clipped_fraction;
+    return [
+      "clipping",
+      "clipping_review",
+      "silent_or_near_silent",
+      "silent_or_near_silent_review",
+      "failed",
+      "failed_review",
+      "invalid",
+      "invalid_review",
+      "unplayable",
+      "unplayable_review",
+    ].includes(status) || (
+      Number.isFinite(sourceClipped) && sourceClipped > 0.001
+    );
+  }
+
+  function buildReviewDrawer(kind, job) {
+    const state = reviewStateFor(kind);
+    const { active, reviewed, visible } = reviewItemsFor(kind, job);
+    const isPhrase = kind === "phrases";
+    const label = isPhrase ? "recorded phrases" : "saved effects";
+    const summary = active.length
+      ? `Review ${label} (${active.length} left)`
+      : `Review ${label} (All reviewed)`;
+    const drawer = node("details", "production-drawer review-queue-drawer");
+    drawer.dataset.reviewDrawer = kind;
+    drawer.append(node("summary", "", summary));
+
+    const queueControls = node("div", "review-queue-controls");
+    const selectionControls = node("div", "review-selection-controls");
+    const visibleIds = visible
+      .filter((item) => (
+        typeof item.asset_id === "string"
+        && item.asset_id
+        && Number.isInteger(item.metadata_revision)
+      ))
+      .map((item) => item.asset_id);
+    const selectAllButton = button(
+      "Select all visible",
+      "button-secondary review-selection-button",
+      () => {
+        for (const assetId of visibleIds) state.selected.add(assetId);
+        refreshReviewDrawerInPlace(kind);
+      },
+      { disabled: visibleIds.length === 0 || state.busy },
+    );
+    const clearSelectionButton = button(
+      "Clear selection",
+      "button-quiet review-selection-button",
+      () => {
+        state.selected.clear();
+        refreshReviewDrawerInPlace(kind);
+      },
+      { disabled: state.selected.size === 0 || state.busy },
+    );
+    clearSelectionButton.dataset.clearReviewSelection = kind;
+    selectionControls.append(selectAllButton, clearSelectionButton);
+    queueControls.append(selectionControls);
+    if (reviewed.length) {
+      queueControls.append(button(
+        state.showReviewed
+          ? "Hide reviewed items"
+          : `Show reviewed items (${reviewed.length})`,
+        "button-quiet review-toggle-button",
+        () => {
+          if (kind === "phrases") {
+            showReviewedPhraseItems = !showReviewedPhraseItems;
+          } else {
+            showReviewedSfxItems = !showReviewedSfxItems;
+          }
+          refreshReviewDrawerInPlace(kind);
+        },
+        { disabled: state.busy },
+      ));
+    }
+    drawer.append(queueControls);
+    if (state.message) {
+      drawer.append(node(
+        "p",
+        "availability-note review-action-message",
+        state.message,
+      ));
+    }
+
+    const resultCards = node("div", "phrase-review-list");
+    resultCards.setAttribute(
+      "aria-label",
+      isPhrase ? "Recorded voice phrase review queue" : "Saved sound effect review queue",
+    );
+    if (!visible.length) {
+      resultCards.append(node(
+        "p",
+        "availability-note",
+        active.length
+          ? "There are no items to show."
+          : "All saved items in this batch have been reviewed.",
+      ));
+    }
+    for (const item of visible) {
+      const result = node("article", "audition-recording phrase-review-card");
+      const assetId = item.asset_id;
+      const hasSavedAsset = typeof assetId === "string" && assetId.length > 0;
+      const reviewedItem = isReviewDismissed(job, item);
+      const title = reviewItemLabel(kind, item);
+      const titleRow = node("div", "review-card-title-row");
+      const selection = node("label", "review-checkbox-row");
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      const canSelect = hasSavedAsset && Number.isInteger(item.metadata_revision);
+      checkbox.checked = canSelect && state.selected.has(assetId);
+      checkbox.disabled = !canSelect || state.busy;
+      checkbox.setAttribute(
+        "aria-label",
+        canSelect
+          ? `Select ${title}`
+          : `${title} is not available for batch review`,
+      );
+      if (canSelect) {
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) state.selected.add(assetId);
+          else state.selected.delete(assetId);
+          updateReviewBulkBar(kind, drawer, visible);
+        });
+      }
+      selection.append(checkbox, node("span", "", "Select"));
+      titleRow.append(
+        selection,
+        node("p", "body-copy", `${title} · ${item.status}`),
+      );
+      if (reviewedItem) {
+        titleRow.append(node("span", "reviewed-badge", "Reviewed"));
+      }
+      result.append(
+        titleRow,
+        node("p", "phrase-asset-id", `Asset ID: ${assetId || "not saved"}`),
+      );
+      if (item.approval_status) {
+        const quality = item.quality?.status
+          ? ` · quality: ${item.quality.status}`
+          : "";
+        result.append(node(
+          "p",
+          "muted-copy",
+          `Archive approval: ${item.approval_status}${quality}`,
+        ));
+      } else if (item.quality?.status) {
+        result.append(node(
+          "p",
+          "muted-copy",
+          `Telephone quality: ${item.quality.status}`,
+        ));
+      }
+      if (item.audio_endpoint) {
+        const player = node("audio", "operator-audition-player");
+        player.controls = true;
+        player.preload = "none";
+        player.src = item.audio_endpoint;
+        player.setAttribute(
+          "aria-label",
+          isPhrase ? `Play reusable phrase ${title}` : `Telephone preview ${title}`,
+        );
+        result.append(player);
+      }
+      if (
+        !isPhrase
+        && item.enabled !== true
+        && item.status === "disabled"
+        && item.enable_endpoint
+      ) {
+        result.append(button(
+          "Enable",
+          "button-primary button-wide",
+          () => enableSfxAsset(item),
+          {
+            disabled: sfxBatchBusy
+              || !Number.isInteger(item.metadata_revision),
+          },
+        ));
+      }
+      if (hasSavedAsset && item.status !== "deleted") {
+        const hardQualityFailure = hasHardReviewQualityFailure(item);
+        const alreadyApproved = item.enabled === true
+          && item.approval_status === "approved"
+          && !hardQualityFailure;
+        const canApprove = item.can_approve === true && !hardQualityFailure;
+        if (alreadyApproved || canApprove) {
+          result.append(button(
+            alreadyApproved ? "Keep & Clear" : "Approve & Clear",
+            "button-primary button-wide",
+            () => runBatchReviewAction(kind, "accept", [item]),
+            { disabled: state.busy || !Number.isInteger(item.metadata_revision) },
+          ));
+        } else if (
+          item.approval_status === "needs_review"
+          || item.status === "needs_review"
+          || hardQualityFailure
+        ) {
+          result.append(node(
+            "p",
+            "availability-note",
+            "This recording has not passed the required approval checks. It stays in the list for deletion or retry.",
+          ));
+        }
+        result.append(
+          button(
+            "Disable",
+            "button-quiet",
+            () => runBatchReviewAction(kind, "disable", [item]),
+            { disabled: state.busy || !Number.isInteger(item.metadata_revision) },
+          ),
+          button(
+            "Delete",
+            "button-danger button-wide",
+            () => confirmReviewDeletion(kind, [item]),
+            {
+              disabled: state.busy || !Number.isInteger(item.revision),
+            },
+          ),
+        );
+      }
+      if (item.skip_reason) {
+        result.append(node("p", "muted-copy", item.skip_reason));
+      }
+      resultCards.append(result);
+    }
+    drawer.append(resultCards);
+
+    const bulkBar = node("div", "review-bulk-bar");
+    bulkBar.dataset.reviewBulkBar = kind;
+    const visibleSelected = visible.filter(
+      (item) => item.asset_id && state.selected.has(item.asset_id),
+    );
+    const visibleSelectedIds = visibleSelected.map((item) => item.asset_id);
+    const selectedCount = node(
+      "strong",
+      "review-selected-count",
+      `Selected: ${visibleSelected.length}`,
+    );
+    const bulkButtons = node("div", "review-bulk-buttons");
+    bulkButtons.append(
+      button(
+        "Accept / Approve Selected",
+        "button-primary",
+        () => runBatchReviewAction(kind, "accept", visibleSelected),
+        { disabled: visibleSelected.length === 0 || state.busy },
+      ),
+      button(
+        "Disable Selected",
+        "button-quiet",
+        () => runBatchReviewAction(kind, "disable", visibleSelected),
+        { disabled: visibleSelected.length === 0 || state.busy },
+      ),
+      button(
+        "Delete Selected",
+        "button-danger",
+        () => confirmReviewDeletion(
+          kind,
+          visible.filter((item) => (
+            visibleSelectedIds.includes(item.asset_id)
+            && Number.isInteger(item.revision)
+          )),
+        ),
+        {
+        disabled: visibleSelected.length === 0
+            || state.busy
+            || !visible.some((item) => (
+            visibleSelectedIds.includes(item.asset_id)
+              && Number.isInteger(item.revision)
+            )),
+        },
+      ),
+    );
+    bulkBar.append(selectedCount, bulkButtons);
+    drawer.append(bulkBar);
+    return drawer;
+  }
+
+  function buildPhraseReviewDrawer(job) {
+    return buildReviewDrawer("phrases", job);
+  }
+
+  function buildSfxReviewDrawer(job) {
+    return buildReviewDrawer("sfx", job);
+  }
+
+  function updateReviewBulkBar(kind, drawer, visibleItems) {
+    const bar = drawer.querySelector(`[data-review-bulk-bar="${kind}"]`);
+    if (!bar) return;
+    const selected = reviewStateFor(kind).selected;
+    const visibleIds = visibleItems
+      .filter((item) => (
+        typeof item.asset_id === "string"
+        && item.asset_id
+        && Number.isInteger(item.metadata_revision)
+      ))
+      .map((item) => item.asset_id);
+    const count = visibleIds.filter((assetId) => selected.has(assetId)).length;
+    const countLabel = bar.querySelector(".review-selected-count");
+    if (countLabel) countLabel.textContent = `Selected: ${count}`;
+    const clearSelection = drawer.querySelector(
+      `[data-clear-review-selection="${kind}"]`,
+    );
+    if (clearSelection) {
+      clearSelection.disabled = selected.size === 0 || reviewStateFor(kind).busy;
+    }
+    for (const control of bar.querySelectorAll("button")) {
+      control.disabled = count === 0 || reviewStateFor(kind).busy;
+    }
+    const deleteButton = Array.from(bar.querySelectorAll("button")).find(
+      (control) => control.textContent === "Delete Selected",
+    );
+    if (deleteButton) {
+      const hasRevision = visibleItems.some((item) => (
+        selected.has(item.asset_id) && Number.isInteger(item.revision)
+      ));
+      deleteButton.disabled = !hasRevision || reviewStateFor(kind).busy;
+    }
+  }
+
+  function refreshReviewDrawerInPlace(kind) {
+    const state = reviewStateFor(kind);
+    if (!state.job?.job_id) return;
+    const existing = app.querySelector(
+      `[data-review-drawer="${kind}"]`,
+    );
+    if (!existing) return;
+    const wasOpen = existing.open;
+    const previousScrollX = window.scrollX;
+    const previousScrollY = window.scrollY;
+    const replacement = kind === "phrases"
+      ? buildPhraseReviewDrawer(state.job)
+      : buildSfxReviewDrawer(state.job);
+    existing.replaceChildren(...Array.from(replacement.childNodes));
+    existing.open = wasOpen;
+    updateReviewStatusRows(kind);
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        window.scrollTo(previousScrollX, previousScrollY);
+      });
+    } else {
+      window.scrollTo(previousScrollX, previousScrollY);
+    }
+  }
+
+  function updateReviewStatusRows(kind) {
+    const drawer = app.querySelector(`[data-review-drawer="${kind}"]`);
+    const panel = drawer?.closest(".surface-card");
+    const job = reviewStateFor(kind).job;
+    if (!panel || !job) return;
+    const items = job.items || [];
+    const values = kind === "phrases"
+      ? {
+        "Ready in Sound Archive": items.filter((item) => (
+          item.enabled === true && item.approval_status !== "needs_review"
+        )).length,
+        "Waiting for review": items.filter((item) => (
+          !isReviewDismissed(job, item)
+          && (item.approval_status
+            ? item.approval_status === "needs_review"
+            : item.status === "needs_review")
+        )).length,
+      }
+      : {
+        "Saved or skipped": items.filter((item) => (
+          ["completed", "disabled", "needs_review", "skip_existing"].includes(item.status)
+        )).length,
+      };
+    for (const row of panel.querySelectorAll(".status-row")) {
+      const label = row.querySelector(".status-label")?.textContent;
+      if (Object.prototype.hasOwnProperty.call(values, label)) {
+        const value = row.querySelector(".status-value");
+        if (value) value.textContent = String(values[label]);
+      }
+    }
+  }
+
+  function reviewRoute(kind, jobId) {
+    const category = kind === "phrases" ? "phrase-batches" : "sfx-batches";
+    return `api/batch-production/${category}/jobs/${jobId}/review`;
+  }
+
+  function setReviewActionState(kind, { busy, message } = {}) {
+    if (kind === "phrases") {
+      if (typeof busy === "boolean") phraseReviewActionBusy = busy;
+      if (typeof message === "string") phraseReviewActionMessage = message;
+    } else {
+      if (typeof busy === "boolean") sfxReviewActionBusy = busy;
+      if (typeof message === "string") sfxReviewActionMessage = message;
+    }
+  }
+
+  function rememberReviewedBatch(kind, job) {
+    if (kind === "phrases") rememberVoicePhraseBatchJob(job);
+    else rememberSfxBatchJob(job);
+  }
+
+  function reviewActionFeedback(action, response) {
+    const results = Array.isArray(response.results) ? response.results : [];
+    const qualityFailures = results.filter((item) => (
+      item.status === "skipped"
+      && /failed clipping, silence|failed the Sound Archive approval checks/i
+        .test(item.message || "")
+    )).length;
+    let message = response.summary || "The review action was completed.";
+    if (action === "accept" && qualityFailures) {
+      message += ` ${qualityFailures} recording(s) failed quality checks and were kept in the list for deletion or retry.`;
+    }
+    const otherSkipped = results.filter((item) => (
+      item.status === "skipped"
+      && !/failed clipping, silence|failed the Sound Archive approval checks/i
+        .test(item.message || "")
+    ));
+    if (otherSkipped.length) {
+      message += ` ${otherSkipped.slice(0, 3).map((item) => (
+        `${item.title}: ${item.message}`
+      )).join(" ")}`;
+    }
+    return message;
+  }
+
+  async function runBatchReviewAction(kind, action, items) {
+    const state = reviewStateFor(kind);
+    if (state.busy || !state.job?.job_id || !Array.isArray(items) || !items.length) return;
+    const assetIds = Array.from(new Set(items
+      .map((item) => item?.asset_id)
+      .filter((assetId) => typeof assetId === "string" && assetId)));
+    if (!assetIds.length) return;
+    const expectedMetadataRevisions = {};
+    for (const item of items) {
+      if (assetIds.includes(item.asset_id)) {
+        expectedMetadataRevisions[item.asset_id] = item.metadata_revision;
+      }
+    }
+    setReviewActionState(kind, { busy: true, message: "" });
+    refreshReviewDrawerInPlace(kind);
+    try {
+      const response = await api(reviewRoute(kind, state.job.job_id), {
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          asset_ids: assetIds,
+          expected_metadata_revisions: expectedMetadataRevisions,
+        }),
+      });
+      if (response.job?.job_id !== state.job.job_id) {
+        throw new Error("The batch review response could not be matched to the selected job.");
+      }
+      rememberReviewedBatch(kind, response.job);
+      const completedIds = new Set(
+        (response.results || [])
+          .filter((item) => item.status === "completed")
+          .map((item) => item.asset_id),
+      );
+      const selection = reviewStateFor(kind).selected;
+      for (const assetId of completedIds) selection.delete(assetId);
+      setReviewActionState(kind, {
+        message: reviewActionFeedback(action, response),
+      });
+    } catch (error) {
+      setReviewActionState(kind, {
+        message: formatErrorForDisplay(
+          error,
+          "The review action could not be completed safely.",
+        ),
+      });
+    } finally {
+      setReviewActionState(kind, { busy: false });
+      refreshReviewDrawerInPlace(kind);
+    }
+  }
+
+  function confirmReviewDeletion(kind, items) {
+    const state = reviewStateFor(kind);
+    const deletable = items.filter((item) => (
+      item?.asset_id
+      && Number.isInteger(item.revision)
+      && item.status !== "deleted"
+    ));
+    if (state.busy || !state.job?.job_id || !deletable.length) return;
+    const content = node("div", "review-delete-confirmation");
+    content.append(node(
+      "p",
+      "body-copy",
+      `Permanently delete ${deletable.length} recording(s) from The Sound Archive? This cannot be undone. Built-in recordings and recordings used by saved adventures are protected.`,
+    ));
+    const list = node("ul", "review-delete-list");
+    for (const item of deletable) {
+      const row = node("li", "review-delete-row");
+      row.append(
+        node("strong", "", reviewItemLabel(kind, item)),
+        node("code", "phrase-asset-id", item.asset_id),
+      );
+      list.append(row);
+    }
+    content.append(list);
+    setDialog({
+      icon: "delete",
+      title: deletable.length === 1
+        ? "Delete this recording permanently?"
+        : `Delete ${deletable.length} recordings permanently?`,
+      content,
+      danger: true,
+      actions: [
+        {
+          label: "Cancel",
+          className: "button-quiet",
+          onClick: () => dialog.close(),
+        },
+        {
+          label: "Delete permanently",
+          className: "button-danger",
+          onClick: async (event) => {
+            event?.currentTarget?.setAttribute("aria-busy", "true");
+            if (event?.currentTarget) event.currentTarget.disabled = true;
+            try {
+              await deleteReviewAssets(kind, deletable);
+              if (dialog.open) dialog.close();
+            } catch (error) {
+              if (event?.currentTarget) event.currentTarget.disabled = false;
+              showDialogError(formatErrorForDisplay(
+                error,
+                "The selected recordings could not be deleted safely.",
+              ));
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  async function deleteReviewAssets(kind, items) {
+    const state = reviewStateFor(kind);
+    const successful = [];
+    const failures = [];
+    setReviewActionState(kind, { busy: true, message: "" });
+    refreshReviewDrawerInPlace(kind);
+    try {
+      for (const item of items) {
+        try {
+          const result = await api(
+            `api/assets/${encodeURIComponent(item.asset_id)}?revision=${item.revision}`,
+            { method: "DELETE" },
+          );
+          if (result.deleted !== true || result.asset_id !== item.asset_id) {
+            throw new Error("The Sound Archive did not confirm permanent deletion.");
+          }
+          successful.push(item);
+        } catch (error) {
+          failures.push({
+            title: reviewItemLabel(kind, item),
+            asset_id: item.asset_id,
+            message: formatErrorForDisplay(
+              error,
+              "The recording could not be deleted safely.",
+            ),
+          });
+        }
+      }
+      if (successful.length) {
+        try {
+          const response = await api(reviewRoute(kind, state.job.job_id), {
+            method: "POST",
+            body: JSON.stringify({
+              action: "dismiss_deleted",
+              asset_ids: successful.map((item) => item.asset_id),
+              expected_metadata_revisions: {},
+            }),
+          });
+          if (response.job?.job_id === state.job.job_id) {
+            rememberReviewedBatch(kind, response.job);
+          }
+        } catch (_error) {
+          try {
+            const refreshed = await api(
+              `api/batch-production/${kind === "phrases" ? "phrase-batches" : "sfx-batches"}/jobs/${state.job.job_id}`,
+            );
+            rememberReviewedBatch(kind, refreshed);
+          } catch (refreshError) {
+            failures.push({
+              title: "Batch review list",
+              asset_id: "",
+              message: formatErrorForDisplay(
+                refreshError,
+                "The saved batch could not be refreshed after deletion.",
+              ),
+            });
+          }
+        }
+        for (const item of successful) {
+          reviewStateFor(kind).selected.delete(item.asset_id);
+        }
+      }
+      let message = successful.length
+        ? `Deleted ${successful.length} recording(s) from The Sound Archive.`
+        : "No recordings were deleted.";
+      if (failures.length) {
+        message += ` ${failures.length} item(s) were not deleted: ${failures.slice(0, 3).map((failure) => (
+          `${failure.title}${failure.asset_id ? ` (${failure.asset_id})` : ""}: ${failure.message}`
+        )).join(" ")}`;
+      }
+      setReviewActionState(kind, { message });
+    } finally {
+      setReviewActionState(kind, { busy: false });
+      refreshReviewDrawerInPlace(kind);
+    }
+  }
+
   function rememberVoicePhraseBatchJob(job) {
     if (!job || !job.job_id) return;
+    if (
+      voicePhraseBatchJob
+      && voicePhraseBatchJob.job_id !== job.job_id
+    ) {
+      phraseReviewSelection.clear();
+      showReviewedPhraseItems = false;
+      phraseReviewActionMessage = "";
+    }
     voicePhraseBatchJob = job;
     voicePhraseBatchRecentJobs = [
       job,
@@ -5091,82 +5637,20 @@
   }
 
   async function approveVoicePhrase(item) {
-    if (
-      voicePhraseBatchBusy
-      || !item?.asset_id
-      || !Number.isInteger(item.metadata_revision)
-    ) return;
-    voicePhraseBatchBusy = true;
-    voicePhraseBatchError = "";
-    renderProduction();
-    try {
-      const approved = await api(
-        `api/assets/${encodeURIComponent(item.asset_id)}/approve`,
-        {
-          method: "POST",
-          body: "{}",
-          headers: {
-            "If-Match": `"${item.metadata_revision}"`,
-          },
-        },
-      );
-      if (approved.id !== item.asset_id || approved.enabled !== true) {
-        throw new Error("The Sound Archive did not confirm that the phrase was approved and enabled.");
-      }
-      item.enabled = true;
-      item.status = "completed";
-      item.metadata_revision = approved.metadata_revision;
-      item.approval_status = approved.technical_metadata?.approval_status;
-      item.quality = approved.technical_metadata?.quality;
-      item.disable_endpoint ||= (
-        `api/assets/${encodeURIComponent(item.asset_id)}/disable`
-      );
-    } catch (error) {
-      voicePhraseBatchError = formatErrorForDisplay(
-        error,
-        "The voice phrase could not be approved.",
-      );
-    } finally {
-      voicePhraseBatchBusy = false;
-      renderProduction();
-    }
+    return runBatchReviewAction("phrases", "accept", [item]);
   }
 
   async function disableVoicePhrase(item) {
-    if (
-      voicePhraseBatchBusy
-      || !item?.disable_endpoint
-      || !Number.isInteger(item.metadata_revision)
-    ) return;
-    voicePhraseBatchBusy = true;
-    voicePhraseBatchError = "";
-    renderProduction();
-    try {
-      const disabled = await api(item.disable_endpoint, {
-        method: "POST",
-        body: "{}",
-        headers: {
-          "If-Match": `"${item.metadata_revision}"`,
-        },
-      });
-      item.enabled = disabled.enabled === true;
-      item.metadata_revision = disabled.metadata_revision;
-      if (item.enabled) {
-        throw new Error("The Sound Archive did not confirm that the phrase was disabled.");
-      }
-    } catch (error) {
-      voicePhraseBatchError = formatErrorForDisplay(
-        error,
-        "The reusable phrase could not be disabled.",
-      );
-    } finally {
-      voicePhraseBatchBusy = false;
-      renderProduction();
-    }
+    return runBatchReviewAction("phrases", "disable", [item]);
   }
 
   function rememberSfxBatchJob(job) {
     if (!job || !job.job_id) return;
+    if (sfxBatchJob && sfxBatchJob.job_id !== job.job_id) {
+      sfxReviewSelection.clear();
+      showReviewedSfxItems = false;
+      sfxReviewActionMessage = "";
+    }
     sfxBatchJob = job;
     sfxBatchRecentJobs = [
       job,
@@ -5379,74 +5863,11 @@
   }
 
   async function approveSfxAsset(item) {
-    if (
-      sfxBatchBusy
-      || !item?.asset_id
-      || !Number.isInteger(item.metadata_revision)
-    ) return;
-    sfxBatchBusy = true;
-    sfxBatchError = "";
-    renderProduction();
-    try {
-      const approved = await api(
-        `api/assets/${encodeURIComponent(item.asset_id)}/approve`,
-        {
-          method: "POST",
-          body: "{}",
-          headers: {
-            "If-Match": `"${item.metadata_revision}"`,
-          },
-        },
-      );
-      if (approved.id !== item.asset_id || approved.enabled !== true) {
-        throw new Error("The Sound Archive did not confirm that the effect was approved and enabled.");
-      }
-      rememberSfxBatchJob(await api(
-        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
-      ));
-    } catch (error) {
-      sfxBatchError = formatErrorForDisplay(
-        error,
-        "The sound effect could not be approved.",
-      );
-    } finally {
-      sfxBatchBusy = false;
-      renderProduction();
-    }
+    return runBatchReviewAction("sfx", "accept", [item]);
   }
 
   async function disableSfxAsset(item) {
-    if (
-      sfxBatchBusy
-      || !item?.disable_endpoint
-      || !Number.isInteger(item.metadata_revision)
-    ) return;
-    sfxBatchBusy = true;
-    sfxBatchError = "";
-    renderProduction();
-    try {
-      const disabled = await api(item.disable_endpoint, {
-        method: "POST",
-        body: "{}",
-        headers: {
-          "If-Match": `"${item.metadata_revision}"`,
-        },
-      });
-      if (disabled.enabled === true) {
-        throw new Error("The Sound Archive did not confirm that the effect was disabled.");
-      }
-      rememberSfxBatchJob(await api(
-        `api/batch-production/sfx-batches/jobs/${sfxBatchJob.job_id}`,
-      ));
-    } catch (error) {
-      sfxBatchError = formatErrorForDisplay(
-        error,
-        "The sound effect could not be disabled.",
-      );
-    } finally {
-      sfxBatchBusy = false;
-      renderProduction();
-    }
+    return runBatchReviewAction("sfx", "disable", [item]);
   }
 
   async function enableSfxAsset(item) {

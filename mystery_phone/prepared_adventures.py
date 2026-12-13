@@ -1176,13 +1176,19 @@ def _validate_characters(adventure, adventure_id, revision):
             or not isinstance(character.get("role"), str)
             or character["role"] not in {"operator", "narrator", "character"}
             or not isinstance(character.get("performance_direction"), str)
-            or len(character["performance_direction"]) > 500
+            or len(character["performance_direction"]) > 2000
         ):
             raise PreparedAdventureError(
                 "invalid_character_record",
-                "A character identity or performance direction is invalid.",
+                (
+                    "A character identity is invalid, or its performance "
+                    "direction exceeds the 2,000-character limit."
+                ),
                 field=f"characters.{index + 1}",
-                expected="unique identity, role, name, and bounded direction",
+                expected=(
+                    "unique identity, role, name, and performance direction "
+                    "of at most 2,000 characters"
+                ),
                 actual="invalid character record",
                 adventure_id=adventure_id,
                 revision=revision,

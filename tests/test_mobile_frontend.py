@@ -98,13 +98,13 @@ class MobileFrontendTests(unittest.TestCase):
             ARCHIVE_HTML.index("Browse recordings"),
         )
         self.assertIn(
-            'href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json"',
+            'id="download-catalogue-button" class="button button-secondary" href="../api/audio-library/catalogue.json" download="boomyers-sound-archive-catalogue.json" rel="noopener"',
             ARCHIVE_HTML,
         )
         self.assertIn('id="view-catalogue-button"', ARCHIVE_HTML)
         self.assertIn('id="view-attributions-button"', ARCHIVE_HTML)
         self.assertIn(
-            'href="../api/attributions.csv" download="audio-library-attributions.csv"',
+            'id="download-attributions-button" class="button button-secondary" href="../api/attributions.csv" download="audio-library-attributions.csv" rel="noopener"',
             ARCHIVE_HTML,
         )
         self.assertIn('class="application-dialog"', ARCHIVE_HTML)
@@ -112,6 +112,12 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('byId("view-attributions-button").addEventListener', ARCHIVE_JAVASCRIPT)
         self.assertIn('"api/audio-library/catalogue.json"', ARCHIVE_JAVASCRIPT)
         self.assertIn('"api/attributions.csv"', ARCHIVE_JAVASCRIPT)
+        self.assertIn("function downloadServerFile(path, filename)", ARCHIVE_JAVASCRIPT)
+        self.assertIn("link.href = ingressUrl(path)", ARCHIVE_JAVASCRIPT)
+        self.assertIn('link.rel = "noopener"', ARCHIVE_JAVASCRIPT)
+        self.assertIn('link.hidden = true', ARCHIVE_JAVASCRIPT)
+        self.assertIn("link.click()", ARCHIVE_JAVASCRIPT)
+        self.assertIn('link.remove()', ARCHIVE_JAVASCRIPT)
         self.assertIn("textarea.readOnly = true", ARCHIVE_JAVASCRIPT)
         self.assertIn('makeAction("Copy"', ARCHIVE_JAVASCRIPT)
         self.assertIn('makeAction("Select All"', ARCHIVE_JAVASCRIPT)
@@ -220,6 +226,8 @@ class Element {
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, handler) { this.handlers[name] = handler; }
+  click() { this.clicked = true; }
+  remove() { this.removed = true; }
   focus() { this.focused = true; }
   select() { this.selected = true; }
   showModal() { this.open = true; }
@@ -227,12 +235,35 @@ class Element {
 }
 const elements = new Map();
 const archiveDialog = new Element("dialog");
+const downloads = [];
+const body = new Element("body");
 const requests = [];
 let copied = "";
 let blockClipboard = false;
 const context = {
   document: {
-    createElement: (tagName) => new Element(tagName),
+    body,
+    createElement(tagName) {
+      const element = new Element(tagName);
+      if (tagName === "a") {
+        const append = body.append.bind(body);
+        body.append = (...items) => {
+          downloads.push(...items);
+          append(...items);
+        };
+        element.remove = () => {
+          element.removed = true;
+          body.children = body.children.filter((child) => child !== element);
+        };
+      }
+      return element;
+    },
+  },
+  URL,
+  window: {
+    location: {
+      href: "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/sound-archive/",
+    },
   },
   navigator: {
     clipboard: {
@@ -262,6 +293,9 @@ const context = {
 vm.createContext(context);
 for (const source of [
   __ARCHIVE_DIALOG__,
+  __INGRESS_URL__,
+  __DOWNLOAD_SERVER_FILE__,
+  __BIND_SERVER_DOWNLOAD__,
   __VIEW_TEXT_EXPORT__,
   __VIEW_CATALOGUE__,
   __VIEW_ATTRIBUTIONS__,
@@ -269,6 +303,39 @@ for (const source of [
   vm.runInContext(source, context);
 }
 (async () => {
+  context.bindServerDownload(
+    "download-catalogue-button",
+    "api/audio-library/catalogue.json",
+    "boomyers-sound-archive-catalogue.json",
+  );
+  let defaultPrevented = false;
+  context.byId("download-catalogue-button").handlers.click({
+    preventDefault() { defaultPrevented = true; },
+  });
+  assert.equal(defaultPrevented, true);
+  assert.equal(downloads.length, 1);
+  assert.equal(
+    downloads[0].href,
+    "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/api/audio-library/catalogue.json",
+  );
+  assert.equal(downloads[0].download, "boomyers-sound-archive-catalogue.json");
+  assert.equal(downloads[0].rel, "noopener");
+  assert.equal(downloads[0].hidden, true);
+  assert.equal(downloads[0].clicked, true);
+  assert.equal(downloads[0].removed, true);
+  assert.equal(body.children.length, 0);
+
+  context.bindServerDownload(
+    "download-attributions-button",
+    "api/attributions.csv",
+    "audio-library-attributions.csv",
+  );
+  context.byId("download-attributions-button").handlers.click({
+    preventDefault() {},
+  });
+  assert.equal(downloads[1].href, "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/api/attributions.csv");
+  assert.equal(downloads[1].download, "audio-library-attributions.csv");
+
   await context.viewCatalogueExport();
   assert.equal(requests[0], "api/audio-library/catalogue.json");
   assert.equal(context.byId("archive-dialog-title").textContent, "Sound Archive Catalogue");
@@ -307,6 +374,18 @@ for (const source of [
         source = source.replace(
             "__ARCHIVE_DIALOG__",
             json.dumps(_archive_function_source("openTextExportDialog")),
+        )
+        source = source.replace(
+            "__INGRESS_URL__",
+            json.dumps(_archive_function_source("ingressUrl")),
+        )
+        source = source.replace(
+            "__DOWNLOAD_SERVER_FILE__",
+            json.dumps(_archive_function_source("downloadServerFile")),
+        )
+        source = source.replace(
+            "__BIND_SERVER_DOWNLOAD__",
+            json.dumps(_archive_function_source("bindServerDownload")),
         )
         source = source.replace(
             "__VIEW_TEXT_EXPORT__",
@@ -428,7 +507,27 @@ for (const source of [
         self.assertIn("512 MiB", production)
         self.assertNotIn("64 MiB", production)
         self.assertIn("View planned phrases", phrases)
-        self.assertIn("Review recorded phrases", phrases)
+        self.assertIn("buildPhraseReviewDrawer(job)", phrases)
+        review_drawer = _function_source("buildReviewDrawer")
+        self.assertIn('"Select all visible"', review_drawer)
+        self.assertIn('"Clear selection"', review_drawer)
+        self.assertIn('"Delete Selected"', review_drawer)
+        self.assertIn("Show reviewed items", review_drawer)
+        self.assertIn("`Review ${label} (${active.length} left)`", review_drawer)
+        refresh_review_drawer = _function_source("refreshReviewDrawerInPlace")
+        self.assertIn("const wasOpen = existing.open", refresh_review_drawer)
+        self.assertIn("existing.open = wasOpen", refresh_review_drawer)
+        self.assertIn("window.scrollTo(previousScrollX, previousScrollY)", refresh_review_drawer)
+        self.assertIn("existing.replaceChildren", refresh_review_drawer)
+        deletion_dialog = _function_source("confirmReviewDeletion")
+        self.assertIn("setDialog", deletion_dialog)
+        self.assertIn("Delete permanently", deletion_dialog)
+        self.assertIn("item.asset_id", deletion_dialog)
+        self.assertNotRegex(deletion_dialog, r"\bconfirm\s*\(")
+        delete_review_assets = _function_source("deleteReviewAssets")
+        self.assertIn('method: "DELETE"', delete_review_assets)
+        self.assertIn('action: "dismiss_deleted"', delete_review_assets)
+        self.assertIn("successful.map((item) => item.asset_id)", delete_review_assets)
         self.assertLess(
             phrases.index("Approve up to ${voicePhraseBatchPlan.request_count}"),
             phrases.index("View planned phrases"),
@@ -441,9 +540,15 @@ for (const source of [
             phrases.index("Start Recording Batch"),
             phrases.index("View planned phrases"),
         )
-        self.assertIn('"Approve & Enable"', phrases)
-        self.assertIn('api/assets/${encodeURIComponent(item.asset_id)}/approve', _function_source("approveVoicePhrase"))
-        self.assertIn('"If-Match"', _function_source("approveVoicePhrase"))
+        self.assertIn("buildPhraseReviewDrawer(job)", phrases)
+        self.assertIn(
+            'return runBatchReviewAction("phrases", "accept", [item]);',
+            _function_source("approveVoicePhrase"),
+        )
+        self.assertIn(
+            "expected_metadata_revisions",
+            _function_source("runBatchReviewAction"),
+        )
         self.assertIn('overflow-wrap: anywhere', STYLESHEET)
         self.assertIn('word-break: break-word', STYLESHEET)
 
@@ -506,6 +611,57 @@ const context = {
   disableSfxAsset: () => {},
   cancelSfxBatch: () => {},
   recoverSfxBatch: () => {},
+  buildSfxReviewDrawer: (job) => {
+    const drawer = new Element("details", "review-queue-drawer");
+    for (const item of job.items || []) {
+      const quality = item.quality?.status
+        ? ` · quality: ${item.quality.status}`
+        : "";
+      if (item.approval_status) {
+        drawer.append(new Element(
+          "p",
+          "muted-copy",
+          `Archive approval: ${item.approval_status}${quality}`,
+        ));
+      } else if (quality) {
+        drawer.append(new Element("p", "muted-copy", `Telephone quality${quality}`));
+      }
+      if (item.audio_endpoint) {
+        drawer.append(new Element("audio", "operator-audition-player"));
+      }
+      if (item.enabled !== true && item.status === "disabled" && item.enable_endpoint) {
+        const enable = new Element("button", "", "Enable");
+        enable.action = () => context.enableSfxAsset(item);
+        drawer.append(enable);
+      }
+      const hardFailure = [
+        "clipping",
+        "clipping_review",
+        "silent_or_near_silent",
+        "silent_or_near_silent_review",
+        "failed",
+        "failed_review",
+        "invalid",
+        "invalid_review",
+        "unplayable",
+        "unplayable_review",
+      ].includes(item.quality?.status);
+      if (item.can_approve && !hardFailure) {
+        drawer.append(new Element("button", "", "Approve & Clear"));
+      } else if (
+        item.approval_status === "needs_review"
+        || item.status === "needs_review"
+        || hardFailure
+      ) {
+        drawer.append(new Element(
+          "p",
+          "availability-note",
+          "This recording has not passed the required approval checks. It stays in the list for deletion or retry.",
+        ));
+      }
+    }
+    return drawer;
+  },
   api: async (path, options = {}) => {
     apiCalls.push({ path, options });
     if (path.endsWith("/enable")) return { enabled: true };
@@ -610,8 +766,10 @@ vm.runInNewContext("renderSoundEffectsCard()", context);
 const softReviewElements = walk(context.app);
 const softReviewLabels = softReviewElements.map((element) => element.textContent);
 assert(softReviewLabels.includes("Status: needs_review"));
-assert(softReviewLabels.includes("Telephone quality: ambience_review"));
-assert(softReviewLabels.includes("Approve & Enable"));
+assert(softReviewLabels.some((label) => (
+  label.includes("Archive approval: needs_review · quality: ambience_review")
+)));
+assert(softReviewLabels.includes("Approve & Clear"));
 assert(softReviewElements.some((element) => element.tagName === "audio"));
 
 context.sfxBatchJob.items = [
@@ -633,7 +791,9 @@ context.sfxBatchJob.items = [
 context.app = new Element("main");
 vm.runInNewContext("renderSoundEffectsCard()", context);
 const unsavedLabels = walk(context.app).map((element) => element.textContent);
-assert(!unsavedLabels.some((label) => label.includes("failed audio checks")));
+assert(!unsavedLabels.some((label) => (
+  label.includes("has not passed the required approval checks")
+)));
 
 context.sfxBatchJob.items = [{
   effect_index: 0,
@@ -652,7 +812,9 @@ vm.runInNewContext("renderSoundEffectsCard()", context);
 const disabledElements = walk(context.app);
 const disabledLabels = disabledElements.map((element) => element.textContent);
 assert(disabledLabels.includes("Enable"));
-assert(!disabledLabels.some((label) => label.includes("failed audio checks")));
+assert(!disabledLabels.some((label) => (
+  label.includes("has not passed the required approval checks")
+)));
 const enableButton = disabledElements.find((element) => (
   element.tagName === "button" && element.textContent === "Enable"
 ));
@@ -667,8 +829,8 @@ context.app = new Element("main");
 vm.runInNewContext("renderSoundEffectsCard()", context);
 const failedQualityLabels = walk(context.app).map((element) => element.textContent);
 assert(failedQualityLabels.some((label) => (
-  label.includes("failed audio checks")
-  && label.includes("Delete it in The Sound Archive")
+  label.includes("has not passed the required approval checks")
+  && label.includes("deletion or retry")
 )));
 Promise.resolve(enableButton.action()).then(() => {
   assert.deepEqual(
@@ -817,6 +979,14 @@ const context = {
   voicePhraseBatchRestoreError: "",
   voicePhraseBatchBusy: false,
   voicePhraseBatchJobsLoaded: false,
+  phraseReviewSelection: new Set(),
+  sfxReviewSelection: new Set(),
+  showReviewedPhraseItems: false,
+  showReviewedSfxItems: false,
+  phraseReviewActionBusy: false,
+  sfxReviewActionBusy: false,
+  phraseReviewActionMessage: "",
+  sfxReviewActionMessage: "",
   voicePhraseBatchJob: {
     job_id: "11111111111111111111111111111111",
     status: "completed",
@@ -830,8 +1000,19 @@ const context = {
       asset_id: "voice.greeting",
       approval_status: "needs_review",
       enabled: false,
+      can_approve: true,
       metadata_revision: 4,
+      revision: 1,
       audio_endpoint: "api/assets/voice.greeting/telephone",
+    }, {
+      title: "Follow-up phrase",
+      status: "needs_review",
+      asset_id: "voice.second",
+      approval_status: "needs_review",
+      enabled: false,
+      can_approve: true,
+      metadata_revision: 2,
+      revision: 1,
     }, {
       title: "Deleted phrase",
       status: "deleted",
@@ -845,6 +1026,36 @@ const context = {
   window: { localStorage: { getItem: () => null } },
   api: async (path, options) => {
     apiCalls.push(path);
+    if (path.endsWith("/review")) {
+      assert.equal(options.method, "POST");
+      const payload = JSON.parse(options.body);
+      assert.deepEqual(payload, {
+        action: "accept",
+        asset_ids: ["voice.greeting"],
+        expected_metadata_revisions: { "voice.greeting": 4 },
+      });
+      return {
+        completed: 1,
+        skipped: 0,
+        summary: "Accepted 1 recording and removed it from the review list.",
+        results: [{ asset_id: "voice.greeting", status: "completed" }],
+        job: {
+          ...context.voicePhraseBatchJob,
+          dismissed_review_asset_ids: ["voice.greeting"],
+          items: context.voicePhraseBatchJob.items.map((item) => (
+            item.asset_id === "voice.greeting"
+              ? {
+                ...item,
+                status: "completed",
+                enabled: true,
+                approval_status: "approved",
+                metadata_revision: 5,
+              }
+              : item
+          )),
+        },
+      };
+    }
     if (path === "api/assets/voice.greeting/approve") {
       assert.equal(options.method, "POST");
       assert.equal(options.headers["If-Match"], '"4"');
@@ -880,6 +1091,23 @@ const context = {
   createVoicePhrasePlan: () => {},
   startVoicePhraseBatch: () => {},
   formatErrorForDisplay: (error) => String(error),
+  reviewRoute: (kind, jobId) => (
+    `api/batch-production/${kind === "phrases" ? "phrase-batches" : "sfx-batches"}/jobs/${jobId}/review`
+  ),
+  setReviewActionState: (kind, updates) => {
+    const prefix = kind === "phrases" ? "phrase" : "sfx";
+    if (Object.hasOwn(updates, "busy")) {
+      context[`${prefix}ReviewActionBusy`] = updates.busy;
+    }
+    if (Object.hasOwn(updates, "message")) {
+      context[`${prefix}ReviewActionMessage`] = updates.message;
+    }
+  },
+  rememberReviewedBatch: (kind, job) => {
+    context[kind === "phrases" ? "voicePhraseBatchJob" : "sfxBatchJob"] = job;
+  },
+  reviewActionFeedback: (_action, response) => response.summary,
+  refreshReviewDrawerInPlace: () => {},
   renderProduction: () => {
     productionRenders += 1;
     app.replaceChildren();
@@ -891,9 +1119,17 @@ const renderCard = __RENDER_CARD__;
 const loadLatestJob = __LOAD_LATEST_JOB__;
 const reportActionRow = __REPORT_ACTION_ROW__;
 const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
+const reviewState = __REVIEW_STATE__;
+const isReviewDismissed = __IS_REVIEW_DISMISSED__;
+const reviewItems = __REVIEW_ITEMS__;
+const reviewItemLabel = __REVIEW_ITEM_LABEL__;
+const hardReviewFailure = __HARD_REVIEW_FAILURE__;
+const reviewDrawerSource = __REVIEW_DRAWER__;
+const phraseReviewDrawer = __PHRASE_REVIEW_DRAWER__;
+const runReviewAction = __RUN_REVIEW_ACTION__;
 (async () => {
   vm.runInContext(
-    `${reportActionRow}\n${renderCard}\n${loadLatestJob}\n${approveVoicePhrase}\nrenderReusableVoicePhraseCard();`,
+    `${reportActionRow}\n${reviewState}\n${isReviewDismissed}\n${reviewItems}\n${reviewItemLabel}\n${hardReviewFailure}\n${reviewDrawerSource}\n${phraseReviewDrawer}\n${runReviewAction}\n${renderCard}\n${loadLatestJob}\n${approveVoicePhrase}\nrenderReusableVoicePhraseCard();`,
     context,
     { timeout: 1000 },
   );
@@ -909,35 +1145,24 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
       child.textContent === "View planned phrases (2)"
     )
   );
-  const reviewDrawer = drawers.find((element) =>
+  const reviewDrawerElement = drawers.find((element) =>
     element.children.some((child) =>
-      child.textContent === "Review recorded phrases (2)"
+      child.textContent === "Review recorded phrases (2 left)"
     )
   );
   assert.ok(plannedDrawer);
-  assert.ok(reviewDrawer);
+  assert.ok(reviewDrawerElement);
   assert.ok(tree.some((element) =>
-    element.tagName === "button" && element.textContent === "Approve & Enable"
+    element.tagName === "button" && element.textContent === "Approve & Clear"
   ));
   assert.ok(tree.some((element) =>
     element.className === "status-row"
-    && element.textContent === "Waiting for review 1"
+    && element.textContent === "Waiting for review 2"
   ));
   assert.ok(tree.some((element) =>
     element.className === "status-row"
     && element.textContent === "Ready in Sound Archive 0"
   ));
-  const deletedCard = tree.find((element) =>
-    element.className === "audition-recording phrase-review-card"
-    && element.children.some((child) =>
-      child.textContent === "Deleted phrase · deleted"
-    )
-  );
-  assert.ok(deletedCard);
-  assert.equal(walk(deletedCard).some((element) =>
-    element.tagName === "button"
-    && ["Approve & Enable", "Disable"].includes(element.textContent)
-  ), false);
   const approveIndex = tree.findIndex((element) =>
     element.textContent === "Approve up to 1 paid voice recordings."
   );
@@ -957,58 +1182,60 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
   ));
   const phraseItem = context.voicePhraseBatchJob.items[0];
   const approveButton = tree.find((element) =>
-    element.tagName === "button" && element.textContent === "Approve & Enable"
+    element.tagName === "button" && element.textContent === "Approve & Clear"
   );
+  context.phraseReviewSelection.add(phraseItem.asset_id);
+  context.phraseReviewSelection.add("voice.second");
   await approveButton.action();
   assert.deepEqual(apiCalls, [
     "api/batch-production/phrase-batches/jobs",
-    "api/assets/voice.greeting/approve",
+    `api/batch-production/phrase-batches/jobs/${"1".repeat(32)}/review`,
   ]);
-  assert.equal(phraseItem.status, "completed");
-  assert.equal(phraseItem.approval_status, "approved");
-  assert.equal(phraseItem.enabled, true);
-  assert.equal(phraseItem.metadata_revision, 5);
+  assert.equal(context.voicePhraseBatchJob.dismissed_review_asset_ids[0], "voice.greeting");
+  assert.equal(context.phraseReviewSelection.has("voice.greeting"), false);
   assert.equal(
-    phraseItem.disable_endpoint,
-    "api/assets/voice.greeting/disable",
+    context.reviewItemsFor("phrases", context.voicePhraseBatchJob).active.length,
+    1,
   );
+  assert.equal(context.phraseReviewActionMessage, "Accepted 1 recording and removed it from the review list.");
+  context.renderProduction();
   const updatedTree = walk(app);
   assert.ok(updatedTree.some((element) =>
     element.className === "status-row"
-    && element.textContent === "Waiting for review 0"
+    && element.textContent === "Waiting for review 1"
   ));
   assert.ok(updatedTree.some((element) =>
     element.className === "status-row"
     && element.textContent === "Ready in Sound Archive 1"
   ));
   assert.equal(updatedTree.some((element) =>
-    element.tagName === "button" && element.textContent === "Approve & Enable"
-  ), false);
+    element.tagName === "button" && element.textContent === "Approve & Clear"
+  ), true);
   assert.ok(updatedTree.some((element) =>
-    element.tagName === "button" && element.textContent === "Disable"
+    element.textContent === "Review recorded phrases (1 left)"
   ));
-  assert.ok(updatedTree.some((element) =>
-    element.className === "status-row"
-    && element.textContent === "Waiting for review 0"
-  ));
-  assert.ok(updatedTree.some((element) =>
-    element.className === "status-row"
-    && element.textContent === "Ready in Sound Archive 1"
-  ));
-  const updatedDeletedCard = updatedTree.find((element) =>
-    element.className === "audition-recording phrase-review-card"
-    && element.children.some((child) =>
-      child.textContent === "Deleted phrase · deleted"
-    )
-  );
-  assert.ok(updatedDeletedCard);
-  assert.equal(walk(updatedDeletedCard).some((element) =>
+  const showReviewedButton = updatedTree.find((element) => (
     element.tagName === "button"
-    && ["Approve & Enable", "Disable"].includes(element.textContent)
-  ), false);
-  assert.equal(updatedTree.some((element) =>
-    element.textContent === "Opening greeting · needs_review"
-  ), false);
+    && element.textContent === "Show reviewed items (1)"
+  ));
+  assert.ok(showReviewedButton);
+  assert.equal(context.phraseReviewSelection.has("voice.second"), true);
+  showReviewedButton.action();
+  context.renderProduction();
+  const reviewedTree = walk(app);
+  const secondPhraseCheckbox = reviewedTree.find((element) => (
+    element.tagName === "input"
+    && element.attributes["aria-label"] === "Select Follow-up phrase"
+  ));
+  assert.ok(secondPhraseCheckbox);
+  assert.equal(secondPhraseCheckbox.checked, true);
+  assert.ok(reviewedTree.some((element) => (
+    element.textContent === "Opening greeting · completed"
+  )));
+  assert.ok(reviewedTree.some((element) => element.textContent === "Reviewed"));
+  assert.ok(reviewedTree.some((element) => (
+    element.tagName === "button" && element.textContent === "Hide reviewed items"
+  )));
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -1026,9 +1253,257 @@ const approveVoicePhrase = __APPROVE_VOICE_PHRASE__;
         ).replace(
             "__APPROVE_VOICE_PHRASE__",
             json.dumps(_function_source("approveVoicePhrase")),
+        ).replace(
+            "__REVIEW_STATE__",
+            json.dumps(_function_source("reviewStateFor")),
+        ).replace(
+            "__IS_REVIEW_DISMISSED__",
+            json.dumps(_function_source("isReviewDismissed")),
+        ).replace(
+            "__REVIEW_ITEMS__",
+            json.dumps(_function_source("reviewItemsFor")),
+        ).replace(
+            "__REVIEW_ITEM_LABEL__",
+            json.dumps(_function_source("reviewItemLabel")),
+        ).replace(
+            "__HARD_REVIEW_FAILURE__",
+            json.dumps(_function_source("hasHardReviewQualityFailure")),
+        ).replace(
+            "__REVIEW_DRAWER__",
+            json.dumps(_function_source("buildReviewDrawer")),
+        ).replace(
+            "__PHRASE_REVIEW_DRAWER__",
+            json.dumps(_function_source("buildPhraseReviewDrawer")),
+        ).replace(
+            "__RUN_REVIEW_ACTION__",
+            json.dumps(_function_source("runBatchReviewAction")),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-phrase-render-test-") as directory:
             script_path = Path(directory) / "phrase-render-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_sfx_review_queue_supports_selection_and_reviewed_toggle_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(name, callback) {
+    this.listeners ||= {};
+    this.listeners[name] = callback;
+  }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+const context = {
+  sfxBatchJob: {
+    job_id: "a".repeat(32),
+    dismissed_review_asset_ids: [],
+    items: [{
+      effect_index: 0,
+      title: "Wind Loop",
+      asset_id: "custom.ambience.wind_loop",
+      status: "needs_review",
+      enabled: false,
+      can_approve: true,
+      approval_status: "needs_review",
+      metadata_revision: 3,
+      revision: 1,
+      quality: { status: "high_level_review" },
+      audio_endpoint: "api/assets/custom.ambience.wind_loop/telephone",
+    }],
+  },
+  sfxReviewSelection: new Set(),
+  showReviewedSfxItems: false,
+  sfxReviewActionBusy: false,
+  sfxReviewActionMessage: "",
+  voicePhraseBatchJob: null,
+  phraseReviewSelection: new Set(),
+  showReviewedPhraseItems: false,
+  phraseReviewActionBusy: false,
+  phraseReviewActionMessage: "",
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  refreshReviewDrawerInPlace: () => {},
+};
+vm.createContext(context);
+vm.runInContext([
+  __REVIEW_STATE__,
+  __IS_REVIEW_DISMISSED__,
+  __REVIEW_ITEMS__,
+  __REVIEW_ITEM_LABEL__,
+  __HARD_REVIEW_FAILURE__,
+  __REVIEW_DRAWER__,
+  __SFX_REVIEW_DRAWER__,
+].join("\n"), context);
+function render() {
+  return walk(vm.runInContext(
+    "buildSfxReviewDrawer(sfxBatchJob)",
+    context,
+  ));
+}
+let tree = render();
+assert(tree.some((element) => (
+  element.textContent === "Review saved effects (1 left)"
+)));
+assert(tree.some((element) => element.textContent === "Approve & Clear"));
+assert(tree.some((element) => element.textContent === "Accept / Approve Selected"));
+assert(tree.some((element) => element.textContent === "Disable Selected"));
+assert(tree.some((element) => element.textContent === "Delete Selected"));
+const selectAll = tree.find((element) => (
+  element.tagName === "button" && element.textContent === "Select all visible"
+));
+selectAll.action();
+assert(context.sfxReviewSelection.has("custom.ambience.wind_loop"));
+tree = render();
+assert(tree.some((element) => element.textContent === "Selected: 1"));
+const clear = tree.find((element) => (
+  element.tagName === "button" && element.textContent === "Clear selection"
+));
+clear.action();
+assert.equal(context.sfxReviewSelection.size, 0);
+
+context.sfxBatchJob.items[0].quality.status = "clipping_review";
+context.sfxBatchJob.items[0].can_approve = false;
+tree = render();
+assert(!tree.some((element) => element.textContent === "Approve & Clear"));
+assert(tree.some((element) => (
+  element.textContent.includes("has not passed the required approval checks")
+)));
+
+context.sfxBatchJob.items[0].quality.status = "high_level_review";
+context.sfxBatchJob.items[0].can_approve = true;
+context.sfxBatchJob.items[0].status = "completed";
+context.sfxBatchJob.items[0].enabled = true;
+context.sfxBatchJob.items[0].approval_status = "approved";
+context.sfxBatchJob.dismissed_review_asset_ids = [
+  "custom.ambience.wind_loop",
+];
+tree = render();
+assert(tree.some((element) => (
+  element.textContent === "Review saved effects (All reviewed)"
+)));
+const showReviewed = tree.find((element) => (
+  element.tagName === "button"
+  && element.textContent === "Show reviewed items (1)"
+));
+assert(showReviewed);
+showReviewed.action();
+tree = render();
+assert(tree.some((element) => element.textContent === "Reviewed"));
+assert(tree.some((element) => element.textContent === "Keep & Clear"));
+assert(tree.some((element) => element.textContent === "Hide reviewed items"));
+"""
+        replacements = {
+            "__REVIEW_STATE__": "reviewStateFor",
+            "__IS_REVIEW_DISMISSED__": "isReviewDismissed",
+            "__REVIEW_ITEMS__": "reviewItemsFor",
+            "__REVIEW_ITEM_LABEL__": "reviewItemLabel",
+            "__HARD_REVIEW_FAILURE__": "hasHardReviewQualityFailure",
+            "__REVIEW_DRAWER__": "buildReviewDrawer",
+            "__SFX_REVIEW_DRAWER__": "buildSfxReviewDrawer",
+        }
+        for placeholder, name in replacements.items():
+            source = source.replace(
+                placeholder,
+                json.dumps(_function_source(name)),
+            )
+        with tempfile.TemporaryDirectory(prefix="boomyers-sfx-review-") as directory:
+            script_path = Path(directory) / "sfx-review-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_review_drawer_refresh_preserves_open_state_and_scroll_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const drawers = {
+  phrases: {
+    open: true,
+    children: ["old phrase list"],
+    replaceChildren(...items) { this.children = items; },
+  },
+  sfx: {
+    open: false,
+    children: ["old effect list"],
+    replaceChildren(...items) { this.children = items; },
+  },
+};
+const scrolls = [];
+const updates = [];
+const context = {
+  app: {
+    querySelector(selector) {
+      const match = selector.match(/data-review-drawer="(phrases|sfx)"/);
+      return match ? drawers[match[1]] : null;
+    },
+  },
+  window: {
+    scrollX: 12,
+    scrollY: 345,
+    requestAnimationFrame(callback) { callback(); },
+    scrollTo(x, y) { scrolls.push([x, y]); },
+  },
+  reviewStateFor: (kind) => ({ job: { job_id: kind } }),
+  buildPhraseReviewDrawer: (job) => ({
+    childNodes: [`phrase:${job.job_id}`],
+  }),
+  buildSfxReviewDrawer: (job) => ({
+    childNodes: [`sfx:${job.job_id}`],
+  }),
+  updateReviewStatusRows: (kind) => updates.push(kind),
+};
+vm.createContext(context);
+vm.runInContext(__REVIEW_REFRESH__, context);
+vm.runInContext(
+  'refreshReviewDrawerInPlace("phrases"); refreshReviewDrawerInPlace("sfx");',
+  context,
+);
+assert.equal(drawers.phrases.open, true);
+assert.equal(drawers.sfx.open, false);
+assert.deepEqual(drawers.phrases.children, ["phrase:phrases"]);
+assert.deepEqual(drawers.sfx.children, ["sfx:sfx"]);
+assert.deepEqual(scrolls, [[12, 345], [12, 345]]);
+assert.deepEqual(updates, ["phrases", "sfx"]);
+"""
+        source = source.replace(
+            "__REVIEW_REFRESH__",
+            json.dumps(_function_source("refreshReviewDrawerInPlace")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-review-refresh-") as directory:
+            script_path = Path(directory) / "review-refresh-test.js"
             script_path.write_text(source, encoding="utf-8")
             result = subprocess.run(
                 ["node", str(script_path)],

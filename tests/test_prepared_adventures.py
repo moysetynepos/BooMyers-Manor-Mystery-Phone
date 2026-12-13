@@ -198,6 +198,107 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         self.assertIn("create a fresh network-free plan", failed["next_action"])
         self.assertNotIn("download", failed["next_action"].lower())
 
+    def test_prepared_voice_directions_accept_2000_and_reject_2001_characters(self):
+        direction_prefix = (
+            "Voice Profile:\n"
+            "A strongly regional voice with a distinct local cadence.\n"
+            "Delivery & Pacing:\n"
+            "Keep the vowels open and let the final phrase fall naturally.\n"
+            "Vocal Texture:\n"
+        )
+        direction = direction_prefix + "x" * (2000 - len(direction_prefix))
+        self.assertEqual(len(direction), 2000)
+
+        valid_source = self.package(
+            "voice-direction-valid-source.zip",
+            adventure_id="voice-direction-valid",
+        )
+        valid_package = _rewrite_adventure(
+            valid_source,
+            self.root / "voice-direction-valid.zip",
+            lambda adventure: (
+                next(
+                    character
+                    for character in adventure["characters"]
+                    if character["id"] == "mara_vale"
+                ).update(performance_direction=direction),
+                adventure["case"].update(
+                    character_voice_directions=[{
+                        "speaker": "Mara Vale",
+                        "direction": direction,
+                    }]
+                ),
+            ),
+        )
+        result = self.store.import_packages([valid_package])[0]
+        self.assertEqual(result["import_operation_status"], "imported")
+        self.assertEqual(result["validation_status"], "ready")
+
+        schema = json.loads(
+            (
+                Path(__file__).parents[1]
+                / "schemas"
+                / "prepared-adventure-v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            schema["properties"]["characters"]["items"]["properties"][
+                "performance_direction"
+            ]["maxLength"],
+            2000,
+        )
+        self.assertEqual(
+            schema["$defs"]["case"]["properties"][
+                "character_voice_directions"
+            ]["items"]["properties"]["direction"]["maxLength"],
+            2000,
+        )
+
+        invalid_character_source = self.package(
+            "voice-direction-character-overlong-source.zip",
+            adventure_id="voice-direction-character-overlong",
+        )
+        invalid_character = _rewrite_adventure(
+            invalid_character_source,
+            self.root / "voice-direction-character-overlong.zip",
+            lambda adventure: next(
+                character
+                for character in adventure["characters"]
+                if character["id"] == "mara_vale"
+            ).update(performance_direction=direction + "x"),
+        )
+        failed_character = self.store.import_packages(
+            [invalid_character]
+        )[0]
+        character_condition = failed_character["failed_condition"]
+        self.assertEqual(
+            character_condition["code"],
+            "invalid_character_record",
+        )
+        self.assertEqual(character_condition["field"], "characters.2")
+        self.assertIn("2,000-character limit", character_condition["reason"])
+        self.assertIn("Correct", failed_character["next_action"])
+
+        invalid_case_source = self.package(
+            "voice-direction-case-overlong-source.zip",
+            adventure_id="voice-direction-case-overlong",
+        )
+        invalid_case = _rewrite_adventure(
+            invalid_case_source,
+            self.root / "voice-direction-case-overlong.zip",
+            lambda adventure: adventure["case"].update(
+                character_voice_directions=[{
+                    "speaker": "Mara Vale",
+                    "direction": direction + "x",
+                }]
+            ),
+        )
+        failed_case = self.store.import_packages([invalid_case])[0]
+        case_condition = failed_case["failed_condition"]
+        self.assertEqual(case_condition["stage"], "case_validation")
+        self.assertIn("2,000 characters", case_condition["reason"])
+        self.assertIn("Correct the field", failed_case["next_action"])
+
     def test_voice_effects_validate_and_import_from_all_prepared_sources(self):
         def build_voice_effect_package(name, invalid_field=None):
             source = self.package(

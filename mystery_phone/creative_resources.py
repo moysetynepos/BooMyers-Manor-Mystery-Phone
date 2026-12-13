@@ -4456,7 +4456,7 @@ def validate_creative_resources():
             )
             or not isinstance(casting.get("performance_direction"), str)
             or not casting["performance_direction"]
-            or len(casting["performance_direction"]) > 240
+            or len(casting["performance_direction"]) > 2000
             or type(casting.get("owner_approved")) is not bool
             or type(casting.get("non_speaking")) is not bool
             or type(casting.get("private_profile_required")) is not bool
