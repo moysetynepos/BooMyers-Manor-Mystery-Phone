@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.44
+
+- Restore authenticated mobile downloads and one-tap report copying, and improve spacing above the review bar.
+
 ## 0.1.43
 
 - Improve role-specific character TTS, per-line acting directions, and long voice profiles.

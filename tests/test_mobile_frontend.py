@@ -113,7 +113,18 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn('"api/audio-library/catalogue.json"', ARCHIVE_JAVASCRIPT)
         self.assertIn('"api/attributions.csv"', ARCHIVE_JAVASCRIPT)
         self.assertIn("function downloadServerFile(path, filename)", ARCHIVE_JAVASCRIPT)
-        self.assertIn("link.href = ingressUrl(path)", ARCHIVE_JAVASCRIPT)
+        archive_download = _archive_function_source("downloadServerFile")
+        self.assertIn("fetch(ingressUrl(path)", archive_download)
+        self.assertIn('credentials: "same-origin"', archive_download)
+        self.assertIn("if (!response.ok)", archive_download)
+        self.assertIn("await response.blob()", archive_download)
+        self.assertIn("new Blob([responseBlob], { type: contentType })", archive_download)
+        self.assertIn("URL.createObjectURL(blob)", archive_download)
+        self.assertIn(
+            "window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)",
+            archive_download,
+        )
+        self.assertIn("HTTP ${response.status}", archive_download)
         self.assertIn('link.rel = "noopener"', ARCHIVE_JAVASCRIPT)
         self.assertIn('link.hidden = true', ARCHIVE_JAVASCRIPT)
         self.assertIn("link.click()", ARCHIVE_JAVASCRIPT)
@@ -128,10 +139,6 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertNotRegex(
             ARCHIVE_JAVASCRIPT,
             r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(",
-        )
-        self.assertNotRegex(
-            ARCHIVE_JAVASCRIPT,
-            r"\b(?:URL\.createObjectURL|new\s+Blob)\s*\(",
         )
         self.assertNotRegex(ARCHIVE_HTML, r"<\s*select\b")
         self.assertIn('data-archive-picker', ARCHIVE_HTML)
@@ -168,10 +175,6 @@ class MobileFrontendTests(unittest.TestCase):
             "\n".join((JAVASCRIPT, ARCHIVE_JAVASCRIPT)),
             r"\b(?:alert|confirm|prompt)\s*\(",
         )
-        self.assertNotRegex(
-            JAVASCRIPT,
-            r"(?:response\.blob\(\)|URL\.createObjectURL|new\s+Blob)",
-        )
         self.assertIn("dialog:not([open])", STYLESHEET)
         self.assertRegex(STYLESHEET, r"\.application-dialog\[open\]\s*\{[^}]*display:\s*flex")
         self.assertNotRegex(
@@ -182,18 +185,44 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertIn("overflow-wrap: anywhere", STYLESHEET)
         self.assertIn("word-break: break-word", STYLESHEET)
         self.assertIn("phrase-asset-id", JAVASCRIPT)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.phrase-review-list\s*\{[^}]*padding-bottom:\s*20px[^}]*overflow:\s*visible",
+        )
+        self.assertRegex(
+            STYLESHEET,
+            r"\.phrase-review-list \.availability-note\s*\{"
+            r"[^}]*margin-bottom:\s*10px[^}]*padding-bottom:\s*16px",
+        )
 
-    def test_all_frontend_download_sources_avoid_unsupported_apis_and_controls(self):
+    def test_frontend_downloads_use_authenticated_blob_exports_and_safe_controls(self):
         frontend = "\n".join((
             JAVASCRIPT,
             ARCHIVE_JAVASCRIPT,
             MAIN_HTML,
             ARCHIVE_HTML,
         ))
-        self.assertNotRegex(
-            frontend,
-            r"\bURL\.createObjectURL\s*\(|\bnew\s+Blob\s*\(|"
-            r"\bresponse\.blob\s*\(",
+        for download_source in (
+            _function_source("downloadFile"),
+            _archive_function_source("downloadServerFile"),
+        ):
+            self.assertIn("fetch(", download_source)
+            self.assertIn("if (!response.ok)", download_source)
+            self.assertIn("await response.blob()", download_source)
+            self.assertIn("new Blob([responseBlob], { type: contentType })", download_source)
+            self.assertIn("URL.createObjectURL(blob)", download_source)
+            self.assertRegex(
+                download_source,
+                r"window\.setTimeout\(\(\) => URL\.revokeObjectURL\(objectUrl\),\s*60_000\)",
+            )
+            self.assertNotRegex(
+                download_source,
+                r"finally\s*\{[^}]*URL\.revokeObjectURL",
+            )
+            self.assertRegex(download_source, r"HTTP \$\{response\.status\}")
+        self.assertRegex(
+            _function_source("downloadLink"),
+            r"if \(!filename\.toLowerCase\(\)\.endsWith\(\"\.zip\"\)\)",
         )
         self.assertNotRegex(
             frontend,
@@ -231,9 +260,13 @@ class Element {
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, handler) { this.handlers[name] = handler; }
   click() { this.clicked = true; }
-  remove() { this.removed = true; }
+  remove() {
+    this.removed = true;
+    body.children = body.children.filter((child) => child !== this);
+  }
   focus() { this.focused = true; }
   select() { this.selected = true; }
+  setSelectionRange(start, end) { this.selectionRange = [start, end]; }
   showModal() { this.open = true; }
   close() { this.open = false; }
 }
@@ -241,37 +274,66 @@ const elements = new Map();
 const archiveDialog = new Element("dialog");
 const downloads = [];
 const body = new Element("body");
+const appendToBody = body.append.bind(body);
+body.append = (...items) => {
+  downloads.push(...items);
+  appendToBody(...items);
+};
 const requests = [];
+const fetchCalls = [];
+const objectUrls = [];
+const revokedUrls = [];
+const timers = [];
 let copied = "";
-let blockClipboard = false;
+let blockClipboard = true;
+let copyCommandSucceeds = true;
+let copyCommands = 0;
+let clipboardCalls = 0;
+let downloadHttpStatus = 200;
+let downloadMimeType = "application/json";
+class TestBlob {
+  constructor(parts, options = {}) {
+    this.parts = parts;
+    this.type = options.type || "";
+  }
+}
+const urlApi = URL;
+urlApi.createObjectURL = (blob) => {
+  objectUrls.push(blob);
+  return `blob:archive-${objectUrls.length}`;
+};
+urlApi.revokeObjectURL = (url) => revokedUrls.push(url);
 const context = {
   document: {
     body,
-    createElement(tagName) {
-      const element = new Element(tagName);
-      if (tagName === "a") {
-        const append = body.append.bind(body);
-        body.append = (...items) => {
-          downloads.push(...items);
-          append(...items);
-        };
-        element.remove = () => {
-          element.removed = true;
-          body.children = body.children.filter((child) => child !== element);
-        };
+    createElement: (tagName) => new Element(tagName),
+    execCommand(command) {
+      copyCommands += 1;
+      const textarea = elements.get("archive-dialog-content")?.children[0];
+      assert.equal(textarea.focused, true);
+      assert.equal(textarea.selected, true);
+      assert.deepEqual(textarea.selectionRange, [0, textarea.value.length]);
+      if (command === "copy" && copyCommandSucceeds && textarea) {
+        copied = textarea.value;
       }
-      return element;
+      return command === "copy" && copyCommandSucceeds;
     },
   },
-  URL,
+  Blob: TestBlob,
+  URL: urlApi,
   window: {
     location: {
       href: "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/sound-archive/",
+    },
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
     },
   },
   navigator: {
     clipboard: {
       async writeText(text) {
+        clipboardCalls += 1;
         if (blockClipboard) throw new Error("Clipboard permission denied.");
         copied = text;
       },
@@ -283,6 +345,17 @@ const context = {
     return elements.get(id);
   },
   setArchiveDialogIcon() {},
+  async fetch(url, options) {
+    fetchCalls.push({ url, options });
+    return {
+      ok: downloadHttpStatus >= 200 && downloadHttpStatus < 300,
+      status: downloadHttpStatus,
+      headers: { get: () => downloadMimeType },
+      async blob() {
+        return { type: downloadMimeType, payload: "archive export" };
+      },
+    };
+  },
   async request(path) {
     requests.push(path);
     if (path === "api/audio-library/catalogue.json") {
@@ -313,32 +386,47 @@ for (const source of [
     "boomyers-sound-archive-catalogue.json",
   );
   let defaultPrevented = false;
-  context.byId("download-catalogue-button").handlers.click({
+  await context.byId("download-catalogue-button").handlers.click({
     preventDefault() { defaultPrevented = true; },
   });
   assert.equal(defaultPrevented, true);
   assert.equal(downloads.length, 1);
-  assert.equal(
-    downloads[0].href,
-    "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/api/audio-library/catalogue.json",
-  );
+  assert.equal(downloads[0].href, "blob:archive-1");
   assert.equal(downloads[0].download, "boomyers-sound-archive-catalogue.json");
   assert.equal(downloads[0].rel, "noopener");
   assert.equal(downloads[0].hidden, true);
   assert.equal(downloads[0].clicked, true);
   assert.equal(downloads[0].removed, true);
   assert.equal(body.children.length, 0);
+  assert.match(fetchCalls[0].url, /\/api\/hassio_ingress\/abcdefghijklmnopqrstuvwx\/api\/audio-library\/catalogue\.json$/);
+  assert.equal(fetchCalls[0].options.credentials, "same-origin");
+  assert.equal(fetchCalls[0].options.cache, "no-store");
+  assert.equal(objectUrls[0].type, "application/json");
+  assert.deepEqual(timers.map((timer) => timer.delay), [60_000]);
+  assert.deepEqual(revokedUrls, []);
+  timers[0].callback();
+  assert.deepEqual(revokedUrls, ["blob:archive-1"]);
 
+  downloadMimeType = "text/csv";
   context.bindServerDownload(
     "download-attributions-button",
     "api/attributions.csv",
     "audio-library-attributions.csv",
   );
-  context.byId("download-attributions-button").handlers.click({
+  await context.byId("download-attributions-button").handlers.click({
     preventDefault() {},
   });
-  assert.equal(downloads[1].href, "https://home.example/api/hassio_ingress/abcdefghijklmnopqrstuvwx/api/attributions.csv");
+  assert.equal(downloads[1].href, "blob:archive-2");
   assert.equal(downloads[1].download, "audio-library-attributions.csv");
+  assert.equal(objectUrls[1].type, "text/csv");
+
+  downloadHttpStatus = 503;
+  await context.byId("download-attributions-button").handlers.click({
+    preventDefault() {},
+  });
+  assert.equal(context.status.isError, true);
+  assert.match(context.status.message, /HTTP 503/);
+  assert.equal(downloads.length, 2);
 
   await context.viewCatalogueExport();
   assert.equal(requests[0], "api/audio-library/catalogue.json");
@@ -349,8 +437,18 @@ for (const source of [
   assert.match(textarea.value, /"asset_id": "shared\.clock\.chime"/);
   const actions = context.byId("archive-dialog-actions").children;
   assert.deepEqual(actions.map((button) => button.textContent), ["Copy", "Select All", "Close"]);
-  await actions[0].handlers.click();
+  const archiveCopy = actions[0].handlers.click();
+  assert.equal(copyCommands, 1);
+  assert.equal(clipboardCalls, 0);
+  await archiveCopy;
   assert.equal(copied, textarea.value);
+  assert.equal(textarea.focused, true);
+  assert.equal(textarea.selected, true);
+  assert.deepEqual(textarea.selectionRange, [0, textarea.value.length]);
+  assert.equal(
+    context.byId("archive-dialog-content").children[1].textContent,
+    "Sound Archive catalogue JSON copied to the clipboard.",
+  );
   actions[1].handlers.click();
   assert.equal(textarea.selected, true);
 
@@ -362,10 +460,13 @@ for (const source of [
     .find((child) => child.tagName === "textarea");
   assert.equal(csv.readOnly, true);
   assert.match(csv.value, /^asset_id,title/m);
+  copyCommandSucceeds = false;
   blockClipboard = true;
   const copyButton = context.byId("archive-dialog-actions").children[0];
   await copyButton.handlers.click();
   assert.equal(csv.selected, true);
+  assert.equal(copyCommands, 2);
+  assert.equal(clipboardCalls, 1);
   assert.match(
     context.byId("archive-dialog-content").children[1].textContent,
     /Automatic copying is unavailable/,
@@ -871,8 +972,7 @@ Promise.resolve(enableButton.action()).then(() => {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotRegex(
             JAVASCRIPT,
-            r"\b(?:alert|confirm|prompt)\s*\(|<\s*select\b|"
-            r"URL\.createObjectURL|new\s+Blob",
+            r"\b(?:alert|confirm|prompt)\s*\(|<\s*select\b",
         )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
@@ -1884,10 +1984,161 @@ for (const status of [null, "active", "paused"]) {
         ):
             self.assertNotIn(retired_symbol, JAVASCRIPT)
 
-    def test_production_office_restores_latest_job_and_uses_direct_download_links(self):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_production_downloads_use_authenticated_blobs_and_stream_zip_packages(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tagName, className = "", textContent = "") {
+    this.tagName = tagName;
+    this.className = className;
+    this.textContent = textContent;
+    this.handlers = {};
+    this.children = [];
+  }
+  addEventListener(name, handler) { this.handlers[name] = handler; }
+  click() { this.clicked = true; }
+  remove() {
+    this.removed = true;
+    body.children = body.children.filter((child) => child !== this);
+  }
+}
+class TestBlob {
+  constructor(parts, options = {}) {
+    this.parts = parts;
+    this.type = options.type || "";
+  }
+}
+const fetchCalls = [];
+const downloads = [];
+const objectUrls = [];
+const revokedUrls = [];
+const timers = [];
+const notifications = [];
+const body = {
+  children: [],
+  append(element) {
+    this.children.push(element);
+    downloads.push(element);
+  },
+};
+let responseStatus = 200;
+let responseMimeType = "text/plain";
+const urlApi = URL;
+urlApi.createObjectURL = (blob) => {
+  objectUrls.push(blob);
+  return `blob:production-${objectUrls.length}`;
+};
+urlApi.revokeObjectURL = (url) => revokedUrls.push(url);
+const context = {
+  Blob: TestBlob,
+  URL: urlApi,
+  window: {
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+  },
+  document: {
+    body,
+    createElement: (tagName) => new Element(tagName),
+  },
+  async fetch(path, options) {
+    fetchCalls.push({ path, options });
+    return {
+      ok: responseStatus >= 200 && responseStatus < 300,
+      status: responseStatus,
+      headers: { get: () => responseMimeType },
+      async blob() {
+        return { type: responseMimeType, payload: "report bytes" };
+      },
+    };
+  },
+  node: (tagName, className, text) => new Element(tagName, className, text),
+  notify: (...args) => notifications.push(args),
+};
+vm.createContext(context);
+vm.runInContext(__DOWNLOAD_FILE__, context);
+vm.runInContext(__DOWNLOAD_LINK__, context);
+(async () => {
+  await context.downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
+  assert.equal(fetchCalls[0].path, "api/boomyers/support-report");
+  assert.equal(fetchCalls[0].options.credentials, "same-origin");
+  assert.equal(fetchCalls[0].options.cache, "no-store");
+  assert.equal(objectUrls[0].type, "text/plain");
+  assert.equal(downloads[0].href, "blob:production-1");
+  assert.equal(downloads[0].download, "boomyers-support-report.txt");
+  assert.equal(downloads[0].clicked, true);
+  assert.equal(downloads[0].removed, true);
+  assert.equal(body.children.length, 0);
+  assert.deepEqual(timers.map((timer) => timer.delay), [60_000]);
+  assert.deepEqual(revokedUrls, []);
+  timers[0].callback();
+  assert.deepEqual(revokedUrls, ["blob:production-1"]);
+
+  const reportLink = context.downloadLink(
+    "Download Report",
+    "api/report",
+    "production-report.txt",
+  );
+  let defaultPrevented = false;
+  await reportLink.handlers.click({
+    preventDefault() { defaultPrevented = true; },
+  });
+  assert.equal(defaultPrevented, true);
+  assert.equal(fetchCalls[1].path, "api/report");
+  assert.equal(downloads[1].href, "blob:production-2");
+
+  const packageLink = context.downloadLink(
+    "Download Prepared Package",
+    "api/package",
+    "prepared-adventure-example.zip",
+  );
+  assert.equal(packageLink.href, "api/package");
+  assert.equal(packageLink.download, "prepared-adventure-example.zip");
+  assert.equal(packageLink.handlers.click, undefined);
+  assert.equal(fetchCalls.length, 2);
+
+  responseStatus = 403;
+  await context.downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
+  assert.match(notifications.at(-1)[0], /HTTP 403/);
+  assert.match(notifications.at(-1)[0], /Refresh the page and try again/);
+  assert.equal(notifications.at(-1)[1], "error");
+  assert.equal(downloads.length, 2);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        download_file_source = _function_source("downloadFile").split(
+            '\n  document.querySelector(".notification-dismiss")',
+            1,
+        )[0]
+        source = source.replace(
+            "__DOWNLOAD_FILE__",
+            json.dumps(download_file_source),
+        ).replace(
+            "__DOWNLOAD_LINK__",
+            json.dumps(_function_source("downloadLink")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-download-node-") as directory:
+            script_path = Path(directory) / "production-download-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_production_office_restores_latest_job_and_streams_packages(self):
         render_batch = _function_source("renderBatchProduction")
         load_latest = _function_source("loadLatestBatchJob")
         download_link = _function_source("downloadLink")
+        download_file = _function_source("downloadFile")
         self.assertIn("function viewPlainTextReport", JAVASCRIPT)
         self.assertIn("navigator.clipboard.writeText(text)", JAVASCRIPT)
         self.assertIn('"Copy Report"', JAVASCRIPT)
@@ -1898,6 +2149,7 @@ for (const status of [null, "active", "paused"]) {
         self.assertIn("dialog.append(temporary)", JAVASCRIPT)
         self.assertNotIn("document.body.append(temporary)", JAVASCRIPT)
         self.assertIn('document.execCommand("copy") === true', JAVASCRIPT)
+        self.assertIn("temporary.setSelectionRange(0, temporary.value.length)", JAVASCRIPT)
         self.assertIn(
             "Your phone app blocked automatic copying. Tap Select All below, then tap Copy.",
             JAVASCRIPT,
@@ -1943,10 +2195,11 @@ for (const status of [null, "active", "paused"]) {
         self.assertRegex(download_link, r'node\(\s*"a"')
         self.assertIn("element.href = path", download_link)
         self.assertIn("element.download = filename", download_link)
-        self.assertNotRegex(
-            JAVASCRIPT,
-            r"response\.blob\(\)|URL\.createObjectURL|new\s+Blob",
-        )
+        self.assertIn('if (!filename.toLowerCase().endsWith(".zip"))', download_link)
+        self.assertIn("fetch(path", download_file)
+        self.assertIn("await response.blob()", download_file)
+        self.assertIn("URL.createObjectURL(blob)", download_file)
+        self.assertIn("window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)", download_file)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_network_free_plan_validation_reason_is_shown_on_screen(self):
@@ -2413,6 +2666,7 @@ class Element {
   showModal() { this.open = true; }
   select() { this.selected = true; }
   focus() { this.focused = true; }
+  setSelectionRange(start, end) { this.selectionRange = [start, end]; }
   remove() { this.removed = true; }
 }
 function walk(element) {
@@ -2423,6 +2677,10 @@ let copiedText = "";
 let fallbackText = "";
 let copyTargetWasDialog = false;
 let copyCommandResult = true;
+let clipboardBlocked = true;
+let copyCommandCalls = 0;
+let clipboardCalls = 0;
+let lastTemporary = null;
 const selection = {
   range: null,
   removeAllRanges() { this.range = null; },
@@ -2459,7 +2717,11 @@ const context = {
   dialog,
   navigator: {
     clipboard: {
-      writeText: async (text) => { copiedText = text; },
+      writeText: async (text) => {
+        clipboardCalls += 1;
+        if (clipboardBlocked) throw new Error("clipboard permission denied");
+        copiedText = text;
+      },
     },
   },
   window: {
@@ -2471,8 +2733,11 @@ const context = {
     body,
     execCommand: (command) => {
       const temporary = dialog.children.at(-1);
+      lastTemporary = temporary;
+      copyCommandCalls += 1;
       fallbackText = temporary?.value || "";
       copyTargetWasDialog = Boolean(temporary && dialog.children.includes(temporary));
+      if (command === "copy" && copyCommandResult) copiedText = temporary?.value || "";
       return command === "copy" && copyCommandResult;
     },
     createRange: () => ({
@@ -2515,28 +2780,37 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
     element.attributes.role === "status"
     && element.attributes["aria-live"] === "polite"
   ));
-  await dialogActions.children[0].action();
+  const firstCopy = dialogActions.children[0].action();
+  assert.equal(copyCommandCalls, 1);
+  assert.equal(clipboardCalls, 0);
+  await firstCopy;
   assert.equal(copiedText, report);
+  assert.equal(lastTemporary.readOnly, true);
+  assert.equal(lastTemporary.focused, true);
+  assert.equal(lastTemporary.selected, true);
+  assert.deepEqual(lastTemporary.selectionRange, [0, report.length]);
   assert.equal(
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
     "Report copied to the clipboard.",
   );
   assert.equal(body.children.length, 0);
-  context.navigator.clipboard.writeText = async () => {
-    throw new Error("clipboard permission denied");
-  };
+  copyCommandResult = false;
+  clipboardBlocked = false;
   await dialogActions.children[0].action();
   assert.equal(fallbackText, report);
   assert.equal(copyTargetWasDialog, true);
+  assert.equal(clipboardCalls, 1);
   assert.equal(
     visible.find((element) => element.className.includes("report-copy-status")).textContent,
     "Report copied to the clipboard.",
   );
-  assert.ok(dialog.children.at(-1).removed);
+  assert.ok(lastTemporary.removed);
   assert.equal(body.children.length, 0);
-  copyCommandResult = false;
+  clipboardBlocked = true;
   await dialogActions.children[0].action();
   const feedback = visible.find((element) => element.className.includes("report-copy-status"));
+  assert.equal(copyCommandCalls, 3);
+  assert.equal(clipboardCalls, 2);
   assert.equal(
     feedback.textContent,
     "Your phone app blocked automatic copying. Tap Select All below, then tap Copy.",
