@@ -79,6 +79,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Windows time-zone database
+        run: python -m pip install --disable-pip-version-check tzdata
+
       - name: Install FFmpeg
         run: choco install ffmpeg --yes --no-progress
 

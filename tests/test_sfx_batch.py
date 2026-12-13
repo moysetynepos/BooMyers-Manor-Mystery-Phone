@@ -215,9 +215,10 @@ class SoundEffectsBatchTests(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "AUDIO_PRODUCTION.md"
         ).read_text(encoding="utf-8")
         self.assertEqual(
-            self.producer.sfx_reports_root.relative_to(self.root / "data"),
+            self.producer.sfx_reports_root.relative_to(self.producer.root),
             Path("test-results") / "sound-effects",
         )
+        self.assertTrue(self.producer.root.samefile(self.root / "data"))
         self.assertIn("`test-results/sound-effects/`", documentation)
         self.assertNotIn("`batch_production/sfx-reports/`", documentation)
 
