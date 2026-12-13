@@ -4893,13 +4893,6 @@
       ));
     }
     drawer.append(queueControls);
-    if (state.message) {
-      drawer.append(node(
-        "p",
-        "availability-note review-action-message",
-        state.message,
-      ));
-    }
 
     const resultCards = node("div", "phrase-review-list");
     resultCards.setAttribute(
@@ -5020,22 +5013,22 @@
             "This recording has not passed the required approval checks. It stays in the list for deletion or retry.",
           ));
         }
-        result.append(
-          button(
+        if (!(item.enabled === false && item.status === "disabled")) {
+          result.append(button(
             "Disable",
             "button-quiet",
             () => runBatchReviewAction(kind, "disable", [item]),
             { disabled: state.busy || !Number.isInteger(item.metadata_revision) },
-          ),
-          button(
-            "Delete",
-            "button-danger button-wide",
-            () => confirmReviewDeletion(kind, [item]),
-            {
-              disabled: state.busy || !Number.isInteger(item.revision),
-            },
-          ),
-        );
+          ));
+        }
+        result.append(button(
+          "Delete",
+          "button-danger button-wide",
+          () => confirmReviewDeletion(kind, [item]),
+          {
+            disabled: state.busy || !Number.isInteger(item.revision),
+          },
+        ));
       }
       if (item.skip_reason) {
         result.append(node("p", "muted-copy", item.skip_reason));
@@ -5049,7 +5042,16 @@
     const visibleSelected = visible.filter(
       (item) => item.asset_id && state.selected.has(item.asset_id),
     );
-    const visibleSelectedIds = visibleSelected.map((item) => item.asset_id);
+    const getCurrentlySelectedVisibleItems = () => {
+      const currentState = reviewStateFor(kind);
+      if (!currentState.job) return [];
+      return reviewItemsFor(kind, currentState.job).visible.filter(
+        (item) => (
+          typeof item.asset_id === "string"
+          && currentState.selected.has(item.asset_id)
+        ),
+      );
+    };
     const selectedCount = node(
       "strong",
       "review-selected-count",
@@ -5060,35 +5062,49 @@
       button(
         "Accept / Approve Selected",
         "button-primary",
-        () => runBatchReviewAction(kind, "accept", visibleSelected),
+        () => runBatchReviewAction(
+          kind,
+          "accept",
+          getCurrentlySelectedVisibleItems(),
+        ),
         { disabled: visibleSelected.length === 0 || state.busy },
       ),
       button(
         "Disable Selected",
         "button-quiet",
-        () => runBatchReviewAction(kind, "disable", visibleSelected),
+        () => runBatchReviewAction(
+          kind,
+          "disable",
+          getCurrentlySelectedVisibleItems(),
+        ),
         { disabled: visibleSelected.length === 0 || state.busy },
       ),
       button(
         "Delete Selected",
         "button-danger",
-        () => confirmReviewDeletion(
-          kind,
-          visible.filter((item) => (
-            visibleSelectedIds.includes(item.asset_id)
-            && Number.isInteger(item.revision)
-          )),
-        ),
+        () => {
+          const deletable = getCurrentlySelectedVisibleItems().filter(
+            (item) => Number.isInteger(item.revision),
+          );
+          confirmReviewDeletion(kind, deletable);
+        },
         {
-        disabled: visibleSelected.length === 0
+          disabled: visibleSelected.length === 0
             || state.busy
-            || !visible.some((item) => (
-            visibleSelectedIds.includes(item.asset_id)
-              && Number.isInteger(item.revision)
-            )),
+            || !visibleSelected.some((item) => Number.isInteger(item.revision)),
         },
       ),
     );
+    if (state.message) {
+      const message = node(
+        "p",
+        "availability-note review-action-message review-bulk-message",
+        state.message,
+      );
+      message.setAttribute("role", "status");
+      message.setAttribute("aria-live", "polite");
+      bulkBar.append(message);
+    }
     bulkBar.append(selectedCount, bulkButtons);
     drawer.append(bulkBar);
     return drawer;

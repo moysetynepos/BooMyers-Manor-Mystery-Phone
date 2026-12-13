@@ -1015,6 +1015,7 @@ a { color: var(--brass-highlight); }
 .reviewed-badge { flex: 0 0 auto; padding: 3px 7px; border: 1px solid #54705a; border-radius: 999px; color: #b7d5b9; font-size: 11px; }
 .review-action-message { overflow-wrap: anywhere; }
 .review-bulk-bar { position: sticky; bottom: 0; z-index: 1; display: grid; gap: 8px; padding: 12px 0 4px; margin-top: 12px; border-top: 1px solid #62513b; background: #18130f; }
+.review-bulk-message { margin: 0; overflow-wrap: anywhere; }
 .review-selected-count { color: var(--brass-highlight); font-size: 14px; }
 .review-bulk-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .review-bulk-buttons .button:first-child { grid-column: 1 / -1; }

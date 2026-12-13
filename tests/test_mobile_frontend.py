@@ -205,6 +205,10 @@ class MobileFrontendTests(unittest.TestCase):
         )
         self.assertIn("dialog:not([open]) { display: none; }", STYLESHEET)
         self.assertIn("#b69a61", STYLESHEET)
+        self.assertRegex(
+            STYLESHEET,
+            r"\.review-bulk-message\s*\{[^}]*overflow-wrap:\s*anywhere",
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_sound_archive_exports_render_copyable_dialog_controls_in_node(self):
@@ -1336,6 +1340,7 @@ const context = {
   showReviewedSfxItems: false,
   sfxReviewActionBusy: false,
   sfxReviewActionMessage: "",
+  sfxBatchBusy: false,
   voicePhraseBatchJob: null,
   phraseReviewSelection: new Set(),
   showReviewedPhraseItems: false,
@@ -1371,6 +1376,9 @@ assert(tree.some((element) => (
   element.textContent === "Review saved effects (1 left)"
 )));
 assert(tree.some((element) => element.textContent === "Approve & Clear"));
+assert(tree.some((element) => (
+  element.tagName === "button" && element.textContent === "Disable"
+)));
 assert(tree.some((element) => element.textContent === "Accept / Approve Selected"));
 assert(tree.some((element) => element.textContent === "Disable Selected"));
 assert(tree.some((element) => element.textContent === "Delete Selected"));
@@ -1417,6 +1425,23 @@ tree = render();
 assert(tree.some((element) => element.textContent === "Reviewed"));
 assert(tree.some((element) => element.textContent === "Keep & Clear"));
 assert(tree.some((element) => element.textContent === "Hide reviewed items"));
+context.sfxBatchJob.items[0].enabled = false;
+context.sfxBatchJob.items[0].status = "disabled";
+context.sfxBatchJob.items[0].enable_endpoint =
+  "api/assets/custom.ambience.wind_loop";
+context.sfxReviewActionMessage =
+  "Disabled 1 recording. It remains safely disabled in The Sound Archive.";
+tree = render();
+assert(tree.some((element) => element.textContent === "Enable"));
+assert(!tree.some((element) => element.textContent === "Disable"));
+const bulkBar = tree.find((element) => (
+  element.dataset.reviewBulkBar === "sfx"
+));
+assert(bulkBar);
+assert(walk(bulkBar).some((element) => (
+  element.className.includes("review-bulk-message")
+  && element.textContent === context.sfxReviewActionMessage
+)));
 """
         replacements = {
             "__REVIEW_STATE__": "reviewStateFor",
@@ -1434,6 +1459,217 @@ assert(tree.some((element) => element.textContent === "Hide reviewed items"));
             )
         with tempfile.TemporaryDirectory(prefix="boomyers-sfx-review-") as directory:
             script_path = Path(directory) / "sfx-review-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
+    def test_review_bulk_actions_use_live_checkbox_selection_in_node(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor(tag, className = "", text = "") {
+    this.tagName = tag;
+    this.className = className;
+    this.textContent = text;
+    this.children = [];
+    this.attributes = {};
+    this.dataset = {};
+  }
+  append(...items) { this.children.push(...items); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(name, callback) {
+    this.listeners ||= {};
+    this.listeners[name] = callback;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  querySelectorAll(selector) {
+    return walk(this).slice(1).filter((element) => matches(element, selector));
+  }
+}
+function walk(element) {
+  return [element, ...element.children.flatMap((child) => walk(child))];
+}
+function matches(element, selector) {
+  if (selector === "button") return element.tagName === "button";
+  if (selector.startsWith(".")) {
+    return element.className.split(/\s+/).includes(selector.slice(1));
+  }
+  const dataSelector = selector.match(/^\[data-([a-z-]+)="([^"]+)"\]$/);
+  if (dataSelector) {
+    const key = dataSelector[1].replace(/-([a-z])/g, (_match, letter) =>
+      letter.toUpperCase(),
+    );
+    return element.dataset[key] === dataSelector[2];
+  }
+  return false;
+}
+const firstAsset = {
+  effect_index: 0,
+  title: "Wind Loop",
+  asset_id: "custom.ambience.wind_loop",
+  status: "needs_review",
+  enabled: false,
+  can_approve: true,
+  approval_status: "needs_review",
+  metadata_revision: 3,
+  revision: 1,
+  quality: { status: "high_level_review" },
+};
+const secondAsset = {
+  effect_index: 1,
+  title: "Door Creak",
+  asset_id: "custom.foley.door_creak",
+  status: "needs_review",
+  enabled: false,
+  can_approve: true,
+  approval_status: "needs_review",
+  metadata_revision: 5,
+  revision: 2,
+  quality: { status: "high_level_review" },
+};
+const reviewCalls = [];
+const deletionCalls = [];
+const context = {
+  sfxBatchJob: {
+    job_id: "a".repeat(32),
+    dismissed_review_asset_ids: [],
+    items: [firstAsset, secondAsset],
+  },
+  sfxReviewSelection: new Set(),
+  showReviewedSfxItems: false,
+  sfxReviewActionBusy: false,
+  sfxReviewActionMessage: "",
+  sfxBatchBusy: false,
+  voicePhraseBatchJob: null,
+  phraseReviewSelection: new Set(),
+  showReviewedPhraseItems: false,
+  phraseReviewActionBusy: false,
+  phraseReviewActionMessage: "",
+  node: (tag, className = "", text = "") => new Element(tag, className, text),
+  button: (label, className, action, options = {}) => {
+    const element = new Element("button", className, label);
+    element.action = action;
+    element.disabled = Boolean(options.disabled);
+    return element;
+  },
+  refreshReviewDrawerInPlace: () => {},
+  runBatchReviewAction: (kind, action, items) => {
+    reviewCalls.push({
+      kind,
+      action,
+      assetIds: Array.from(items, (item) => item.asset_id),
+    });
+  },
+  confirmReviewDeletion: (kind, items) => {
+    deletionCalls.push({
+      kind,
+      assetIds: Array.from(items, (item) => item.asset_id),
+    });
+  },
+};
+vm.createContext(context);
+vm.runInContext([
+  __REVIEW_STATE__,
+  __IS_REVIEW_DISMISSED__,
+  __REVIEW_ITEMS__,
+  __REVIEW_ITEM_LABEL__,
+  __HARD_REVIEW_FAILURE__,
+  __UPDATE_REVIEW_BULK_BAR__,
+  __REVIEW_DRAWER__,
+  __SFX_REVIEW_DRAWER__,
+].join("\n"), context);
+function render() {
+  return walk(vm.runInContext(
+    "buildSfxReviewDrawer(sfxBatchJob)",
+    context,
+  ));
+}
+function checkboxes(tree) {
+  return tree.filter((element) => (
+    element.tagName === "input" && element.type === "checkbox"
+  ));
+}
+function changeCheckbox(checkbox, checked) {
+  checkbox.checked = checked;
+  checkbox.listeners.change();
+}
+function clickBulkButton(tree, label) {
+  const control = tree.find((element) => (
+    element.tagName === "button" && element.textContent === label
+  ));
+  assert(control, `Missing bulk button: ${label}`);
+  assert.equal(control.disabled, false, `${label} should be enabled`);
+  control.action();
+}
+let tree = render();
+assert.equal(context.sfxReviewSelection.size, 0);
+const singleCheckboxes = checkboxes(tree);
+changeCheckbox(singleCheckboxes[0], true);
+assert.deepEqual(Array.from(context.sfxReviewSelection), [firstAsset.asset_id]);
+clickBulkButton(tree, "Accept / Approve Selected");
+clickBulkButton(tree, "Disable Selected");
+clickBulkButton(tree, "Delete Selected");
+assert.deepEqual(
+  reviewCalls.map(({ kind, action, assetIds }) => [kind, action, assetIds]),
+  [
+    ["sfx", "accept", [firstAsset.asset_id]],
+    ["sfx", "disable", [firstAsset.asset_id]],
+  ],
+);
+assert.deepEqual(deletionCalls, [{
+  kind: "sfx",
+  assetIds: [firstAsset.asset_id],
+}]);
+
+reviewCalls.length = 0;
+deletionCalls.length = 0;
+context.sfxReviewSelection.clear();
+tree = render();
+const multipleCheckboxes = checkboxes(tree);
+changeCheckbox(multipleCheckboxes[0], true);
+changeCheckbox(multipleCheckboxes[1], true);
+changeCheckbox(multipleCheckboxes[0], false);
+assert.deepEqual(Array.from(context.sfxReviewSelection), [secondAsset.asset_id]);
+clickBulkButton(tree, "Delete Selected");
+clickBulkButton(tree, "Disable Selected");
+assert.deepEqual(deletionCalls, [{
+  kind: "sfx",
+  assetIds: [secondAsset.asset_id],
+}]);
+assert.deepEqual(
+  reviewCalls.map(({ kind, action, assetIds }) => [kind, action, assetIds]),
+  [["sfx", "disable", [secondAsset.asset_id]]],
+);
+"""
+        replacements = {
+            "__REVIEW_STATE__": "reviewStateFor",
+            "__IS_REVIEW_DISMISSED__": "isReviewDismissed",
+            "__REVIEW_ITEMS__": "reviewItemsFor",
+            "__REVIEW_ITEM_LABEL__": "reviewItemLabel",
+            "__HARD_REVIEW_FAILURE__": "hasHardReviewQualityFailure",
+            "__UPDATE_REVIEW_BULK_BAR__": "updateReviewBulkBar",
+            "__REVIEW_DRAWER__": "buildReviewDrawer",
+            "__SFX_REVIEW_DRAWER__": "buildSfxReviewDrawer",
+        }
+        for placeholder, name in replacements.items():
+            source = source.replace(
+                placeholder,
+                json.dumps(_function_source(name)),
+            )
+        with tempfile.TemporaryDirectory(
+            prefix="boomyers-review-bulk-live-selection-"
+        ) as directory:
+            script_path = Path(directory) / "review-bulk-live-selection.js"
             script_path.write_text(source, encoding="utf-8")
             result = subprocess.run(
                 ["node", str(script_path)],
