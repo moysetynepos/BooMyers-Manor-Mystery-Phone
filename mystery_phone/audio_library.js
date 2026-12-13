@@ -58,30 +58,49 @@ function ingressUrl(path) {
   return new URL(path, new URL("../", window.location.href)).toString();
 }
 
-function downloadServerFile(path, filename) {
-  const link = document.createElement("a");
-  link.href = ingressUrl(path);
-  link.download = filename;
-  link.rel = "noopener";
-  link.hidden = true;
-  document.body.append(link);
+async function downloadServerFile(path, filename) {
   try {
-    link.click();
+    const response = await fetch(ingressUrl(path), {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      throw new Error(
+        `The Sound Archive download failed (HTTP ${response.status}). Refresh the page and try again.`,
+      );
+    }
+    const responseBlob = await response.blob();
+    const contentType = response.headers.get("content-type")
+      || responseBlob.type
+      || "application/octet-stream";
+    const blob = new Blob([responseBlob], { type: contentType });
+    const objectUrl = URL.createObjectURL(blob);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    link.rel = "noopener";
+    link.hidden = true;
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+    }
     showStatus("Download requested. Check your browser's download list.");
   } catch (error) {
     showStatus(
-      error?.message || "The Sound Archive download could not be started.",
+      error?.message || "The Sound Archive download could not be completed. Refresh the page and try again.",
       true,
     );
-  } finally {
-    link.remove();
   }
 }
 
 function bindServerDownload(id, path, filename) {
   byId(id).addEventListener("click", (event) => {
     event.preventDefault();
-    downloadServerFile(path, filename);
+    return downloadServerFile(path, filename);
   });
 }
 
@@ -242,26 +261,45 @@ function openTextExportDialog(title, text, label) {
   const selectAll = () => {
     textarea.focus();
     textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
     feedback.textContent = `${label} selected. Tap Copy in your phone app's selection menu.`;
     feedback.className = "report-copy-status";
+  };
+
+  const copyText = async () => {
+    let copied = false;
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    try {
+      copied = typeof document.execCommand === "function"
+        && document.execCommand("copy") === true;
+    } catch (_error) {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(textarea.value);
+          copied = true;
+        }
+      } catch (_error) {
+        copied = false;
+      }
+    }
+    if (copied) {
+      feedback.textContent = `${label} copied to the clipboard.`;
+      feedback.className = "report-copy-status report-copy-success";
+      return;
+    }
+    selectAll();
+    feedback.textContent = "Automatic copying is unavailable. The text is selected; choose Copy from your phone app's selection menu.";
   };
 
   byId("archive-dialog-content").replaceChildren(textarea, feedback);
   setArchiveDialogIcon("archive");
   byId("archive-dialog-title").textContent = title;
-  makeAction("Copy", "button-secondary", async () => {
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-        throw new Error("Clipboard access is unavailable.");
-      }
-      await navigator.clipboard.writeText(textarea.value);
-      feedback.textContent = `${label} copied to the clipboard.`;
-      feedback.className = "report-copy-status report-copy-success";
-    } catch (_error) {
-      selectAll();
-      feedback.textContent = "Automatic copying is unavailable. The text is selected; choose Copy from your phone app's selection menu.";
-    }
-  });
+  makeAction("Copy", "button-secondary", copyText);
   makeAction("Select All", "button-secondary", selectAll);
   makeAction("Close", "button-primary", () => archiveDialog.close());
   if (!archiveDialog.open) archiveDialog.showModal();

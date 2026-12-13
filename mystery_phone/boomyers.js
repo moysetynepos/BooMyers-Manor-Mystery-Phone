@@ -259,6 +259,12 @@
     );
     element.href = path;
     element.download = filename;
+    if (!filename.toLowerCase().endsWith(".zip")) {
+      element.addEventListener("click", (event) => {
+        event.preventDefault();
+        return downloadFile(path, filename);
+      });
+    }
     return element;
   }
 
@@ -629,36 +635,33 @@
 
   async function copyReportText(text, feedback) {
     let copied = false;
+    let temporary = null;
     try {
-      if (
-        navigator.clipboard
-        && window.isSecureContext
-        && typeof navigator.clipboard.writeText === "function"
-      ) {
+      temporary = document.createElement("textarea");
+      temporary.value = text;
+      temporary.readOnly = true;
+      temporary.setAttribute("readonly", "");
+      temporary.setAttribute("aria-hidden", "true");
+      temporary.style.position = "fixed";
+      temporary.style.opacity = "0";
+      dialog.append(temporary);
+      temporary.focus();
+      temporary.select();
+      temporary.setSelectionRange(0, temporary.value.length);
+      try {
+        copied = typeof document.execCommand === "function"
+          && document.execCommand("copy") === true;
+      } catch (_error) {
+        copied = false;
+      }
+      if (!copied && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(text);
         copied = true;
       }
     } catch (_error) {
       copied = false;
-    }
-    if (!copied) {
-      let temporary = null;
-      try {
-        temporary = document.createElement("textarea");
-        temporary.value = text;
-        temporary.setAttribute("readonly", "");
-        temporary.setAttribute("aria-hidden", "true");
-        temporary.style.position = "fixed";
-        temporary.style.opacity = "0";
-        dialog.append(temporary);
-        temporary.focus();
-        temporary.select();
-        copied = document.execCommand("copy") === true;
-      } catch (_error) {
-        copied = false;
-      } finally {
-        temporary?.remove();
-      }
+    } finally {
+      temporary?.remove();
     }
     feedback.textContent = copied
       ? "Report copied to the clipboard."
@@ -6936,14 +6939,34 @@
 
   async function downloadFile(path, filename) {
     try {
+      const response = await fetch(path, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        throw new Error(
+          `The download failed (HTTP ${response.status}). Refresh the page and try again.`,
+        );
+      }
+      const responseBlob = await response.blob();
+      const contentType = response.headers.get("content-type")
+        || responseBlob.type
+        || "application/octet-stream";
+      const blob = new Blob([responseBlob], { type: contentType });
+      const objectUrl = URL.createObjectURL(blob);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+
       const link = document.createElement("a");
-      link.href = path;
+      link.href = objectUrl;
       link.download = filename;
       link.rel = "noopener";
       link.hidden = true;
       document.body.append(link);
-      link.click();
-      link.remove();
+      try {
+        link.click();
+      } finally {
+        link.remove();
+      }
       notify(
         "Download requested. Check your browser's download list.",
         "processing",
