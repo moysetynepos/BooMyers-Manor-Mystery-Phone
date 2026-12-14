@@ -68,6 +68,8 @@ class SpecialEventLock:
         self._access = threading.Condition()
         self._request_threads = {}
         self._activation_pending = False
+        self._activation_owner = None
+        self._activation_depth = 0
 
     @contextmanager
     def request_scope(self):
@@ -90,24 +92,40 @@ class SpecialEventLock:
     @contextmanager
     def _activate_scope(self):
         armed = False
+        reentrant = False
+        thread = threading.get_ident()
         try:
             with self._access:
-                if threading.get_ident() in self._request_threads:
-                    raise SpecialEventLockError(
-                        "The guest lock cannot be activated inside a protected request."
-                    )
-                while self._activation_pending:
-                    self._access.wait()
-                self._activation_pending = True
-                armed = True
-                self._access.notify_all()
-                while self._request_threads:
-                    self._access.wait()
+                if self._activation_owner == thread:
+                    self._activation_depth += 1
+                    reentrant = True
+                else:
+                    if self._activation_pending and thread in self._request_threads:
+                        raise SpecialEventLockError(
+                            "Another guest lock change is already in progress."
+                        )
+                    while self._activation_pending:
+                        self._access.wait()
+                    self._activation_pending = True
+                    self._activation_owner = thread
+                    self._activation_depth = 1
+                    armed = True
+                    self._access.notify_all()
+                    while sum(
+                        count for owner, count in self._request_threads.items()
+                        if owner != thread
+                    ):
+                        self._access.wait()
             yield
         finally:
-            if armed:
+            if armed or reentrant:
                 with self._access:
-                    self._activation_pending = False
+                    if armed:
+                        self._activation_depth = 0
+                        self._activation_owner = None
+                        self._activation_pending = False
+                    else:
+                        self._activation_depth -= 1
                     self._access.notify_all()
 
     def _time(self):
@@ -219,7 +237,7 @@ class SpecialEventLock:
             return state.copy()
 
     def clear(self, expected_lock_id):
-        with self._lock:
+        with self._activate_scope(), self._lock:
             state = self.state()
             if (
                 not state["active"]

@@ -194,6 +194,7 @@ class BooMyersApplication:
         self._lock = threading.RLock()
         self._import_lock = threading.Lock()
         self._audio_tokens = {}
+        self._guest_audio_tokens = {}
         self._playback_events = []
         self._notification_expiry_timers = {}
         self._special_ring_inflight = set()
@@ -205,6 +206,40 @@ class BooMyersApplication:
         return self.engine._prepared_store(
             shared_asset_resolver=self.shared_asset_resolver
         )
+
+    def special_dispatch_adventures(self):
+        try:
+            return self._store().active_special_adventures()
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            prepared_adventures.PreparedAdventureError,
+        ) as error:
+            raise MobileInterfaceError(
+                "special_dispatch_catalogue_unavailable",
+                "Active special-call choices could not be checked safely.",
+                status=503,
+                next_action="Keep special events inactive and check the local package report.",
+            ) from error
+
+    def _active_special_selection(self, adventure_id, revision=None):
+        try:
+            return self._store().active_special_selection(
+                adventure_id, revision
+            )
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            prepared_adventures.PreparedAdventureError,
+        ) as error:
+            raise MobileInterfaceError(
+                "special_revision_check_failed",
+                "The local special revision could not be checked safely.",
+                status=503,
+                next_action="Keep special events inactive and ask the owner to check the package report.",
+            ) from error
 
     @staticmethod
     def _safe_result(result):
@@ -604,6 +639,12 @@ class BooMyersApplication:
                 }
                 else "unknown"
             ),
+            "special_call_mode": (
+                attempt.get("special_call_mode")
+                if attempt.get("special_call_mode")
+                in {"test_ring_only", "tutorial_only", "live_special"}
+                else None
+            ),
             "notification_target": (
                 attempt.get("notification_target")
                 if attempt.get("notification_target")
@@ -703,7 +744,11 @@ class BooMyersApplication:
             ),
             "call_may_still_ring": attempt.get("call_may_still_ring") is True,
         }
-        if attempt.get("purpose") == "special_ring_test":
+        special_call_mode = attempt.get("special_call_mode")
+        if (
+            attempt.get("purpose") == "special_ring_test"
+            and special_call_mode in {None, "test_ring_only"}
+        ):
             safe["special_wake_screen_status"] = (
                 special_wake
                 if special_wake in {"accepted", "rejected", "uncertain", "not_sent", "not_requested"}
@@ -858,6 +903,12 @@ class BooMyersApplication:
                 state.get("prepared_revision") if isinstance(state, dict) else None
             ),
             "expires_at": now + MOBILE_AUDIO_TOKEN_SECONDS,
+            "event_id": (
+                state.get("last_transition", {}).get("event_id")
+                if isinstance(state, dict)
+                and isinstance(state.get("last_transition"), dict)
+                else None
+            ),
         }
         delivery = self._physical_attempt(state)
         if (
@@ -948,6 +999,225 @@ class BooMyersApplication:
                 if not self.engine._validate_asterisk_wav(path):
                     return None
                 return Path(path)
+
+    def guest_audio_token_allowed(self, token):
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+            return False
+        with self._lock:
+            item = self._audio_tokens.get(token)
+            state = self.engine.load_state()
+            if (
+                not isinstance(item, dict)
+                or not isinstance(state, dict)
+                or state.get("special_event_session") is not True
+                or state.get("case_id") != item.get("case_id")
+                or state.get("prepared_adventure_id") != item.get("adventure_id")
+                or state.get("prepared_revision") != item.get("revision")
+            ):
+                return False
+            return self._active_special_selection(
+                item.get("adventure_id"), item.get("revision")
+            ) is not None
+
+    def guest_call_state(self):
+        state = self.engine.load_state()
+        attempt = self._physical_attempt(state)
+        if attempt is None and self.delivery_journal:
+            completed_tests = [
+                item
+                for item in self.delivery_journal.all_attempts()
+                if item.get("purpose") == "special_ring_test"
+                and item.get("special_call_mode") == "test_ring_only"
+                and item.get("status") == "ring_test_completed"
+            ]
+            attempt = max(
+                completed_tests,
+                key=lambda item: item.get("created_at", 0),
+                default=None,
+            )
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("purpose") == "special_ring_test"
+            and attempt.get("special_call_mode")
+            in {"test_ring_only", "tutorial_only", "live_special"}
+        ):
+            if attempt.get("status") == "visual_pending":
+                return {
+                    "status": "incoming",
+                    "delivery_id": attempt.get("job_id"),
+                    "attempt_id": attempt.get("attempt_id"),
+                    "special_call_mode": attempt.get("special_call_mode"),
+                    "state_version": self._state_version(state),
+                    "next_action": "Answer the call or keep waiting.",
+                }
+            if (
+                attempt.get("special_call_mode") == "test_ring_only"
+                and attempt.get("status") == "ring_test_completed"
+            ):
+                return {
+                    "status": "test_completed",
+                    "special_call_mode": "test_ring_only",
+                    "next_action": "The screen test finished without story audio.",
+                }
+        if (
+            not isinstance(state, dict)
+            or state.get("special_event_session") is not True
+            or self._active_special_selection(
+                state.get("prepared_adventure_id"),
+                state.get("prepared_revision"),
+            ) is None
+        ):
+            return {
+                "status": "waiting",
+                "next_action": "Keep this screen open while you wait for the call.",
+            }
+        status = (
+            "completion"
+            if state.get("terminal_outcome") in {"success", "failure"}
+            else "active" if state.get("active") is True
+            else "paused"
+        )
+        audio_url = self._guest_audio_url(state)
+        return {
+            "status": status,
+            "active": state.get("active") is True,
+            "stage_number": (
+                state.get("current_stage", 0) + 1
+                if type(state.get("current_stage")) is int
+                and state.get("terminal_outcome") not in {"success", "failure"}
+                else None
+            ),
+            "stage_count": (
+                state.get("stage_count")
+                if type(state.get("stage_count")) is int
+                else None
+            ),
+            "lives_left": (
+                state.get("lives_left")
+                if type(state.get("lives_left")) is int
+                else None
+            ),
+            "maximum_lives": (
+                state.get("max_lives")
+                if type(state.get("max_lives")) is int
+                else None
+            ),
+            "state_version": self._state_version(state),
+            "audio_url": audio_url,
+            "next_action": (
+                "Use the call controls on this screen."
+                if status in {"active", "paused"}
+                else "Wait for the final recording to finish."
+            ),
+        }
+
+    def _guest_audio_url(self, state):
+        transition = state.get("last_transition")
+        transition_id = (
+            transition.get("transition_id")
+            if isinstance(transition, dict)
+            else None
+        )
+        case_id = state.get("case_id")
+        if not isinstance(transition_id, str) or not isinstance(case_id, str):
+            return None
+        cache_key = (case_id, transition_id)
+        token = self._guest_audio_tokens.get(cache_key)
+        token_info = self._audio_tokens.get(token) if token else None
+        if token_info and token_info.get("expires_at", 0) > time.time():
+            return f"api/boomyers/audio/{token}"
+        result = self._action_audio_url(
+            "resume",
+            state,
+            os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav"),
+        )
+        if not result:
+            return None
+        token = result.rsplit("/", 1)[-1]
+        self._guest_audio_tokens[cache_key] = token
+        return result
+
+    def guest_call_action(self, body):
+        if not isinstance(body, dict) or body.get("action") not in {
+            "answer", "hint", "replay", "recap", "pause", "resume"
+        }:
+            raise MobileInterfaceError(
+                "guest_call_action_invalid",
+                "That call control is not available.",
+                status=400,
+                next_action="Choose a visible call control and try again.",
+            )
+        required_fields = {"action", "action_id", "state_version"}
+        expected_fields = (
+            required_fields | {"answer"}
+            if body["action"] == "answer"
+            else required_fields
+        )
+        if set(body) != expected_fields:
+            raise MobileInterfaceError(
+                "guest_call_action_invalid",
+                "The call control request is malformed.",
+                status=400,
+                next_action="Refresh the private call screen and try again.",
+            )
+        before = self.engine.load_state()
+        if (
+            not isinstance(before, dict)
+            or before.get("special_event_session") is not True
+            or self._active_special_selection(
+                before.get("prepared_adventure_id"),
+                before.get("prepared_revision"),
+            ) is None
+        ):
+            raise MobileInterfaceError(
+                "guest_call_unavailable",
+                "There is no active private call.",
+                status=409,
+                next_action="Keep the private screen open and ask the owner for help.",
+            )
+        result = self.act(body)
+        after = self.engine.load_state()
+        return {
+            "status": result.get("status"),
+            "audio_url": self._guest_audio_url(after),
+            "state_version": self._state_version(after),
+            "call_status": (
+                "completion"
+                if after.get("terminal_outcome") in {"success", "failure"}
+                else "active" if after.get("active") is True
+                else "paused"
+            ),
+        }
+
+    def guest_answer_call(self, body):
+        state = self.guest_call_state()
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"delivery_id", "attempt_id"}
+            or state.get("status") != "incoming"
+            or body.get("delivery_id") != state.get("delivery_id")
+            or body.get("attempt_id") != state.get("attempt_id")
+        ):
+            raise MobileInterfaceError(
+                "guest_call_not_pending",
+                "This private call is no longer waiting.",
+                status=409,
+                next_action="Refresh the call screen and wait for the owner to send another call.",
+            )
+        result = self.answer_visual_delivery(body)
+        if result.get("delivery", {}).get("special_call_mode") == "test_ring_only":
+            return {
+                "status": "test_completed",
+                "message": "Ring and call screen test succeeded. No story audio was played.",
+                "audio_url": None,
+                "next_action": "The screen test finished without story audio.",
+            }
+        call = self.guest_call_state()
+        return {
+            "status": "answered",
+            "audio_url": call.get("audio_url"),
+            "next_action": "The private call is ready on this screen.",
+        }
 
     def record_playback_event(self, token, event):
         if event not in {"started", "completed", "interrupted", "failed"}:
@@ -1057,6 +1327,36 @@ class BooMyersApplication:
                         status=503,
                         next_action="The prepared adventure state remains available. Export a support report.",
                     ) from error
+        if event == "completed" and item.get("event_id") == "ending:success":
+            output_path = os.path.join(
+                self.engine.BASE_DIR, "mobile-delivery.wav"
+            )
+            try:
+                handed_off = self.engine.handoff_chained_special_adventure(
+                    output_wav=output_path
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                raise MobileInterfaceError(
+                    "special_handoff_failed",
+                    "The tutorial finished, but the next special call could not start.",
+                    status=503,
+                    next_action=error.next_action,
+                ) from error
+            except (OSError, RuntimeError, ValueError) as error:
+                raise MobileInterfaceError(
+                    "special_handoff_failed",
+                    "The tutorial finished, but the next special call could not start.",
+                    status=503,
+                    next_action="Keep the saved game unchanged and ask the owner to check the local call report.",
+                ) from error
+            if handed_off:
+                state = self.engine.load_state()
+                return {
+                    "status": "recorded",
+                    "acknowledges_human_listening": False,
+                    "chained_handoff": True,
+                    "audio_url": self._guest_audio_url(state),
+                }
         return {"status": "recorded", "acknowledges_human_listening": False}
 
     def _safe_active_adventure(self, state):
@@ -1110,6 +1410,13 @@ class BooMyersApplication:
                 target: self._mobile_notification_available(target)
                 for target in ("owner", "partner")
             },
+            "owner_mobile_notification_image_url": (
+                self.options.get("owner_mobile_notification_image_url", "")
+                if isinstance(
+                    self.options.get("owner_mobile_notification_image_url", ""), str
+                )
+                else ""
+            ),
             "production_office": self.production_office(),
         }
         if fixture is not None:
@@ -1926,7 +2233,8 @@ class BooMyersApplication:
                 self._special_ring_inflight.discard(job_id)
 
     def _send_special_ring_notification(
-        self, job_id, attempt_id, service, reference, ingress_base, wake_screen
+        self, job_id, attempt_id, service, reference, ingress_base, wake_screen,
+        image_url=None,
     ):
         try:
             with self._silent_test_lock:
@@ -1940,7 +2248,11 @@ class BooMyersApplication:
             if should_send:
                 try:
                     result = supervisor_notifications.send_special_notification(
-                        service, reference, ingress_base=ingress_base, wake_screen=wake_screen
+                        service,
+                        reference,
+                        ingress_base=ingress_base,
+                        wake_screen=wake_screen,
+                        image_url=image_url,
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     result = {
@@ -1986,6 +2298,11 @@ class BooMyersApplication:
                         else "notification_requested"
                     ),
                     result=result,
+                    mode=(
+                        current.get("special_call_mode", "test_ring_only")
+                        if isinstance(current, dict)
+                        else "test_ring_only"
+                    ),
                 )
             if clear_service:
                 self._finish_special_notification_clear(job_id, attempt_id, clear_service)
@@ -2482,12 +2799,23 @@ class BooMyersApplication:
             )
         return selection
 
-    def _record_special_ring_test_report(self, status, *, result=None, failure=None):
+    def _record_special_ring_test_report(
+        self, status, *, result=None, failure=None, mode="test_ring_only"
+    ):
+        ring_only = mode == "test_ring_only"
         lines = [
-            "BooMyers Special Call Ring Test Report",
+            (
+                "BooMyers Special Call Ring Test Report"
+                if ring_only
+                else "BooMyers Special Call Dispatch Report"
+            ),
             f"Application version: {APPLICATION_VERSION}",
             f"Status: {status}",
-            "Story audio played by the ring test: no",
+            (
+                "Story audio played by the ring test: no"
+                if ring_only
+                else f"Dispatch mode: {mode}"
+            ),
             "Home Assistant acceptance confirms neither device receipt nor playback.",
         ]
         if isinstance(result, dict):
@@ -2526,7 +2854,13 @@ class BooMyersApplication:
             try:
                 result = self._dispatch_special_ring_test(body)
             except MobileInterfaceError as error:
-                if not self._record_special_ring_test_report("failed", failure=error):
+                if (
+                    isinstance(body, dict)
+                    and body.get("mode") == "test_ring_only"
+                    and not self._record_special_ring_test_report(
+                        "failed", failure=error, mode=body.get("mode")
+                    )
+                ):
                     error.next_action += " The automatic ring-test report could not be saved."
                 raise
         try:
@@ -2548,19 +2882,99 @@ class BooMyersApplication:
                 status=503,
                 next_action="Keep the current call unchanged and check the delivery service.",
             )
-        if set(body) - {"mode", "service", "wake_screen", "action_id", "state_version", "ingress_base"}:
-            raise MobileInterfaceError("invalid_special_dispatch", "The call request contains unsupported choices.")
-        if body.get("mode") != "test_ring_only":
+        if set(body) - {
+            "mode", "service", "wake_screen", "action_id", "state_version",
+            "ingress_base", "image_url", "adventure_id",
+            "tutorial_adventure_id", "main_adventure_id",
+        }:
+            raise MobileInterfaceError(
+                "invalid_special_dispatch",
+                "The call request contains unsupported choices.",
+            )
+        special_mode = body.get("mode")
+        if special_mode not in {"test_ring_only", "tutorial_only", "live_special"}:
             raise MobileInterfaceError(
                 "special_dispatch_mode_unavailable",
-                "This special-call mode is not available yet.",
-                status=409,
-                next_action="Use the ring-only test without starting a story.",
+                "Choose one of the available special-call modes.",
+                next_action="Refresh the Control Room and choose a call mode.",
             )
+        adventure_id = None
+        revision = None
+        chained_next = None
+        if special_mode == "test_ring_only" and any(
+            body.get(key) not in (None, "")
+            for key in (
+                "adventure_id", "tutorial_adventure_id", "main_adventure_id"
+            )
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_dispatch",
+                "The ring-only test cannot include a story choice.",
+                next_action="Remove the special-call selection and send a ring-only test.",
+            )
+        if special_mode == "tutorial_only" and any(
+            key in body for key in ("tutorial_adventure_id", "main_adventure_id")
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_dispatch",
+                "The tutorial-only call contains an unsupported choice.",
+                next_action="Choose one tutorial from the tutorial picker.",
+            )
+        if special_mode == "live_special" and "adventure_id" in body:
+            raise MobileInterfaceError(
+                "invalid_special_dispatch",
+                "The live call contains an unsupported choice.",
+                next_action="Choose a main call and, if wanted, a lead-in tutorial.",
+            )
+        if special_mode == "tutorial_only":
+            adventure_id = body.get("adventure_id")
+            selection = self._active_special_selection(adventure_id)
+            if selection is None:
+                raise MobileInterfaceError(
+                    "special_tutorial_unavailable",
+                    "That tutorial is not an explicitly active, ready special.",
+                    status=409,
+                    next_action="Keep special events inactive until their separate readiness phase is approved.",
+                )
+            revision = selection["revision"]
+        elif special_mode == "live_special":
+            main_id = body.get("main_adventure_id")
+            main_selection = self._active_special_selection(main_id)
+            if main_selection is None:
+                raise MobileInterfaceError(
+                    "special_main_unavailable",
+                    "That main call is not an explicitly active, ready special.",
+                    status=409,
+                    next_action="Keep special events inactive until their separate readiness phase is approved.",
+                )
+            tutorial_id = body.get("tutorial_adventure_id")
+            if tutorial_id:
+                tutorial_selection = self._active_special_selection(
+                    tutorial_id
+                )
+                if tutorial_selection is None:
+                    raise MobileInterfaceError(
+                        "special_tutorial_unavailable",
+                        "That lead-in is not an explicitly active, ready special.",
+                        status=409,
+                        next_action="Choose an active, ready lead-in or leave it blank.",
+                    )
+                adventure_id = tutorial_id
+                revision = tutorial_selection["revision"]
+                chained_next = {
+                    "adventure_id": main_id,
+                    "revision": main_selection["revision"],
+                }
+            else:
+                adventure_id = main_id
+                revision = main_selection["revision"]
         action_id = self._delivery_action_id(body)
         service = body.get("service")
         wake_screen = body.get("wake_screen", False)
         ingress_base = body.get("ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE)
+        image_url = body.get(
+            "image_url", self.options.get("owner_mobile_notification_image_url", "")
+        )
         if (
             not isinstance(service, str)
             or not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
@@ -2572,12 +2986,22 @@ class BooMyersApplication:
                 next_action="Select or enter a notify.mobile_app_* service and try again.",
             )
         try:
-            supervisor_notifications.special_notification_payload("a" * 43, ingress_base=ingress_base)
+            supervisor_notifications.special_notification_payload(
+                "a" * 43, ingress_base=ingress_base
+            )
         except ValueError as error:
             raise MobileInterfaceError(
                 "invalid_special_ingress",
                 "The Home Assistant panel path is invalid.",
                 next_action="Use the configured BooMyers ingress panel path.",
+            ) from error
+        try:
+            supervisor_notifications.validate_local_image_url(image_url)
+        except ValueError as error:
+            raise MobileInterfaceError(
+                "invalid_special_emblem",
+                "The Android notification emblem path is invalid.",
+                next_action="Use a /local/ image path ending in PNG, JPG, JPEG, or WEBP.",
             ) from error
         if self.options.get("silent_test_mode") is True:
             raise MobileInterfaceError(
@@ -2599,6 +3023,17 @@ class BooMyersApplication:
                     or existing.get(
                         "special_ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE
                     ) != ingress_base
+                    or existing.get("special_call_mode") != special_mode
+                    or (
+                        existing.get("special_notification_image_url") or ""
+                    ) != (image_url or "")
+                    or special_mode in {"tutorial_only", "live_special"}
+                    and (
+                        existing.get("adventure_id") != adventure_id
+                        or existing.get("revision") != revision
+                        or existing.get("special_chained_next_adventure")
+                        != chained_next
+                    )
                 ):
                     raise MobileInterfaceError(
                         "special_dispatch_identity_conflict",
@@ -2666,6 +3101,8 @@ class BooMyersApplication:
                         attempt_id,
                         request_id=action_id,
                         action="start",
+                        adventure_id=adventure_id,
+                        revision=revision,
                         expected_state_version=body["state_version"],
                         notification_target="owner",
                         expires_in=600,
@@ -2673,6 +3110,9 @@ class BooMyersApplication:
                         notification_service=service,
                         wake_screen=wake_screen,
                         notification_ingress_base=ingress_base,
+                        special_call_mode=special_mode,
+                        special_chained_next_adventure=chained_next,
+                        special_notification_image_url=image_url,
                     )
                 except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
                     raise MobileInterfaceError(
@@ -2691,11 +3131,13 @@ class BooMyersApplication:
                     status=503,
                     next_action="No call was sent. Refresh and try again.",
                 )
-            if not self._record_special_ring_test_report("preparing"):
+            if not self._record_special_ring_test_report(
+                "preparing", mode=special_mode
+            ):
                 self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
                 raise MobileInterfaceError(
-                    "special_ring_report_unavailable",
-                    "The ring test report could not be saved.",
+                    "special_dispatch_report_unavailable",
+                    "The local call report could not be saved.",
                     status=503,
                     next_action="Restore writable storage before requesting a call.",
                 )
@@ -2735,7 +3177,10 @@ class BooMyersApplication:
             self._special_ring_inflight.add(job_id)
             worker = threading.Thread(
                 target=self._send_special_ring_notification,
-                args=(job_id, attempt_id, service, reference, ingress_base, wake_screen),
+                args=(
+                    job_id, attempt_id, service, reference, ingress_base,
+                    wake_screen, image_url,
+                ),
                 name="boomyers-special-ring",
                 daemon=True,
             )
@@ -3016,7 +3461,11 @@ class BooMyersApplication:
                     status=409,
                     next_action="Return to the library and select the adventure again.",
                 )
-            if attempt.get("purpose") == "special_ring_test":
+            special_call_mode = attempt.get("special_call_mode")
+            if (
+                attempt.get("purpose") == "special_ring_test"
+                and special_call_mode in {None, "test_ring_only"}
+            ):
                 if attempt.get("status") != "ring_test_completed":
                     self._require_state_version(
                         self.engine.load_state(), attempt.get("expected_state_version")
@@ -3035,7 +3484,15 @@ class BooMyersApplication:
                 self._cancel_notification_expiry(job_id, attempt_id)
                 self._clear_mobile_notification(completed)
                 warning = None
-                if not self._record_special_ring_test_report("ring_test_completed"):
+                report_status = (
+                    "ring_test_completed"
+                    if special_call_mode == "test_ring_only"
+                    else "call_answered"
+                )
+                if not self._record_special_ring_test_report(
+                    report_status,
+                    mode=special_call_mode or "test_ring_only",
+                ):
                     warning = "The ring-test report could not be saved. Check storage before another test."
                 return {
                     "status": "completed" if created else "duplicate",
@@ -3091,18 +3548,20 @@ class BooMyersApplication:
                 }
                 engine_action = "resume"
             else:
-                current = self._store().public_adventure(
-                    attempt.get("adventure_id")
-                )
-                if (
-                    current is None
-                    or current.get("revision") != attempt.get("revision")
-                ):
+                if special_call_mode in {"tutorial_only", "live_special"}:
+                    current = self._active_special_selection(
+                        attempt.get("adventure_id"), attempt.get("revision")
+                    )
+                else:
+                    current = self._store().public_adventure(
+                        attempt.get("adventure_id")
+                    )
+                if current is None or current.get("revision") != attempt.get("revision"):
                     raise MobileInterfaceError(
                         "pinned_revision_unavailable",
-                        "The reserved adventure revision changed before Answer.",
+                        "The reserved prepared revision changed before Answer.",
                         status=409,
-                        next_action="Cancel this incoming call and review the latest ready revision.",
+                        next_action="Cancel this incoming call and ask the owner to check the pinned revision.",
                     )
                 action_body = {
                     "action": "start",
@@ -3113,7 +3572,38 @@ class BooMyersApplication:
                 }
                 engine_action = "start"
             try:
-                result = self.act(action_body, allow_delivery_job_id=job_id)
+                if special_call_mode in {"tutorial_only", "live_special"}:
+                    started = self.engine.start_prepared_special_adventure(
+                        attempt["adventure_id"],
+                        attempt["revision"],
+                        output_wav=os.path.join(
+                            self.engine.BASE_DIR, "mobile-delivery.wav"
+                        ),
+                        action_id=attempt["request_id"],
+                        chained_next_adventure=attempt.get(
+                            "special_chained_next_adventure"
+                        ),
+                    )
+                    if not started:
+                        raise MobileInterfaceError(
+                            "special_call_start_failed",
+                            "The prepared special call could not start.",
+                            status=503,
+                            next_action="Preserve the current delivery and ask the owner to check the local package report.",
+                        )
+                    result = {"status": "completed"}
+                else:
+                    result = self.act(action_body, allow_delivery_job_id=job_id)
+            except prepared_adventures.PreparedAdventureError as error:
+                self.delivery_journal.release_visual_delivery_claim(
+                    job_id, attempt_id
+                )
+                raise MobileInterfaceError(
+                    error.code,
+                    str(error),
+                    status=409 if error.code == "active_adventure_conflict" else 503,
+                    next_action=error.next_action,
+                ) from error
             except MobileInterfaceError:
                 self.delivery_journal.release_visual_delivery_claim(
                     job_id, attempt_id

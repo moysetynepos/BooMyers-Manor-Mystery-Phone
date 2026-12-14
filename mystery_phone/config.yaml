@@ -55,6 +55,7 @@ options:
   owner_mobile_notification_service: ""
   owner_mobile_notification_target: ""
   partner_mobile_notification_service: ""
+  owner_mobile_notification_image_url: ""
   owner_ha_usernames: []
   guest_lock_owner_pin: ""
 schema:
@@ -91,6 +92,7 @@ schema:
   owner_mobile_notification_service: str
   owner_mobile_notification_target: str
   partner_mobile_notification_service: str
+  owner_mobile_notification_image_url: str
   owner_ha_usernames:
     - str
   guest_lock_owner_pin: password?

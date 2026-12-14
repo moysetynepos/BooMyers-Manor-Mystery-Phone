@@ -152,6 +152,28 @@ class SpecialEventLockTests(unittest.TestCase):
         self.assertEqual(order, [True])
         self.assertTrue(self.lock.state()["active"])
 
+    def test_owner_http_request_can_activate_and_clear_inside_request_scope(self):
+        result = []
+        failures = []
+
+        def mutate():
+            try:
+                with self.lock.request_scope():
+                    active = self.lock.activate("A private call")
+                    result.append(active)
+                    result.append(self.lock.clear(active["lock_id"]))
+            except Exception as error:
+                failures.append(error)
+
+        worker = threading.Thread(target=mutate)
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive(), "lock mutation deadlocked its request thread")
+        self.assertEqual(failures, [])
+        self.assertTrue(result[0]["active"])
+        self.assertFalse(result[1]["active"])
+        self.assertFalse(self.lock.state()["active"])
+
 
 class OwnerSessionTests(unittest.TestCase):
     def setUp(self):

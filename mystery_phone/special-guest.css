@@ -9,12 +9,13 @@ body {
   margin: 0;
   min-height: 100dvh;
   background: radial-gradient(ellipse at top, #3e3022, #100e0c 70%);
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
 }
 
 .call-screen {
   box-sizing: border-box;
   min-height: 100dvh;
-  max-width: 38rem;
+  max-width: 42rem;
   margin: auto;
   padding: 3rem 1.5rem;
   display: flex;
@@ -38,6 +39,67 @@ body {
 .eyebrow { color: #d3b886; text-transform: uppercase; letter-spacing: .12em; }
 h1 { font-size: clamp(2rem, 8vw, 3.5rem); margin: .5rem 0 1.5rem; }
 .next-step { color: #d3c4a8; line-height: 1.5; }
+.screen-panel { width: min(100%, 34rem); }
+.screen-panel[hidden] { display: none; }
+.screen-panel audio { width: 100%; margin: 1rem 0; }
+.call-button {
+  min-height: 3rem;
+  padding: .8rem 1rem;
+  color: #f3e5c4;
+  border: 1px solid #bb9561;
+  border-radius: .4rem;
+  background: linear-gradient(145deg, #493824, #211b15);
+  font: inherit;
+  font-size: 1rem;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.call-button:disabled { opacity: .55; cursor: not-allowed; }
+.button-primary {
+  min-height: 4rem;
+  width: min(100%, 24rem);
+  color: #1b140c;
+  border-color: #e2c48e;
+  background: linear-gradient(145deg, #e0bd7f, #a9793d);
+  font-weight: 700;
+  font-size: 1.2rem;
+}
+.keypad-label { display: block; margin: 1rem 0 .4rem; }
+.answer-code {
+  box-sizing: border-box;
+  width: min(100%, 20rem);
+  padding: .7rem;
+  color: #f3e5c4;
+  border: 1px solid #bb9561;
+  border-radius: .3rem;
+  background: #100e0c;
+  font: 1.5rem ui-monospace, monospace;
+  letter-spacing: .4em;
+  text-align: center;
+}
+.telephone-keypad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(4rem, 6rem));
+  justify-content: center;
+  gap: .55rem;
+  margin: 1rem 0;
+}
+.keypad-button {
+  display: flex;
+  min-height: 4rem;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: .1rem;
+}
+.keypad-button strong { font-size: 1.3rem; }
+.keypad-button span { color: #d3b886; font-size: .72rem; letter-spacing: .12em; }
+.call-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: .6rem;
+  margin-top: 1rem;
+}
 
 dialog:not([open]) { display: none; }
 .application-dialog[open] {
@@ -70,5 +132,10 @@ dialog:not([open]) { display: none; }
   border-radius: .3rem;
   background: #493824;
   font: inherit;
+}
+@media (max-width: 420px) {
+  .call-screen { padding: 1.5rem 1rem; }
+  .crest { width: 7rem; height: 7rem; }
+  .call-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 button:focus-visible, input:focus-visible { outline: 3px solid #f3d18d; outline-offset: 3px; }

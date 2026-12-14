@@ -562,6 +562,9 @@ class DeliveryJournal:
         notification_service=None,
         wake_screen=False,
         notification_ingress_base=None,
+        special_call_mode=None,
+        special_chained_next_adventure=None,
+        special_notification_image_url=None,
     ):
         if action not in {"start", "random", "resume"}:
             raise ValueError("Invalid visual delivery action.")
@@ -600,17 +603,61 @@ class DeliveryJournal:
                 and (
                     not isinstance(notification_ingress_base, str)
                     or not re.fullmatch(
-                        r"/hassio/ingress/[a-z][a-z0-9_-]{1,63}/",
+                        r"/hassio/ingress/[a-z0-9][a-z0-9_-]{1,63}/",
                         notification_ingress_base,
                     )
                 )
             ):
                 raise ValueError("Invalid special ring test notification.")
+            if special_call_mode not in {
+                None, "test_ring_only", "tutorial_only", "live_special"
+            }:
+                raise ValueError("Invalid special call mode.")
+            if special_call_mode == "test_ring_only" and (
+                adventure_id is not None or revision is not None
+            ):
+                raise ValueError("A ring-only test cannot select an adventure.")
+            if special_call_mode in {"tutorial_only", "live_special"} and (
+                not isinstance(adventure_id, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", adventure_id)
+                or type(revision) is not int
+                or revision < 1
+            ):
+                raise ValueError("A special call requires a pinned adventure revision.")
+            if special_chained_next_adventure is not None and (
+                special_call_mode != "live_special"
+                or not isinstance(special_chained_next_adventure, dict)
+                or set(special_chained_next_adventure) != {
+                    "adventure_id", "revision"
+                }
+                or not isinstance(
+                    special_chained_next_adventure.get("adventure_id"), str
+                )
+                or type(special_chained_next_adventure.get("revision")) is not int
+                or special_chained_next_adventure["revision"] < 1
+            ):
+                raise ValueError("Invalid chained special call revision.")
+            if (
+                special_call_mode in {"test_ring_only", "tutorial_only"}
+                and special_chained_next_adventure is not None
+            ):
+                raise ValueError("This special call mode cannot have a chained call.")
+            if special_notification_image_url not in (None, "") and (
+                not isinstance(special_notification_image_url, str)
+                or not re.fullmatch(
+                    r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)",
+                    special_notification_image_url,
+                )
+            ):
+                raise ValueError("Invalid special call notification image.")
         elif (
             purpose != "gameplay"
             or notification_service is not None
             or wake_screen is not False
             or notification_ingress_base is not None
+            or special_call_mode is not None
+            or special_chained_next_adventure is not None
+            or special_notification_image_url is not None
         ):
             raise ValueError("Invalid visual delivery purpose.")
         attempt, created = self.create(
@@ -620,8 +667,10 @@ class DeliveryJournal:
             initiation_type="dashboard_originated",
             destination=VISUAL_DESTINATION,
             request_id=request_id,
-            adventure_id=adventure_id,
-            revision=revision,
+            adventure_id=(
+                None if purpose == "special_ring_test" else adventure_id
+            ),
+            revision=None if purpose == "special_ring_test" else revision,
             gameplay_session_id=gameplay_session_id,
             transaction_id=transaction_id,
             notification_target=notification_target,
@@ -645,6 +694,19 @@ class DeliveryJournal:
             if purpose == "special_ring_test":
                 current["special_notification_service"] = notification_service
                 current["special_wake_screen"] = wake_screen
+                if special_call_mode in {"tutorial_only", "live_special"}:
+                    current["adventure_id"] = adventure_id
+                    current["revision"] = revision
+                if special_call_mode is not None:
+                    current["special_call_mode"] = special_call_mode
+                if special_chained_next_adventure is not None:
+                    current["special_chained_next_adventure"] = copy.deepcopy(
+                        special_chained_next_adventure
+                    )
+                if special_notification_image_url not in (None, ""):
+                    current["special_notification_image_url"] = (
+                        special_notification_image_url
+                    )
                 if notification_ingress_base is not None:
                     current["special_ingress_base"] = notification_ingress_base
             current["status"] = "visual_pending"

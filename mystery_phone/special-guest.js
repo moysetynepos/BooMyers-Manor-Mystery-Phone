@@ -4,6 +4,16 @@
   const crest = document.querySelector(".crest");
   const title = document.querySelector("#call-title");
   const status = document.querySelector("#call-status");
+  const nextStep = document.querySelector("#call-next-step");
+  const waitingView = document.querySelector("#waiting-view");
+  const incomingView = document.querySelector("#incoming-view");
+  const activeView = document.querySelector("#active-view");
+  const completionView = document.querySelector("#completion-view");
+  const progress = document.querySelector("#call-progress");
+  const keypadEntry = document.querySelector("#answer-code");
+  const keypad = document.querySelector("#telephone-keypad");
+  const audio = document.querySelector("#call-audio");
+  const ringtone = document.querySelector("#ringtone");
   const dialog = document.querySelector("#owner-dialog");
   const form = document.querySelector("#owner-form");
   const pin = document.querySelector("#owner-pin");
@@ -11,27 +21,120 @@
   const previewEnd = document.querySelector("#preview-end");
   let taps = 0;
   let lastTap = 0;
+  let call = { status: "waiting" };
+  let audioSource = "";
+  let busy = false;
+  let ringSource = "";
 
-  async function refresh() {
-    try {
-      const response = await fetch("api/boomyers/guest-state", {
-        credentials: "same-origin", cache: "no-store",
+  const digits = [
+    ["1", ""], ["2", "ABC"], ["3", "DEF"],
+    ["4", "GHI"], ["5", "JKL"], ["6", "MNO"],
+    ["7", "PQRS"], ["8", "TUV"], ["9", "WXYZ"],
+    ["*", ""], ["0", "+"], ["#", ""],
+  ];
+
+  function actionId() {
+    if (window.crypto?.randomUUID) {
+      return window.crypto.randomUUID().replaceAll("-", "");
+    }
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  function show(view) {
+    waitingView.hidden = view !== "waiting";
+    incomingView.hidden = view !== "incoming";
+    activeView.hidden = view !== "active";
+    completionView.hidden = view !== "completion";
+  }
+
+  function stopRingtone() {
+    ringtone.pause();
+    ringtone.currentTime = 0;
+  }
+
+  function startRingtone() {
+    const source = "api/boomyers/ringtone.wav";
+    if (ringSource !== source) {
+      ringSource = source;
+      ringtone.src = source;
+      ringtone.load();
+    }
+    const playback = ringtone.play();
+    if (playback && typeof playback.catch === "function") {
+      playback.catch(() => {
+        status.textContent = "A call is waiting. What to do next: Tap Answer; your phone may block sound until then.";
       });
-      if (response.status === 409) {
-        window.location.reload();
-        return;
-      }
-      if (!response.ok) throw new Error("state unavailable");
-      const value = await response.json();
-      title.textContent = value.title;
-      previewEnd.hidden = !value.preview;
-      status.textContent = "Waiting for the call.";
-    } catch {
-      status.textContent = "The call screen is unavailable. What to do next: Ask the owner for help.";
     }
   }
 
-  async function post(path, body) {
+  function setCallAudio(source, play = false) {
+    if (!source || typeof source !== "string") return;
+    if (source !== audioSource) {
+      audioSource = source;
+      audio.src = source;
+      audio.load();
+    }
+    if (play) {
+      const playback = audio.play();
+      if (playback && typeof playback.catch === "function") {
+        playback.catch(() => {
+          status.textContent = "The call is ready. What to do next: Tap Play on the recording controls.";
+        });
+      }
+    }
+  }
+
+  function render(value) {
+    call = value;
+    title.textContent = value.title || "A special call";
+    previewEnd.hidden = !value.preview;
+    if (value.status === "incoming") {
+      show("incoming");
+      status.textContent = "An incoming call is waiting.";
+      nextStep.textContent = "What to do next: Tap Answer to begin.";
+      startRingtone();
+      return;
+    }
+    stopRingtone();
+    if (value.status === "active" || value.status === "paused") {
+      show("active");
+      const stage = Number.isInteger(value.call?.stage_number)
+        ? `Stage ${value.call.stage_number}${Number.isInteger(value.call.stage_count) ? ` of ${value.call.stage_count}` : ""}`
+        : "Private call";
+      const lives = Number.isInteger(value.call?.lives_left)
+        ? ` · ${value.call.lives_left} lives remaining`
+        : "";
+      progress.textContent = `${stage}${lives}`;
+      status.textContent = value.status === "paused"
+        ? "The call is paused."
+        : "The private call is connected.";
+      nextStep.textContent = value.status === "paused"
+        ? "What to do next: Tap Resume when you are ready."
+        : "What to do next: Listen to the caller, then use the keypad or call controls.";
+      document.querySelector("#pause-call").hidden = value.status !== "active";
+      document.querySelector("#resume-call").hidden = value.status !== "paused";
+      setCallAudio(value.call?.audio_url);
+      return;
+    }
+    if (value.status === "completion" || value.status === "test_completed") {
+      show("completion");
+      if (value.status === "test_completed") {
+        status.textContent = "Ring and call screen test succeeded. No story audio was played.";
+      } else {
+        status.textContent = "The call is complete.";
+        setCallAudio(value.call?.audio_url);
+      }
+      nextStep.textContent = "What to do next: Keep this screen open; it will remain private until the owner unlocks it.";
+      return;
+    }
+    show("waiting");
+    status.textContent = "Waiting for the call.";
+    nextStep.textContent = "What to do next: Keep this screen open while you wait.";
+  }
+
+  async function request(path, body) {
     const response = await fetch(path, {
       method: "POST",
       credentials: "same-origin",
@@ -44,10 +147,143 @@
     });
     const value = await response.json();
     if (!response.ok) {
-      message.textContent = `${value.error} What to do next: ${value.next_action}`;
-      return;
+      const error = new Error(value.error || "The call action could not be completed.");
+      error.nextAction = value.next_action;
+      throw error;
     }
+    return value;
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("api/boomyers/guest-state", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (response.status === 409) {
+        window.location.reload();
+        return;
+      }
+      if (!response.ok) throw new Error("state unavailable");
+      const value = await response.json();
+      render({ ...value, call: value.call || { status: "waiting" } });
+    } catch {
+      status.textContent = "The call screen is unavailable. What to do next: Ask the owner for help.";
+    }
+  }
+
+  function answerCode(digit) {
+    if (keypadEntry.value.length < 4 && /^\d$/.test(digit)) {
+      keypadEntry.value += digit;
+    }
+  }
+
+  for (const [digit, letters] of digits) {
+    const button = document.createElement("button");
+    button.className = "call-button keypad-button";
+    button.type = "button";
+    button.setAttribute("aria-label", letters ? `${digit}, ${letters}` : digit);
+    const number = document.createElement("strong");
+    number.textContent = digit;
+    button.append(number);
+    if (letters) {
+      const letterLabel = document.createElement("span");
+      letterLabel.textContent = letters;
+      button.append(letterLabel);
+    }
+    button.addEventListener("click", () => answerCode(digit));
+    keypad.append(button);
+  }
+
+  async function answerCall() {
+    if (busy || call.status !== "incoming") return;
+    busy = true;
+    stopRingtone();
+    status.textContent = "Answering the call...";
+    try {
+      const result = await request("api/boomyers/guest-answer", {
+        delivery_id: call.call.delivery_id,
+        attempt_id: call.call.attempt_id,
+      });
+      if (result.status === "test_completed") {
+        render({
+          ...call,
+          status: "test_completed",
+          call: { status: "test_completed" },
+        });
+      } else {
+        setCallAudio(result.audio_url, true);
+        await refresh();
+      }
+    } catch (error) {
+      status.textContent = `${error.message} What to do next: ${error.nextAction || "Refresh the screen and wait for the owner to send another call."}`;
+      await refresh();
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function performAction(action, extra = {}) {
+    if (busy || !call.call?.state_version) return;
+    busy = true;
+    try {
+      const result = await request("api/boomyers/guest-action", {
+        action,
+        action_id: actionId(),
+        state_version: call.call.state_version,
+        ...extra,
+      });
+      setCallAudio(result.audio_url, true);
+      await refresh();
+    } catch (error) {
+      status.textContent = `${error.message} What to do next: ${error.nextAction || "Refresh the screen and try again."}`;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function recordPlayback(event) {
+    const token = new URL(audioSource, window.location.href).pathname.split("/").pop();
+    if (!/^[0-9a-f]{32}$/.test(token)) return;
+    try {
+      const result = await request("api/boomyers/guest-playback-event", {
+        token,
+        event,
+      });
+      if (result.chained_handoff && result.audio_url) {
+        setCallAudio(result.audio_url, true);
+        await refresh();
+      } else if (event === "completed") {
+        await refresh();
+      }
+    } catch {
+      status.textContent = "The call is still saved. What to do next: Keep this screen open and ask the owner to check the local call report.";
+    }
+  }
+
+  document.querySelector("#answer-call").addEventListener("click", answerCall);
+  document.querySelector("#submit-answer").addEventListener("click", () => {
+    if (keypadEntry.value.length === 4) {
+      void performAction("answer", { answer: keypadEntry.value });
+      keypadEntry.value = "";
+    }
+  });
+  document.querySelector("#clear-answer").addEventListener("click", () => {
+    keypadEntry.value = "";
+  });
+  document.querySelector("#replay-call").addEventListener("click", () => void performAction("replay"));
+  document.querySelector("#hint-call").addEventListener("click", () => void performAction("hint"));
+  document.querySelector("#recap-call").addEventListener("click", () => void performAction("recap"));
+  document.querySelector("#pause-call").addEventListener("click", () => void performAction("pause"));
+  document.querySelector("#resume-call").addEventListener("click", () => void performAction("resume"));
+  audio.addEventListener("ended", () => void recordPlayback("completed"));
+  audio.addEventListener("play", () => void recordPlayback("started"));
+  audio.addEventListener("error", () => void recordPlayback("failed"));
+
+  async function post(path, body) {
+    const response = await request(path, body);
     window.location.reload();
+    return response;
   }
 
   crest.addEventListener("click", () => {
@@ -67,8 +303,8 @@
     event.preventDefault();
     try {
       await post("api/boomyers/guest-unlock", { pin: pin.value });
-    } catch {
-      message.textContent = "Owner access is unavailable. What to do next: Check the connection and try again.";
+    } catch (error) {
+      message.textContent = `${error.message} What to do next: ${error.nextAction || "Check the connection and try again."}`;
     } finally {
       pin.value = "";
     }
@@ -76,11 +312,13 @@
   previewEnd.addEventListener("click", async () => {
     try {
       await post("api/boomyers/guest-preview", { enabled: false });
-    } catch {
-      message.textContent = "The preview could not be closed. What to do next: Check the connection and try again.";
+    } catch (error) {
+      message.textContent = `${error.message} What to do next: ${error.nextAction || "Check the connection and try again."}`;
     }
   });
 
   refresh();
-  window.setInterval(refresh, 30000);
+  window.setInterval(() => {
+    if (!busy) void refresh();
+  }, 5000);
 })();

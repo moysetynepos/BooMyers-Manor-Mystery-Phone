@@ -184,6 +184,22 @@ def load_options(options_path=OPTIONS_PATH):
         options.setdefault(name, "")
         if not isinstance(options[name], str):
             raise RuntimeError(f"{name} must be a string.")
+    options.setdefault("owner_mobile_notification_image_url", "")
+    emblem_url = options["owner_mobile_notification_image_url"]
+    if not isinstance(emblem_url, str) or (
+        emblem_url
+        and (
+            not re.fullmatch(
+                r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)",
+                emblem_url,
+                re.IGNORECASE,
+            )
+            or any(part in {".", ".."} for part in emblem_url.split("/"))
+        )
+    ):
+        raise RuntimeError(
+            "The Android notification emblem must be a valid /local image path."
+        )
     options.setdefault("physical_telephone_extension", "8000")
     options.setdefault("linphone_extension", "")
     physical_extension = options["physical_telephone_extension"]

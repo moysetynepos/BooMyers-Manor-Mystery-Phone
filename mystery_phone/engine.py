@@ -5897,6 +5897,12 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         "transition_id": transition_id,
         "action": action,
         "action_code": code,
+        "event_id": (
+            pending["audio"].get("event_id")
+            if isinstance(pending.get("audio"), dict)
+            and pending["audio"].get("kind") == "prepared"
+            else None
+        ),
         "case_id": case_id,
         "source_stage": source_stage,
         "target_stage": committed.get("current_stage"),
@@ -10591,8 +10597,12 @@ def _prepared_state(selection):
     }
 
 
-def _start_prepared_selection(selection, dial_code, output_wav):
+def _start_prepared_selection(
+    selection, dial_code, output_wav, *, state_overrides=None
+):
     state = _prepared_state(selection)
+    if state_overrides:
+        state.update(copy.deepcopy(state_overrides))
     try:
         _begin_gameplay_transition(
             state,
@@ -10735,6 +10745,137 @@ def start_prepared_adventure(
                         pass
                 else:
                     MOBILE_ACTION_CONTEXT.action_id = previous_action_id
+
+
+def start_prepared_special_adventure(
+    adventure_id,
+    revision,
+    *,
+    output_wav=None,
+    action_id=None,
+    chained_next_adventure=None,
+    chained_handoff_from=None,
+):
+    """Start an explicitly active special revision without normal-menu selection."""
+    output_wav = output_wav or OUTPUT_WAV
+    if action_id is not None and (
+        not isinstance(action_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
+    ):
+        raise ValueError("A valid mobile action identity is required.")
+    if chained_next_adventure is not None:
+        if (
+            not isinstance(chained_next_adventure, dict)
+            or set(chained_next_adventure) != {"adventure_id", "revision"}
+            or not isinstance(chained_next_adventure["adventure_id"], str)
+            or type(chained_next_adventure["revision"]) is not int
+        ):
+            raise ValueError("The chained special revision is invalid.")
+    if chained_handoff_from is not None and (
+        not isinstance(chained_handoff_from, dict)
+        or set(chained_handoff_from) != {"adventure_id", "revision", "case_id"}
+        or not isinstance(chained_handoff_from["adventure_id"], str)
+        or type(chained_handoff_from["revision"]) is not int
+        or not isinstance(chained_handoff_from["case_id"], str)
+    ):
+        raise ValueError("The special handoff identity is invalid.")
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if action_id is not None and _mobile_action_was_committed(state, action_id):
+            return True
+        if isinstance(state, dict) and state.get("terminal_outcome") not in {
+            "success", "failure"
+        }:
+            raise prepared_adventures.PreparedAdventureError(
+                "active_adventure_conflict",
+                "Another adventure is active or paused.",
+                adventure_id=state.get("prepared_adventure_id"),
+                revision=state.get("prepared_revision"),
+                stage="special_dispatch",
+                next_action="Resume or deliberately end the existing call before dispatching a special call.",
+            )
+        selection = _prepared_store().active_special_selection(
+            adventure_id, revision
+        )
+        if selection is None:
+            raise prepared_adventures.PreparedAdventureError(
+                "special_adventure_unavailable",
+                "The selected special revision is not explicitly active and ready.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_dispatch",
+                next_action="Keep the special event inactive until its separate readiness phase is approved.",
+            )
+        if chained_next_adventure is not None and _prepared_store().active_special_selection(
+            chained_next_adventure["adventure_id"],
+            chained_next_adventure["revision"],
+        ) is None:
+            raise prepared_adventures.PreparedAdventureError(
+                "chained_special_unavailable",
+                "The lead-in is ready, but the selected next special revision is not active.",
+                adventure_id=chained_next_adventure["adventure_id"],
+                revision=chained_next_adventure["revision"],
+                stage="special_handoff",
+                next_action="Keep the next special inactive until its separate readiness phase is approved.",
+            )
+        profile = creative_resources.THEME_PROFILES[selection["theme_id"]]
+        overrides = {"special_event_session": True}
+        if chained_next_adventure is not None:
+            overrides["chained_next_adventure"] = copy.deepcopy(
+                chained_next_adventure
+            )
+        if chained_handoff_from is not None:
+            overrides["chained_handoff_from"] = copy.deepcopy(
+                chained_handoff_from
+            )
+        previous_action_id = getattr(
+            MOBILE_ACTION_CONTEXT, "action_id", None
+        )
+        if action_id is not None:
+            MOBILE_ACTION_CONTEXT.action_id = action_id
+        try:
+            return _start_prepared_selection(
+                selection,
+                f"{profile['dial_code']}0{selection['difficulty']}",
+                output_wav,
+                state_overrides=overrides,
+            )
+        finally:
+            if action_id is not None:
+                if previous_action_id is None:
+                    try:
+                        del MOBILE_ACTION_CONTEXT.action_id
+                    except AttributeError:
+                        pass
+                else:
+                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
+
+
+def handoff_chained_special_adventure(*, output_wav=None):
+    """Atomically replace a completed special tutorial with its pinned next call."""
+    output_wav = output_wav or OUTPUT_WAV
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        chain = state.get("chained_next_adventure") if isinstance(state, dict) else None
+        transition = state.get("last_transition") if isinstance(state, dict) else None
+        if (
+            not isinstance(chain, dict)
+            or state.get("terminal_outcome") != "success"
+            or not isinstance(transition, dict)
+            or transition.get("event_id") != "ending:success"
+        ):
+            return False
+        return start_prepared_special_adventure(
+            chain["adventure_id"],
+            chain["revision"],
+            output_wav=output_wav,
+            action_id=uuid.uuid4().hex,
+            chained_handoff_from={
+                "adventure_id": state.get("prepared_adventure_id"),
+                "revision": state.get("prepared_revision"),
+                "case_id": state.get("case_id"),
+            },
+        )
 
 
 def reconcile_prepared_played_history():

@@ -9,6 +9,51 @@ from mystery_phone import supervisor_notifications
 
 
 class SupervisorDiscoveryTests(unittest.TestCase):
+    def test_self_discovery_accepts_digit_leading_addon_slug(self):
+        response = io.BytesIO(json.dumps({
+            "data": {"slug": "7a3f9c1b_boomyers_mystery_phone"}
+        }).encode())
+        opener = Mock()
+        opener.open.return_value = response
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "test-token"}):
+            with patch.object(
+                supervisor_notifications.urllib.request, "build_opener",
+                return_value=opener,
+            ):
+                result = supervisor_notifications.discover_addon_ingress_base()
+        self.assertTrue(result["available"])
+        self.assertEqual(
+            result["ingress_base"],
+            "/hassio/ingress/7a3f9c1b_boomyers_mystery_phone/",
+        )
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "http://supervisor/addons/self/info")
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 5)
+
+    def test_self_discovery_falls_back_without_token_or_on_bad_slug(self):
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": ""}):
+            with patch.object(
+                supervisor_notifications.urllib.request, "build_opener"
+            ) as build_opener:
+                result = supervisor_notifications.discover_addon_ingress_base()
+        build_opener.assert_not_called()
+        self.assertFalse(result["available"])
+        self.assertIsNone(result["ingress_base"])
+
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(
+            b'{"data":{"slug":"../private"}}'
+        )
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": "test-token"}):
+            with patch.object(
+                supervisor_notifications.urllib.request, "build_opener",
+                return_value=opener,
+            ):
+                result = supervisor_notifications.discover_addon_ingress_base()
+        self.assertFalse(result["available"])
+        self.assertIsNone(result["ingress_base"])
+
     def test_discovers_only_valid_mobile_services(self):
         response = io.BytesIO(json.dumps([
             {"domain": "light", "services": {"mobile_app_not_a_notify_service": {}}},
@@ -57,7 +102,8 @@ class SupervisorDiscoveryTests(unittest.TestCase):
             ) as build_opener:
                 result = supervisor_notifications.discover_mobile_services()
                 sent = supervisor_notifications.send_special_notification(
-                    "notify.mobile_app_example", "a" * 43
+                    "notify.mobile_app_example", "a" * 43,
+                    ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
                 )
         build_opener.assert_not_called()
         self.assertEqual(result["reason"], "supervisor_token_invalid")
@@ -99,7 +145,10 @@ class SupervisorDiscoveryTests(unittest.TestCase):
 class SupervisorNotificationTests(unittest.TestCase):
     def test_payload_is_high_priority_spoiler_free_and_uses_same_ingress(self):
         reference = "a" * 43
-        payload = supervisor_notifications.special_notification_payload(reference)
+        ingress = "/hassio/ingress/7a3f9c1b_boomyers/"
+        payload = supervisor_notifications.special_notification_payload(
+            reference, ingress_base=ingress
+        )
         data = payload["data"]
         self.assertEqual(data["ttl"], 0)
         self.assertEqual(data["priority"], "high")
@@ -109,14 +158,39 @@ class SupervisorNotificationTests(unittest.TestCase):
         self.assertEqual(data["tag"], "boomyers_special_call")
         self.assertEqual(
             data["clickAction"],
-            f"/hassio/ingress/boomyers_mystery_phone/?notification_ref={reference}",
+            f"{ingress}?notification_ref={reference}",
         )
         self.assertEqual(data["actions"], [{
             "action": "URI", "title": "Answer Call", "uri": data["clickAction"],
         }])
-        self.assertEqual(data["icon_url"], data["image"])
-        self.assertTrue(data["image"].endswith("/special-call-emblem.png"))
+        self.assertNotIn("icon_url", data)
+        self.assertNotIn("image", data)
         self.assertNotIn("adventure", json.dumps(payload).lower())
+
+    def test_local_image_path_is_optional_and_strictly_validated(self):
+        for path in (
+            "/local/boomyers-emblem.png",
+            "/local/nested/call-image.webp",
+            "/local/call_24.jpeg",
+        ):
+            with self.subTest(path=path):
+                payload = supervisor_notifications.special_notification_payload(
+                    "a" * 43,
+                    ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
+                    image_url=path,
+                )
+                self.assertEqual(payload["data"]["icon_url"], path)
+                self.assertEqual(payload["data"]["image"], path)
+        for path in (
+            "https://example.test/emblem.png",
+            "/hassio/ingress/7a3f9c1b_boomyers/special-call-emblem.png",
+            "/local/../secret.png",
+            "/local/emblem.svg",
+            "/local/" + "a" * 161 + ".png",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    supervisor_notifications.validate_local_image_url(path)
 
     def test_invalid_reference_and_ingress_path_are_rejected(self):
         for reference, base in (
@@ -143,7 +217,9 @@ class SupervisorNotificationTests(unittest.TestCase):
                 return_value=opener,
             ):
                 result = supervisor_notifications.send_special_notification(
-                    "notify.mobile_app_example", "a" * 43, wake_screen=True
+                    "notify.mobile_app_example", "a" * 43,
+                    ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
+                    wake_screen=True,
                 )
         self.assertEqual(result["notification"], "accepted")
         self.assertEqual(result["wake_screen"], "accepted")
@@ -172,7 +248,9 @@ class SupervisorNotificationTests(unittest.TestCase):
                 return_value=opener,
             ):
                 result = supervisor_notifications.send_special_notification(
-                    "notify.mobile_app_example", "a" * 43, wake_screen=True
+                    "notify.mobile_app_example", "a" * 43,
+                    ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
+                    wake_screen=True,
                 )
         self.assertEqual(result["notification"], "uncertain")
         self.assertEqual(result["notification_diagnostic"], "TimeoutError")
@@ -195,7 +273,9 @@ class SupervisorNotificationTests(unittest.TestCase):
                         return_value=opener,
                     ):
                         result = supervisor_notifications.send_special_notification(
-                            "notify.mobile_app_example", "a" * 43, wake_screen=True
+                            "notify.mobile_app_example", "a" * 43,
+                            ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
+                            wake_screen=True,
                         )
                 self.assertEqual(result["notification"], "uncertain")
                 self.assertEqual(result["notification_diagnostic"], f"http_{status}")
@@ -208,12 +288,14 @@ class SupervisorNotificationTests(unittest.TestCase):
                 supervisor_notifications.urllib.request, "build_opener"
             ) as build_opener:
                 result = supervisor_notifications.send_special_notification(
-                    "notify.mobile_app_example", "a" * 43
+                    "notify.mobile_app_example", "a" * 43,
+                    ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
                 )
                 self.assertEqual(result["notification"], "not_sent")
                 with self.assertRaises(ValueError):
                     supervisor_notifications.send_special_notification(
-                        "notify.other/../../service", "a" * 43
+                        "notify.other/../../service", "a" * 43,
+                        ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
                     )
                 build_opener.assert_not_called()
 

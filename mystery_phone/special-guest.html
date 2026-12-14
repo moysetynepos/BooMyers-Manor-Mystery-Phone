@@ -9,13 +9,40 @@
 </head>
 <body>
   <main class="call-screen">
+    <audio id="ringtone" preload="auto" loop></audio>
     <button class="crest" type="button" aria-label="BooMyers crest">
       <img src="special-call-emblem.png" alt="">
     </button>
     <p class="eyebrow">BooMyers Manor Exchange</p>
     <h1 id="call-title">A special call</h1>
     <p id="call-status" role="status" aria-live="polite">Waiting for the call.</p>
-    <p class="next-step">What to do next: Keep this screen open while you wait.</p>
+    <section id="waiting-view" class="screen-panel">
+      <p class="next-step">What to do next: Keep this screen open while you wait.</p>
+    </section>
+    <section id="incoming-view" class="screen-panel" hidden>
+      <p class="next-step">An incoming call is waiting.</p>
+      <button id="answer-call" class="call-button button-primary" type="button">Answer</button>
+    </section>
+    <section id="active-view" class="screen-panel" hidden>
+      <audio id="call-audio" controls preload="none"></audio>
+      <p id="call-progress" class="next-step"></p>
+      <label class="keypad-label" for="answer-code">Telephone keypad</label>
+      <input id="answer-code" class="answer-code" type="text" inputmode="none" maxlength="4" autocomplete="off" readonly>
+      <div id="telephone-keypad" class="telephone-keypad" aria-label="Telephone keypad"></div>
+      <button id="clear-answer" class="call-button" type="button">Clear answer</button>
+      <button id="submit-answer" class="call-button button-primary" type="button">Send answer</button>
+      <div class="call-controls">
+        <button id="replay-call" class="call-button" type="button">Replay</button>
+        <button id="hint-call" class="call-button" type="button">Hint</button>
+        <button id="recap-call" class="call-button" type="button">Recap</button>
+        <button id="pause-call" class="call-button" type="button">Pause</button>
+        <button id="resume-call" class="call-button" type="button" hidden>Resume</button>
+      </div>
+    </section>
+    <section id="completion-view" class="screen-panel" hidden>
+      <p class="next-step">The call has ended, and the manor is quiet again. Thank you for taking the time to listen.</p>
+    </section>
+    <p class="next-step" id="call-next-step">What to do next: Keep this screen open while you wait.</p>
     <noscript>What to do next: Turn on JavaScript and reopen BooMyers.</noscript>
   </main>
   <dialog id="owner-dialog" class="application-dialog" aria-labelledby="owner-title">

@@ -313,92 +313,98 @@ gone. If you choose Answer to test playback controls, end that test adventure
 before enabling the mode again. This sequence tests visual routing, not Nabu
 Casa delivery or Android background reliability.
 
-### Companion App incoming-call notifications (implemented; owner setup required)
+### Companion App special calls and Guest Lockdown (implemented; device testing required)
 
-**Special-event work in progress:** The draft includes Supervisor service
-discovery, a ring-only test, and a protected waiting screen, but it does not
-yet provide tutorial or live-special dispatch, locked gameplay, or a tutorial
-handoff. Do not
-use it for an event. The panel remains restricted to Home Assistant
-administrators; non-admin guest access has not been enabled. No device
-delivery, screen wake, or Android image access has been verified.
-The experimental lock accepts configured Home Assistant usernames or a PIN;
-display names alone do not grant owner access because they may be changeable.
+Version 0.1.45 adds owner-only mobile dispatch, a spoiler-free private call
+screen, and a downloadable mobile ringtone and emblem. **No real Android
+notification, screen wake, image fetch, background delivery, or owner-device
+acceptance has been verified.** Home Assistant accepting a request does not
+prove that a phone received, opened, answered, or played it.
 
-The source implementation is opt-in and disabled by default. It targets only
-the configured `notify.mobile_app_*` service. The notification says only that
-an incoming BooMyers call is waiting; it contains no adventure or puzzle
-details. Its relative `/hassio/ingress/boomyers_mystery_phone/` link contains
-an expiring, random, single-use reference. The authenticated ingress page
-redeems it once and presents the existing themed screen; the owner must tap
-**Answer** to start or resume gameplay. Tapping after decline, expiry, or
-acceptance safely shows a stale-call message. Home Assistant webhook acceptance
-does not prove that the phone received or opened the notification.
+The add-on keeps `panel_admin: true`. Guest Lockdown does not grant Home
+Assistant panel access: every person using the panel must already be authorized
+by Home Assistant. Set `owner_ha_usernames` to the exact Home Assistant
+usernames that should see owner controls and bypass the locked view. If the
+owner list is empty or a device uses another account, the private screen can
+still be unlocked with the optional `guest_lock_owner_pin`; leave that setting
+empty to disable PIN unlock. Owner usernames and the PIN are local add-on
+settings and must not be copied into reports or screenshots.
 
-Before enabling it:
+Special-call choices are deliberately limited to validated, published,
+explicitly active, non-Christmas special revisions. Unpublished, disabled, or
+awaiting-publication events stay unavailable until their separate readiness
+and activation steps are approved. They remain hidden from normal theme menus
+and Random Surprise.
 
-1. In the Home Assistant Companion App on the one intended owner phone, grant
-   notification permission and confirm the app is connected to this Home
-   Assistant instance. In Home Assistant, identify that phone's exact
-   `notify.mobile_app_<device_id>` target; do not select a group or multiple
-   devices.
-2. In the BooMyers add-on options, set
-   `owner_mobile_notification_service` to that exact target and set
-   `owner_mobile_incoming_calls_enabled` to `true`. Keep
-   `owner_mobile_notifications_enabled` off unless persistent operational
-   failure alerts are separately wanted. Do not copy the Home Assistant
-   webhook ID into the service field.
-3. Install or merge `mystery_phone_automation.yaml` as the existing BooMyers
-   webhook automation. Replace its
-   `REPLACE_WITH_YOUR_RANDOM_WEBHOOK_ID` placeholder with the existing
-   `webhook_id` from the BooMyers add-on options, preserving the current
-   callback actions. Keep the webhook `local_only: true` and allow only POST.
-   If this automation already exists, merge the new incoming/cancel notification
-   branches into it rather than creating a second automation with the same
-   webhook ID. Never put either the webhook ID or request token in a support
-   report, public issue, screenshot, or command output.
+Before testing:
+
+1. In the Home Assistant Companion App on the intended phone, grant
+   notification permission and confirm that the app is connected to this
+   Home Assistant instance. The Control Room can discover available
+   `notify.mobile_app_*` services through Supervisor. If discovery is
+   unavailable, enter the exact service name manually. Use one device service,
+   not a group.
+2. Add the owner's exact Home Assistant username to the add-on's
+   `owner_ha_usernames` list. Keep `guest_lock_owner_pin` empty unless the owner
+   needs the discreet on-device unlock option. The owner unlock is reached by
+   tapping the BooMyers crest five times and entering the configured PIN.
+3. Keep the existing `mystery_phone_automation.yaml` webhook setup and its
+   callback safeguards unchanged. The new special-call path sends its
+   notification directly through the explicitly selected Supervisor notify
+   service; it does not replace the ordinary gameplay webhook workflow.
 4. Save the add-on options and restart BooMyers. Do not enable telephone
    origination or test with the physical telephone.
-5. Android 8+ creates each notification channel when its first notification
-   arrives. The normal channel is **BooMyers Telephone**. Open Android
-   Settings → Apps → Home Assistant → Notifications (the exact menu name varies
-   by Android vendor), select that channel, and choose a distinctive built-in
-   telephone-style sound, vibration, and importance. Android/Companion App
-   notification-sound import and channel controls are documented in the
-   [official Companion App notification sound guide](https://companion.home-assistant.io/docs/notifications/notification-sounds/).
-   A sound file in Home Assistant storage is not automatically installed as an
-   Android sound.
-6. Separately set **BooMyers Silent Test** to Silent with sound/vibration off
-   before performing the silent acceptance sequence. Android owns the channel
-   setting; BooMyers cannot override notification permission, sound controls,
-   Do Not Disturb, or battery/background policy.
 
-The Control Room's **Send Test Ring Only** uses the explicitly selected
-`notify.mobile_app_*` service and does not start a story. Service discovery
-may be unavailable; enter the service name manually in that case. Its optional
-screen-wake setting is off by default. Home Assistant accepting a request does
-not confirm that the phone received it. This test is separate from the
-ordinary webhook notification setup above. **Mobile link settings** allows a
-different fixed `/hassio/ingress/.../` panel path if needed; do not enter a
-temporary ingress session URL.
+The Control Room provides three modes:
 
-The Control Room's **Download Mobile Ringtone** prepares a looping WAV from
-the enabled, approved twin-bell recording in the Sound Archive. If it is
-disabled or damaged, check the recording in the archive and use **Download
-Ringtone Report** for local diagnostics. Copy the file to the phone's
-Notifications or Ringtones folder. Send **Test Ring Only** to create the
-`boomyers_incoming_call` channel, then select the sound and vibration in that
-channel's Android settings. Set the Home Assistant app's battery use to Unrestricted;
-Android channel settings and actual background delivery still require testing
-on the phone.
+- **Test Ring & Screen Only** sends the notification and stages an incoming
+  screen without starting a game or playing story audio.
+- **Test Tutorial Only** stages only the selected active, prepared special
+  package for audio and keypad rehearsal; it does not start a main special.
+- **Send Live Special Call** stages the selected main special and can include
+  an optional lead-in tutorial. When the tutorial's success ending finishes
+  playing, the same private player automatically moves to the main special
+  with fresh lives and stage numbering.
 
-The ordinary notification does not include Answer or Decline buttons; tapping
-opens the themed screen and requires an explicit in-app choice. No full-screen
-intent, Do Not Disturb bypass, or unsupported native-phone behavior is used.
-When Companion App notifications are enabled, the browser-generated ringtone
-is suppressed to avoid double ringing; the Companion App channel is the audible
-alert. This path remains unverified on the owner's Android device and through
-Nabu Casa until separately accepted.
+Live dispatch enables Guest Lockdown by default. The owner may turn it off,
+set a spoiler-free screen title and local automatic-unlock time, and preview
+the guest view. Lock state is stored in `/data/special_event_lock.json`,
+survives restarts, and expires at its configured time or when the owner turns
+it off. While locked, non-owners see only the waiting, incoming, active-call,
+or completion screen; other pages and catalogue/admin APIs are blocked. The
+player has the telephone keypad, local recording controls, Hint, Recap,
+Replay, and Pause/Resume. The private view does not expose package names,
+themes, answers, or other catalogue entries.
+
+The notification contains no adventure details. It uses a high-priority
+`boomyers_incoming_call` channel, a fixed ingress link, and an **Answer Call**
+action that opens BooMyers; Answer remains an explicit in-app choice. Supervisor
+best-effort self-discovery fills in the fixed `/hassio/ingress/<slug>/` path.
+If Supervisor is unavailable, enter that fixed path manually from the address
+bar; never enter a temporary ingress session URL. A pending call is also shown
+when the panel opens without its notification reference. Optional
+**Also wake the screen automatically if unlocked** sends a Companion App
+`command_webview` command and is off by default. Home Assistant acceptance is
+not evidence of device delivery or successful waking. Uncertain sends are not
+automatically repeated.
+
+For Android sound setup, first set the Home Assistant app's battery use to
+**Unrestricted**. Use **Download Mobile Ringtone** to save the looping WAV,
+then copy it to the phone's Notifications or Ringtones folder. Send **Test
+Ring & Screen Only** once to create the `boomyers_incoming_call` channel. In
+Android notification settings for Home Assistant, assign the copied twin-bell
+sound and vibration to that channel. Android controls notification permission,
+channel sound, vibration, Do Not Disturb, and battery/background behavior.
+When Companion App notifications are enabled, BooMyers suppresses its browser
+ringtone to avoid double ringing.
+
+Use **Download Call Emblem (PNG)** to save the crest. To show it in Android
+notification banners, copy it to `/config/www/boomyers-emblem.png` and set the
+optional image path to `/local/boomyers-emblem.png`. The image is omitted from
+notifications when no valid `/local/...` path is configured. **Download
+Ringtone Report** and **Download Ring Test Report** provide local diagnostics
+if preparation or dispatch fails. Android channel setup and actual device
+delivery still require owner testing.
 
 ### Verify the installed download correction
 

@@ -2,8 +2,9 @@
 
 ## 0.1.45
 
-- Add a downloadable twin-bell mobile ringtone and Android setup guidance.
-- Add a spoiler-free mobile ring and call-screen test; tutorial and live special calls remain unavailable.
+- Add owner-only mobile dispatch for prepared special calls, with spoiler-safe Guest Lockdown and tutorial-to-main handoff.
+- Add Supervisor panel discovery and downloadable twin-bell ringtone and call emblem for Android setup.
+- Real Android notification, screen-wake, and background delivery still require owner-device testing.
 
 ## 0.1.44
 

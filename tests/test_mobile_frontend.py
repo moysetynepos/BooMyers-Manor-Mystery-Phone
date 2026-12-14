@@ -58,11 +58,19 @@ def _archive_function_source(name):
 class MobileFrontendTests(unittest.TestCase):
     def test_ring_test_has_no_story_audio_and_guest_screen_has_no_catalogue(self):
         answer = _function_source("answerIncomingDelivery")
-        ring_branch = answer.split('pendingDelivery?.purpose === "special_ring_test"', 1)[1]
+        self.assertIn("isRingOnlyTest(pendingDelivery)", answer)
+        ring_branch = answer.split("if (isRingOnlyTest(pendingDelivery))", 1)[1]
         self.assertIn("setAudioSource(null)", ring_branch.split("return;", 1)[0])
+        load_state = _function_source("loadState")
+        self.assertIn('pendingDelivery?.status === "visual_pending"', load_state)
+        self.assertIn('"special_ring_test"', load_state)
         self.assertIn('if (!audio.paused) audio.pause()', _function_source("setAudioSource"))
         self.assertIn("Ring & call screen test succeeded", _function_source("renderIncoming"))
         self.assertIn("No story audio was played.", _function_source("renderIncoming"))
+        self.assertRegex(
+            JAVASCRIPT,
+            r'reportActionRow\(\s*button\(\s*"Download Ring Test Report"',
+        )
 
         guest_html = (ROOT / "mystery_phone" / "special-guest.html").read_text(encoding="utf-8")
         guest_js = (ROOT / "mystery_phone" / "special-guest.js").read_text(encoding="utf-8")

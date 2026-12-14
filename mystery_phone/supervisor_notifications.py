@@ -9,13 +9,16 @@ import urllib.request
 
 
 _SERVICES_URL = "http://supervisor/core/api/services"
+_SELF_INFO_URL = "http://supervisor/addons/self/info"
 _SERVICE_NAME = re.compile(r"mobile_app_[A-Za-z0-9_]{1,80}\Z")
 _FULL_SERVICE_NAME = re.compile(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}\Z")
 _REFERENCE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
-_INGRESS_BASE = re.compile(r"/hassio/ingress/[a-z][a-z0-9_-]{1,63}/\Z")
+_INGRESS_BASE = re.compile(r"/hassio/ingress/[a-z0-9][a-z0-9_-]{1,63}/\Z")
+_LOCAL_IMAGE = re.compile(r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)\Z", re.IGNORECASE)
+_ADDON_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,4}\Z")
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-DEFAULT_INGRESS_BASE = "/hassio/ingress/boomyers_mystery_phone/"
+DEFAULT_INGRESS_BASE = ""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -39,12 +42,55 @@ def _discovery_unavailable(reason):
     }
 
 
+def _supervisor_token():
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    return token if _TOKEN.fullmatch(token) else None
+
+
+def discover_addon_ingress_base():
+    """Best-effort fixed ingress path from Supervisor's add-on self endpoint."""
+    token = _supervisor_token()
+    if not token:
+        return {
+            "available": False,
+            "ingress_base": None,
+            "reason": "supervisor_token_unavailable",
+            "next_action": "Use the fixed ingress path shown in your Home Assistant address bar.",
+        }
+    request = urllib.request.Request(
+        _SELF_INFO_URL,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    try:
+        with _opener().open(request, timeout=5) as response:
+            data = response.read(64 * 1024 + 1)
+        if len(data) > 64 * 1024:
+            raise ValueError("Add-on response exceeds the size limit.")
+        value = json.loads(data)
+        addon = value.get("data") if isinstance(value, dict) else None
+        slug = addon.get("slug") if isinstance(addon, dict) else None
+        if not isinstance(slug, str) or not _ADDON_SLUG.fullmatch(slug):
+            raise ValueError("Supervisor returned an invalid add-on slug.")
+    except urllib.error.HTTPError:
+        return {"available": False, "ingress_base": None, "reason": "supervisor_rejected_request", "next_action": "Use the fixed ingress path shown in your Home Assistant address bar."}
+    except (ValueError, UnicodeError):
+        return {"available": False, "ingress_base": None, "reason": "invalid_addon_response", "next_action": "Use the fixed ingress path shown in your Home Assistant address bar."}
+    except (OSError, http.client.HTTPException, urllib.error.URLError):
+        return {"available": False, "ingress_base": None, "reason": "supervisor_connection_failed", "next_action": "Use the fixed ingress path shown in your Home Assistant address bar."}
+    return {
+        "available": True,
+        "ingress_base": f"/hassio/ingress/{slug}/",
+        "reason": None,
+        "next_action": "Use the fixed panel path; do not enter a temporary session link.",
+    }
+
+
 def discover_mobile_services():
     """Return service names, or a safe manual-entry fallback without credentials."""
-    token = os.environ.get("SUPERVISOR_TOKEN", "")
-    if not token:
-        return _discovery_unavailable("supervisor_token_unavailable")
-    if not _TOKEN.fullmatch(token):
+    token = _supervisor_token()
+    if token is None:
+        if not os.environ.get("SUPERVISOR_TOKEN", ""):
+            return _discovery_unavailable("supervisor_token_unavailable")
         return _discovery_unavailable("supervisor_token_invalid")
     request = urllib.request.Request(
         _SERVICES_URL,
@@ -86,15 +132,29 @@ def discover_mobile_services():
     }
 
 
-def special_notification_payload(reference, *, ingress_base=DEFAULT_INGRESS_BASE):
+def validate_local_image_url(image_url):
+    if image_url in (None, ""):
+        return None
+    if (
+        not isinstance(image_url, str)
+        or not _LOCAL_IMAGE.fullmatch(image_url)
+        or any(part in {".", ".."} for part in image_url.split("/"))
+    ):
+        raise ValueError("Use a Home Assistant /local image path ending in PNG, JPG, JPEG, or WEBP.")
+    return image_url
+
+
+def special_notification_payload(
+    reference, *, ingress_base, image_url=None
+):
     """Build a spoiler-free notification for an already reserved incoming call."""
     if not isinstance(reference, str) or not _REFERENCE.fullmatch(reference):
         raise ValueError("A valid incoming-call reference is required.")
     if not isinstance(ingress_base, str) or not _INGRESS_BASE.fullmatch(ingress_base):
         raise ValueError("A valid Home Assistant ingress panel path is required.")
+    image_url = validate_local_image_url(image_url)
     call_url = f"{ingress_base}?notification_ref={reference}"
-    emblem_url = f"{ingress_base}special-call-emblem.png"
-    return {
+    payload = {
         "title": "BooMyers Manor Exchange",
         "message": "There is an incoming call.",
         "data": {
@@ -104,12 +164,14 @@ def special_notification_payload(reference, *, ingress_base=DEFAULT_INGRESS_BASE
             "importance": "high",
             "sticky": True,
             "tag": "boomyers_special_call",
-            "icon_url": emblem_url,
-            "image": emblem_url,
             "clickAction": call_url,
             "actions": [{"action": "URI", "title": "Answer Call", "uri": call_url}],
         },
     }
+    if image_url:
+        payload["data"]["icon_url"] = image_url
+        payload["data"]["image"] = image_url
+    return payload
 
 
 def _send_service_payload(service, payload, token):
@@ -141,20 +203,23 @@ def _send_service_payload(service, payload, token):
 
 
 def send_special_notification(
-    service, reference, *, ingress_base=DEFAULT_INGRESS_BASE, wake_screen=False
+    service, reference, *, ingress_base, wake_screen=False, image_url=None
 ):
     """Send once; never infer device delivery or repeat an uncertain request."""
     if not isinstance(service, str) or not _FULL_SERVICE_NAME.fullmatch(service):
         raise ValueError("Enter a valid notify.mobile_app_* service name.")
     if type(wake_screen) is not bool:
         raise ValueError("The wake-screen choice must be on or off.")
-    payload = special_notification_payload(reference, ingress_base=ingress_base)
-    token = os.environ.get("SUPERVISOR_TOKEN", "")
-    if not token or not _TOKEN.fullmatch(token):
+    payload = special_notification_payload(
+        reference, ingress_base=ingress_base, image_url=image_url
+    )
+    token = _supervisor_token()
+    if token is None:
+        raw_token = os.environ.get("SUPERVISOR_TOKEN", "")
         return {
             "notification": "not_sent",
             "notification_diagnostic": (
-                "supervisor_token_invalid" if token else "supervisor_token_unavailable"
+                "supervisor_token_invalid" if raw_token else "supervisor_token_unavailable"
             ),
             "wake_screen": "not_sent",
             "wake_screen_diagnostic": None,
@@ -197,9 +262,9 @@ def clear_special_notification(service):
     """Clear the sticky notification once without sending another call."""
     if not isinstance(service, str) or not _FULL_SERVICE_NAME.fullmatch(service):
         raise ValueError("Enter a valid notify.mobile_app_* service name.")
-    token = os.environ.get("SUPERVISOR_TOKEN", "")
-    if not token or not _TOKEN.fullmatch(token):
-        return "not_sent", "supervisor_token_unavailable" if not token else "supervisor_token_invalid"
+    token = _supervisor_token()
+    if token is None:
+        return "not_sent", "supervisor_token_unavailable" if not os.environ.get("SUPERVISOR_TOKEN", "") else "supervisor_token_invalid"
     return _send_service_payload(
         service,
         {"message": "clear_notification", "data": {"tag": "boomyers_special_call"}},
