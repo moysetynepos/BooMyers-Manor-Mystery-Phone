@@ -7082,6 +7082,7 @@
       node("summary", "", "Manage Non-Christmas Special Calls"),
     );
     drawer.addEventListener("toggle", () => {
+      if (drawer.open === managedSpecialEventsOpen) return;
       managedSpecialEventsOpen = drawer.open;
       if (drawer.open && managedSpecialEvents === null) {
         void refreshManagedSpecialEvents();

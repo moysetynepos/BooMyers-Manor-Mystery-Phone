@@ -462,6 +462,10 @@ assert.equal(requestCount, 2);
         deactivate = _function_source("confirmDeactivateManagedSpecial")
         self.assertIn("if (!ownerControlsAvailable) return null", controls)
         self.assertIn(
+            "if (drawer.open === managedSpecialEventsOpen) return;",
+            controls,
+        )
+        self.assertIn(
             "ownerControlsAvailable = state?.owner_controls_available === true",
             _function_source("loadState"),
         )
