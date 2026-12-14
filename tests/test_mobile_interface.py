@@ -1188,6 +1188,26 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.revision = imported[0]["revision"]
         self.application = BooMyersApplication(engine)
 
+    def test_mobile_state_exposes_only_validated_configured_services(self):
+        state = self.application.state()
+        self.assertEqual(state["owner_mobile_notification_service"], "")
+        self.assertEqual(state["partner_mobile_notification_service"], "")
+
+        self.application.options.update({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": " notify.mobile_app_pixel_10_pro ",
+            "partner_mobile_notification_service": "notify.mobile_app_partner-phone",
+        })
+        state = self.application.state()
+
+        self.assertEqual(
+            state["owner_mobile_notification_service"],
+            "notify.mobile_app_pixel_10_pro",
+        )
+        self.assertEqual(state["partner_mobile_notification_service"], "")
+        self.assertTrue(state["mobile_notification_targets"]["owner"])
+        self.assertFalse(state["mobile_notification_targets"]["partner"])
+
     def _activate_special(self, adventure_id):
         source = build_fixture_package(
             self.root / f"{adventure_id}.zip",
@@ -4232,7 +4252,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(state["delivery_destinations"]["home_assistant"]["available"])
 
-    def test_mobile_state_exposes_notification_availability_without_service_names(self):
+    def test_mobile_state_exposes_validated_notification_service_names(self):
         self.application.options.update({
             "owner_mobile_incoming_calls_enabled": True,
             "owner_mobile_notification_service": "notify.mobile_app_owner_secret",
@@ -4240,14 +4260,19 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         })
 
         state = self.application.state()
-        serialized = json.dumps(state)
 
         self.assertEqual(
             state["mobile_notification_targets"],
             {"owner": True, "partner": True},
         )
-        self.assertNotIn("notify.mobile_app_owner_secret", serialized)
-        self.assertNotIn("notify.mobile_app_partner_secret", serialized)
+        self.assertEqual(
+            state["owner_mobile_notification_service"],
+            "notify.mobile_app_owner_secret",
+        )
+        self.assertEqual(
+            state["partner_mobile_notification_service"],
+            "notify.mobile_app_partner_secret",
+        )
 
     def test_preview_endpoint_states_are_independent_of_home_assistant(self):
         cases = (

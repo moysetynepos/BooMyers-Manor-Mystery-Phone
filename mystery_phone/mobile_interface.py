@@ -26,7 +26,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.46"
+APPLICATION_VERSION = "0.1.47"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -58,6 +58,18 @@ def sfx_provider_execution_enabled(options):
         and isinstance(api_key, str)
         and bool(api_key.strip())
         and options.get("silent_test_mode") is not True
+    )
+
+
+def _validated_mobile_notification_service(options, option_name):
+    service = options.get(option_name, "")
+    if not isinstance(service, str):
+        return ""
+    service = service.strip()
+    return (
+        service
+        if re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
+        else ""
     )
 
 
@@ -1688,6 +1700,16 @@ class BooMyersApplication:
                 target: self._mobile_notification_available(target)
                 for target in ("owner", "partner")
             },
+            "owner_mobile_notification_service": (
+                _validated_mobile_notification_service(
+                    self.options, "owner_mobile_notification_service"
+                )
+            ),
+            "partner_mobile_notification_service": (
+                _validated_mobile_notification_service(
+                    self.options, "partner_mobile_notification_service"
+                )
+            ),
             "owner_mobile_notification_image_url": (
                 self.options.get("owner_mobile_notification_image_url", "")
                 if isinstance(
@@ -2124,14 +2146,10 @@ class BooMyersApplication:
         )
         if option_name is None:
             return False
-        service = self.options.get(option_name, "")
         return (
             self.options.get("owner_mobile_incoming_calls_enabled") is True
-            and isinstance(service, str)
             and bool(
-                re.fullmatch(
-                    r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service.strip()
-                )
+                _validated_mobile_notification_service(self.options, option_name)
             )
         )
 

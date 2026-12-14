@@ -150,6 +150,9 @@ class SupervisorNotificationTests(unittest.TestCase):
             reference, ingress_base=ingress
         )
         data = payload["data"]
+        self.assertEqual(payload["title"], "BooMyers Manor")
+        self.assertEqual(data["subject"], "Manor Exchange")
+        self.assertEqual(data["color"], "#bb9561")
         self.assertEqual(data["ttl"], 0)
         self.assertEqual(data["priority"], "high")
         self.assertEqual(data["channel"], "boomyers_incoming_call")
@@ -161,9 +164,14 @@ class SupervisorNotificationTests(unittest.TestCase):
             data["clickAction"],
             f"{ingress}?notification_ref={reference}",
         )
-        self.assertEqual(data["actions"], [{
-            "action": "URI", "title": "Answer Call", "uri": data["clickAction"],
-        }])
+        self.assertEqual(data["actions"], [
+            {"action": "URI", "title": "Answer", "uri": data["clickAction"]},
+            {
+                "action": "URI",
+                "title": "Decline",
+                "uri": f"{data['clickAction']}&action=decline",
+            },
+        ])
         self.assertNotIn("icon_url", data)
         self.assertNotIn("image", data)
         self.assertNotIn("adventure", json.dumps(payload).lower())
@@ -181,7 +189,7 @@ class SupervisorNotificationTests(unittest.TestCase):
                     image_url=path,
                 )
                 self.assertEqual(payload["data"]["icon_url"], path)
-                self.assertEqual(payload["data"]["image"], path)
+                self.assertNotIn("image", payload["data"])
         for path in (
             "https://example.test/emblem.png",
             "/hassio/ingress/7a3f9c1b_boomyers/special-call-emblem.png",

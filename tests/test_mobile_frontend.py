@@ -456,6 +456,209 @@ assert.equal(requestCount, 2);
         )
         self.assertIn('audio.addEventListener("play", () => {\n    clearNotice();', GUEST_JAVASCRIPT)
 
+    def test_mobile_control_room_shortcuts_downloads_and_waiting_prompt(self):
+        load_state = _function_source("loadState")
+        control_room = _function_source("renderControlRoom")
+        guest_lock_controls = _function_source("renderGuestLockControls")
+
+        self.assertIn(
+            "if (!specialRingService && state.owner_mobile_notification_service)",
+            load_state,
+        )
+        self.assertIn('["owner_mobile_notification_service", "Use Owner Phone"]', control_room)
+        self.assertIn('["partner_mobile_notification_service", "Use Partner Phone"]', control_room)
+        self.assertIn("specialRingService = service", control_room)
+        self.assertIn("render();", control_room)
+        self.assertRegex(
+            control_room,
+            r'downloadLink\(\s*"Download Mobile Ringtone",\s*"api/boomyers/mobile-ringtone\.wav",\s*"boomyers-mobile-ringtone\.wav",\s*\{ direct: true \}',
+        )
+        self.assertRegex(
+            control_room,
+            r'downloadLink\(\s*"Download Call Emblem \(PNG\)",\s*"api/boomyers/mobile-call-emblem\.png",\s*"boomyers-emblem\.png",\s*\{ direct: true \}',
+        )
+        self.assertIn(
+            'downloadFile("api/boomyers/mobile-ringtone/report", "boomyers-ringtone-report.txt")',
+            control_room,
+        )
+        self.assertIn(
+            "Notification and Ring volumes are turned up and Do Not Disturb is off",
+            control_room,
+        )
+        self.assertIn("Owner controls are unavailable. What to do next:", guest_lock_controls)
+        self.assertNotIn(
+            '} What to do next: Add this Home Assistant username',
+            guest_lock_controls,
+        )
+        self.assertIn('node("div", "guest-lock-actions")', guest_lock_controls)
+        self.assertIn("overflow-wrap: normal", STYLESHEET)
+        self.assertIn("word-break: normal", STYLESHEET)
+        self.assertEqual(
+            GUEST_HTML.count("What to do next: Keep this screen open while you wait."),
+            1,
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for mobile state tests.")
+    def test_load_state_prefills_configured_owner_service_without_overwriting_input(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const serverState = {
+  current_delivery: null,
+  owner_mobile_notification_service: "",
+  owner_mobile_notification_image_url: "",
+};
+const context = {
+  state: null,
+  ownerControlsAvailable: false,
+  pendingDelivery: null,
+  specialRingService: "",
+  specialCallImageLoaded: false,
+  specialCallImageUrl: "",
+  async api() { return serverState; },
+};
+vm.createContext(context);
+vm.runInContext(__LOAD_STATE__, context);
+(async () => {
+  await context.loadState();
+  assert.equal(context.specialRingService, "");
+  serverState.owner_mobile_notification_service = "notify.mobile_app_pixel_10_pro";
+  await context.loadState();
+  assert.equal(context.specialRingService, "notify.mobile_app_pixel_10_pro");
+  context.specialRingService = "notify.mobile_app_manually_selected";
+  await context.loadState();
+  assert.equal(context.specialRingService, "notify.mobile_app_manually_selected");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__LOAD_STATE__",
+            json.dumps(_function_source("loadState")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-mobile-state-") as directory:
+            script_path = Path(directory) / "mobile-state-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for notification action tests.")
+    def test_notification_decline_action_redeems_then_declines_without_answering(self):
+        open_reference = _function_source("openNotificationReference").split(
+            "\n  currentPage = currentPageFromHash().page;", 1
+        )[0]
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const calls = [];
+const notices = [];
+const context = {
+  busy: false,
+  currentPage: "incoming",
+  pendingDelivery: null,
+  incomingNotificationError: "",
+  window: { history: { replaceState() {} } },
+  async api(path) {
+    calls.push(path);
+    if (path === "api/boomyers/notifications/open") {
+      return {
+        state: { active_adventure: null },
+        delivery: {
+          delivery_id: "delivery-1",
+          attempt_id: "attempt-1",
+          status: "visual_pending",
+          purpose: "special_ring_test",
+          special_call_mode: "test_ring_only",
+        },
+      };
+    }
+    if (path === "api/boomyers/deliveries/decline") {
+      return {
+        state: { active_adventure: null },
+        delivery: {
+          delivery_id: "delivery-1",
+          attempt_id: "attempt-1",
+          status: "cancelled",
+          purpose: "special_ring_test",
+          special_call_mode: "test_ring_only",
+        },
+      };
+    }
+    throw new Error(`Unexpected API path: ${path}`);
+  },
+  updateApplicationState() {},
+  formatErrorForDisplay(error) { return error.message; },
+  isRingOnlyTest(delivery) { return delivery?.purpose === "special_ring_test"; },
+  setAudioSource() {},
+  stopRingtone() {},
+  notify(message, type) { notices.push({ message, type }); },
+  render() {},
+};
+vm.createContext(context);
+vm.runInContext(__FUNCTIONS__, context);
+(async () => {
+  await context.openNotificationReference("a".repeat(43), true);
+  assert.deepEqual(calls, [
+    "api/boomyers/notifications/open",
+    "api/boomyers/deliveries/decline",
+  ]);
+  assert.equal(context.pendingDelivery.status, "cancelled");
+  assert.equal(context.currentPage, "control-room");
+  assert.match(notices.at(-1).message, /The test was declined/);
+  assert.equal(context.busy, false);
+
+  calls.length = 0;
+  notices.length = 0;
+  context.api = async (path) => {
+    calls.push(path);
+    throw new Error("This notification is no longer available.");
+  };
+  await context.openNotificationReference("b".repeat(43), true);
+  assert.deepEqual(calls, ["api/boomyers/notifications/open"]);
+  assert.equal(context.pendingDelivery, null);
+  assert.match(context.incomingNotificationError, /No adventure was started/);
+  assert.equal(notices.at(-1).type, "warning");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__FUNCTIONS__",
+            json.dumps(
+                "\n".join((
+                    open_reference,
+                    _function_source("declineIncomingDelivery"),
+                ))
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-notification-decline-") as directory:
+            script_path = Path(directory) / "notification-decline-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            'notificationUrl.searchParams.get("action")',
+            JAVASCRIPT,
+        )
+        self.assertIn(
+            "notificationAction === \"decline\"",
+            JAVASCRIPT,
+        )
+
     def test_owner_non_christmas_special_management_uses_confirmation_dialog(self):
         controls = _function_source("renderManagedSpecialEvents")
         activate = _function_source("confirmActivateManagedSpecial")
@@ -681,7 +884,7 @@ assert.equal(requestCount, 2);
             self.assertRegex(download_source, r"HTTP \$\{response\.status\}")
         self.assertRegex(
             _function_source("downloadLink"),
-            r"if \(!filename\.toLowerCase\(\)\.endsWith\(\"\.zip\"\)\)",
+            r"if \(!options\.direct && !filename\.toLowerCase\(\)\.endsWith\(\"\.zip\"\)\)",
         )
         self.assertNotRegex(
             frontend,
@@ -2559,6 +2762,27 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
   assert.equal(packageLink.handlers.click, undefined);
   assert.equal(fetchCalls.length, 2);
 
+  const ringtoneLink = context.downloadLink(
+    "Download Mobile Ringtone",
+    "api/boomyers/mobile-ringtone.wav",
+    "boomyers-mobile-ringtone.wav",
+    { direct: true },
+  );
+  assert.equal(ringtoneLink.href, "api/boomyers/mobile-ringtone.wav");
+  assert.equal(ringtoneLink.download, "boomyers-mobile-ringtone.wav");
+  assert.equal(ringtoneLink.handlers.click, undefined);
+
+  const emblemLink = context.downloadLink(
+    "Download Call Emblem (PNG)",
+    "api/boomyers/mobile-call-emblem.png",
+    "boomyers-emblem.png",
+    { direct: true },
+  );
+  assert.equal(emblemLink.href, "api/boomyers/mobile-call-emblem.png");
+  assert.equal(emblemLink.download, "boomyers-emblem.png");
+  assert.equal(emblemLink.handlers.click, undefined);
+  assert.equal(fetchCalls.length, 2);
+
   responseStatus = 403;
   await context.downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
   assert.match(notifications.at(-1)[0], /HTTP 403/);
@@ -2654,7 +2878,10 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
         self.assertRegex(download_link, r'node\(\s*"a"')
         self.assertIn("element.href = path", download_link)
         self.assertIn("element.download = filename", download_link)
-        self.assertIn('if (!filename.toLowerCase().endsWith(".zip"))', download_link)
+        self.assertIn(
+            'if (!options.direct && !filename.toLowerCase().endsWith(".zip"))',
+            download_link,
+        )
         self.assertIn("fetch(path", download_file)
         self.assertIn("await response.blob()", download_file)
         self.assertIn("URL.createObjectURL(blob)", download_file)
