@@ -41,6 +41,7 @@ if __package__:
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
+        is_builtin_ringtone,
         reusable_speech_text_sha256,
     )
 else:
@@ -62,6 +63,7 @@ else:
         MAX_UPLOAD_BYTES,
         _pcm_wav_bytes,
         _procedural_samples,
+        is_builtin_ringtone,
         reusable_speech_text_sha256,
     )
 
@@ -2033,6 +2035,8 @@ class AudioPreparationManager:
         eligible_existing = []
         for asset in existing.values():
             if not asset.get("enabled") or not _audio_is_usable(asset, self.library):
+                continue
+            if is_builtin_ringtone(asset) and asset["id"] not in explicit_ids:
                 continue
             if asset["id"] in explicit_ids or (
                 theme_ids

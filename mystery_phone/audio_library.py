@@ -524,6 +524,13 @@ def _offline_ringtone_metadata():
     }
 
 
+def is_builtin_ringtone(asset):
+    return (
+        asset.get("id") == "shared.ringtone.rotary_twin_bell"
+        and asset.get("owner_supplied") is False
+    )
+
+
 def _procedural_samples(asset_id):
     """Return small deterministic original sound effects, not commercial recordings."""
     sample_rate = 24000
@@ -3163,7 +3170,28 @@ class AudioLibrary:
                 raise AudioLibraryError(
                     "The enabled, approved twin-bell recording is unavailable."
                 )
-            content = self.read_audio(asset_id, revision=asset["revision"])
+            master = self.read_audio(
+                asset_id, kind="master", revision=asset["revision"]
+            )
+            if hashlib.sha256(master).hexdigest() != asset["content_sha256"]:
+                raise AudioLibraryError("The twin-bell master no longer matches its saved revision.")
+            extension = Path(asset["file_reference"]).suffix.lower()
+            if extension not in SUPPORTED_EXTENSIONS:
+                raise AudioLibraryError("The twin-bell master has an unsupported format.")
+
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="mobile-ringtone-", dir=self.root / "temporary"
+            ) as directory:
+                master_path = Path(directory) / f"master{extension}"
+                telephone_path = Path(directory) / "telephone.wav"
+                master_path.write_bytes(master)
+                self._convert_telephone(master_path, telephone_path)
+                content = telephone_path.read_bytes()
+        except (EOFError, struct.error, wave.Error) as error:
+            raise AudioLibraryError(
+                "The twin-bell master could not be converted to a complete WAV file."
+            ) from error
 
         try:
             with wave.open(io.BytesIO(content), "rb") as source:
@@ -3412,6 +3440,7 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if self._eligible(asset, theme_id, character_ids, interpretation_id)
+            and not is_builtin_ringtone(asset)
             and (
                 category_filter is None
                 or asset["category"] in category_filter
@@ -3585,6 +3614,7 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if (category is None or asset["category"] == category)
+            and not is_builtin_ringtone(asset)
             and asset["category"] not in excluded_categories
             and asset["category"] not in {"puzzle_sound", "reusable_speech"}
             and self._has_valid_recording(asset)

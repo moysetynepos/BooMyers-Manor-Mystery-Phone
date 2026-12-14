@@ -297,6 +297,34 @@ class SoundArchiveIngressTests(unittest.TestCase):
             'attachment; filename="boomyers-ringtone-report.txt"',
         )
 
+    def test_mobile_ringtone_is_built_from_verified_master_not_replaced_derivative(self):
+        asset = self._add_ringtone()
+        _, expected, _ = self._get("/api/boomyers/mobile-ringtone.wav")
+        replacement = io.BytesIO()
+        with wave.open(replacement, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(8000)
+            audio.writeframes(b"\0\0" * 24000)
+        self.library._safe_path(asset["telephone_file_reference"]).write_bytes(
+            replacement.getvalue()
+        )
+        _, actual, _ = self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(actual, expected)
+
+    def test_seeded_ringtone_is_not_implicitly_selected_for_adventures(self):
+        theme_id = next(iter(creative_resources.THEME_PROFILES))
+        self.assertEqual(
+            self.library.prompt_catalog(theme_id, categories="ringtone"),
+            [],
+        )
+        self.assertIsNone(self.library.select_cue_by_tags(
+            "call",
+            "british twin bell ringtone",
+            theme_id,
+            category="ringtone",
+        ))
+
     def test_mobile_ringtone_download_fails_closed_for_missing_disabled_and_bad_audio(self):
         path = "/api/boomyers/mobile-ringtone.wav"
         get_asset = self.library.get_asset
@@ -323,8 +351,8 @@ class SoundArchiveIngressTests(unittest.TestCase):
 
         self.library.update_metadata(asset["id"], {"enabled": True})
         asset = self.library.get_asset(asset["id"])
-        self.library._safe_path(asset["telephone_file_reference"]).write_bytes(
-            b"not a valid WAV file" * 4
+        self.library._safe_path(asset["file_reference"]).write_bytes(
+            b"not the verified master" * 4
         )
         with self.assertRaises(HTTPError) as damaged:
             self._get(path)
