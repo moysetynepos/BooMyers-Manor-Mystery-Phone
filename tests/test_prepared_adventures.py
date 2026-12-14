@@ -644,6 +644,22 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         )
         with self.assertRaises(prepared_adventures.PreparedAdventureError):
             self.store.publish_special("special-test", 1)
+        published = self.store.publish_special(
+            "special-test", 1, confirm=True
+        )
+        self.assertEqual(published["publication_status"], "published")
+        self.assertFalse(published["enabled"])
+        self.assertIsNone(self.store.active_special_selection("special-test"))
+        self.assertIsNone(
+            self.store.select(adventure_id="special-test", allow_special=True)
+        )
+
+        self.store.activate_special("special-test", 1, confirm=True)
+        self.assertIsNotNone(self.store.active_special_selection("special-test"))
+        self.assertNotIn(
+            "special-test",
+            {item["adventure_id"] for item in self.store.public_adventures()},
+        )
 
         retired = self.package("retired.zip", adventure_id="retired-test")
         retired = _rewrite_adventure(

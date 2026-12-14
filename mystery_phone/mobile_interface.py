@@ -26,7 +26,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.45"
+APPLICATION_VERSION = "0.1.46"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -222,6 +222,111 @@ class BooMyersApplication:
                 "Active special-call choices could not be checked safely.",
                 status=503,
                 next_action="Keep special events inactive and check the local package report.",
+            ) from error
+
+    def special_events(self):
+        try:
+            return {
+                "special_events": self._store().special_event_packages()
+            }
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            prepared_adventures.PreparedAdventureError,
+        ) as error:
+            raise MobileInterfaceError(
+                "special_events_unavailable",
+                "Validated non-Christmas special packages could not be checked safely.",
+                status=503,
+                next_action="Keep special events inactive and check the local package report.",
+            ) from error
+
+    @staticmethod
+    def _special_event_identity(body):
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"adventure_id", "revision", "confirm"}
+            or not isinstance(body.get("adventure_id"), str)
+            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
+            or type(body.get("revision")) is not int
+            or body["revision"] < 1
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_identity",
+                "Select a valid prepared special revision.",
+                next_action="Refresh the special-event list and select a validated revision.",
+            )
+        if body.get("confirm") is not True:
+            raise MobileInterfaceError(
+                "explicit_special_confirmation_required",
+                "Changing a special event requires explicit owner confirmation.",
+                status=409,
+                next_action="Use the confirmation dialog in The Control Room.",
+            )
+        return body["adventure_id"], body["revision"]
+
+    def activate_special_event(self, body):
+        adventure_id, revision = self._special_event_identity(body)
+        store = self._store()
+        try:
+            status = store.inspect_special_revision(adventure_id, revision)
+            if status["is_christmas"]:
+                raise MobileInterfaceError(
+                    "christmas_control_room_required",
+                    "Christmas specials cannot be activated from the non-Christmas special controls.",
+                    status=409,
+                    next_action="Use the Christmas Control Room after the spoiler-free soundcheck and its explicit readiness steps.",
+                )
+            store.publish_special(
+                adventure_id, revision, confirm=True
+            )
+            store.activate_special(
+                adventure_id, revision, confirm=True
+            )
+            return {
+                "status": "active",
+                "special": store.inspect_special_revision(
+                    adventure_id, revision
+                ),
+                "state": self.state(),
+            }
+        except MobileInterfaceError:
+            raise
+        except prepared_adventures.PreparedAdventureError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            raise MobileInterfaceError(
+                "special_activation_failed",
+                "The validated special could not be activated safely.",
+                status=503,
+                next_action="Keep the special out of dispatch and check the local package report before retrying.",
+            ) from error
+
+    def deactivate_special_event(self, body):
+        adventure_id, revision = self._special_event_identity(body)
+        try:
+            with self._lock:
+                gameplay_state = self.engine.load_state()
+                result = self._store().deactivate_special(
+                    adventure_id,
+                    revision,
+                    confirm=True,
+                    gameplay_state=gameplay_state,
+                )
+            return {
+                "status": "inactive",
+                "special": result,
+                "state": self.state(),
+            }
+        except prepared_adventures.PreparedAdventureError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            raise MobileInterfaceError(
+                "special_deactivation_failed",
+                "The special could not be deactivated safely.",
+                status=503,
+                next_action="Preserve the current package and check the local report before retrying.",
             ) from error
 
     def _active_special_selection(self, adventure_id, revision=None):
@@ -1541,9 +1646,13 @@ class BooMyersApplication:
         destinations = self._destination_settings()
         fixture = self._silent_test_fixture()
         christmas_readiness = self._safe_christmas_readiness(
-            self.engine.inspect_christmas_readiness(
+            self._store().inspect_christmas_readiness(
                 options=self.options,
                 gameplay_state=state,
+                transport="home_assistant",
+                mobile_transport_ready=(
+                    self._home_assistant_christmas_transport_ready()
+                ),
             )
         )
         result = {
@@ -4017,6 +4126,54 @@ class BooMyersApplication:
             )
         return body["adventure_id"], body["revision"]
 
+    @staticmethod
+    def _christmas_transport(body=None, default="home_assistant"):
+        transport = body.get("transport", default) if isinstance(body, dict) else default
+        if transport not in {
+            "home_assistant",
+            "linphone",
+            "physical_telephone",
+            "telephone",
+        }:
+            raise MobileInterfaceError(
+                "invalid_christmas_transport",
+                "Choose a supported Christmas readiness transport.",
+                next_action="Select the Home Assistant player, configured Linphone extension, or physical telephone.",
+            )
+        return transport
+
+    def _home_assistant_christmas_transport_ready(self):
+        if (
+            self.delivery_journal is None
+            or self.options.get("silent_test_mode") is True
+            or self.options.get("scheduled_christmas_delivery_enabled") is True
+            or prepared_adventures.CHRISTMAS_SCHEDULED_DELIVERY_ENABLED is not False
+        ):
+            return False
+        visual_destination = self._destination_settings().get(
+            "home_assistant"
+        )
+        if (
+            not isinstance(visual_destination, dict)
+            or visual_destination.get("available") is not True
+            or visual_destination.get("enabled") is not True
+        ):
+            return False
+        try:
+            attempts = self.delivery_journal.all_attempts()
+        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+            LOGGER.warning(
+                "Home Assistant Christmas readiness failed "
+                "stage=delivery_journal error_type=%s.",
+                type(error).__name__,
+            )
+            return False
+        return isinstance(attempts, list) and all(
+            isinstance(attempt, dict)
+            and attempt.get("status") in TERMINAL_STATES
+            for attempt in attempts
+        )
+
     def _record_christmas_operation(self, failure=None):
         try:
             self.record_report(failure=failure)
@@ -4027,17 +4184,29 @@ class BooMyersApplication:
                 type(error).__name__,
             )
 
-    def christmas_readiness(self, adventure_id=None, revision=None):
-        readiness = self.engine.inspect_christmas_readiness(
+    def christmas_readiness(
+        self, adventure_id=None, revision=None, transport="home_assistant"
+    ):
+        transport = self._christmas_transport(
+            {"transport": transport}
+        )
+        readiness = self._store().inspect_christmas_readiness(
             adventure_id,
             revision,
             options=self.options,
             gameplay_state=self.engine.load_state(),
+            transport=transport,
+            mobile_transport_ready=(
+                self._home_assistant_christmas_transport_ready()
+                if transport == "home_assistant"
+                else False
+            ),
         )
         return self._safe_christmas_readiness(readiness)
 
     def publish_christmas_special(self, body):
         adventure_id, revision = self._christmas_package_identity(body)
+        transport = self._christmas_transport(body)
         if not isinstance(body, dict) or body.get("confirm") is not True:
             raise MobileInterfaceError(
                 "explicit_publication_required",
@@ -4052,6 +4221,12 @@ class BooMyersApplication:
                 confirm=True,
                 options=self.options,
                 gameplay_state=self.engine.load_state(),
+                transport=transport,
+                mobile_transport_ready=(
+                    self._home_assistant_christmas_transport_ready()
+                    if transport == "home_assistant"
+                    else False
+                ),
             )
         except prepared_adventures.PreparedAdventureError as error:
             self._record_christmas_operation(error)
@@ -4073,6 +4248,7 @@ class BooMyersApplication:
 
     def arm_christmas(self, body):
         adventure_id, revision = self._christmas_package_identity(body)
+        transport = self._christmas_transport(body)
         if not isinstance(body, dict) or body.get("confirm") is not True:
             raise MobileInterfaceError(
                 "explicit_arming_required",
@@ -4087,6 +4263,12 @@ class BooMyersApplication:
                 confirm=True,
                 options=self.options,
                 gameplay_state=self.engine.load_state(),
+                transport=transport,
+                mobile_transport_ready=(
+                    self._home_assistant_christmas_transport_ready()
+                    if transport == "home_assistant"
+                    else False
+                ),
             )
         except prepared_adventures.PreparedAdventureError as error:
             self._record_christmas_operation(error)

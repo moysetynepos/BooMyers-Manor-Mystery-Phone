@@ -456,6 +456,45 @@ assert.equal(requestCount, 2);
         )
         self.assertIn('audio.addEventListener("play", () => {\n    clearNotice();', GUEST_JAVASCRIPT)
 
+    def test_owner_non_christmas_special_management_uses_confirmation_dialog(self):
+        controls = _function_source("renderManagedSpecialEvents")
+        activate = _function_source("confirmActivateManagedSpecial")
+        deactivate = _function_source("confirmDeactivateManagedSpecial")
+        self.assertIn("state.owner_controls_available !== true", controls)
+        self.assertIn('api("api/boomyers/special-events")', JAVASCRIPT)
+        self.assertIn(
+            'api("api/boomyers/special-events/activate"',
+            activate,
+        )
+        self.assertIn(
+            'api("api/boomyers/special-events/deactivate"',
+            deactivate,
+        )
+        self.assertIn('"Activate for Special Calls"', activate)
+        self.assertIn('"Deactivate"', deactivate)
+        self.assertIn("confirmAction({", activate)
+        self.assertIn("confirmAction({", deactivate)
+        self.assertIn("active_for_dispatch", controls)
+        self.assertNotRegex(JAVASCRIPT, r"\b(?:window\.)?confirm\s*\(")
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"document\.createElement\(\s*['\"]select['\"]\s*\)",
+        )
+
+    def test_christmas_readiness_tracks_selected_mobile_transport(self):
+        choose_package = _function_source("chooseChristmasPackage")
+        confirm_arm = _function_source("confirmArmChristmas")
+        render_christmas = _function_source("renderChristmas")
+        update_state = _function_source("updateApplicationState")
+        self.assertIn("transport: christmasTransport", choose_package)
+        self.assertIn("transport: christmasTransport", confirm_arm)
+        self.assertIn("owner_controls_available", update_state)
+        self.assertIn("does not require enabling physical telephone origination", render_christmas)
+        self.assertIn(
+            'christmasTransport === "home_assistant"',
+            render_christmas,
+        )
+
     def test_sound_archive_is_compact_and_uses_safe_custom_controls(self):
         self.assertIn("Browse recordings", ARCHIVE_HTML)
         self.assertIn("More filters", ARCHIVE_HTML)

@@ -1845,6 +1845,28 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 token.value if token else None, lock_state["lock_id"], identity
             )
             self._owner_authorized = bool(owner_by_name or owner_by_pin)
+        if self._path() in {
+            "/api/boomyers/special-events",
+            "/api/boomyers/special-events/activate",
+            "/api/boomyers/special-events/deactivate",
+        }:
+            if not self._owner_authorized:
+                self._send_error(
+                    403,
+                    "Only an owner can manage non-Christmas special events.",
+                    code="owner_access_required",
+                    next_action="Open BooMyers with an owner Home Assistant account.",
+                )
+                return False
+            if lock_state["active"]:
+                self._send_error(
+                    403,
+                    "Special-event controls are unavailable during Guest Lockdown.",
+                    code="guest_lockdown_active",
+                    next_action="Turn off Guest Lockdown after the private call has ended.",
+                )
+                return False
+        if lock_state["active"]:
             preview = cookie.get("boomyers_guest_preview")
             self._guest_locked = not self._owner_authorized or bool(
                 preview and preview.value == "1"
@@ -2519,6 +2541,33 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     code=error.code,
                     next_action=error.next_action,
                 )
+        if path == "/api/boomyers/special-events":
+            if not self._owner_authorized:
+                return self._send_error(
+                    403,
+                    "Only an owner can manage non-Christmas special events.",
+                    code="owner_access_required",
+                    next_action="Open BooMyers with an owner Home Assistant account.",
+                )
+            if self._guest_lock_state["active"]:
+                return self._send_error(
+                    403,
+                    "Special-event controls are unavailable during Guest Lockdown.",
+                    code="guest_lockdown_active",
+                    next_action="Turn off Guest Lockdown after the private call has ended.",
+                )
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                return self._send_json(200, application.special_events())
+            except mobile_interface.MobileInterfaceError as error:
+                return self._send_error(
+                    error.status,
+                    str(error),
+                    code=error.code,
+                    next_action=error.next_action,
+                )
         if path == "/api/boomyers/mobile-call-emblem.png":
             asset_path = Path(__file__).with_name("icon.png")
             try:
@@ -2595,6 +2644,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 state = application.state()
                 state["current_ha_username"] = (
                     self.headers.get("X-Remote-User-Name") or None
+                )
+                state["owner_controls_available"] = (
+                    self._owner_authorized
+                    and not self._guest_lock_state["active"]
                 )
                 return self._send_json(200, state)
             except (OSError, RuntimeError, ValueError) as error:
@@ -2744,6 +2797,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 urllib.parse.urlsplit(self.path).query, keep_blank_values=True
             )
             adventure_id = query.get("adventure_id", [""])[0] or None
+            transport = query.get("transport", ["home_assistant"])[0]
             revision_text = query.get("revision", [""])[0]
             revision = None
             if revision_text:
@@ -2755,9 +2809,16 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "readiness": application.christmas_readiness(
-                            adventure_id, revision
+                            adventure_id, revision, transport
                         )
                     },
+                )
+            except mobile_interface.MobileInterfaceError as error:
+                return self._send_error(
+                    error.status,
+                    str(error),
+                    code=error.code,
+                    next_action=error.next_action,
                 )
             except (OSError, RuntimeError, ValueError) as error:
                 LOG.error(
@@ -3119,6 +3180,34 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if application is None:
             return
         try:
+            if path in {
+                "/api/boomyers/special-events/activate",
+                "/api/boomyers/special-events/deactivate",
+            }:
+                if not self._owner_authorized:
+                    return self._send_error(
+                        403,
+                        "Only an owner can manage non-Christmas special events.",
+                        code="owner_access_required",
+                        next_action="Open BooMyers with an owner Home Assistant account.",
+                    )
+                if self._guest_lock_state["active"]:
+                    return self._send_error(
+                        403,
+                        "Special-event controls are unavailable during Guest Lockdown.",
+                        code="guest_lockdown_active",
+                        next_action="Turn off Guest Lockdown after the private call has ended.",
+                    )
+                body = self._json_body(maximum=1024)
+                if path.endswith("/activate"):
+                    return self._send_json(
+                        200,
+                        application.activate_special_event(body),
+                    )
+                return self._send_json(
+                    200,
+                    application.deactivate_special_event(body),
+                )
             if path == "/api/boomyers/special-dispatch":
                 body = self._json_body()
                 if not self._owner_authorized:

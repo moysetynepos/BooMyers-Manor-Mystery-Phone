@@ -175,6 +175,10 @@
   let specialWakeScreen = false;
   let specialCallMode = "test_ring_only";
   let specialDispatchPackages = null;
+  let managedSpecialEvents = null;
+  let managedSpecialEventsError = "";
+  let managedSpecialEventsLoading = false;
+  let managedSpecialEventsOpen = false;
   let specialTutorialId = "";
   let specialMainId = "";
   let specialLiveLock = true;
@@ -6466,6 +6470,7 @@
       const query = new URLSearchParams({
         adventure_id: item.adventure_id,
         revision: String(item.revision),
+        transport: christmasTransport,
       });
       const result = await api(`api/boomyers/christmas/readiness?${query}`);
       state.christmas_readiness = result.readiness;
@@ -6485,6 +6490,18 @@
     };
   }
 
+  function updateApplicationState(nextState) {
+    const ownerControlsAvailable = state?.owner_controls_available === true;
+    state = nextState;
+    if (
+      ownerControlsAvailable
+      && state
+      && typeof state === "object"
+    ) {
+      state.owner_controls_available = true;
+    }
+  }
+
   function confirmPublishChristmas(item) {
     confirmAction({
       icon: "package",
@@ -6495,9 +6512,12 @@
         const result = await api("api/boomyers/christmas/publish", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+          body: JSON.stringify(christmasPackageRequest(item, {
+            confirm: true,
+            transport: christmasTransport,
+          })),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         christmasPackageChoice = {
           adventure_id: item.adventure_id,
           revision: item.revision,
@@ -6617,9 +6637,12 @@
         const result = await api("api/boomyers/christmas/arm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+          body: JSON.stringify(christmasPackageRequest(item, {
+            confirm: true,
+            transport: christmasTransport,
+          })),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         notify("Owner arming is saved. Scheduled delivery remains disabled in this release.", "success", true);
         render();
       },
@@ -6639,7 +6662,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ confirm: true }),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         notify("Christmas Eve is disarmed. Scheduled delivery remains disabled.", "success", true);
         render();
       },
@@ -6650,7 +6673,7 @@
     app.append(sectionHeading(
       "gift",
       "Christmas Eve",
-      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Scheduled delivery is disabled in this release.",
+      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Home Assistant mobile arming does not require physical telephone origination; scheduled delivery remains disabled.",
     ));
     const readiness = state.christmas_readiness || {
       checks: {},
@@ -6711,7 +6734,9 @@
       audio_ready: "Required local WAV recordings pass validation; no review is pending",
       reviews_approved: "Editorial and puzzle reviews are approved by distinct reviewers",
       published_enabled: "Special package is explicitly published and enabled",
-      transport_safety_ready: "Telephone safety and destination are ready; no game is active",
+      transport_safety_ready: christmasTransport === "home_assistant"
+        ? "Home Assistant delivery is healthy; no active game or Silent Test Mode"
+        : "Selected telephone safety settings and destination are ready; no game is active",
       rehearsal_complete: "Spoiler-free operator soundcheck completed for this exact revision",
     };
     const checksList = node("div", "christmas-readiness-list");
@@ -6756,7 +6781,7 @@
     );
     const rehearsalCard = card("Spoiler-free soundcheck", null);
     rehearsalCard.append(
-      node("p", "body-copy", "Choose a transport. This plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
+      node("p", "body-copy", "Choose a transport. Mobile Player uses local Home Assistant playback and does not require enabling physical telephone origination. The soundcheck plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
     );
     const transportSelector = node("div", "christmas-transport-selector");
     const transportChoices = [
@@ -6774,7 +6799,8 @@
         `button button-secondary christmas-transport-choice${christmasTransport === transport ? " is-selected" : ""}`,
         () => {
           christmasTransport = transport;
-          render();
+          if (selected) void chooseChristmasPackage(selected);
+          else render();
         },
         { disabled: !enabled || busy },
       );
@@ -6944,6 +6970,150 @@
     } catch (error) {
       notify(formatErrorForDisplay(error, "Special-call choices are unavailable."), "error", true);
     }
+  }
+
+  async function refreshManagedSpecialEvents(renderAfter = true) {
+    if (managedSpecialEventsLoading) return;
+    managedSpecialEventsLoading = true;
+    managedSpecialEventsError = "";
+    try {
+      const result = await api("api/boomyers/special-events");
+      if (!Array.isArray(result.special_events)) {
+        throw new Error("The special-event list was not valid.");
+      }
+      managedSpecialEvents = result.special_events;
+    } catch (error) {
+      managedSpecialEventsError = formatErrorForDisplay(
+        error,
+        "Validated non-Christmas special packages could not be loaded.",
+      );
+    } finally {
+      managedSpecialEventsLoading = false;
+      if (renderAfter) render();
+    }
+  }
+
+  function confirmActivateManagedSpecial(item) {
+    confirmAction({
+      icon: "package",
+      title: "Activate this special for calls?",
+      message: `${item.title} will be explicitly published and made available to owner-only special mobile dispatch. It stays out of normal menus and Random Surprise.`,
+      confirm: "Activate for Special Calls",
+      onConfirm: async () => {
+        const result = await api("api/boomyers/special-events/activate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            adventure_id: item.adventure_id,
+            revision: item.revision,
+            confirm: true,
+          }),
+        });
+        if (result.special?.active_for_dispatch !== true) {
+          throw new Error("The special was not confirmed active for dispatch.");
+        }
+        await refreshManagedSpecialEvents(false);
+        notify("The special is active for owner-only special calls.", "success", true);
+        render();
+      },
+    });
+  }
+
+  function confirmDeactivateManagedSpecial(item) {
+    confirmAction({
+      icon: "warning",
+      title: "Deactivate this special?",
+      message: `${item.title} will be removed from special-call choices. An active or paused game using this special must finish before it can be deactivated.`,
+      confirm: "Deactivate",
+      destructive: true,
+      onConfirm: async () => {
+        await api("api/boomyers/special-events/deactivate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            adventure_id: item.adventure_id,
+            revision: item.revision,
+            confirm: true,
+          }),
+        });
+        await refreshManagedSpecialEvents(false);
+        notify("The special is no longer available for special calls.", "success", true);
+        render();
+      },
+    });
+  }
+
+  function renderManagedSpecialEvents() {
+    if (state.owner_controls_available !== true) return null;
+    const drawer = node("details", "production-drawer");
+    drawer.open = managedSpecialEventsOpen;
+    drawer.append(
+      node("summary", "", "Manage Non-Christmas Special Calls"),
+    );
+    drawer.addEventListener("toggle", () => {
+      managedSpecialEventsOpen = drawer.open;
+      if (drawer.open && managedSpecialEvents === null) {
+        void refreshManagedSpecialEvents();
+      }
+    });
+    if (!drawer.open) return drawer;
+
+    drawer.append(
+      node(
+        "p",
+        "muted-copy",
+        "Only validated non-Christmas specials are listed. Activation never adds a special to the ordinary library, theme menus, or Random Surprise.",
+      ),
+      button(
+        managedSpecialEventsLoading ? "Refreshing Special List…" : "Refresh Special List",
+        "button-secondary button-wide",
+        () => void refreshManagedSpecialEvents(),
+        { disabled: managedSpecialEventsLoading || busy },
+      ),
+    );
+    if (managedSpecialEventsError) {
+      const error = node("p", "state-warning", managedSpecialEventsError);
+      error.setAttribute("role", "alert");
+      drawer.append(error);
+    } else if (managedSpecialEvents === null) {
+      drawer.append(node("p", "muted-copy", "Open this section to load validated local specials."));
+    } else if (!managedSpecialEvents.length) {
+      drawer.append(node("p", "muted-copy", "No validated non-Christmas special revisions are imported."));
+    } else {
+      for (const item of managedSpecialEvents) {
+        const packageCard = card(`${item.title} · revision ${item.revision}`, null);
+        packageCard.append(
+          statusRow("Difficulty", item.difficulty || "Unavailable"),
+          statusRow(
+            "Publication",
+            item.publication_status === "published"
+              ? "Published"
+              : "Awaiting explicit publication",
+          ),
+          statusRow("Enabled", item.enabled ? "Yes" : "No"),
+          statusRow(
+            "Special-call dispatch",
+            item.active_for_dispatch ? "Active" : "Inactive",
+            item.active_for_dispatch ? "state-positive" : "state-warning",
+          ),
+          item.active_for_dispatch
+            ? button(
+              "Deactivate",
+              "button button-danger",
+              () => confirmDeactivateManagedSpecial(item),
+              { disabled: busy || managedSpecialEventsLoading },
+            )
+            : button(
+              "Activate for Special Calls",
+              "button button-primary",
+              () => confirmActivateManagedSpecial(item),
+              { disabled: busy || managedSpecialEventsLoading },
+            ),
+        );
+        drawer.append(packageCard);
+      }
+    }
+    return drawer;
   }
 
   async function sendSpecialRingTest() {
@@ -7500,6 +7670,8 @@
       ),
     );
     app.append(specialTest);
+    const managedSpecialEvents = renderManagedSpecialEvents();
+    if (managedSpecialEvents) app.append(managedSpecialEvents);
 
     const silent = card("Silent Test Mode and non-spoiler test delivery", null);
     const silentMode = state.silent_test_mode === true;

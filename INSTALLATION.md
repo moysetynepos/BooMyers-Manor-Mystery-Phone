@@ -368,6 +368,22 @@ The Control Room provides three modes:
   finishes playing, the same private player automatically moves to the main
   special with fresh lives and stage numbering.
 
+For an explicitly prepared two-package mobile call, import the reviewed
+Operator Welcome & Tutorial as a non-Christmas special, then open **The Control
+Room → Manage Non-Christmas Special Calls** and select **Activate for Special
+Calls**. This publishes and activates only that validated revision; it remains
+hidden from the ordinary library, theme menus, and Random Surprise. In **The
+Christmas Eve** control room, publish the reviewed Christmas main package, run
+**Run Spoiler-Free Soundcheck** with **Mobile Player**, and explicitly arm the
+same revision after readiness passes. Mobile soundcheck and arming use local
+Home Assistant playback and do not require enabling physical telephone
+origination; keep `dashboard_telephone_delivery_enabled` false. Then choose
+**Send Live Special Call**, select the activated tutorial as the lead-in and
+the armed Christmas special as the main call, and leave Guest Lockdown enabled
+for the private guest screen. The soundcheck plays generic operator test audio
+only; it does not open or play Christmas story audio. Scheduled Christmas
+delivery remains disabled.
+
 Live dispatch enables Guest Lockdown by default. The owner may turn it off,
 set a spoiler-free screen title and local automatic-unlock time, and preview
 the guest view. Lock state is stored in `/data/special_event_lock.json`,
