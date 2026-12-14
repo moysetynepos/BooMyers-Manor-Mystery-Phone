@@ -641,6 +641,36 @@ class DeliveryJournalTests(unittest.TestCase):
             "123456789013.wav",
         )
 
+    def test_restart_marks_interrupted_special_notification_outcomes_uncertain(self):
+        for job_id, attempt_id, terminal in (
+            ("123456789012", "a" * 32, False),
+            ("123456789013", "b" * 32, True),
+        ):
+            self.journal.reserve_visual_delivery(
+                job_id, attempt_id, request_id=attempt_id, action="start",
+                expected_state_version="c" * 32, purpose="special_ring_test",
+                notification_service="notify.mobile_app_example", wake_screen=True,
+                notification_target="owner",
+            )
+            self.journal.set_notification_reference(job_id, attempt_id, "d" * 64)
+            if terminal:
+                self.journal.cancel_visual_delivery(job_id, attempt_id)
+                self.journal.claim_special_notification_clear(job_id, attempt_id)
+
+        restarted = DeliveryJournal(self.journal.path, clock=self.clock)
+        recovered = restarted.recover_after_restart()
+        self.assertEqual(len(recovered), 2)
+        for attempt in recovered:
+            self.assertEqual(attempt["status"], "cancelled")
+            self.assertTrue(attempt["notification_reference_consumed"])
+            self.assertEqual(attempt["mobile_notification_request_status"], "uncertain")
+            self.assertEqual(attempt["special_notification_result"]["notification_diagnostic"], "interrupted_by_restart")
+            self.assertEqual(attempt["special_notification_result"]["wake_screen"], "uncertain")
+        terminal = restarted.get("123456789013")
+        self.assertEqual(terminal["special_notification_clear"]["status"], "uncertain")
+        self.assertIsNone(restarted.claim_special_notification_clear("123456789013", "b" * 32))
+        self.assertEqual(restarted.recover_after_restart(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

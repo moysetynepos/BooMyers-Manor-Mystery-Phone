@@ -3,6 +3,7 @@
 ## 0.1.45
 
 - Add a downloadable twin-bell mobile ringtone and Android setup guidance.
+- Add a spoiler-free mobile ring and call-screen test; tutorial and live special calls remain unavailable.
 
 ## 0.1.44
 

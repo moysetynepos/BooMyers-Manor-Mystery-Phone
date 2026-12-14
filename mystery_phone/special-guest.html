@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#100e0c">
+  <title>BooMyers Manor Exchange</title>
+  <link rel="stylesheet" href="special-guest.css">
+</head>
+<body>
+  <main class="call-screen">
+    <button class="crest" type="button" aria-label="BooMyers crest">
+      <img src="special-call-emblem.png" alt="">
+    </button>
+    <p class="eyebrow">BooMyers Manor Exchange</p>
+    <h1 id="call-title">A special call</h1>
+    <p id="call-status" role="status" aria-live="polite">Waiting for the call.</p>
+    <p class="next-step">What to do next: Keep this screen open while you wait.</p>
+    <noscript>What to do next: Turn on JavaScript and reopen BooMyers.</noscript>
+  </main>
+  <dialog id="owner-dialog" class="application-dialog" aria-labelledby="owner-title">
+    <form class="dialog-frame" id="owner-form">
+      <h2 id="owner-title">Owner access</h2>
+      <label for="owner-pin">Owner PIN</label>
+      <input id="owner-pin" type="password" autocomplete="off" maxlength="128">
+      <p id="owner-message" role="status" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button type="button" id="owner-cancel">Cancel</button>
+        <button type="button" id="preview-end" hidden>End preview</button>
+        <button type="submit">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="special-guest.js" defer></script>
+</body>
+</html>

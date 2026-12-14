@@ -315,6 +315,16 @@ Casa delivery or Android background reliability.
 
 ### Companion App incoming-call notifications (implemented; owner setup required)
 
+**Special-event work in progress:** The draft includes Supervisor service
+discovery, a ring-only test, and a protected waiting screen, but it does not
+yet provide tutorial or live-special dispatch, locked gameplay, or a tutorial
+handoff. Do not
+use it for an event. The panel remains restricted to Home Assistant
+administrators; non-admin guest access has not been enabled. No device
+delivery, screen wake, or Android image access has been verified.
+The experimental lock accepts configured Home Assistant usernames or a PIN;
+display names alone do not grant owner access because they may be changeable.
+
 The source implementation is opt-in and disabled by default. It targets only
 the configured `notify.mobile_app_*` service. The notification says only that
 an incoming BooMyers call is waiting; it contains no adventure or puzzle
@@ -363,16 +373,26 @@ Before enabling it:
    setting; BooMyers cannot override notification permission, sound controls,
    Do Not Disturb, or battery/background policy.
 
+The Control Room's **Send Test Ring Only** uses the explicitly selected
+`notify.mobile_app_*` service and does not start a story. Service discovery
+may be unavailable; enter the service name manually in that case. Its optional
+screen-wake setting is off by default. Home Assistant accepting a request does
+not confirm that the phone received it. This test is separate from the
+ordinary webhook notification setup above. **Mobile link settings** allows a
+different fixed `/hassio/ingress/.../` panel path if needed; do not enter a
+temporary ingress session URL.
+
 The Control Room's **Download Mobile Ringtone** prepares a looping WAV from
 the enabled, approved twin-bell recording in the Sound Archive. If it is
 disabled or damaged, check the recording in the archive and use **Download
 Ringtone Report** for local diagnostics. Copy the file to the phone's
-Notifications or Ringtones folder, then select it in Android's notification
-channel settings. Set the Home Assistant app's battery use to Unrestricted;
+Notifications or Ringtones folder. Send **Test Ring Only** to create the
+`boomyers_incoming_call` channel, then select the sound and vibration in that
+channel's Android settings. Set the Home Assistant app's battery use to Unrestricted;
 Android channel settings and actual background delivery still require testing
 on the phone.
 
-No Answer or Decline notification buttons are included; notification tapping
+The ordinary notification does not include Answer or Decline buttons; tapping
 opens the themed screen and requires an explicit in-app choice. No full-screen
 intent, Do Not Disturb bypass, or unsupported native-phone behavior is used.
 When Companion App notifications are enabled, the browser-generated ringtone

@@ -171,6 +171,9 @@
   let deliveryPollTimer = null;
   let deliveryPollCount = 0;
   let incomingNotificationError = "";
+  let specialRingService = "";
+  let specialWakeScreen = false;
+  let specialIngressBase = "/hassio/ingress/boomyers_mystery_phone/";
   let christmasPackageChoice = null;
   let christmasTransport = "home_assistant";
   let christmasSoundcheck = null;
@@ -1202,9 +1205,9 @@
     ) {
       stopRingtone();
       ringtoneMessage = delivery?.notification_target === "owner"
-        ? "Andy's phone is selected; browser ringing is suppressed to prevent double ringing."
+        ? "The owner phone is selected; browser ringing is suppressed to prevent double ringing."
         : delivery?.notification_target === "partner"
-          ? "Vicky's phone is selected; browser ringing is suppressed to prevent double ringing."
+          ? "The partner phone is selected; browser ringing is suppressed to prevent double ringing."
           : "This screen does not own the incoming call; use the on-screen controls.";
       return;
     }
@@ -1244,8 +1247,8 @@
   function ringTargetLabel(value = ringTarget) {
     return {
       this_screen: "This screen only",
-      owner: "Andy's phone",
-      partner: "Vicky's phone",
+      owner: "Owner phone",
+      partner: "Partner phone",
       telephone: "Physical / SIP Telephone",
     }[value] || "This screen only";
   }
@@ -1255,14 +1258,14 @@
       value === "owner"
       && state?.mobile_notification_targets?.owner !== true
     ) {
-      notify("Andy's phone is not configured for incoming BooMyers notifications.", "warning", true);
+      notify("The owner phone is not configured for incoming BooMyers notifications.", "warning", true);
       return;
     }
     if (
       value === "partner"
       && state?.mobile_notification_targets?.partner !== true
     ) {
-      notify("Vicky's phone is not configured for incoming BooMyers notifications.", "warning", true);
+      notify("The partner phone is not configured for incoming BooMyers notifications.", "warning", true);
       return;
     }
     if (
@@ -1403,6 +1406,7 @@
       "ready_webhook_failed",
       "cancelled",
       "expired",
+      "ring_test_completed",
     ].includes(status);
   }
 
@@ -1543,6 +1547,7 @@
       return;
     }
     if (!url) {
+      if (!audio.paused) audio.pause();
       if (audio.src) audio.removeAttribute("src");
       currentAudioUrl = "";
       audio.load();
@@ -2680,6 +2685,14 @@
       });
       state = result.state;
       pendingDelivery = result.delivery;
+      if (pendingDelivery?.purpose === "special_ring_test") {
+        setAudioSource(null);
+        currentPage = "incoming";
+        window.history.replaceState({ page: "incoming" }, "", "#incoming");
+        clearProcessingToast();
+        render();
+        return;
+      }
       setAudioSource(result.audio_url || result.state.current_audio_url);
       currentPage = "player";
       window.history.replaceState({ page: "player" }, "", "#player");
@@ -2725,6 +2738,13 @@
       });
       state = result.state;
       pendingDelivery = result.delivery;
+      if (pendingDelivery?.purpose === "special_ring_test") {
+        currentPage = "control-room";
+        window.history.replaceState({ page: "control-room" }, "", "#control-room");
+        notify("The test was declined. What to do next: Check the phone before sending another test.", "warning", true);
+        render();
+        return;
+      }
       currentPage = "delivery";
       window.history.replaceState({ page: "delivery" }, "", "#delivery");
       notify(result.message, "warning", true);
@@ -2740,6 +2760,19 @@
 
   function renderIncoming() {
     if (pendingDelivery?.status !== "visual_pending") stopRingtone();
+    if (
+      pendingDelivery?.purpose === "special_ring_test"
+      && pendingDelivery?.status === "ring_test_completed"
+    ) {
+      app.append(sectionHeading("phone", "Ring & call screen test succeeded", "No story audio was played."));
+      const completed = node("section", "surface-card incoming-call-panel");
+      completed.append(
+        node("p", "body-copy", "The call screen was answered. What to do next: Return to the Control Room."),
+        button("Return to Control Room", "button-primary button-wide", () => goto("control-room")),
+      );
+      app.append(completed);
+      return;
+    }
     if (incomingNotificationError) {
       app.append(sectionHeading("phone", "Incoming Call Unavailable", "This notification cannot start an adventure."));
       const panel = node("section", "surface-card incoming-call-panel");
@@ -2758,18 +2791,28 @@
       pendingDelivery?.status,
     );
     const resuming = pendingDelivery?.action === "resume";
+    const ringTest = pendingDelivery?.purpose === "special_ring_test";
     app.append(sectionHeading("phone", "Incoming BooMyers Call", "A local Home Assistant call presentation."));
     const panel = node("section", "surface-card incoming-call-panel");
     const phoneMark = node("span", "incoming-call-mark");
-    phoneMark.append(svgIcon("phone", 40));
+    if (ringTest) {
+      const emblem = node("img", "incoming-call-emblem");
+      emblem.src = "special-call-emblem.png";
+      emblem.alt = "BooMyers crest";
+      phoneMark.append(emblem);
+    } else {
+      phoneMark.append(svgIcon("phone", 40));
+    }
     const callDetails = [
       phoneMark,
-      node("p", "eyebrow", resuming ? "Paused adventure" : "Prepared adventure"),
-      node("h2", "incoming-call-title", resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
+      node("p", "eyebrow", ringTest ? "Ring and screen test" : resuming ? "Paused adventure" : "Prepared adventure"),
+      node("h2", "incoming-call-title", ringTest ? "A test call is waiting" : resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
       node(
         "p",
         "body-copy",
-        resuming
+        ringTest
+          ? "Answer to check this screen. No story audio will play."
+          : resuming
           ? "Answer to return to your saved local adventure. Declining leaves it paused."
           : "Answer to open the existing local player. Declining does not start the adventure.",
       ),
@@ -2782,11 +2825,22 @@
     if (pendingDelivery?.mobile_notification_request_status) {
       callDetails.push(statusRow(
         "Mobile notification request",
-        pendingDelivery.mobile_notification_request_status === "home_assistant_webhook_accepted"
-          ? "Home Assistant accepted the automation handoff; device receipt and opening are unconfirmed."
+        ["home_assistant_webhook_accepted", "home_assistant_service_accepted"].includes(pendingDelivery.mobile_notification_request_status)
+          ? "Home Assistant accepted the request; device receipt and opening are unconfirmed."
           : pendingDelivery.mobile_notification_request_status === "failed"
             ? "Home Assistant did not accept the notification request."
+            : pendingDelivery.mobile_notification_request_status === "uncertain"
+              ? "The request outcome is unknown. Check the phone before trying again."
             : "Requesting the configured owner's device.",
+      ));
+    }
+    if (ringTest && pendingDelivery?.special_wake_screen_status
+      && pendingDelivery.special_wake_screen_status !== "not_requested") {
+      callDetails.push(statusRow(
+        "Screen wake",
+        pendingDelivery.special_wake_screen_status === "accepted"
+          ? "Home Assistant accepted the request; screen wake is not confirmed."
+          : "Screen wake was not confirmed. What to do next: Open the notification on the phone.",
       ));
     }
     callDetails.push(node(
@@ -6720,6 +6774,94 @@
     app.append(statusCard, rehearsalCard, armCard);
   }
 
+  function showSpecialCallConflict() {
+    setDialog({
+      icon: "phone",
+      title: "Another call may be in progress",
+      content: node(
+        "p", "body-copy",
+        "The saved call has not been changed. What to do next: Wait for playback to finish, or resume or deliberately end the existing call before requesting a ring test.",
+      ),
+      actions: [{ label: "Close", className: "button-primary", onClick: () => dialog.close() }],
+    });
+  }
+
+  async function discoverSpecialRingServices() {
+    if (busy) return;
+    busy = true;
+    try {
+      const result = await api("api/boomyers/mobile-notification-services");
+      if (!result.available || !result.services.length) {
+        notify(`${result.message} What to do next: ${result.next_action}`, "warning", true);
+        return;
+      }
+      chooseOne(
+        "Choose a mobile notification service",
+        result.services.map((value) => ({ value, label: value })),
+        specialRingService,
+        (value) => {
+          specialRingService = value;
+          render();
+        },
+        "phone",
+      );
+    } catch (error) {
+      notify(formatErrorForDisplay(error, "Mobile service discovery is unavailable."), "error", true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function sendSpecialRingTest() {
+    if (busy) return;
+    if (state?.active_adventure && ["active", "paused"].includes(state.active_adventure.status)) {
+      showSpecialCallConflict();
+      return;
+    }
+    if (!/^notify\.mobile_app_[A-Za-z0-9_]{1,80}$/.test(specialRingService)) {
+      notify("Choose a valid mobile service. What to do next: Find or enter a notify.mobile_app_* service.", "warning", true);
+      return;
+    }
+    if (!/^\/hassio\/ingress\/[a-z][a-z0-9_-]{1,63}\/$/.test(specialIngressBase)) {
+      notify("The panel path is not valid. What to do next: Enter the fixed BooMyers ingress panel path ending in a slash.", "warning", true);
+      return;
+    }
+    busy = true;
+    try {
+      const result = await api("api/boomyers/special-dispatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "test_ring_only",
+          service: specialRingService,
+          wake_screen: specialWakeScreen,
+          ingress_base: specialIngressBase,
+          action_id: createActionId(),
+          state_version: state.state_version,
+        }),
+      });
+      state = result.state;
+      pendingDelivery = result.delivery;
+      incomingNotificationError = "";
+      setAudioSource(null);
+      deliveryPollCount = 0;
+      currentPage = "incoming";
+      window.history.pushState({ page: "incoming" }, "", "#incoming");
+      notify("The test request was started. What to do next: Check the phone; delivery is not yet confirmed.", "info", true);
+      render();
+      scheduleDeliveryPoll();
+    } catch (error) {
+      if (["active_adventure_conflict", "stale_action"].includes(error.code)) {
+        showSpecialCallConflict();
+      } else {
+        notify(formatErrorForDisplay(error, "The test call could not be requested."), "error", true);
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   function renderControlRoom() {
     app.append(sectionHeading("settings", "The Control Room", "Operational status and owner-friendly diagnostics."));
     const readiness = card("System readiness and integration compatibility", null);
@@ -6835,7 +6977,7 @@
       node(
         "p",
         "body-copy",
-        "Send an ordinary incoming-call notification and decline it without answering to create its Android channel. In Home Assistant's Android notification settings, choose the twin-bell sound and vibration for that channel. Android controls notification permission and sound; delivery and background behaviour still need testing on your phone.",
+        "Send Test Ring Only to create the boomyers_incoming_call channel. In Home Assistant's Android notification settings, choose the twin-bell sound and vibration for that channel. Android controls notification permission and sound; delivery and background behaviour still need testing on your phone.",
       ),
     );
     notification.append(
@@ -6860,6 +7002,56 @@
       ),
     );
     app.append(notification);
+
+    const specialTest = card("Special call ring and screen test", null);
+    const serviceLabel = node("label", "field-label", "Mobile notification service");
+    serviceLabel.htmlFor = "special-ring-service";
+    const serviceInput = node("input", "text-field");
+    serviceInput.id = "special-ring-service";
+    serviceInput.type = "text";
+    serviceInput.value = specialRingService;
+    serviceInput.placeholder = "notify.mobile_app_...";
+    serviceInput.autocomplete = "off";
+    serviceInput.addEventListener("input", () => { specialRingService = serviceInput.value.trim(); });
+    const ingressOptions = node("details", "production-drawer");
+    const ingressLabel = node("label", "field-label", "BooMyers ingress panel path");
+    ingressLabel.htmlFor = "special-ingress-base";
+    const ingressInput = node("input", "text-field");
+    ingressInput.id = "special-ingress-base";
+    ingressInput.type = "text";
+    ingressInput.value = specialIngressBase;
+    ingressInput.autocomplete = "off";
+    ingressInput.addEventListener("input", () => { specialIngressBase = ingressInput.value.trim(); });
+    ingressOptions.append(
+      node("summary", "", "Mobile link settings"),
+      node("p", "muted-copy", "Only change this if your Home Assistant panel uses a different fixed ingress path. Never enter a temporary session link."),
+      ingressLabel,
+      ingressInput,
+    );
+    const wakeLabel = node("label", "body-copy");
+    const wakeInput = node("input");
+    wakeInput.type = "checkbox";
+    wakeInput.checked = specialWakeScreen;
+    wakeInput.addEventListener("change", () => { specialWakeScreen = wakeInput.checked; });
+    wakeLabel.append(wakeInput, node("span", "", " Also wake the screen automatically if unlocked"));
+    specialTest.append(
+      node("p", "body-copy", "This test plays no story audio. What to do next: Find or enter your phone's mobile service, then send a test."),
+      serviceLabel,
+      serviceInput,
+      button("Find mobile services", "button-secondary button-wide", discoverSpecialRingServices, { disabled: busy }),
+      ingressOptions,
+      wakeLabel,
+      node("p", "muted-copy", "Screen wake is optional and may require Android permission. Its behaviour has not been verified on your device."),
+      button("Send Test Ring Only", "button-primary button-wide", sendSpecialRingTest, {
+        disabled: busy || state.silent_test_mode === true,
+      }),
+      button(
+        "Download Ring Test Report",
+        "button-secondary button-wide",
+        () => downloadFile("api/boomyers/special-ring-test/report", "boomyers-special-ring-test.txt"),
+      ),
+    );
+    app.append(specialTest);
 
     const silent = card("Silent Test Mode and non-spoiler test delivery", null);
     const silentMode = state.silent_test_mode === true;
@@ -7111,8 +7303,11 @@
       state = result.state;
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
+      if (pendingDelivery?.purpose === "special_ring_test") setAudioSource(null);
       notify(
-        "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
+        pendingDelivery?.purpose === "special_ring_test"
+          ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
+          : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
         "info",
         true,
       );

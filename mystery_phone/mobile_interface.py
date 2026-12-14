@@ -15,12 +15,13 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import creative_resources, prepared_adventures, prepared_fixture
+    from . import creative_resources, prepared_adventures, prepared_fixture, supervisor_notifications
     from .delivery import DeliveryConflict, TERMINAL_STATES
 else:
     import creative_resources
     import prepared_adventures
     import prepared_fixture
+    import supervisor_notifications
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
@@ -93,6 +94,7 @@ SAFE_DELIVERY_EVENTS = {
     "origination_failed",
     "cancelled",
     "expired",
+    "ring_test_completed",
 }
 SAFE_DELIVERY_FAILURES = {
     "audio_preparation_failed",
@@ -194,6 +196,7 @@ class BooMyersApplication:
         self._audio_tokens = {}
         self._playback_events = []
         self._notification_expiry_timers = {}
+        self._special_ring_inflight = set()
         self._last_import = None
         self._last_operation_id = None
         self._last_delivery_failure = None
@@ -568,7 +571,13 @@ class BooMyersApplication:
         status = attempt.get("status")
         acknowledgement = attempt.get("acknowledgement_state")
         recovery = attempt.get("recovery_state")
-        return {
+        special_result = attempt.get("special_notification_result")
+        special_wake = (
+            special_result.get("wake_screen")
+            if isinstance(special_result, dict)
+            else None
+        )
+        safe = {
             "delivery_id": (
                 job_id if isinstance(job_id, str) and re.fullmatch(r"\d{12}", job_id)
                 else None
@@ -590,7 +599,9 @@ class BooMyersApplication:
             ),
             "purpose": (
                 attempt.get("purpose")
-                if attempt.get("purpose") in {"gameplay", "christmas_soundcheck"}
+                if attempt.get("purpose") in {
+                    "gameplay", "christmas_soundcheck", "special_ring_test"
+                }
                 else "unknown"
             ),
             "notification_target": (
@@ -625,7 +636,9 @@ class BooMyersApplication:
                 in {
                     "dispatching",
                     "home_assistant_webhook_accepted",
+                    "home_assistant_service_accepted",
                     "failed",
+                    "uncertain",
                 }
                 else None
             ),
@@ -690,6 +703,13 @@ class BooMyersApplication:
             ),
             "call_may_still_ring": attempt.get("call_may_still_ring") is True,
         }
+        if attempt.get("purpose") == "special_ring_test":
+            safe["special_wake_screen_status"] = (
+                special_wake
+                if special_wake in {"accepted", "rejected", "uncertain", "not_sent", "not_requested"}
+                else None
+            )
+        return safe
 
     @staticmethod
     def _safe_christmas_readiness(readiness):
@@ -1570,6 +1590,10 @@ class BooMyersApplication:
             timer.cancel()
 
     def _expire_mobile_notification(self, job_id, attempt_id):
+        with self._silent_test_lock:
+            return self._expire_mobile_notification_locked(job_id, attempt_id)
+
+    def _expire_mobile_notification_locked(self, job_id, attempt_id):
         try:
             attempt = self.delivery_journal.expire_visual_delivery(
                 job_id, attempt_id
@@ -1680,6 +1704,13 @@ class BooMyersApplication:
         if current == body["enabled"]:
             return {"status": "unchanged", "state": self.state()}
         if body["enabled"]:
+            if self._special_ring_inflight:
+                raise MobileInterfaceError(
+                    "special_notification_in_flight",
+                    "An audible notification is still being processed.",
+                    status=409,
+                    next_action="Wait for the notification request to finish before enabling Silent Test Mode.",
+                )
             if self._silent_test_fixture() is None:
                 raise MobileInterfaceError(
                     "silent_test_fixture_unavailable",
@@ -1795,6 +1826,46 @@ class BooMyersApplication:
         return {"status": "updated", "state": self.state()}
 
     def _clear_mobile_notification(self, attempt):
+        if attempt.get("purpose") == "special_ring_test":
+            with self._silent_test_lock:
+                job_id = attempt.get("job_id")
+                attempt_id = attempt.get("attempt_id")
+                if job_id in self._special_ring_inflight:
+                    return
+                result = attempt.get("special_notification_result")
+                if isinstance(result, dict) and result.get("notification") in {"not_sent", "rejected"}:
+                    return
+                try:
+                    service = self.delivery_journal.claim_special_notification_clear(
+                        job_id, attempt_id
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    LOGGER.error(
+                        "Special notification clear could not be saved stage=clear error_type=%s.",
+                        type(error).__name__,
+                    )
+                    return
+                if service is None:
+                    return
+                self._special_ring_inflight.add(job_id)
+                worker = threading.Thread(
+                    target=self._finish_special_notification_clear,
+                    args=(job_id, attempt_id, service),
+                    name="boomyers-special-ring-clear",
+                    daemon=True,
+                )
+                try:
+                    worker.start()
+                except RuntimeError as error:
+                    self._special_ring_inflight.discard(job_id)
+                    self.delivery_journal.record_special_notification_clear(
+                        job_id, attempt_id, "not_sent", type(error).__name__
+                    )
+                    LOGGER.error(
+                        "Special notification clear could not start stage=clear error_type=%s.",
+                        type(error).__name__,
+                    )
+            return
         if (
             self.options.get("owner_mobile_incoming_calls_enabled") is not True
             or not callable(self.mobile_notification_dispatcher)
@@ -1815,6 +1886,112 @@ class BooMyersApplication:
                 attempt.get("job_id", "unknown"),
                 type(error).__name__,
             )
+
+    def _finish_special_notification_clear(self, job_id, attempt_id, service):
+        try:
+            try:
+                status, diagnostic = supervisor_notifications.clear_special_notification(service)
+            except (OSError, RuntimeError, ValueError) as error:
+                status, diagnostic = "uncertain", type(error).__name__
+            with self._silent_test_lock:
+                try:
+                    updated = self.delivery_journal.record_special_notification_clear(
+                        job_id, attempt_id, status, diagnostic
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    LOGGER.error(
+                        "Special notification clear result could not be saved stage=clear error_type=%s.",
+                        type(error).__name__,
+                    )
+                    updated = None
+                report_result = dict(
+                    updated.get("special_notification_result", {})
+                    if isinstance(updated, dict)
+                    else {}
+                )
+                report_result.update({
+                    "notification_clear": status,
+                    "notification_clear_diagnostic": diagnostic,
+                })
+                final_status = (
+                    updated.get("status", "notification_requested")
+                    if isinstance(updated, dict)
+                    else "notification_clear_unrecorded"
+                )
+                self._record_special_ring_test_report(
+                    final_status, result=report_result,
+                )
+        finally:
+            with self._silent_test_lock:
+                self._special_ring_inflight.discard(job_id)
+
+    def _send_special_ring_notification(
+        self, job_id, attempt_id, service, reference, ingress_base, wake_screen
+    ):
+        try:
+            with self._silent_test_lock:
+                current = self.delivery_journal.get(job_id)
+                should_send = (
+                    current
+                    and current.get("attempt_id") == attempt_id
+                    and current.get("status") == "visual_pending"
+                    and self.options.get("silent_test_mode") is not True
+                )
+            if should_send:
+                try:
+                    result = supervisor_notifications.send_special_notification(
+                        service, reference, ingress_base=ingress_base, wake_screen=wake_screen
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    result = {
+                        "notification": "uncertain",
+                        "notification_diagnostic": type(error).__name__,
+                        "wake_screen": "not_sent",
+                        "wake_screen_diagnostic": None,
+                    }
+            else:
+                result = {
+                    "notification": "not_sent",
+                    "notification_diagnostic": "cancelled_before_dispatch",
+                    "wake_screen": "not_sent",
+                    "wake_screen_diagnostic": None,
+                }
+            clear_service = None
+            with self._silent_test_lock:
+                try:
+                    current = self.delivery_journal.record_special_notification_request(
+                        job_id, attempt_id, result
+                    )
+                    if (
+                        current
+                        and result["notification"] in {"accepted", "uncertain"}
+                        and (
+                            current.get("status") in TERMINAL_STATES
+                            or current.get("notification_reference_consumed") is True
+                        )
+                    ):
+                        clear_service = self.delivery_journal.claim_special_notification_clear(
+                            job_id, attempt_id
+                        )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    LOGGER.error(
+                        "Special notification outcome could not be saved stage=dispatch error_type=%s.",
+                        type(error).__name__,
+                    )
+                self._record_special_ring_test_report(
+                    (
+                        current.get("status")
+                        if isinstance(current, dict)
+                        and current.get("status") in TERMINAL_STATES
+                        else "notification_requested"
+                    ),
+                    result=result,
+                )
+            if clear_service:
+                self._finish_special_notification_clear(job_id, attempt_id, clear_service)
+        finally:
+            with self._silent_test_lock:
+                self._special_ring_inflight.discard(job_id)
 
     def _check_transport(self, state, allow_delivery_job_id=None):
         if self.delivery_journal:
@@ -2305,6 +2482,285 @@ class BooMyersApplication:
             )
         return selection
 
+    def _record_special_ring_test_report(self, status, *, result=None, failure=None):
+        lines = [
+            "BooMyers Special Call Ring Test Report",
+            f"Application version: {APPLICATION_VERSION}",
+            f"Status: {status}",
+            "Story audio played by the ring test: no",
+            "Home Assistant acceptance confirms neither device receipt nor playback.",
+        ]
+        if isinstance(result, dict):
+            for name in (
+                "notification", "notification_diagnostic",
+                "wake_screen", "wake_screen_diagnostic",
+                "notification_clear", "notification_clear_diagnostic",
+            ):
+                value = result.get(name)
+                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", value):
+                    lines.append(f"{name}: {value}")
+        if failure is not None:
+            code = getattr(failure, "code", "local_processing_failure")
+            lines.append(
+                "Failure category: "
+                + (code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code) else "unknown")
+            )
+        lines.append(
+            "What to do next: Check the phone and Home Assistant before requesting another call."
+        )
+        try:
+            prepared_adventures._write_atomic(
+                self.root / "test-results" / "special-mobile-dispatch" / "latest.txt",
+                ("\n".join(lines) + "\n").encode("utf-8"),
+            )
+        except OSError as error:
+            LOGGER.error(
+                "Special ring test report could not be saved stage=diagnostics error_type=%s.",
+                type(error).__name__,
+            )
+            return False
+        return True
+
+    def dispatch_special_ring_test(self, body):
+        with self._silent_test_lock:
+            try:
+                result = self._dispatch_special_ring_test(body)
+            except MobileInterfaceError as error:
+                if not self._record_special_ring_test_report("failed", failure=error):
+                    error.next_action += " The automatic ring-test report could not be saved."
+                raise
+        try:
+            result["state"] = self.state()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise MobileInterfaceError(
+                "special_ring_state_unavailable",
+                "The call request was saved, but the screen could not be refreshed.",
+                status=503,
+                next_action="Check the phone before any new request; the notification may have arrived.",
+            ) from error
+        return result
+
+    def _dispatch_special_ring_test(self, body):
+        if not isinstance(body, dict) or not self.delivery_journal:
+            raise MobileInterfaceError(
+                "special_ring_test_unavailable",
+                "The ring test is not available.",
+                status=503,
+                next_action="Keep the current call unchanged and check the delivery service.",
+            )
+        if set(body) - {"mode", "service", "wake_screen", "action_id", "state_version", "ingress_base"}:
+            raise MobileInterfaceError("invalid_special_dispatch", "The call request contains unsupported choices.")
+        if body.get("mode") != "test_ring_only":
+            raise MobileInterfaceError(
+                "special_dispatch_mode_unavailable",
+                "This special-call mode is not available yet.",
+                status=409,
+                next_action="Use the ring-only test without starting a story.",
+            )
+        action_id = self._delivery_action_id(body)
+        service = body.get("service")
+        wake_screen = body.get("wake_screen", False)
+        ingress_base = body.get("ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE)
+        if (
+            not isinstance(service, str)
+            or not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
+            or type(wake_screen) is not bool
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_notification",
+                "Choose a valid mobile notification service.",
+                next_action="Select or enter a notify.mobile_app_* service and try again.",
+            )
+        try:
+            supervisor_notifications.special_notification_payload("a" * 43, ingress_base=ingress_base)
+        except ValueError as error:
+            raise MobileInterfaceError(
+                "invalid_special_ingress",
+                "The Home Assistant panel path is invalid.",
+                next_action="Use the configured BooMyers ingress panel path.",
+            ) from error
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_ring_blocked",
+                "The audible ring test is unavailable in Silent Test Mode.",
+                status=409,
+                next_action="Leave Silent Test Mode before testing an audible notification.",
+            )
+        with self._lock, self.engine.GAMEPLAY_STATE_LOCK:
+            existing = next(
+                (item for item in self.delivery_journal.all_attempts() if item.get("request_id") == action_id),
+                None,
+            )
+            if existing is not None:
+                if (
+                    existing.get("purpose") != "special_ring_test"
+                    or existing.get("special_notification_service") != service
+                    or existing.get("special_wake_screen") is not wake_screen
+                    or existing.get(
+                        "special_ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE
+                    ) != ingress_base
+                ):
+                    raise MobileInterfaceError(
+                        "special_dispatch_identity_conflict",
+                        "This call request identity has already been used.",
+                        status=409,
+                        next_action="Refresh the screen before making a new choice.",
+                    )
+                return {
+                    "status": "duplicate",
+                    "delivery": self._safe_delivery(existing),
+                    "notification": existing.get("special_notification_result"),
+                }
+            if self._special_ring_inflight:
+                raise MobileInterfaceError(
+                    "special_notification_in_flight",
+                    "Another mobile notification is still being processed.",
+                    status=409,
+                    next_action="Wait for it to finish before requesting another call.",
+                )
+            for pending in self.delivery_journal.all_attempts():
+                if (
+                    pending.get("purpose") == "special_ring_test"
+                    and pending.get("status") == "visual_pending"
+                    and pending.get("expires_at", 0) <= self.delivery_journal.clock()
+                ):
+                    self._expire_mobile_notification(
+                        pending["job_id"], pending["attempt_id"]
+                    )
+            if self._special_ring_inflight:
+                raise MobileInterfaceError(
+                    "special_notification_in_flight",
+                    "An earlier mobile notification is being cleared.",
+                    status=409,
+                    next_action="Wait for it to finish before requesting another call.",
+                )
+            state = self.engine.load_state()
+            self._require_state_version(state, body.get("state_version"))
+            if isinstance(state, dict) and state.get("terminal_outcome") not in {"success", "failure"}:
+                raise MobileInterfaceError(
+                    "active_adventure_conflict",
+                    "Another call is active or paused.",
+                    status=409,
+                    next_action="Resume or deliberately end the existing call before testing another.",
+                )
+            current_delivery = self._physical_attempt(state)
+            if (
+                current_delivery
+                and current_delivery.get("destination") == "home_assistant"
+                and current_delivery.get("status") in {"answered", "playback_started"}
+            ):
+                raise MobileInterfaceError(
+                    "active_adventure_conflict",
+                    "Another call is still playing or being answered.",
+                    status=409,
+                    next_action="Wait for the current call to finish before testing another.",
+                )
+            self._check_transport(state)
+            attempt = None
+            for _ in range(5):
+                job_id = f"{secrets.randbelow(10**12):012d}"
+                attempt_id = uuid.uuid4().hex
+                try:
+                    candidate, created = self.delivery_journal.reserve_visual_delivery(
+                        job_id,
+                        attempt_id,
+                        request_id=action_id,
+                        action="start",
+                        expected_state_version=body["state_version"],
+                        notification_target="owner",
+                        expires_in=600,
+                        purpose="special_ring_test",
+                        notification_service=service,
+                        wake_screen=wake_screen,
+                        notification_ingress_base=ingress_base,
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    raise MobileInterfaceError(
+                        "special_ring_reservation_failed",
+                        "The ring test could not be saved safely.",
+                        status=503,
+                        next_action="Keep the current call unchanged and check the delivery report.",
+                    ) from error
+                if created:
+                    attempt = candidate
+                    break
+            if attempt is None:
+                raise MobileInterfaceError(
+                    "special_ring_identity_unavailable",
+                    "The ring test could not be given a safe identity.",
+                    status=503,
+                    next_action="No call was sent. Refresh and try again.",
+                )
+            if not self._record_special_ring_test_report("preparing"):
+                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
+                raise MobileInterfaceError(
+                    "special_ring_report_unavailable",
+                    "The ring test report could not be saved.",
+                    status=503,
+                    next_action="Restore writable storage before requesting a call.",
+                )
+            reference = secrets.token_urlsafe(32)
+            try:
+                self.delivery_journal.set_notification_reference(
+                    job_id, attempt_id, hashlib.sha256(reference.encode("ascii")).hexdigest()
+                )
+            except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                try:
+                    self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as cleanup_error:
+                    LOGGER.error(
+                        "Unsent ring test could not be cancelled stage=reservation_cleanup error_type=%s.",
+                        type(cleanup_error).__name__,
+                    )
+                    raise MobileInterfaceError(
+                        "special_ring_reservation_cleanup_failed",
+                        "The unsent ring test could not be cleared safely.",
+                        status=503,
+                        next_action="No notification was sent. Check delivery status and storage before another test.",
+                    ) from cleanup_error
+                raise MobileInterfaceError(
+                    "special_ring_reference_failed",
+                    "The incoming call link could not be saved safely.",
+                    status=503,
+                    next_action="No call was sent. Check the delivery report before trying again.",
+                ) from error
+            if not self._schedule_notification_expiry(attempt):
+                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
+                raise MobileInterfaceError(
+                    "special_ring_expiry_unavailable",
+                    "The incoming call could not be given a safe expiry.",
+                    status=503,
+                    next_action="No notification was sent. Check the delivery service.",
+                )
+            self._special_ring_inflight.add(job_id)
+            worker = threading.Thread(
+                target=self._send_special_ring_notification,
+                args=(job_id, attempt_id, service, reference, ingress_base, wake_screen),
+                name="boomyers-special-ring",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except RuntimeError as error:
+                self._special_ring_inflight.discard(job_id)
+                self._cancel_notification_expiry(job_id, attempt_id)
+                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
+                raise MobileInterfaceError(
+                    "special_ring_worker_unavailable",
+                    "The notification request could not be started.",
+                    status=503,
+                    next_action="No notification was sent. Check the delivery service.",
+                ) from error
+            attempt = self.delivery_journal.get(job_id)
+            return {
+                "status": "incoming",
+                "delivery": self._safe_delivery(attempt),
+                "notification": {
+                    "notification": "dispatching",
+                    "next_action": "Wait for Home Assistant to respond, then check the phone.",
+                },
+            }
+
     def reserve_visual_delivery(self, body):
         with self._silent_test_lock:
             return self._reserve_visual_delivery(body)
@@ -2560,6 +3016,35 @@ class BooMyersApplication:
                     status=409,
                     next_action="Return to the library and select the adventure again.",
                 )
+            if attempt.get("purpose") == "special_ring_test":
+                if attempt.get("status") != "ring_test_completed":
+                    self._require_state_version(
+                        self.engine.load_state(), attempt.get("expected_state_version")
+                    )
+                try:
+                    completed, created = self.delivery_journal.complete_special_ring_test(
+                        job_id, attempt_id
+                    )
+                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
+                    raise MobileInterfaceError(
+                        "ring_test_no_longer_available",
+                        "The ring test can no longer be answered.",
+                        status=409,
+                        next_action="Check the phone before requesting another test.",
+                    ) from error
+                self._cancel_notification_expiry(job_id, attempt_id)
+                self._clear_mobile_notification(completed)
+                warning = None
+                if not self._record_special_ring_test_report("ring_test_completed"):
+                    warning = "The ring-test report could not be saved. Check storage before another test."
+                return {
+                    "status": "completed" if created else "duplicate",
+                    "message": "Ring and call screen test succeeded. No story audio was played.",
+                    "delivery": self._safe_delivery(completed),
+                    "state": self.state(),
+                    "audio_url": None,
+                    "diagnostic_warning": warning,
+                }
             if attempt.get("status") == "answered":
                 self._cancel_notification_expiry(job_id, attempt_id)
                 self._clear_mobile_notification(attempt)
@@ -2725,6 +3210,10 @@ class BooMyersApplication:
         if changed:
             self._cancel_notification_expiry(job_id, attempt_id)
             self._clear_mobile_notification(attempt)
+            if attempt.get("purpose") == "special_ring_test":
+                self._record_special_ring_test_report(
+                    "cancelled", result=attempt.get("special_notification_result")
+                )
         return {
             "status": attempt["status"],
             "changed": changed,
@@ -3722,6 +4211,15 @@ class BooMyersApplication:
                 and previous_status != "expired"
             ):
                 self.record_christmas_soundcheck_delivery_outcome(attempt)
+        elif attempt.get("purpose") == "special_ring_test":
+            with self._silent_test_lock:
+                previous_status = attempt.get("status")
+                attempt = self.delivery_journal.expire_visual_delivery(
+                    job_id, attempt_id
+                ) or attempt
+                if attempt.get("status") == "expired" and previous_status != "expired":
+                    self._cancel_notification_expiry(job_id, attempt_id)
+                    self._clear_mobile_notification(attempt)
         else:
             attempt = self.delivery_journal.expire_visual_delivery(
                 job_id, attempt_id

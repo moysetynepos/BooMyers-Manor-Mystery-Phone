@@ -56,6 +56,24 @@ def _archive_function_source(name):
 
 
 class MobileFrontendTests(unittest.TestCase):
+    def test_ring_test_has_no_story_audio_and_guest_screen_has_no_catalogue(self):
+        answer = _function_source("answerIncomingDelivery")
+        ring_branch = answer.split('pendingDelivery?.purpose === "special_ring_test"', 1)[1]
+        self.assertIn("setAudioSource(null)", ring_branch.split("return;", 1)[0])
+        self.assertIn('if (!audio.paused) audio.pause()', _function_source("setAudioSource"))
+        self.assertIn("Ring & call screen test succeeded", _function_source("renderIncoming"))
+        self.assertIn("No story audio was played.", _function_source("renderIncoming"))
+
+        guest_html = (ROOT / "mystery_phone" / "special-guest.html").read_text(encoding="utf-8")
+        guest_js = (ROOT / "mystery_phone" / "special-guest.js").read_text(encoding="utf-8")
+        guest_css = (ROOT / "mystery_phone" / "special-guest.css").read_text(encoding="utf-8")
+        self.assertNotRegex(guest_html, r"<\s*select\b")
+        self.assertNotRegex(guest_js, r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(")
+        self.assertIn("dialog:not([open]) { display: none; }", guest_css)
+        self.assertRegex(guest_css, r"\.application-dialog\[open\]\s*\{\s*display:\s*flex")
+        for forbidden in ("adventure", "catalogue", "archive"):
+            self.assertNotIn(forbidden, guest_html.lower())
+
     def test_sound_archive_is_compact_and_uses_safe_custom_controls(self):
         self.assertIn("Browse recordings", ARCHIVE_HTML)
         self.assertIn("More filters", ARCHIVE_HTML)
