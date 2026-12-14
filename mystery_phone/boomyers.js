@@ -275,7 +275,7 @@
     return element;
   }
 
-  function downloadLink(label, path, filename, options = {}) {
+  function downloadLink(label, path, filename) {
     const element = node(
       "a",
       "button button-secondary button-wide",
@@ -283,7 +283,7 @@
     );
     element.href = path;
     element.download = filename;
-    if (!options.direct && !filename.toLowerCase().endsWith(".zip")) {
+    if (!filename.toLowerCase().endsWith(".zip")) {
       element.addEventListener("click", (event) => {
         event.preventDefault();
         return downloadFile(path, filename);
@@ -7536,21 +7536,32 @@
       node(
         "p",
         "muted-copy",
+        "If the Home Assistant app saves the downloaded file ending in .bin, rename it to .wav (or .png for the emblem), or download it in Chrome.",
+      ),
+      node(
+        "p",
+        "muted-copy",
         "Before testing, check that the target phone's Notification and Ring volumes are turned up and Do Not Disturb is off.",
       ),
     );
     notification.append(
-      downloadLink(
+      button(
         "Download Mobile Ringtone",
-        "api/boomyers/mobile-ringtone.wav",
-        "boomyers-mobile-ringtone.wav",
-        { direct: true },
+        "button-secondary button-wide",
+        () => downloadFile(
+          "api/boomyers/mobile-ringtone.wav",
+          "boomyers-mobile-ringtone.wav",
+          "Check the twin-bell recording in the Sound Archive is enabled and approved, or replace it if damaged.",
+        ),
       ),
-      downloadLink(
+      button(
         "Download Call Emblem (PNG)",
-        "api/boomyers/mobile-call-emblem.png",
-        "boomyers-emblem.png",
-        { direct: true },
+        "button-secondary button-wide",
+        () => downloadFile(
+          "api/boomyers/mobile-call-emblem.png",
+          "boomyers-emblem.png",
+          "Restore the BooMyers emblem image in the add-on and try again.",
+        ),
       ),
       node(
         "p",
@@ -7988,17 +7999,25 @@
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       if (isRingOnlyTest(pendingDelivery)) setAudioSource(null);
-      if (declineAfterOpen) {
+      if (declineAfterOpen && pendingDelivery?.status === "visual_pending") {
         await declineIncomingDelivery();
         return;
       }
-      notify(
-        isRingOnlyTest(pendingDelivery)
-          ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
-          : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
-        "info",
-        true,
-      );
+      if (declineAfterOpen) {
+        notify(
+          "This incoming call is no longer available. No adventure was started.",
+          "warning",
+          true,
+        );
+      } else {
+        notify(
+          isRingOnlyTest(pendingDelivery)
+            ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
+            : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
+          "info",
+          true,
+        );
+      }
     } catch (error) {
       pendingDelivery = null;
       incomingNotificationError = `${formatErrorForDisplay(error)} No adventure was started.`;
@@ -8018,7 +8037,6 @@
       `${window.location.pathname}#incoming`,
     );
     currentPage = "incoming";
-    render();
     void openNotificationReference(
       notificationReference,
       notificationAction === "decline",

@@ -1367,6 +1367,118 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         with urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read())
 
+    def test_guest_lockdown_decline_cancels_only_matching_notification(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        server, base_url, ingress_path, journal = self._start_mobile_ingress(
+            options
+        )
+        application = server.mobile_application
+        server.special_event_lock.activate("Private call")
+        references = []
+        notification_result = {
+            "notification": "accepted",
+            "notification_diagnostic": None,
+            "wake_screen": "not_requested",
+            "wake_screen_diagnostic": None,
+        }
+
+        def send_notification(service, reference, **kwargs):
+            references.append(reference)
+            return notification_result
+
+        def dispatch():
+            return application.dispatch_special_ring_test({
+                "mode": "test_ring_only",
+                "service": "notify.mobile_app_owner_phone",
+                "action_id": uuid.uuid4().hex,
+                "state_version": application.state()["state_version"],
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+
+        def guest_decline(reference):
+            try:
+                status, result = self._mobile_api_request(
+                    base_url,
+                    ingress_path,
+                    "/api/boomyers/guest-decline",
+                    method="POST",
+                    body={"reference": reference},
+                )
+                return status, result
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        with (
+            patch.object(
+                supervisor_notifications,
+                "send_special_notification",
+                side_effect=send_notification,
+            ),
+            patch.object(
+                supervisor_notifications,
+                "clear_special_notification",
+                return_value=("accepted", None),
+            ) as clear_notification,
+        ):
+            first = dispatch()
+            self._wait_special_notification(application)
+            first_reference = references[-1]
+            self.assertEqual(len(first_reference), 43)
+            attempt_one = journal.get(first["delivery"]["delivery_id"])
+            self.assertEqual(attempt_one["status"], "visual_pending")
+
+            status, response = guest_decline(first_reference)
+            self.assertEqual(status, 200)
+            self.assertEqual(response, {
+                "status": "declined",
+                "message": "The incoming call was declined.",
+                "next_action": (
+                    "Keep this screen open while you wait for the next call."
+                ),
+            })
+            self._wait_special_notification(application)
+            self.assertEqual(
+                journal.get(first["delivery"]["delivery_id"])["status"],
+                "cancelled",
+            )
+            clear_notification.assert_called_once_with(
+                "notify.mobile_app_owner_phone"
+            )
+            self.assertTrue(server.special_event_lock.state()["active"])
+
+            second = dispatch()
+            self._wait_special_notification(application)
+            second_reference = references[-1]
+            self.assertNotEqual(first_reference, second_reference)
+            status, _ = guest_decline(first_reference)
+            self.assertEqual(status, 409)
+            status, _ = guest_decline("z" * 43)
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                journal.get(second["delivery"]["delivery_id"])["status"],
+                "visual_pending",
+            )
+
+            status, response = guest_decline(second_reference)
+            self.assertEqual(status, 200)
+            self.assertEqual(response["status"], "declined")
+            self._wait_special_notification(application)
+            self.assertEqual(
+                journal.get(second["delivery"]["delivery_id"])["status"],
+                "cancelled",
+            )
+            self.assertEqual(clear_notification.call_count, 2)
+
+        self.assertTrue(server.special_event_lock.state()["active"])
+        self.assertIsNone(application.state()["active_adventure"])
+        self.assertEqual(self.provider_calls, [])
+
     def _complete_ordinary_adventure(self, application):
         state = engine.load_state()
         application.act({

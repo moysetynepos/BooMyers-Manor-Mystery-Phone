@@ -1884,6 +1884,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 guest_posts = {
                     "/api/boomyers/guest-unlock",
                     "/api/boomyers/guest-answer",
+                    "/api/boomyers/guest-decline",
                     "/api/boomyers/guest-action",
                     "/api/boomyers/guest-playback-event",
                 }
@@ -3105,6 +3106,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             )
         if path in {
             "/api/boomyers/guest-answer",
+            "/api/boomyers/guest-decline",
             "/api/boomyers/guest-action",
             "/api/boomyers/guest-playback-event",
         }:
@@ -3123,7 +3125,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             try:
                 body = self._json_body(maximum=1024)
-                if path == "/api/boomyers/guest-answer":
+                if path == "/api/boomyers/guest-decline":
+                    result = application.guest_decline_call(body)
+                    safe = {
+                        "status": result["status"],
+                        "message": result["message"],
+                        "next_action": result["next_action"],
+                    }
+                elif path == "/api/boomyers/guest-answer":
                     result = application.guest_answer_call(body)
                     safe = {
                         "status": result["status"],

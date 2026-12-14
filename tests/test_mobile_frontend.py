@@ -471,11 +471,11 @@ assert.equal(requestCount, 2);
         self.assertIn("render();", control_room)
         self.assertRegex(
             control_room,
-            r'downloadLink\(\s*"Download Mobile Ringtone",\s*"api/boomyers/mobile-ringtone\.wav",\s*"boomyers-mobile-ringtone\.wav",\s*\{ direct: true \}',
+            r'button\(\s*"Download Mobile Ringtone",\s*"button-secondary button-wide",\s*\(\) => downloadFile\(\s*"api/boomyers/mobile-ringtone\.wav",\s*"boomyers-mobile-ringtone\.wav"',
         )
         self.assertRegex(
             control_room,
-            r'downloadLink\(\s*"Download Call Emblem \(PNG\)",\s*"api/boomyers/mobile-call-emblem\.png",\s*"boomyers-emblem\.png",\s*\{ direct: true \}',
+            r'button\(\s*"Download Call Emblem \(PNG\)",\s*"button-secondary button-wide",\s*\(\) => downloadFile\(\s*"api/boomyers/mobile-call-emblem\.png",\s*"boomyers-emblem\.png"',
         )
         self.assertIn(
             'downloadFile("api/boomyers/mobile-ringtone/report", "boomyers-ringtone-report.txt")',
@@ -483,6 +483,10 @@ assert.equal(requestCount, 2);
         )
         self.assertIn(
             "Notification and Ring volumes are turned up and Do Not Disturb is off",
+            control_room,
+        )
+        self.assertIn(
+            "If the Home Assistant app saves the downloaded file ending in .bin, rename it to .wav (or .png for the emblem), or download it in Chrome.",
             control_room,
         )
         self.assertIn("Owner controls are unavailable. What to do next:", guest_lock_controls)
@@ -625,6 +629,29 @@ vm.runInContext(__FUNCTIONS__, context);
   assert.equal(context.pendingDelivery, null);
   assert.match(context.incomingNotificationError, /No adventure was started/);
   assert.equal(notices.at(-1).type, "warning");
+
+  calls.length = 0;
+  notices.length = 0;
+  context.api = async (path) => {
+    calls.push(path);
+    if (path !== "api/boomyers/notifications/open") {
+      throw new Error(`Unexpected API path: ${path}`);
+    }
+    return {
+      state: { active_adventure: null },
+      delivery: {
+        delivery_id: "delivery-2",
+        attempt_id: "attempt-2",
+        status: "ring_test_completed",
+        purpose: "special_ring_test",
+        special_call_mode: "test_ring_only",
+      },
+    };
+  };
+  await context.openNotificationReference("c".repeat(43), true);
+  assert.deepEqual(calls, ["api/boomyers/notifications/open"]);
+  assert.equal(context.pendingDelivery.status, "ring_test_completed");
+  assert.equal(notices.at(-1).type, "warning");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -632,12 +659,10 @@ vm.runInContext(__FUNCTIONS__, context);
 """
         source = source.replace(
             "__FUNCTIONS__",
-            json.dumps(
-                "\n".join((
-                    open_reference,
-                    _function_source("declineIncomingDelivery"),
-                ))
-            ),
+            json.dumps("\n".join((
+                open_reference,
+                _function_source("declineIncomingDelivery"),
+            ))),
         )
         with tempfile.TemporaryDirectory(prefix="boomyers-notification-decline-") as directory:
             script_path = Path(directory) / "notification-decline-test.js"
@@ -658,6 +683,202 @@ vm.runInContext(__FUNCTIONS__, context);
             "notificationAction === \"decline\"",
             JAVASCRIPT,
         )
+        self.assertIn(
+            "if (declineAfterOpen && pendingDelivery?.status === \"visual_pending\")",
+            open_reference,
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for guest notification tests.")
+    def test_guest_decline_notification_is_redeemed_before_initial_refresh(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+class Element {
+  constructor() {
+    this.listeners = {};
+    this.children = [];
+    this.hidden = false;
+    this.paused = true;
+    this.ended = false;
+    this.currentTime = 0;
+    this.textContent = "";
+    this.playCount = 0;
+  }
+  addEventListener(name, callback) { this.listeners[name] = callback; }
+  append(...items) { this.children.push(...items); }
+  setAttribute() {}
+  pause() { this.paused = true; }
+  load() {}
+  play() {
+    this.playCount += 1;
+    this.paused = false;
+    return Promise.resolve();
+  }
+}
+const selectors = [
+  ".crest", "#call-title", "#call-status", "#call-next-step",
+  "#waiting-view", "#incoming-view", "#active-view", "#completion-view",
+  "#completion-message", "#call-progress", "#answer-code",
+  "#telephone-keypad", "#audio-panel", "#call-audio", "#call-notice",
+  "#ringtone", "#owner-dialog", "#owner-form", "#owner-pin",
+  "#owner-message", "#preview-end", "#answer-call", "#submit-answer",
+  "#clear-answer", "#replay-call", "#hint-call", "#recap-call",
+  "#pause-call", "#resume-call", "#owner-cancel",
+];
+const elements = new Map(selectors.map((selector) => [selector, new Element()]));
+const events = [];
+const token = "a".repeat(43);
+const window = {
+  location: {
+    href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${token}&action=decline`,
+    pathname: "/hassio/ingress/boomyers/",
+    reload() { events.push("reload"); },
+  },
+  history: {
+    replaceState(state, title, url) {
+      events.push({ type: "replace", state, title, url });
+    },
+  },
+  setTimeout(callback) { return 1; },
+  clearTimeout() {},
+  setInterval(callback) { return 1; },
+};
+let ringtone = elements.get("#ringtone");
+const context = {
+  window,
+  URL,
+  document: {
+    querySelector(selector) {
+      if (!elements.has(selector)) elements.set(selector, new Element());
+      return elements.get(selector);
+    },
+    createElement() { return new Element(); },
+  },
+  async fetch(path, options = {}) {
+    const body = options.body ? JSON.parse(options.body) : null;
+    events.push({ type: "fetch", path, method: options.method || "GET", body });
+    if (path === "api/boomyers/guest-decline") {
+      events.push({ type: "decline-response" });
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            status: "declined",
+            message: "The incoming call was declined.",
+            next_action: "Keep this screen open while you wait for the next call.",
+          };
+        },
+      };
+    }
+    if (path === "api/boomyers/guest-state") {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return { status: "waiting", title: "BooMyers Manor", call: { status: "waiting" } };
+        },
+      };
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  },
+};
+vm.createContext(context);
+vm.runInContext(__SCRIPT__, context);
+(async () => {
+  for (let attempt = 0; attempt < 8; attempt += 1) await Promise.resolve();
+  const replacement = events.find((event) => event.type === "replace");
+  assert.equal(replacement.type, "replace");
+  assert.equal(Object.keys(replacement.state).length, 0);
+  assert.equal(replacement.title, "");
+  assert.equal(replacement.url, "/hassio/ingress/boomyers/");
+  const requests = events.filter((event) => event.type === "fetch");
+  assert.deepEqual(requests.map((event) => event.path), [
+    "api/boomyers/guest-decline",
+    "api/boomyers/guest-state",
+  ]);
+  assert.equal(requests[0].body.reference, token);
+  assert.ok(
+    events.findIndex((event) => event.type === "decline-response")
+      < events.findIndex((event) => event.path === "api/boomyers/guest-state"),
+  );
+  assert.equal(elements.get("#call-notice").textContent, "The incoming call was declined.");
+  assert.equal(ringtone.playCount, 0);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace("__SCRIPT__", json.dumps(GUEST_JAVASCRIPT))
+        with tempfile.TemporaryDirectory(prefix="boomyers-guest-decline-") as directory:
+            script_path = Path(directory) / "guest-decline-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for notification boot tests.")
+    def test_notification_startup_does_not_render_before_reference_open_finishes(self):
+        startup = JAVASCRIPT.split(
+            "  currentPage = currentPageFromHash().page;",
+            1,
+        )[1].split("\n})();", 1)[0]
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const events = [];
+let resolveOpen;
+const context = {
+  URL,
+  window: {
+    location: {
+      href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${"a".repeat(43)}&action=decline`,
+      pathname: "/hassio/ingress/boomyers/",
+    },
+    history: { replaceState() { events.push("clean-url"); } },
+  },
+  currentPageFromHash() { return { page: "dashboard" }; },
+  async openNotificationReference(reference, decline) {
+    events.push({ type: "open", reference, decline });
+    await new Promise((resolve) => { resolveOpen = resolve; });
+    events.push("open-complete");
+  },
+  render() { events.push("render"); },
+  loadState() { events.push("loadState"); },
+};
+vm.createContext(context);
+vm.runInContext(__STARTUP__, context);
+assert.deepEqual(events, [
+  "clean-url",
+  { type: "open", reference: "a".repeat(43), decline: true },
+]);
+assert.equal(events.includes("render"), false);
+assert.equal(events.includes("loadState"), false);
+resolveOpen();
+setImmediate(() => {
+  assert.equal(events.at(-1), "open-complete");
+  assert.equal(events.includes("render"), false);
+  assert.equal(events.includes("loadState"), false);
+});
+"""
+        source = source.replace(
+            "__STARTUP__",
+            json.dumps("  currentPage = currentPageFromHash().page;" + startup),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-notification-boot-") as directory:
+            script_path = Path(directory) / "notification-boot-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_owner_non_christmas_special_management_uses_confirmation_dialog(self):
         controls = _function_source("renderManagedSpecialEvents")
@@ -884,7 +1105,7 @@ vm.runInContext(__FUNCTIONS__, context);
             self.assertRegex(download_source, r"HTTP \$\{response\.status\}")
         self.assertRegex(
             _function_source("downloadLink"),
-            r"if \(!options\.direct && !filename\.toLowerCase\(\)\.endsWith\(\"\.zip\"\)\)",
+            r"if \(!filename\.toLowerCase\(\)\.endsWith\(\"\.zip\"\)\)",
         )
         self.assertNotRegex(
             frontend,
@@ -2762,33 +2983,27 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
   assert.equal(packageLink.handlers.click, undefined);
   assert.equal(fetchCalls.length, 2);
 
-  const ringtoneLink = context.downloadLink(
-    "Download Mobile Ringtone",
-    "api/boomyers/mobile-ringtone.wav",
-    "boomyers-mobile-ringtone.wav",
-    { direct: true },
-  );
-  assert.equal(ringtoneLink.href, "api/boomyers/mobile-ringtone.wav");
-  assert.equal(ringtoneLink.download, "boomyers-mobile-ringtone.wav");
-  assert.equal(ringtoneLink.handlers.click, undefined);
-
-  const emblemLink = context.downloadLink(
-    "Download Call Emblem (PNG)",
-    "api/boomyers/mobile-call-emblem.png",
-    "boomyers-emblem.png",
-    { direct: true },
-  );
-  assert.equal(emblemLink.href, "api/boomyers/mobile-call-emblem.png");
-  assert.equal(emblemLink.download, "boomyers-emblem.png");
-  assert.equal(emblemLink.handlers.click, undefined);
-  assert.equal(fetchCalls.length, 2);
+  for (const [label, path, filename] of [
+    ["Download Mobile Ringtone", "api/boomyers/mobile-ringtone.wav", "boomyers-mobile-ringtone.wav"],
+    ["Download Call Emblem (PNG)", "api/boomyers/mobile-call-emblem.png", "boomyers-emblem.png"],
+  ]) {
+    const mediaLink = context.downloadLink(label, path, filename);
+    let mediaDefaultPrevented = false;
+    await mediaLink.handlers.click({
+      preventDefault() { mediaDefaultPrevented = true; },
+    });
+    assert.equal(mediaDefaultPrevented, true);
+    assert.equal(fetchCalls.at(-1).path, path);
+    assert.equal(fetchCalls.at(-1).options.credentials, "same-origin");
+    assert.equal(downloads.at(-1).download, filename);
+  }
 
   responseStatus = 403;
   await context.downloadFile("api/boomyers/support-report", "boomyers-support-report.txt");
   assert.match(notifications.at(-1)[0], /HTTP 403/);
   assert.match(notifications.at(-1)[0], /Refresh the page and try again/);
   assert.equal(notifications.at(-1)[1], "error");
-  assert.equal(downloads.length, 2);
+  assert.equal(downloads.length, 4);
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -2878,8 +3093,8 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
         self.assertRegex(download_link, r'node\(\s*"a"')
         self.assertIn("element.href = path", download_link)
         self.assertIn("element.download = filename", download_link)
-        self.assertIn(
-            'if (!options.direct && !filename.toLowerCase().endsWith(".zip"))',
+        self.assertNotIn(
+            "options.direct",
             download_link,
         )
         self.assertIn("fetch(path", download_file)

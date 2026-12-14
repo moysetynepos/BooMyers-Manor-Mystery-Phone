@@ -151,7 +151,8 @@ class SupervisorNotificationTests(unittest.TestCase):
         )
         data = payload["data"]
         self.assertEqual(payload["title"], "BooMyers Manor")
-        self.assertEqual(data["subject"], "Manor Exchange")
+        self.assertEqual(payload["message"], "Incoming call.")
+        self.assertNotIn("subject", data)
         self.assertEqual(data["color"], "#bb9561")
         self.assertEqual(data["ttl"], 0)
         self.assertEqual(data["priority"], "high")

@@ -433,6 +433,25 @@
     return response;
   }
 
+  async function declineNotificationReference(reference) {
+    stopRingtone();
+    busy = true;
+    try {
+      await request("api/boomyers/guest-decline", { reference });
+      showNotice("The incoming call was declined.", true);
+    } catch {
+      showNotice(
+        "This incoming call is no longer available. What to do next: Keep this screen open while you wait for the next call.",
+        true,
+      );
+    }
+    try {
+      await refresh();
+    } finally {
+      busy = false;
+    }
+  }
+
   crest.addEventListener("click", () => {
     const now = Date.now();
     taps = now - lastTap > 4000 ? 1 : taps + 1;
@@ -464,7 +483,20 @@
     }
   });
 
-  refresh();
+  const notificationUrl = new URL(window.location.href);
+  const notificationReference = notificationUrl.searchParams.get("notification_ref");
+  const notificationAction = notificationUrl.searchParams.get("action");
+  if (notificationReference) {
+    window.history.replaceState({}, "", window.location.pathname);
+  }
+  if (
+    notificationAction === "decline"
+    && /^[A-Za-z0-9_-]{43}$/.test(notificationReference || "")
+  ) {
+    void declineNotificationReference(notificationReference);
+  } else {
+    void refresh();
+  }
   window.setInterval(() => {
     if (!busy) void refresh();
   }, 5000);

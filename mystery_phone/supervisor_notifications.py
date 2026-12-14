@@ -156,11 +156,10 @@ def special_notification_payload(
     call_url = f"{ingress_base}?notification_ref={reference}"
     payload = {
         "title": "BooMyers Manor",
-        "message": "There is an incoming call.",
+        "message": "Incoming call.",
         "data": {
             "ttl": 0,
             "priority": "high",
-            "subject": "Manor Exchange",
             "channel": "boomyers_incoming_call",
             "importance": "high",
             "color": "#bb9561",
