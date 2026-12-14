@@ -96,6 +96,13 @@ h1 { font-size: clamp(2rem, 8vw, 3.5rem); margin: .5rem 0 1.5rem; }
 }
 .keypad-button strong { font-size: 1.3rem; }
 .keypad-button span { color: #d3b886; font-size: .72rem; letter-spacing: .12em; }
+.answer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: .6rem;
+}
+.answer-actions .call-button { flex: 1 1 9rem; }
 .call-controls {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));

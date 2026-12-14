@@ -348,12 +348,13 @@ class SoundArchiveIngressTests(unittest.TestCase):
 
         with request("/api/boomyers/guest-lock", {
             "enabled": True,
-            "title": "A private call",
+            "title": "   ",
             "auto_unlock_at": "2099-01-01T00:00:00Z",
             "active_session_only": False,
         }) as response:
             active = json.loads(response.read())
         self.assertTrue(active["active"])
+        self.assertEqual(active["title"], "BooMyers Manor Exchange")
         with request("/api/boomyers/guest-preview", {
             "enabled": True,
         }) as response:
@@ -1141,6 +1142,27 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             threading.Event().wait(0.01)
         self.assertFalse(application._special_ring_inflight)
 
+    def _complete_ordinary_adventure(self, application):
+        state = engine.load_state()
+        application.act({
+            "action": "start",
+            "action_id": uuid.uuid4().hex,
+            "state_version": application._state_version(state),
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        while True:
+            state = engine.load_state()
+            if state.get("terminal_outcome") in {"success", "failure"}:
+                return state
+            answer = state["case"]["stages"][state["current_stage"]]["answer"]
+            application.act({
+                "action": "answer",
+                "answer": answer,
+                "action_id": uuid.uuid4().hex,
+                "state_version": application._state_version(state),
+            })
+
     def test_tutorial_only_dispatch_starts_only_the_selected_active_special(self):
         revision = self._activate_special("dispatch-tutorial")
         journal = DeliveryJournal(self.root / "tutorial-deliveries.json")
@@ -1345,6 +1367,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         audio_token = call["audio_url"].rsplit("/", 1)[-1]
         self.assertTrue(reopened.guest_audio_token_allowed(audio_token))
         self.assertFalse(reopened.guest_audio_token_allowed("f" * 32))
+        stale_action_token = None
         for _ in range(tutorial["stage_count"] + 1):
             state = engine.load_state()
             stage_index = state["current_stage"]
@@ -1367,10 +1390,24 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                     reopened._audio_tokens[token].get("event_id"),
                     "ending:success",
                 )
+                self.assertIsNotNone(stale_action_token)
+                self.assertNotEqual(
+                    reopened._audio_tokens[stale_action_token].get("event_id"),
+                    "ending:success",
+                )
+                delayed = reopened.record_playback_event(
+                    stale_action_token, "completed"
+                )
+                self.assertFalse(delayed.get("chained_handoff"))
+                self.assertEqual(
+                    engine.load_state()["prepared_adventure_id"],
+                    "dispatch-leadin",
+                )
                 completed = reopened.record_playback_event(token, "completed")
                 self.assertTrue(completed["chained_handoff"])
                 break
             action_token = action["audio_url"].rsplit("/", 1)[-1]
+            stale_action_token = action_token
             reopened.record_playback_event(action_token, "started")
             playback = reopened.record_playback_event(
                 action_token, "completed"
@@ -1582,6 +1619,115 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             lock_activated_at=activation_time
         )
         self.assertEqual(state["status"], "waiting")
+
+    def test_completed_prelock_tutorial_rehearsal_is_hidden_from_guest_lock(self):
+        self._activate_special("dispatch-prelock-rehearsal")
+        journal = DeliveryJournal(self.root / "prelock-rehearsal.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "tutorial_only",
+            "service": "notify.mobile_app_example",
+            "adventure_id": "dispatch-prelock-rehearsal",
+            "action_id": "f" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+
+        ending_audio_url = None
+        while True:
+            state = engine.load_state()
+            if state.get("terminal_outcome") in {"success", "failure"}:
+                break
+            stage = state["case"]["stages"][state["current_stage"]]
+            call = application.guest_call_state()
+            result = application.guest_call_action({
+                "action": "answer",
+                "answer": stage["answer"],
+                "action_id": uuid.uuid4().hex,
+                "state_version": call["state_version"],
+            })
+            if result["call_status"] == "completion":
+                ending_audio_url = result["audio_url"]
+                break
+
+        completed = engine.load_state()
+        self.assertTrue(completed["special_session_started_at"])
+        self.assertIn(completed["terminal_outcome"], {"success", "failure"})
+        self.assertTrue(ending_audio_url)
+        ending_token = ending_audio_url.rsplit("/", 1)[-1]
+        self.assertEqual(
+            application.guest_call_state()["status"], "completion"
+        )
+        self.assertTrue(application.guest_audio_token_allowed(ending_token))
+        application.record_playback_event(ending_token, "started")
+        application.record_playback_event(ending_token, "completed")
+
+        lock_state = audio_management.special_event_lock.SpecialEventLock(
+            self.root / "guest-lock.json"
+        ).activate("BooMyers Manor Exchange")
+        locked_call = application.guest_call_state(
+            lock_activated_at=lock_state["activated_at"]
+        )
+        self.assertEqual(locked_call["status"], "waiting")
+        self.assertNotIn("audio_url", locked_call)
+        self.assertFalse(application.guest_audio_token_allowed(
+            ending_token,
+            lock_activated_at=lock_state["activated_at"],
+        ))
+        self.assertEqual(self.provider_calls, [])
+
+    def test_pending_special_call_overrides_prior_completed_adventure(self):
+        self._activate_special("dispatch-after-completion")
+        journal = DeliveryJournal(self.root / "after-completed-game.json")
+        application = BooMyersApplication(engine, journal)
+        prior = self._complete_ordinary_adventure(application)
+        self.assertEqual(prior["terminal_outcome"], "success")
+
+        incoming = self._dispatch_special_call(application, {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": "dispatch-after-completion",
+            "tutorial_adventure_id": "",
+            "action_id": "9" * 32,
+            "state_version": application._state_version(prior),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        guest_call = application.guest_call_state()
+        self.assertEqual(guest_call["status"], "incoming")
+        self.assertEqual(guest_call["delivery_id"], attempt["job_id"])
+        current_delivery = application.state()["current_delivery"]
+        self.assertEqual(current_delivery["status"], "visual_pending")
+        self.assertEqual(current_delivery["delivery_id"], attempt["job_id"])
+
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertEqual(answered["status"], "answered")
+        self.assertTrue(answered["audio_url"])
+        self.assertEqual(
+            engine.load_state()["prepared_adventure_id"],
+            "dispatch-after-completion",
+        )
+        self.assertEqual(self.provider_calls, [])
 
     def test_special_ring_test_uses_one_notification_and_never_starts_story(self):
         journal = DeliveryJournal(self.root / "special-deliveries.json")

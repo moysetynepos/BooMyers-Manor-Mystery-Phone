@@ -70,14 +70,22 @@
     ringtone.currentTime = 0;
   }
 
-  function showNotice(text) {
+  function showNotice(text, persist = false) {
     callNotice.textContent = text;
     callNotice.hidden = false;
     if (noticeTimer !== null) window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+    if (persist) return;
     noticeTimer = window.setTimeout(() => {
       callNotice.hidden = true;
       noticeTimer = null;
     }, 6000);
+  }
+
+  function clearNotice() {
+    callNotice.hidden = true;
+    if (noticeTimer !== null) window.clearTimeout(noticeTimer);
+    noticeTimer = null;
   }
 
   function startRingtone() {
@@ -124,7 +132,10 @@
       const playback = audio.play();
       if (playback && typeof playback.catch === "function") {
         playback.catch(() => {
-          showNotice("The call is ready. What to do next: Tap Play above to listen.");
+          showNotice(
+            "The call is ready. What to do next: Tap Play above to listen.",
+            true,
+          );
         });
       }
     }
@@ -199,6 +210,7 @@
         completionMessage.hidden = !endingComplete;
         if (endingPlaying || playbackCompletionPending || chainedHandoffPending) {
           status.textContent = "The final call message is playing.";
+          nextStep.textContent = "What to do next: Keep listening until the call finishes.";
         } else if (endingComplete) {
           status.textContent = "The call is complete. Thank you for taking the time to listen.";
         } else {
@@ -332,7 +344,7 @@
 
   async function performAction(action, extra = {}) {
     if (busy || !call.call?.state_version) return;
-    if (call.status === "paused") return;
+    if (call.status === "paused" && action !== "resume") return;
     busy = true;
     try {
       const result = await request("api/boomyers/guest-action", {
@@ -376,6 +388,7 @@
         await refresh();
       }
     } catch (error) {
+      if (event === "completed") completedPlaybackTokens.delete(token);
       showNotice(`${error.message} What to do next: ${error.nextAction || "Keep this screen open and ask the owner to check the local call report."}`);
     } finally {
       if (event === "completed") {
@@ -405,7 +418,10 @@
   document.querySelector("#resume-call").addEventListener("click", () => void performAction("resume"));
   ringtone.addEventListener("ended", handleRingtoneEnded);
   audio.addEventListener("ended", handleCallAudioEnded);
-  audio.addEventListener("play", () => void recordPlayback("started"));
+  audio.addEventListener("play", () => {
+    clearNotice();
+    void recordPlayback("started");
+  });
   audio.addEventListener("error", () => {
     showNotice("The local call recording could not be played. What to do next: Ask the owner to check the saved audio.");
     void recordPlayback("failed");

@@ -1874,7 +1874,8 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     if (
                         application is not None
                         and application.guest_audio_token_allowed(
-                            guest_audio.group(1)
+                            guest_audio.group(1),
+                            lock_activated_at=lock_state.get("activated_at"),
                         )
                     ):
                         return True
@@ -2992,8 +2993,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 if body.get("enabled") is True:
                     if set(body) - {"enabled", "title", "auto_unlock_at", "active_session_only"}:
                         raise ValueError("Unsupported private-call setting.")
+                    title = body.get("title")
+                    if not isinstance(title, str) or not title.strip():
+                        title = "BooMyers Manor Exchange"
                     lock_state = self.server.special_event_lock.activate(
-                        body.get("title", "BooMyers Manor Exchange"),
+                        title,
                         auto_unlock_at=body.get("auto_unlock_at"),
                         active_session_only=body.get("active_session_only", False),
                     )
@@ -3176,9 +3180,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                                         next_action="Resume or deliberately end the existing call before dispatching a special call.",
                                     )
                                 lock_state = self.server.special_event_lock.activate(
-                                    body.get(
-                                        "guest_lock_title",
-                                        "BooMyers Manor Exchange",
+                                    (
+                                        body["guest_lock_title"].strip()
+                                        if isinstance(body.get("guest_lock_title"), str)
+                                        and body["guest_lock_title"].strip()
+                                        else "BooMyers Manor Exchange"
                                     ),
                                     auto_unlock_at=body.get("auto_unlock_at"),
                                 )

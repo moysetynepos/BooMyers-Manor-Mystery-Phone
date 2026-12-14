@@ -10819,7 +10819,10 @@ def start_prepared_special_adventure(
                 next_action="Keep the next special inactive until its separate readiness phase is approved.",
             )
         profile = creative_resources.THEME_PROFILES[selection["theme_id"]]
-        overrides = {"special_event_session": True}
+        overrides = {
+            "special_event_session": True,
+            "special_session_started_at": _utc_now(),
+        }
         if chained_next_adventure is not None:
             overrides["chained_next_adventure"] = copy.deepcopy(
                 chained_next_adventure

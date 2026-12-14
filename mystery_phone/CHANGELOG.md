@@ -4,6 +4,7 @@
 
 - Add owner-only mobile dispatch for prepared special calls, with spoiler-safe Guest Lockdown and tutorial-to-main handoff.
 - Prevent dispatch deadlocks, preserve current call audio during refresh, and hand off after success or failure endings.
+- Hide pre-lock rehearsal endings, prioritize new calls after completed games, and keep Resume available during paused calls.
 - Add Supervisor panel discovery and downloadable twin-bell ringtone and call emblem for Android setup.
 - Real Android notification, screen-wake, and background delivery still require owner-device testing.
 

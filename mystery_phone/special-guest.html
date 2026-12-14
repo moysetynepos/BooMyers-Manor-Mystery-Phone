@@ -32,8 +32,10 @@
       <label class="keypad-label" for="answer-code">Telephone keypad</label>
       <input id="answer-code" class="answer-code" type="text" inputmode="none" maxlength="4" autocomplete="off" readonly>
       <div id="telephone-keypad" class="telephone-keypad" aria-label="Telephone keypad"></div>
-      <button id="clear-answer" class="call-button" type="button">Clear answer</button>
-      <button id="submit-answer" class="call-button button-primary" type="button">Send answer</button>
+      <div class="answer-actions">
+        <button id="clear-answer" class="call-button" type="button">Clear answer</button>
+        <button id="submit-answer" class="call-button button-primary" type="button">Send answer</button>
+      </div>
       <div class="call-controls">
         <button id="replay-call" class="call-button" type="button">Replay</button>
         <button id="hint-call" class="call-button" type="button">Hint</button>

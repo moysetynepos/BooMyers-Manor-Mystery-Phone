@@ -7067,6 +7067,14 @@
       "button-primary button-wide",
       async () => {
         if (busy) return;
+        const title = titleInput.value.trim() || "BooMyers Manor Exchange";
+        const unlockDate = expiryInput.value
+          ? new Date(expiryInput.value)
+          : null;
+        if (unlockDate && !Number.isFinite(unlockDate.getTime())) {
+          status.textContent = "The automatic unlock time is invalid. What to do next: Choose a valid local date and time.";
+          return;
+        }
         busy = true;
         try {
           const result = await api("api/boomyers/guest-lock", {
@@ -7074,10 +7082,8 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               enabled: true,
-              title: titleInput.value.trim(),
-              auto_unlock_at: expiryInput.value
-                ? new Date(expiryInput.value).toISOString()
-                : null,
+              title,
+              auto_unlock_at: unlockDate ? unlockDate.toISOString() : null,
               active_session_only: false,
             }),
           });

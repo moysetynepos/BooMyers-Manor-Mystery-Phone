@@ -506,6 +506,67 @@ class BooMyersApplication:
             else None
         )
 
+    def _pending_special_call(self):
+        if not self.delivery_journal:
+            return None
+        clock = getattr(self.delivery_journal, "clock", None)
+        now = clock() if callable(clock) else time.time()
+        pending = [
+            attempt
+            for attempt in self.delivery_journal.all_attempts()
+            if attempt.get("purpose") == "special_ring_test"
+            and attempt.get("status") == "visual_pending"
+            and isinstance(attempt.get("expires_at"), (int, float))
+            and not isinstance(attempt.get("expires_at"), bool)
+            and math.isfinite(attempt["expires_at"])
+            and attempt["expires_at"] > now
+        ]
+        return max(pending, key=lambda item: item.get("created_at", 0), default=None)
+
+    def _current_delivery_attempt(self, state):
+        pending_special = self._pending_special_call()
+        if pending_special is not None:
+            return pending_special
+        attempt = self._physical_attempt(state)
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("purpose") == "special_ring_test"
+            and attempt.get("status") == "visual_pending"
+        ):
+            return None
+        return attempt
+
+    @staticmethod
+    def _terminal_special_session_predates_lock(state, lock_activated_at):
+        if (
+            not isinstance(state, dict)
+            or state.get("special_event_session") is not True
+            or state.get("terminal_outcome") not in {"success", "failure"}
+            or lock_activated_at is None
+        ):
+            return False
+        try:
+            activated = datetime.fromisoformat(
+                lock_activated_at.replace("Z", "+00:00")
+            )
+            if activated.tzinfo is None:
+                return True
+            completed_value = (
+                state.get("terminal_completed_at")
+                or state.get("special_session_started_at")
+                or state.get("started_at")
+            )
+            completed = datetime.fromisoformat(
+                completed_value.replace("Z", "+00:00")
+            )
+            if completed.tzinfo is None:
+                return True
+            return completed.astimezone(timezone.utc) <= activated.astimezone(
+                timezone.utc
+            )
+        except (AttributeError, OverflowError, TypeError, ValueError):
+            return True
+
     def _destination_settings(self):
         telephone_enabled = (
             self.options.get("dashboard_telephone_delivery_enabled") is True
@@ -1001,7 +1062,7 @@ class BooMyersApplication:
                     return None
                 return Path(path)
 
-    def guest_audio_token_allowed(self, token):
+    def guest_audio_token_allowed(self, token, *, lock_activated_at=None):
         if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
             return False
         with self._lock:
@@ -1014,6 +1075,9 @@ class BooMyersApplication:
                 or state.get("case_id") != item.get("case_id")
                 or state.get("prepared_adventure_id") != item.get("adventure_id")
                 or state.get("prepared_revision") != item.get("revision")
+                or self._terminal_special_session_predates_lock(
+                    state, lock_activated_at
+                )
             ):
                 return False
             return self._active_special_selection(
@@ -1022,7 +1086,7 @@ class BooMyersApplication:
 
     def guest_call_state(self, *, lock_activated_at=None):
         state = self.engine.load_state()
-        attempt = self._physical_attempt(state)
+        attempt = self._current_delivery_attempt(state)
         if (
             attempt is None
             and not (
@@ -1105,6 +1169,13 @@ class BooMyersApplication:
                     "special_call_mode": "test_ring_only",
                     "next_action": "The screen test finished without story audio.",
                 }
+        if self._terminal_special_session_predates_lock(
+            state, lock_activated_at
+        ):
+            return {
+                "status": "waiting",
+                "next_action": "Keep this screen open while you wait for the call.",
+            }
         if (
             not isinstance(state, dict)
             or state.get("special_event_session") is not True
@@ -1411,13 +1482,17 @@ class BooMyersApplication:
             else None
         )
         terminal_ending_completed = (
-            event == "completed"
-            and terminal_outcome == "success"
-            and event_id == "ending:success"
-            or event == "completed"
-            and terminal_outcome == "failure"
-            and isinstance(event_id, str)
-            and event_id.startswith("ending:failure")
+            isinstance(terminal_state, dict)
+            and item.get("case_id") == terminal_state.get("case_id")
+            and item.get("event_id") == event_id
+            and event == "completed"
+            and (
+                terminal_outcome == "success"
+                and event_id == "ending:success"
+                or terminal_outcome == "failure"
+                and isinstance(event_id, str)
+                and event_id.startswith("ending:failure")
+            )
         )
         if terminal_ending_completed:
             output_path = os.path.join(
@@ -1516,7 +1591,7 @@ class BooMyersApplication:
                 "adventure_id": SILENT_TEST_ADVENTURE_ID,
                 "revision": fixture["revision"],
             }
-        current_delivery = self._physical_attempt(state)
+        current_delivery = self._current_delivery_attempt(state)
         if current_delivery:
             result["current_delivery"] = self._safe_delivery(current_delivery)
         if not isinstance(state, dict):
@@ -1565,7 +1640,7 @@ class BooMyersApplication:
             "pending_action": isinstance(state.get("pending_transition"), dict),
             "private_rehearsal": state.get("private_rehearsal") is True,
         }
-        attempt = self._physical_attempt(state)
+        attempt = current_delivery
         if attempt:
             owns_visual_player = (
                 attempt.get("destination") == "home_assistant"
