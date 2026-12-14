@@ -23,6 +23,7 @@ _FIELDS = {
     "active_session_only", "lock_id",
 }
 _LOCK_ID = re.compile(r"[0-9a-f]{32}\Z")
+_ACTIVATION_TIMEOUT_SECONDS = 5
 _MAX_LOCK_BYTES = 16 * 1024
 _DEFAULT_TITLE = "BooMyers Manor Exchange"
 
@@ -94,6 +95,7 @@ class SpecialEventLock:
         armed = False
         reentrant = False
         thread = threading.get_ident()
+        deadline = time.monotonic() + _ACTIVATION_TIMEOUT_SECONDS
         try:
             with self._access:
                 if self._activation_owner == thread:
@@ -105,7 +107,12 @@ class SpecialEventLock:
                             "Another guest lock change is already in progress."
                         )
                     while self._activation_pending:
-                        self._access.wait()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SpecialEventLockError(
+                                "The guest lock change timed out waiting for another change."
+                            )
+                        self._access.wait(remaining)
                     self._activation_pending = True
                     self._activation_owner = thread
                     self._activation_depth = 1
@@ -115,7 +122,12 @@ class SpecialEventLock:
                         count for owner, count in self._request_threads.items()
                         if owner != thread
                     ):
-                        self._access.wait()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SpecialEventLockError(
+                                "The guest lock change timed out waiting for requests to finish."
+                            )
+                        self._access.wait(remaining)
             yield
         finally:
             if armed or reentrant:

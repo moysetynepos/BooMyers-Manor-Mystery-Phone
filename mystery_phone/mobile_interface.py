@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1019,22 +1020,67 @@ class BooMyersApplication:
                 item.get("adventure_id"), item.get("revision")
             ) is not None
 
-    def guest_call_state(self):
+    def guest_call_state(self, *, lock_activated_at=None):
         state = self.engine.load_state()
         attempt = self._physical_attempt(state)
-        if attempt is None and self.delivery_journal:
-            completed_tests = [
-                item
-                for item in self.delivery_journal.all_attempts()
-                if item.get("purpose") == "special_ring_test"
-                and item.get("special_call_mode") == "test_ring_only"
-                and item.get("status") == "ring_test_completed"
-            ]
-            attempt = max(
-                completed_tests,
-                key=lambda item: item.get("created_at", 0),
-                default=None,
+        if (
+            attempt is None
+            and not (
+                isinstance(state, dict)
+                and state.get("special_event_session") is True
             )
+            and self.delivery_journal
+            and isinstance(lock_activated_at, str)
+        ):
+            try:
+                activation_time = datetime.fromisoformat(
+                    lock_activated_at.replace("Z", "+00:00")
+                ).timestamp()
+            except (OSError, OverflowError, ValueError):
+                activation_time = None
+            if activation_time is not None:
+                now = time.time()
+                attempts = self.delivery_journal.all_attempts()
+                completed_tests = []
+                for item in attempts:
+                    if (
+                        item.get("purpose") != "special_ring_test"
+                        or item.get("special_call_mode") != "test_ring_only"
+                        or item.get("status") != "ring_test_completed"
+                    ):
+                        continue
+                    completed_at = max(
+                        (
+                            event.get("at")
+                            for event in item.get("events", [])
+                            if isinstance(event, dict)
+                            and event.get("event") == "ring_test_completed"
+                            and isinstance(event.get("at"), (int, float))
+                            and not isinstance(event.get("at"), bool)
+                            and math.isfinite(event.get("at"))
+                        ),
+                        default=None,
+                    )
+                    if (
+                        completed_at is None
+                        or completed_at <= activation_time
+                        or now - completed_at > 600
+                        or completed_at > now
+                    ):
+                        continue
+                    newer_special = any(
+                        other.get("purpose") == "special_ring_test"
+                        and other.get("special_call_mode")
+                        in {"tutorial_only", "live_special"}
+                        and isinstance(other.get("created_at"), (int, float))
+                        and not isinstance(other.get("created_at"), bool)
+                        and math.isfinite(other.get("created_at"))
+                        and other["created_at"] > completed_at
+                        for other in attempts
+                    )
+                    if not newer_special:
+                        completed_tests.append((completed_at, item))
+                attempt = max(completed_tests, key=lambda pair: pair[0], default=(0, None))[1]
         if (
             isinstance(attempt, dict)
             and attempt.get("purpose") == "special_ring_test"
@@ -1137,6 +1183,29 @@ class BooMyersApplication:
         self._guest_audio_tokens[cache_key] = token
         return result
 
+    def _remember_guest_audio(self, state, audio_url):
+        match = (
+            re.fullmatch(r"api/boomyers/audio/([0-9a-f]{32})", audio_url)
+            if isinstance(audio_url, str)
+            else None
+        )
+        transition = state.get("last_transition") if isinstance(state, dict) else None
+        case_id = state.get("case_id") if isinstance(state, dict) else None
+        if not match or not isinstance(transition, dict) or not isinstance(case_id, str):
+            return audio_url
+        token = match.group(1)
+        item = self._audio_tokens.get(token)
+        if (
+            isinstance(item, dict)
+            and item.get("case_id") == case_id
+            and item.get("adventure_id") == state.get("prepared_adventure_id")
+            and item.get("revision") == state.get("prepared_revision")
+        ):
+            self._guest_audio_tokens[
+                (case_id, transition.get("transition_id"))
+            ] = token
+        return audio_url
+
     def guest_call_action(self, body):
         if not isinstance(body, dict) or body.get("action") not in {
             "answer", "hint", "replay", "recap", "pause", "resume"
@@ -1177,9 +1246,11 @@ class BooMyersApplication:
             )
         result = self.act(body)
         after = self.engine.load_state()
+        audio_url = result.get("audio_url") or self._guest_audio_url(after)
+        audio_url = self._remember_guest_audio(after, audio_url)
         return {
             "status": result.get("status"),
-            "audio_url": self._guest_audio_url(after),
+            "audio_url": audio_url,
             "state_version": self._state_version(after),
             "call_status": (
                 "completion"
@@ -1327,7 +1398,28 @@ class BooMyersApplication:
                         status=503,
                         next_action="The prepared adventure state remains available. Export a support report.",
                     ) from error
-        if event == "completed" and item.get("event_id") == "ending:success":
+        terminal_state = self.engine.load_state()
+        transition = (
+            terminal_state.get("last_transition")
+            if isinstance(terminal_state, dict)
+            else None
+        )
+        event_id = transition.get("event_id") if isinstance(transition, dict) else None
+        terminal_outcome = (
+            terminal_state.get("terminal_outcome")
+            if isinstance(terminal_state, dict)
+            else None
+        )
+        terminal_ending_completed = (
+            event == "completed"
+            and terminal_outcome == "success"
+            and event_id == "ending:success"
+            or event == "completed"
+            and terminal_outcome == "failure"
+            and isinstance(event_id, str)
+            and event_id.startswith("ending:failure")
+        )
+        if terminal_ending_completed:
             output_path = os.path.join(
                 self.engine.BASE_DIR, "mobile-delivery.wav"
             )
@@ -3652,11 +3744,26 @@ class BooMyersApplication:
             audio_url = self._action_audio_url(
                 engine_action, current_state, output_path
             )
+            audio_url = self._remember_guest_audio(current_state, audio_url)
+            if (
+                special_call_mode in {"tutorial_only", "live_special"}
+                and not audio_url
+            ):
+                raise MobileInterfaceError(
+                    "special_call_audio_unavailable",
+                    "The special call started, but its opening recording is not ready to play.",
+                    status=503,
+                    next_action="Keep the prepared session saved and ask the owner to check its local audio report.",
+                )
+            state_response = self.state()
+            if audio_url:
+                state_response["current_audio_url"] = audio_url
+                state_response["current_audio_status"] = "recording ready"
             return {
                 "status": result.get("status", "completed"),
                 "message": self._action_message(engine_action, current_state),
                 "delivery": self._safe_delivery(claimed),
-                "state": self.state(),
+                "state": state_response,
                 "audio_url": audio_url,
                 "playback": (
                     "recording ready" if audio_url else "local recording unavailable"

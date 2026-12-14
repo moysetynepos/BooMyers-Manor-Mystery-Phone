@@ -524,6 +524,9 @@
       error.nextAction = body && typeof body === "object" ? body.next_action : "";
       error.status = response.status;
       error.details = body && typeof body === "object" ? body.details : null;
+      error.currentHaUsername = body && typeof body === "object"
+        ? body.current_ha_username
+        : null;
       throw error;
     }
     if (method !== "GET") announceStateChange();
@@ -2805,10 +2808,20 @@
       });
       state = result.state;
       pendingDelivery = result.delivery;
-      if (pendingDelivery?.purpose === "special_ring_test") {
+      if (
+        pendingDelivery?.purpose === "special_ring_test"
+        && pendingDelivery?.special_call_mode === "test_ring_only"
+      ) {
         currentPage = "control-room";
         window.history.replaceState({ page: "control-room" }, "", "#control-room");
         notify("The test was declined. What to do next: Check the phone before sending another test.", "warning", true);
+        render();
+        return;
+      }
+      if (pendingDelivery?.purpose === "special_ring_test") {
+        currentPage = "control-room";
+        window.history.replaceState({ page: "control-room" }, "", "#control-room");
+        notify("The special call was declined. What to do next: Check the phone before sending another call.", "warning", true);
         render();
         return;
       }
@@ -6887,21 +6900,21 @@
       (candidate) => candidate.adventure_id === adventureId,
     );
     return item
-      ? `${item.title} · revision ${item.revision}`
+      ? `${item.title} · ${item.status || "Active special"} · revision ${item.revision}`
       : "Choose an active special call";
   }
 
   async function chooseSpecialPackage(target, optional = false) {
     if (busy) return;
     try {
-      if (!specialDispatchPackages) {
-        const result = await api("api/boomyers/special-dispatch/adventures");
-        specialDispatchPackages = result.adventures || [];
-      }
+      const result = await api("api/boomyers/special-dispatch/adventures");
+      specialDispatchPackages = Array.isArray(result.adventures)
+        ? result.adventures
+        : [];
       const options = specialDispatchPackages.map((item) => ({
         value: item.adventure_id,
         label: item.title,
-        meta: `Active revision ${item.revision} · difficulty ${item.difficulty}`,
+        meta: `${item.status || "Active special"} · revision ${item.revision} · difficulty ${item.difficulty}`,
       }));
       if (optional) {
         options.unshift({
@@ -6910,7 +6923,7 @@
           meta: "Start the main call directly.",
         });
       }
-      if (!options.length) {
+      if (!specialDispatchPackages.length && !optional) {
         notify("No active special calls are available. What to do next: Keep special events inactive until their separate readiness phase is approved.", "warning", true);
         return;
       }
@@ -6955,6 +6968,15 @@
       notify("The emblem path is not valid. What to do next: Use a Home Assistant /local image path ending in PNG, JPG, JPEG, or WEBP.", "warning", true);
       return;
     }
+    let autoUnlockAt = null;
+    if (specialCallMode === "live_special" && specialLiveLock && specialLiveLockExpiry) {
+      const unlockDate = new Date(specialLiveLockExpiry);
+      if (!Number.isFinite(unlockDate.getTime())) {
+        notify("The automatic unlock time is not valid. What to do next: Choose a valid local date and time.", "warning", true);
+        return;
+      }
+      autoUnlockAt = unlockDate.toISOString();
+    }
     busy = true;
     try {
       const request = {
@@ -6973,10 +6995,9 @@
         request.tutorial_adventure_id = specialTutorialId || "";
         request.guest_lock = specialLiveLock;
         if (specialLiveLock) {
-          request.guest_lock_title = specialLiveLockTitle.trim();
-          request.auto_unlock_at = specialLiveLockExpiry
-            ? new Date(specialLiveLockExpiry).toISOString()
-            : null;
+          request.guest_lock_title = specialLiveLockTitle.trim()
+            || "BooMyers Manor Exchange";
+          request.auto_unlock_at = autoUnlockAt;
         }
       }
       const result = await api("api/boomyers/special-dispatch", {
@@ -7038,6 +7059,8 @@
     expiryInput.type = "datetime-local";
     expiryInput.value = defaultGuestLockExpiry();
     const status = node("p", "body-copy", "Checking private-call settings...");
+    const usernameHelp = node("p", "muted-copy");
+    usernameHelp.hidden = true;
     const actions = node("div", "report-actions");
     const onButton = button(
       "Turn Guest Lockdown On",
@@ -7125,6 +7148,7 @@
       expiryLabel,
       expiryInput,
       status,
+      usernameHelp,
       actions,
     );
     let currentLockId = "";
@@ -7144,6 +7168,13 @@
       }
     }).catch((error) => {
       status.textContent = `${formatErrorForDisplay(error, "Owner controls are unavailable.")} What to do next: Add this Home Assistant username to the owner list and reload BooMyers.`;
+      const username = typeof error.currentHaUsername === "string"
+        ? error.currentHaUsername.trim()
+        : "";
+      if (username) {
+        usernameHelp.textContent = `Your Home Assistant login username: ${username}`;
+        usernameHelp.hidden = false;
+      }
       onButton.disabled = true;
       offButton.disabled = true;
       previewButton.disabled = true;
@@ -7307,7 +7338,7 @@
     );
     app.append(notification);
 
-    const specialTest = card("Special call ring and screen test", null);
+    const specialTest = card("Special call mobile dispatch", null);
     const serviceLabel = node("label", "field-label", "Mobile notification service");
     serviceLabel.htmlFor = "special-ring-service";
     const serviceInput = node("input", "text-field");

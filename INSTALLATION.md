@@ -330,11 +330,13 @@ still be unlocked with the optional `guest_lock_owner_pin`; leave that setting
 empty to disable PIN unlock. Owner usernames and the PIN are local add-on
 settings and must not be copied into reports or screenshots.
 
-Special-call choices are deliberately limited to validated, published,
-explicitly active, non-Christmas special revisions. Unpublished, disabled, or
+Special-call choices are deliberately limited to validated, published, and
+explicitly active special revisions. Christmas specials also require their
+separate readiness and arming checks. Unpublished, disabled, or
 awaiting-publication events stay unavailable until their separate readiness
-and activation steps are approved. They remain hidden from normal theme menus
-and Random Surprise.
+and activation steps are approved; automatic Christmas delivery stays
+disabled. Special packages remain hidden from normal theme menus and Random
+Surprise.
 
 Before testing:
 
@@ -362,9 +364,9 @@ The Control Room provides three modes:
 - **Test Tutorial Only** stages only the selected active, prepared special
   package for audio and keypad rehearsal; it does not start a main special.
 - **Send Live Special Call** stages the selected main special and can include
-  an optional lead-in tutorial. When the tutorial's success ending finishes
-  playing, the same private player automatically moves to the main special
-  with fresh lives and stage numbering.
+  an optional lead-in tutorial. When the tutorial's success or failure ending
+  finishes playing, the same private player automatically moves to the main
+  special with fresh lives and stage numbering.
 
 Live dispatch enables Guest Lockdown by default. The owner may turn it off,
 set a spoiler-free screen title and local automatic-unlock time, and preview

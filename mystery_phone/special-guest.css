@@ -41,7 +41,9 @@ h1 { font-size: clamp(2rem, 8vw, 3.5rem); margin: .5rem 0 1.5rem; }
 .next-step { color: #d3c4a8; line-height: 1.5; }
 .screen-panel { width: min(100%, 34rem); }
 .screen-panel[hidden] { display: none; }
-.screen-panel audio { width: 100%; margin: 1rem 0; }
+#audio-panel audio { width: 100%; margin: 1rem 0; }
+#call-notice { color: #e6c982; line-height: 1.5; }
+#call-notice[hidden], #audio-panel[hidden] { display: none; }
 .call-button {
   min-height: 3rem;
   padding: .8rem 1rem;

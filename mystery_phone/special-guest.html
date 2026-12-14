@@ -9,7 +9,7 @@
 </head>
 <body>
   <main class="call-screen">
-    <audio id="ringtone" preload="auto" loop></audio>
+    <audio id="ringtone" preload="auto"></audio>
     <button class="crest" type="button" aria-label="BooMyers crest">
       <img src="special-call-emblem.png" alt="">
     </button>
@@ -23,8 +23,11 @@
       <p class="next-step">An incoming call is waiting.</p>
       <button id="answer-call" class="call-button button-primary" type="button">Answer</button>
     </section>
-    <section id="active-view" class="screen-panel" hidden>
+    <section id="audio-panel" class="screen-panel" hidden>
       <audio id="call-audio" controls preload="none"></audio>
+    </section>
+    <p id="call-notice" role="status" aria-live="polite" hidden></p>
+    <section id="active-view" class="screen-panel" hidden>
       <p id="call-progress" class="next-step"></p>
       <label class="keypad-label" for="answer-code">Telephone keypad</label>
       <input id="answer-code" class="answer-code" type="text" inputmode="none" maxlength="4" autocomplete="off" readonly>
@@ -40,7 +43,7 @@
       </div>
     </section>
     <section id="completion-view" class="screen-panel" hidden>
-      <p class="next-step">The call has ended, and the manor is quiet again. Thank you for taking the time to listen.</p>
+      <p id="completion-message" class="next-step" hidden>The call has ended, and the manor is quiet again. Thank you for taking the time to listen.</p>
     </section>
     <p class="next-step" id="call-next-step">What to do next: Keep this screen open while you wait.</p>
     <noscript>What to do next: Turn on JavaScript and reopen BooMyers.</noscript>

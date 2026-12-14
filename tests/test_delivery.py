@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mystery_phone import supervisor_notifications
 from mystery_phone.delivery import (
     DeliveryConflict,
     DeliveryCoordinator,
@@ -670,6 +671,32 @@ class DeliveryJournalTests(unittest.TestCase):
         self.assertEqual(terminal["special_notification_clear"]["status"], "uncertain")
         self.assertIsNone(restarted.claim_special_notification_clear("123456789013", "b" * 32))
         self.assertEqual(restarted.recover_after_restart(), [])
+
+    def test_visual_special_delivery_accepts_uppercase_local_image_extension(self):
+        image_url = "/local/boomyers-emblem.PNG"
+        validated = supervisor_notifications.validate_local_image_url(image_url)
+        attempt, created = self.journal.reserve_visual_delivery(
+            "123456789012",
+            "a" * 32,
+            request_id="a" * 32,
+            action="start",
+            expected_state_version="b" * 32,
+            purpose="special_ring_test",
+            notification_service="notify.mobile_app_example",
+            wake_screen=False,
+            notification_ingress_base="/hassio/ingress/7a3f9c1b_boomyers/",
+            special_call_mode="test_ring_only",
+            special_notification_image_url=validated,
+        )
+
+        self.assertTrue(created)
+        self.assertEqual(
+            attempt["special_notification_image_url"], image_url
+        )
+        self.assertEqual(
+            self.journal.get("123456789012")["special_notification_image_url"],
+            image_url,
+        )
 
 
 if __name__ == "__main__":

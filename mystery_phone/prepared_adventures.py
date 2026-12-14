@@ -2753,7 +2753,7 @@ class PreparedAdventureStore:
         return result
 
     def active_special_selection(self, adventure_id, revision=None):
-        """Return a locally validated, explicitly active special revision."""
+        """Return an explicitly active special with its separate readiness gates."""
         if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
             return None
         registry = self._read_registry()
@@ -2801,7 +2801,24 @@ class PreparedAdventureStore:
                 next_action="Preserve the active revision and restore a matching validated package from backup.",
             )
         if _is_christmas_special(adventure, record):
-            return None
+            control_state = self._read_christmas_state()
+            if (
+                control_state.get("armed_adventure_id") != adventure_id
+                or control_state.get("armed_revision") != revision
+            ):
+                return None
+            checks, _, _ = self._christmas_package_checks(
+                registry,
+                control_state,
+                adventure_id,
+                revision,
+                None,
+                None,
+            )
+            if not all(
+                checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
+            ):
+                return None
         try:
             from . import creative_resources
         except ImportError:
@@ -2832,7 +2849,7 @@ class PreparedAdventureStore:
             result.append({
                 key: selection[key]
                 for key in ("adventure_id", "revision", "title", "difficulty")
-            })
+            } | {"status": "Active special"})
         return result
 
     def public_puzzle_history(self):

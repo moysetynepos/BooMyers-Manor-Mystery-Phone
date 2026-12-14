@@ -174,6 +174,38 @@ class SpecialEventLockTests(unittest.TestCase):
         self.assertFalse(result[1]["active"])
         self.assertFalse(self.lock.state()["active"])
 
+    def test_activation_timeout_releases_pending_writer_and_allows_later_requests(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def active_request():
+            with self.lock.request_scope():
+                entered.set()
+                release.wait(5)
+
+        worker = threading.Thread(target=active_request)
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        try:
+            with patch(
+                "mystery_phone.special_event_lock._ACTIVATION_TIMEOUT_SECONDS",
+                0.05,
+            ):
+                with self.assertRaisesRegex(
+                    SpecialEventLockError, "timed out waiting for requests"
+                ):
+                    self.lock.activate("A special call")
+            with self.lock._access:
+                self.assertFalse(self.lock._activation_pending)
+                self.assertIsNone(self.lock._activation_owner)
+        finally:
+            release.set()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        with self.lock.request_scope():
+            self.assertFalse(self.lock.state()["active"])
+        self.assertTrue(self.lock.activate("A later call")["active"])
+
 
 class OwnerSessionTests(unittest.TestCase):
     def setUp(self):

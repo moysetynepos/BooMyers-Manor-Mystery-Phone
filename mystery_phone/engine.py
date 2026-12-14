@@ -10858,12 +10858,20 @@ def handoff_chained_special_adventure(*, output_wav=None):
         state = load_state()
         chain = state.get("chained_next_adventure") if isinstance(state, dict) else None
         transition = state.get("last_transition") if isinstance(state, dict) else None
-        if (
-            not isinstance(chain, dict)
-            or state.get("terminal_outcome") != "success"
-            or not isinstance(transition, dict)
-            or transition.get("event_id") != "ending:success"
-        ):
+        event_id = transition.get("event_id") if isinstance(transition, dict) else None
+        terminal_outcome = (
+            state.get("terminal_outcome")
+            if isinstance(state, dict)
+            else None
+        )
+        terminal_ending = bool(
+            terminal_outcome == "success"
+            and event_id == "ending:success"
+            or terminal_outcome == "failure"
+            and isinstance(event_id, str)
+            and event_id.startswith("ending:failure")
+        )
+        if not isinstance(chain, dict) or not terminal_ending:
             return False
         return start_prepared_special_adventure(
             chain["adventure_id"],

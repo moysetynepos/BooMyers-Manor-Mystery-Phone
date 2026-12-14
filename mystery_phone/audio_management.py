@@ -1822,12 +1822,15 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         self._owner_authorized = False
         self._guest_locked = False
         owners = self.server.options.get("owner_ha_usernames", [])
-        usernames = {
-            self.headers.get("X-Remote-User-Name"),
-            self.headers.get("X-Remote-User-Display-Name"),
-        }
+        current_ha_username = self.headers.get("X-Remote-User-Name")
+        owner_names = {
+            name.strip().casefold()
+            for name in owners
+            if isinstance(name, str) and name.strip()
+        } if isinstance(owners, list) else set()
         owner_by_name = bool(
-            isinstance(owners, list) and usernames.intersection(owners)
+            isinstance(current_ha_username, str)
+            and current_ha_username.strip().casefold() in owner_names
         )
         self._owner_authorized = owner_by_name
         if lock_state["active"]:
@@ -1852,6 +1855,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "/", "/index.html", "/special-guest.js", "/special-guest.css",
                     "/special-call-emblem.png", "/favicon.ico",
                     "/api/boomyers/guest-state",
+                    "/api/boomyers/guest-lock-state",
                     "/api/boomyers/ringtone.wav",
                 }
                 guest_posts = {
@@ -2444,7 +2448,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             application = self.server.mobile_application
             call = (
-                application.guest_call_state()
+                application.guest_call_state(
+                    lock_activated_at=self._guest_lock_state.get("activated_at")
+                )
                 if application is not None
                 else {"status": "waiting"}
             )
@@ -2460,11 +2466,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             })
         if path == "/api/boomyers/guest-lock-state":
             if not self._owner_authorized:
-                return self._send_error(
-                    403,
-                    "Only an owner can view these private-call settings.",
-                    next_action="Open BooMyers with an owner account.",
-                )
+                return self._send_json(403, {
+                    "error": "Only an owner can view these private-call settings.",
+                    "next_action": "Add the exact Home Assistant login username shown here to the owner list, then reload BooMyers.",
+                    "current_ha_username": (
+                        self.headers.get("X-Remote-User-Name") or None
+                    ),
+                })
             return self._send_json(200, {
                 "active": self._guest_lock_state["active"],
                 "title": self._guest_lock_state["title"],
@@ -2583,7 +2591,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if application is None:
                 return
             try:
-                return self._send_json(200, application.state())
+                state = application.state()
+                state["current_ha_username"] = (
+                    self.headers.get("X-Remote-User-Name") or None
+                )
+                return self._send_json(200, state)
             except (OSError, RuntimeError, ValueError) as error:
                 LOG.error(
                     "Mobile state read failed stage=registry error_type=%s.",
@@ -3148,33 +3160,32 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     }
                     new_lock_id = None
                     try:
-                        with application._lock, application.engine.GAMEPLAY_STATE_LOCK:
-                            if live_mode and lock_requested:
-                                lock_state = self.server.special_event_lock.state()
-                                if not lock_state["active"]:
-                                    current = application.engine.load_state()
-                                    if (
-                                        isinstance(current, dict)
-                                        and current.get("terminal_outcome")
-                                        not in {"success", "failure"}
-                                    ):
-                                        raise mobile_interface.MobileInterfaceError(
-                                            "active_adventure_conflict",
-                                            "Another call is active or paused.",
-                                            status=409,
-                                            next_action="Resume or deliberately end the existing call before dispatching a special call.",
-                                        )
-                                    lock_state = self.server.special_event_lock.activate(
-                                        body.get(
-                                            "guest_lock_title",
-                                            "BooMyers Manor Exchange",
-                                        ),
-                                        auto_unlock_at=body.get("auto_unlock_at"),
+                        if live_mode and lock_requested:
+                            lock_state = self.server.special_event_lock.state()
+                            if not lock_state["active"]:
+                                current = application.engine.load_state()
+                                if (
+                                    isinstance(current, dict)
+                                    and current.get("terminal_outcome")
+                                    not in {"success", "failure"}
+                                ):
+                                    raise mobile_interface.MobileInterfaceError(
+                                        "active_adventure_conflict",
+                                        "Another call is active or paused.",
+                                        status=409,
+                                        next_action="Resume or deliberately end the existing call before dispatching a special call.",
                                     )
-                                    new_lock_id = lock_state["lock_id"]
-                            return application.dispatch_special_ring_test(
-                                dispatch_body
-                            )
+                                lock_state = self.server.special_event_lock.activate(
+                                    body.get(
+                                        "guest_lock_title",
+                                        "BooMyers Manor Exchange",
+                                    ),
+                                    auto_unlock_at=body.get("auto_unlock_at"),
+                                )
+                                new_lock_id = lock_state["lock_id"]
+                        return application.dispatch_special_ring_test(
+                            dispatch_body
+                        )
                     except special_event_lock.SpecialEventLockError as error:
                         raise mobile_interface.MobileInterfaceError(
                             "guest_lock_activation_failed",

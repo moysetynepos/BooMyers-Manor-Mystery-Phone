@@ -10,6 +10,11 @@ import tempfile
 import threading
 import time
 
+if __package__:
+    from . import supervisor_notifications
+else:
+    import supervisor_notifications
+
 
 JOB_ID_PATTERN = re.compile(r"\d{12}")
 IDENTIFIER_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -642,14 +647,17 @@ class DeliveryJournal:
                 and special_chained_next_adventure is not None
             ):
                 raise ValueError("This special call mode cannot have a chained call.")
-            if special_notification_image_url not in (None, "") and (
-                not isinstance(special_notification_image_url, str)
-                or not re.fullmatch(
-                    r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)",
-                    special_notification_image_url,
-                )
-            ):
-                raise ValueError("Invalid special call notification image.")
+            if special_notification_image_url not in (None, ""):
+                try:
+                    special_notification_image_url = (
+                        supervisor_notifications.validate_local_image_url(
+                            special_notification_image_url
+                        )
+                    )
+                except ValueError as error:
+                    raise ValueError(
+                        "Invalid special call notification image."
+                    ) from error
         elif (
             purpose != "gameplay"
             or notification_service is not None

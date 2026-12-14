@@ -9,10 +9,13 @@
   const incomingView = document.querySelector("#incoming-view");
   const activeView = document.querySelector("#active-view");
   const completionView = document.querySelector("#completion-view");
+  const completionMessage = document.querySelector("#completion-message");
   const progress = document.querySelector("#call-progress");
   const keypadEntry = document.querySelector("#answer-code");
   const keypad = document.querySelector("#telephone-keypad");
+  const audioPanel = document.querySelector("#audio-panel");
   const audio = document.querySelector("#call-audio");
+  const callNotice = document.querySelector("#call-notice");
   const ringtone = document.querySelector("#ringtone");
   const dialog = document.querySelector("#owner-dialog");
   const form = document.querySelector("#owner-form");
@@ -25,6 +28,14 @@
   let audioSource = "";
   let busy = false;
   let ringSource = "";
+  let ringRestartTimer = null;
+  let ringStartPending = false;
+  let noticeTimer = null;
+  let playbackCompletionPending = false;
+  let chainedHandoffPending = false;
+  let completionAudioComplete = false;
+  let reloadAfterAudio = false;
+  const completedPlaybackTokens = new Set();
 
   const digits = [
     ["1", ""], ["2", "ABC"], ["3", "DEF"],
@@ -50,46 +61,100 @@
   }
 
   function stopRingtone() {
+    if (ringRestartTimer !== null) {
+      window.clearTimeout(ringRestartTimer);
+      ringRestartTimer = null;
+    }
+    ringStartPending = false;
     ringtone.pause();
     ringtone.currentTime = 0;
   }
 
+  function showNotice(text) {
+    callNotice.textContent = text;
+    callNotice.hidden = false;
+    if (noticeTimer !== null) window.clearTimeout(noticeTimer);
+    noticeTimer = window.setTimeout(() => {
+      callNotice.hidden = true;
+      noticeTimer = null;
+    }, 6000);
+  }
+
   function startRingtone() {
+    if (
+      ringRestartTimer !== null
+      || ringStartPending
+      || (!ringtone.paused && !ringtone.ended)
+    ) return;
     const source = "api/boomyers/ringtone.wav";
     if (ringSource !== source) {
       ringSource = source;
       ringtone.src = source;
       ringtone.load();
     }
+    ringtone.currentTime = 0;
+    ringStartPending = true;
     const playback = ringtone.play();
     if (playback && typeof playback.catch === "function") {
       playback.catch(() => {
-        status.textContent = "A call is waiting. What to do next: Tap Answer; your phone may block sound until then.";
+        ringStartPending = false;
+        showNotice("A call is waiting. What to do next: Tap Answer; your phone may block sound until then.");
       });
+      playback.then(() => {
+        ringStartPending = false;
+      }, () => {});
+    } else {
+      ringStartPending = false;
     }
   }
 
   function setCallAudio(source, play = false) {
     if (!source || typeof source !== "string") return;
+    audioPanel.hidden = false;
     if (source !== audioSource) {
       audioSource = source;
+      completionAudioComplete = false;
       audio.src = source;
       audio.load();
+    } else if (play) {
+      audio.currentTime = 0;
+      completionAudioComplete = false;
     }
     if (play) {
       const playback = audio.play();
       if (playback && typeof playback.catch === "function") {
         playback.catch(() => {
-          status.textContent = "The call is ready. What to do next: Tap Play on the recording controls.";
+          showNotice("The call is ready. What to do next: Tap Play above to listen.");
         });
       }
     }
+  }
+
+  function setPuzzleControlsEnabled(enabled) {
+    for (const selector of [
+      "#clear-answer",
+      "#submit-answer",
+      "#replay-call",
+      "#hint-call",
+      "#recap-call",
+    ]) {
+      document.querySelector(selector).disabled = !enabled || busy;
+    }
+    keypad.querySelectorAll("button").forEach((button) => {
+      button.disabled = !enabled || busy;
+    });
   }
 
   function render(value) {
     call = value;
     title.textContent = value.title || "A special call";
     previewEnd.hidden = !value.preview;
+    const audioPlaying = !audio.paused && !audio.ended;
+    if (!audioPlaying && value.call?.audio_url) {
+      setCallAudio(value.call.audio_url);
+    }
+    audioPanel.hidden = !audioSource
+      || !["active", "paused", "completion"].includes(value.status);
     if (value.status === "incoming") {
       show("incoming");
       status.textContent = "An incoming call is waiting.";
@@ -113,25 +178,62 @@
       nextStep.textContent = value.status === "paused"
         ? "What to do next: Tap Resume when you are ready."
         : "What to do next: Listen to the caller, then use the keypad or call controls.";
-      document.querySelector("#pause-call").hidden = value.status !== "active";
-      document.querySelector("#resume-call").hidden = value.status !== "paused";
-      setCallAudio(value.call?.audio_url);
+      const paused = value.status === "paused";
+      document.querySelector("#pause-call").hidden = paused;
+      document.querySelector("#resume-call").hidden = !paused;
+      document.querySelector("#pause-call").disabled = busy;
+      document.querySelector("#resume-call").disabled = busy;
+      setPuzzleControlsEnabled(!paused);
       return;
     }
     if (value.status === "completion" || value.status === "test_completed") {
       show("completion");
       if (value.status === "test_completed") {
         status.textContent = "Ring and call screen test succeeded. No story audio was played.";
+        completionMessage.hidden = true;
       } else {
-        status.textContent = "The call is complete.";
-        setCallAudio(value.call?.audio_url);
+        const endingPlaying = !audio.paused && !audio.ended;
+        const endingComplete = (completionAudioComplete || audio.ended)
+          && !playbackCompletionPending
+          && !chainedHandoffPending;
+        completionMessage.hidden = !endingComplete;
+        if (endingPlaying || playbackCompletionPending || chainedHandoffPending) {
+          status.textContent = "The final call message is playing.";
+        } else if (endingComplete) {
+          status.textContent = "The call is complete. Thank you for taking the time to listen.";
+        } else {
+          status.textContent = "The final call message is ready.";
+          nextStep.textContent = "What to do next: Tap Play above to hear the final message.";
+        }
       }
-      nextStep.textContent = "What to do next: Keep this screen open; it will remain private until the owner unlocks it.";
+      if (value.status === "test_completed") {
+        nextStep.textContent = "What to do next: Keep this screen open; it will remain private until the owner unlocks it.";
+      } else if (completionMessage.hidden === false) {
+        nextStep.textContent = "What to do next: Keep this screen open; it will remain private until the owner unlocks it.";
+      }
+      setPuzzleControlsEnabled(false);
       return;
     }
+    audioPanel.hidden = true;
     show("waiting");
     status.textContent = "Waiting for the call.";
     nextStep.textContent = "What to do next: Keep this screen open while you wait.";
+  }
+
+  function handleCallAudioEnded() {
+    if (reloadAfterAudio) {
+      window.location.reload();
+      return;
+    }
+    void recordPlayback("completed");
+  }
+
+  function handleRingtoneEnded() {
+    if (call.status !== "incoming" || ringRestartTimer !== null) return;
+    ringRestartTimer = window.setTimeout(() => {
+      ringRestartTimer = null;
+      startRingtone();
+    }, 1700);
   }
 
   async function request(path, body) {
@@ -161,7 +263,11 @@
         cache: "no-store",
       });
       if (response.status === 409) {
-        window.location.reload();
+        if (!audio.paused && !audio.ended) {
+          reloadAfterAudio = true;
+        } else {
+          window.location.reload();
+        }
         return;
       }
       if (!response.ok) throw new Error("state unavailable");
@@ -216,15 +322,17 @@
         await refresh();
       }
     } catch (error) {
-      status.textContent = `${error.message} What to do next: ${error.nextAction || "Refresh the screen and wait for the owner to send another call."}`;
+      showNotice(`${error.message} What to do next: ${error.nextAction || "Refresh the screen and wait for the owner to send another call."}`);
       await refresh();
     } finally {
       busy = false;
+      render(call);
     }
   }
 
   async function performAction(action, extra = {}) {
     if (busy || !call.call?.state_version) return;
+    if (call.status === "paused") return;
     busy = true;
     try {
       const result = await request("api/boomyers/guest-action", {
@@ -236,28 +344,45 @@
       setCallAudio(result.audio_url, true);
       await refresh();
     } catch (error) {
-      status.textContent = `${error.message} What to do next: ${error.nextAction || "Refresh the screen and try again."}`;
+      showNotice(`${error.message} What to do next: ${error.nextAction || "Refresh the screen and try again."}`);
     } finally {
       busy = false;
+      render(call);
     }
   }
 
   async function recordPlayback(event) {
     const token = new URL(audioSource, window.location.href).pathname.split("/").pop();
     if (!/^[0-9a-f]{32}$/.test(token)) return;
+    if (event === "completed" && completedPlaybackTokens.has(token)) return;
+    if (event === "completed") {
+      completedPlaybackTokens.add(token);
+      playbackCompletionPending = call.status === "completion";
+      chainedHandoffPending = playbackCompletionPending;
+    }
     try {
       const result = await request("api/boomyers/guest-playback-event", {
         token,
         event,
       });
       if (result.chained_handoff && result.audio_url) {
+        completionAudioComplete = false;
         setCallAudio(result.audio_url, true);
         await refresh();
       } else if (event === "completed") {
+        if (call.status === "completion") {
+          completionAudioComplete = true;
+        }
         await refresh();
       }
-    } catch {
-      status.textContent = "The call is still saved. What to do next: Keep this screen open and ask the owner to check the local call report.";
+    } catch (error) {
+      showNotice(`${error.message} What to do next: ${error.nextAction || "Keep this screen open and ask the owner to check the local call report."}`);
+    } finally {
+      if (event === "completed") {
+        playbackCompletionPending = false;
+        chainedHandoffPending = false;
+        if (reloadAfterAudio) window.location.reload();
+      }
     }
   }
 
@@ -266,6 +391,8 @@
     if (keypadEntry.value.length === 4) {
       void performAction("answer", { answer: keypadEntry.value });
       keypadEntry.value = "";
+    } else {
+      showNotice("Enter all 4 digits on the keypad first.");
     }
   });
   document.querySelector("#clear-answer").addEventListener("click", () => {
@@ -276,9 +403,13 @@
   document.querySelector("#recap-call").addEventListener("click", () => void performAction("recap"));
   document.querySelector("#pause-call").addEventListener("click", () => void performAction("pause"));
   document.querySelector("#resume-call").addEventListener("click", () => void performAction("resume"));
-  audio.addEventListener("ended", () => void recordPlayback("completed"));
+  ringtone.addEventListener("ended", handleRingtoneEnded);
+  audio.addEventListener("ended", handleCallAudioEnded);
   audio.addEventListener("play", () => void recordPlayback("started"));
-  audio.addEventListener("error", () => void recordPlayback("failed"));
+  audio.addEventListener("error", () => {
+    showNotice("The local call recording could not be played. What to do next: Ask the owner to check the saved audio.");
+    void recordPlayback("failed");
+  });
 
   async function post(path, body) {
     const response = await request(path, body);
