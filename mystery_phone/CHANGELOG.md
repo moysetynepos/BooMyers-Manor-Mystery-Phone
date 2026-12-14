@@ -2,7 +2,7 @@
 
 ## 0.1.48
 
-- Fix Android incoming-call links for modern Home Assistant sidebar panels and open pending calls on the Answer / Decline screen.
+- Fix Android incoming-call links across modern Home Assistant sidebar panels and ingress frames, and open pending calls on the Answer / Decline screen.
 
 ## 0.1.47
 

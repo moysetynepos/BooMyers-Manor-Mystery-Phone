@@ -16,13 +16,13 @@ _REFERENCE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _PANEL_BASE = re.compile(r"/([A-Za-z0-9_.-]{1,120})/?\Z")
 _APP_PANEL_BASE = re.compile(r"/app/([A-Za-z0-9_.-]{1,120})/?\Z")
 _LEGACY_INGRESS_BASE = re.compile(
-    r"/hassio/ingress/([A-Za-z0-9_.-]{1,120})/\Z"
+    r"/hassio/ingress/([A-Za-z0-9_.-]{1,120})/?\Z"
 )
 _LOCAL_IMAGE = re.compile(r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)\Z", re.IGNORECASE)
 _ADDON_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,4}\Z")
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-DEFAULT_INGRESS_BASE = ""
+DEFAULT_INGRESS_BASE = "/boomyers_mystery_phone"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -57,7 +57,7 @@ def validate_ingress_base(ingress_base):
         raise ValueError("A valid Home Assistant panel path is required.")
     legacy = _LEGACY_INGRESS_BASE.fullmatch(ingress_base)
     if legacy and legacy.group(1) != ".":
-        return ingress_base
+        return f"/hassio/ingress/{legacy.group(1)}/"
     app_panel = _APP_PANEL_BASE.fullmatch(ingress_base)
     if app_panel and app_panel.group(1) != ".":
         return f"/app/{app_panel.group(1)}"

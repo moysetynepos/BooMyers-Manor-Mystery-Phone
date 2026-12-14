@@ -483,11 +483,39 @@
     }
   });
 
-  const notificationUrl = new URL(window.location.href);
-  const notificationReference = notificationUrl.searchParams.get("notification_ref");
-  const notificationAction = notificationUrl.searchParams.get("action");
+  function findNotificationLink() {
+    const currentUrl = new URL(window.location.href);
+    if (currentUrl.searchParams.has("notification_ref")) {
+      return { frame: window, url: currentUrl };
+    }
+    try {
+      const parentWindow = window.parent;
+      const parentUrl = new URL(parentWindow.location.href);
+      if (parentUrl.searchParams.has("notification_ref")) {
+        return { frame: parentWindow, url: parentUrl };
+      }
+    } catch {
+      // The parent may be cross-origin outside Home Assistant.
+    }
+    return null;
+  }
+
+  function cleanNotificationParams(url) {
+    const cleanUrl = new URL(url.href);
+    cleanUrl.searchParams.delete("notification_ref");
+    cleanUrl.searchParams.delete("action");
+    return `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`;
+  }
+
+  const notificationLink = findNotificationLink();
+  const notificationReference = notificationLink?.url.searchParams.get("notification_ref");
+  const notificationAction = notificationLink?.url.searchParams.get("action");
   if (notificationReference) {
-    window.history.replaceState({}, "", window.location.pathname);
+    notificationLink.frame.history.replaceState(
+      notificationLink.frame.history.state,
+      "",
+      cleanNotificationParams(notificationLink.url),
+    );
   }
   if (
     notificationAction === "decline"

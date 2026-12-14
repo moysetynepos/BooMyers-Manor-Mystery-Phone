@@ -143,6 +143,20 @@ class SupervisorDiscoveryTests(unittest.TestCase):
 
 
 class SupervisorNotificationTests(unittest.TestCase):
+    def test_default_panel_path_uses_the_modern_sidebar_slug(self):
+        self.assertEqual(
+            supervisor_notifications.DEFAULT_INGRESS_BASE,
+            "/boomyers_mystery_phone",
+        )
+        payload = supervisor_notifications.special_notification_payload(
+            "a" * 43,
+            ingress_base=supervisor_notifications.DEFAULT_INGRESS_BASE,
+        )
+        self.assertEqual(
+            payload["data"]["clickAction"],
+            f"/boomyers_mystery_phone?notification_ref={'a' * 43}",
+        )
+
     def test_payload_is_high_priority_spoiler_free_and_uses_same_ingress(self):
         reference = "a" * 43
         ingress = "/hassio/ingress/7a3f9c1b_boomyers/"
@@ -186,6 +200,10 @@ class SupervisorNotificationTests(unittest.TestCase):
             ("/app/boomyers/", "/app/boomyers"),
             (
                 "/hassio/ingress/boomyers/",
+                "/hassio/ingress/boomyers/",
+            ),
+            (
+                "/hassio/ingress/boomyers",
                 "/hassio/ingress/boomyers/",
             ),
         )

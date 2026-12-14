@@ -189,9 +189,9 @@
   function normalizeIngressBase(path) {
     if (typeof path !== "string" || path.includes("..")) return null;
     const legacy = path.match(
-      /^\/hassio\/ingress\/([A-Za-z0-9_.-]{1,120})\/$/,
+      /^\/hassio\/ingress\/([A-Za-z0-9_.-]{1,120})\/?$/,
     );
-    if (legacy && legacy[1] !== ".") return path;
+    if (legacy && legacy[1] !== ".") return `/hassio/ingress/${legacy[1]}/`;
     const appPanel = path.match(/^\/app\/([A-Za-z0-9_.-]{1,120})\/?$/);
     if (appPanel && appPanel[1] !== ".") return `/app/${appPanel[1]}`;
     const panel = path.match(/^\/([A-Za-z0-9_.-]{1,120})\/?$/);
@@ -8065,16 +8065,59 @@
     render();
   }
 
+  function findNotificationLink() {
+    const currentUrl = new URL(window.location.href);
+    if (currentUrl.searchParams.has("notification_ref")) {
+      return { frame: window, url: currentUrl };
+    }
+    try {
+      const parentWindow = window.parent;
+      const parentUrl = new URL(parentWindow.location.href);
+      if (parentUrl.searchParams.has("notification_ref")) {
+        return { frame: parentWindow, url: parentUrl };
+      }
+    } catch {
+      // The parent may be cross-origin outside Home Assistant.
+    }
+    return null;
+  }
+
+  function cleanNotificationParams(url) {
+    const cleanUrl = new URL(url.href);
+    cleanUrl.searchParams.delete("notification_ref");
+    cleanUrl.searchParams.delete("action");
+    return `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`;
+  }
+
   currentPage = currentPageFromHash().page;
-  const notificationUrl = new URL(window.location.href);
-  const notificationReference = notificationUrl.searchParams.get("notification_ref");
-  const notificationAction = notificationUrl.searchParams.get("action");
+  const notificationLink = findNotificationLink();
+  const notificationReference = notificationLink?.url.searchParams.get("notification_ref");
+  const notificationAction = notificationLink?.url.searchParams.get("action");
   if (notificationReference) {
-    window.history.replaceState(
-      { page: "incoming" },
-      "",
-      `${window.location.pathname}#incoming`,
-    );
+    if (notificationLink.frame === window) {
+      const cleanUrl = new URL(notificationLink.url.href);
+      cleanUrl.searchParams.delete("notification_ref");
+      cleanUrl.searchParams.delete("action");
+      cleanUrl.hash = "#incoming";
+      window.history.replaceState(
+        { page: "incoming" },
+        "",
+        `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`,
+      );
+    } else {
+      notificationLink.frame.history.replaceState(
+        notificationLink.frame.history.state,
+        "",
+        cleanNotificationParams(notificationLink.url),
+      );
+      const innerUrl = new URL(window.location.href);
+      innerUrl.hash = "#incoming";
+      window.history.replaceState(
+        { page: "incoming" },
+        "",
+        `${innerUrl.pathname}${innerUrl.search}${innerUrl.hash}`,
+      );
+    }
     currentPage = "incoming";
     void openNotificationReference(
       notificationReference,

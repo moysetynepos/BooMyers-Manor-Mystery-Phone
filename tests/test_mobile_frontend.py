@@ -120,6 +120,8 @@ assert.equal(detect("/app/boomyers/"), "/app/boomyers");
 assert.equal(detect("/", "/hassio/ingress/boomyers/"), "/hassio/ingress/boomyers/");
 assert.equal(normalize("/addon/"), "/addon");
 assert.equal(normalize("/app/addon/"), "/app/addon");
+assert.equal(normalize("/hassio/ingress/addon"), "/hassio/ingress/addon/");
+assert.equal(normalize("/hassio/ingress/addon/"), "/hassio/ingress/addon/");
 for (const path of [
   "https://example.test/",
   "http://example.test/",
@@ -873,7 +875,7 @@ vm.runInContext(__FUNCTIONS__, context);
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            'notificationUrl.searchParams.get("action")',
+            'notificationLink?.url.searchParams.get("action")',
             JAVASCRIPT,
         )
         self.assertIn(
@@ -926,12 +928,25 @@ const elements = new Map(selectors.map((selector) => [selector, new Element()]))
 const events = [];
 const timeoutDelays = [];
 const token = "a".repeat(43);
+const parentWindow = {
+  location: {
+    href: `https://ha.example/boomyers_mystery_phone?external_auth=1&notification_ref=${token}&action=decline#panel`,
+    pathname: "/boomyers_mystery_phone",
+  },
+  history: {
+    state: { panel: "sidebar" },
+    replaceState(state, title, url) {
+      events.push({ type: "parent-replace", state, title, url });
+    },
+  },
+};
 const window = {
   location: {
-    href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${token}&action=decline`,
-    pathname: "/hassio/ingress/boomyers/",
+    href: "https://ha.example/api/hassio_ingress/session-token/",
+    pathname: "/api/hassio_ingress/session-token/",
     reload() { events.push("reload"); },
   },
+  parent: parentWindow,
   history: {
     replaceState(state, title, url) {
       events.push({ type: "replace", state, title, url });
@@ -987,10 +1002,12 @@ vm.runInContext(__SCRIPT__, context);
 (async () => {
   for (let attempt = 0; attempt < 8; attempt += 1) await Promise.resolve();
   const replacement = events.find((event) => event.type === "replace");
-  assert.equal(replacement.type, "replace");
-  assert.equal(Object.keys(replacement.state).length, 0);
-  assert.equal(replacement.title, "");
-  assert.equal(replacement.url, "/hassio/ingress/boomyers/");
+  assert.equal(replacement, undefined, "the inner ingress URL should not be rewritten");
+  const parentReplacement = events.find((event) => event.type === "parent-replace");
+  assert.equal(parentReplacement.type, "parent-replace");
+  assert.deepEqual(parentReplacement.state, { panel: "sidebar" });
+  assert.equal(parentReplacement.title, "");
+  assert.equal(parentReplacement.url, "/boomyers_mystery_phone?external_auth=1#panel");
   const requests = events.filter((event) => event.type === "fetch");
   assert.deepEqual(requests.map((event) => event.path), [
     "api/boomyers/guest-decline",
@@ -1026,22 +1043,41 @@ vm.runInContext(__SCRIPT__, context);
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for notification boot tests.")
     def test_notification_startup_does_not_render_before_reference_open_finishes(self):
         startup = JAVASCRIPT.split(
-            "  currentPage = currentPageFromHash().page;",
+            "  function findNotificationLink() {",
             1,
         )[1].split("\n})();", 1)[0]
+        startup = "  function findNotificationLink() {" + startup
         source = r"""
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const events = [];
 let resolveOpen;
+const token = "a".repeat(43);
+const parentWindow = {
+  location: {
+    href: `https://ha.example/0ad961d6_boomyers_mystery_phone?external_auth=1&notification_ref=${token}&action=decline#panel`,
+    pathname: "/0ad961d6_boomyers_mystery_phone",
+  },
+  history: {
+    state: { panel: "sidebar" },
+    replaceState(state, title, url) {
+      events.push({ type: "parent-replace", state, title, url });
+    },
+  },
+};
 const context = {
   URL,
   window: {
     location: {
-      href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${"a".repeat(43)}&action=decline`,
-      pathname: "/hassio/ingress/boomyers/",
+      href: "https://ha.example/api/hassio_ingress/session-token/",
+      pathname: "/api/hassio_ingress/session-token/",
     },
-    history: { replaceState() { events.push("clean-url"); } },
+    parent: parentWindow,
+    history: {
+      replaceState(state, title, url) {
+        events.push({ type: "inner-replace", state, title, url });
+      },
+    },
   },
   currentPageFromHash() { return { page: "dashboard" }; },
   async openNotificationReference(reference, decline) {
@@ -1054,9 +1090,20 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(__STARTUP__, context);
-assert.deepEqual(events, [
-  "clean-url",
-  { type: "open", reference: "a".repeat(43), decline: true },
+assert.deepEqual(JSON.parse(JSON.stringify(events.slice(0, 3))), [
+  {
+    type: "parent-replace",
+    state: { panel: "sidebar" },
+    title: "",
+    url: `/0ad961d6_boomyers_mystery_phone?external_auth=1#panel`,
+  },
+  {
+    type: "inner-replace",
+    state: { page: "incoming" },
+    title: "",
+    url: "/api/hassio_ingress/session-token/#incoming",
+  },
+  { type: "open", reference: token, decline: true },
 ]);
 assert.equal(events.includes("render"), false);
 assert.equal(events.includes("loadState"), false);
