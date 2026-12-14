@@ -80,17 +80,163 @@ def _guest_function_source(name):
 
 
 class MobileFrontendTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for path tests.")
+    def test_fixed_panel_paths_detect_and_normalize_without_session_tokens(self):
+        detect_match = re.search(
+            r"(?ms)^  function detectIngressBase\(\) \{\n(.*?)^  \}",
+            JAVASCRIPT,
+        )
+        self.assertIsNotNone(detect_match)
+        functions = "\n".join(
+            (
+                _function_source("normalizeIngressBase"),
+                "function detectIngressBase() {\n"
+                + detect_match.group(1)
+                + "\n}",
+            )
+        )
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const functionSource = __FUNCTION_SOURCE__;
+function detect(parentPath, innerPath = "/") {
+  const window = {
+    parent: { location: { pathname: parentPath } },
+    location: { pathname: innerPath },
+  };
+  const context = { window };
+  vm.createContext(context);
+  vm.runInContext(functionSource, context);
+  return vm.runInContext("detectIngressBase()", context);
+}
+function normalize(path) {
+  const context = {};
+  vm.createContext(context);
+  vm.runInContext(functionSource, context);
+  return context.normalizeIngressBase(path);
+}
+assert.equal(detect("/7a3f9c1b_boomyers_mystery_phone/"), "/7a3f9c1b_boomyers_mystery_phone");
+assert.equal(detect("/app/boomyers/"), "/app/boomyers");
+assert.equal(detect("/", "/hassio/ingress/boomyers/"), "/hassio/ingress/boomyers/");
+assert.equal(normalize("/addon/"), "/addon");
+assert.equal(normalize("/app/addon/"), "/app/addon");
+for (const path of [
+  "https://example.test/",
+  "http://example.test/",
+  "/api/hassio_ingress/session-token/",
+  "/addon?token=x",
+  "/addon#incoming",
+  "/addon/../other",
+  "/addon with-space",
+]) {
+  assert.equal(normalize(path), null);
+}
+"""
+        source = source.replace("__FUNCTION_SOURCE__", json.dumps(functions))
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "panel-path-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for startup tests.")
+    def test_initial_pending_visual_delivery_routes_to_incoming_only_from_dashboard(self):
+        render = _function_source("render")
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+async function check(initialHash, status, expectedPage, expectedHash) {
+  const calls = [];
+  const window = {
+    location: { hash: initialHash },
+    history: {
+      replaceState(_state, _title, url) {
+        const index = url.indexOf("#");
+        window.location.hash = index < 0 ? "" : url.slice(index);
+      },
+    },
+  };
+  const context = {
+    app: { replaceChildren() {} },
+    window,
+    state: null,
+    currentPage: "dashboard",
+    lastRenderedPage: null,
+    pendingDelivery: null,
+    busy: false,
+    christmasTransport: "home_assistant",
+    christmasPackageChoice: null,
+    currentPageFromHash() {
+      return { page: window.location.hash.slice(1) || "dashboard" };
+    },
+    stopRingtone() {},
+    stopDeliveryPolling() {},
+    showErrorPage(error) { throw error; },
+  };
+  context.loadState = async () => {
+    context.state = {
+      current_delivery: status ? { status } : null,
+      christmas_readiness_transport: "home_assistant",
+    };
+    context.pendingDelivery = context.state.current_delivery;
+  };
+  for (const name of [
+    "renderAdventureDetail", "renderDashboard", "renderTelephone",
+    "renderDirectDialKeypad", "renderLibrary", "renderTheme", "renderSoundArchive",
+    "renderProduction", "renderChristmas", "renderControlRoom", "renderArchives",
+    "renderPlayer", "renderAnswerKeypad", "renderIncoming", "renderDelivery",
+  ]) {
+    context[name] = () => calls.push(name);
+  }
+  vm.createContext(context);
+  vm.runInContext(`(${__RENDER__})()`, context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.currentPage, expectedPage);
+  assert.equal(window.location.hash, expectedHash);
+  assert.deepEqual(calls, [expectedPage === "incoming" ? "renderIncoming" : `render${expectedPage[0].toUpperCase()}${expectedPage.slice(1)}`]);
+}
+(async () => {
+  await check("", "visual_pending", "incoming", "#incoming");
+  await check("#dashboard", "visual_pending", "incoming", "#incoming");
+  await check("#telephone", "visual_pending", "telephone", "#telephone");
+  await check("", null, "dashboard", "");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace("__RENDER__", render)
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "startup-routing-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ring_test_has_no_story_audio_and_guest_screen_has_no_catalogue(self):
         answer = _function_source("answerIncomingDelivery")
         self.assertIn("isRingOnlyTest(pendingDelivery)", answer)
         ring_branch = answer.split("if (isRingOnlyTest(pendingDelivery))", 1)[1]
         self.assertIn("setAudioSource(null)", ring_branch.split("return;", 1)[0])
-        load_state = _function_source("loadState")
-        self.assertIn('pendingDelivery?.status === "visual_pending"', load_state)
-        self.assertIn('"special_ring_test"', load_state)
+        render = _function_source("render")
+        self.assertIn('state?.current_delivery?.status === "visual_pending"', render)
+        self.assertIn('"special_ring_test"', _function_source("isRingOnlyTest"))
         self.assertIn('if (!audio.paused) audio.pause()', _function_source("setAudioSource"))
         self.assertIn("Ring & call screen test succeeded", _function_source("renderIncoming"))
         self.assertIn("No story audio was played.", _function_source("renderIncoming"))
+        self.assertIn("/<addon_slug>", JAVASCRIPT)
+        self.assertIn("Modern Home Assistant uses /<addon_slug>", JAVASCRIPT)
         self.assertRegex(
             JAVASCRIPT,
             r'reportActionRow\(\s*button\(\s*"Download Ring Test Report"',

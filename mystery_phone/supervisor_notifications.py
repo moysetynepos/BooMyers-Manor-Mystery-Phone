@@ -13,7 +13,11 @@ _SELF_INFO_URL = "http://supervisor/addons/self/info"
 _SERVICE_NAME = re.compile(r"mobile_app_[A-Za-z0-9_]{1,80}\Z")
 _FULL_SERVICE_NAME = re.compile(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}\Z")
 _REFERENCE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
-_INGRESS_BASE = re.compile(r"/hassio/ingress/[a-z0-9][a-z0-9_-]{1,63}/\Z")
+_PANEL_BASE = re.compile(r"/([A-Za-z0-9_.-]{1,120})/?\Z")
+_APP_PANEL_BASE = re.compile(r"/app/([A-Za-z0-9_.-]{1,120})/?\Z")
+_LEGACY_INGRESS_BASE = re.compile(
+    r"/hassio/ingress/([A-Za-z0-9_.-]{1,120})/\Z"
+)
 _LOCAL_IMAGE = re.compile(r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)\Z", re.IGNORECASE)
 _ADDON_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,4}\Z")
@@ -45,6 +49,22 @@ def _discovery_unavailable(reason):
 def _supervisor_token():
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     return token if _TOKEN.fullmatch(token) else None
+
+
+def validate_ingress_base(ingress_base):
+    """Validate a fixed Home Assistant panel path and return its canonical form."""
+    if not isinstance(ingress_base, str) or ".." in ingress_base:
+        raise ValueError("A valid Home Assistant panel path is required.")
+    legacy = _LEGACY_INGRESS_BASE.fullmatch(ingress_base)
+    if legacy and legacy.group(1) != ".":
+        return ingress_base
+    app_panel = _APP_PANEL_BASE.fullmatch(ingress_base)
+    if app_panel and app_panel.group(1) != ".":
+        return f"/app/{app_panel.group(1)}"
+    panel = _PANEL_BASE.fullmatch(ingress_base)
+    if panel and panel.group(1) != ".":
+        return f"/{panel.group(1)}"
+    raise ValueError("A valid Home Assistant panel path is required.")
 
 
 def discover_addon_ingress_base():
@@ -79,9 +99,9 @@ def discover_addon_ingress_base():
         return {"available": False, "ingress_base": None, "reason": "supervisor_connection_failed", "next_action": "Use the fixed ingress path shown in your Home Assistant address bar."}
     return {
         "available": True,
-        "ingress_base": f"/hassio/ingress/{slug}/",
+        "ingress_base": f"/{slug}",
         "reason": None,
-        "next_action": "Use the fixed panel path; do not enter a temporary session link.",
+        "next_action": "Use the fixed sidebar panel path; do not enter a temporary session link.",
     }
 
 
@@ -150,8 +170,7 @@ def special_notification_payload(
     """Build a spoiler-free notification for an already reserved incoming call."""
     if not isinstance(reference, str) or not _REFERENCE.fullmatch(reference):
         raise ValueError("A valid incoming-call reference is required.")
-    if not isinstance(ingress_base, str) or not _INGRESS_BASE.fullmatch(ingress_base):
-        raise ValueError("A valid Home Assistant ingress panel path is required.")
+    ingress_base = validate_ingress_base(ingress_base)
     image_url = validate_local_image_url(image_url)
     call_url = f"{ingress_base}?notification_ref={reference}"
     payload = {

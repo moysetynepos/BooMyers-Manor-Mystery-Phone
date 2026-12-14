@@ -24,7 +24,7 @@ class SupervisorDiscoveryTests(unittest.TestCase):
         self.assertTrue(result["available"])
         self.assertEqual(
             result["ingress_base"],
-            "/hassio/ingress/7a3f9c1b_boomyers_mystery_phone/",
+            "/7a3f9c1b_boomyers_mystery_phone",
         )
         request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "http://supervisor/addons/self/info")
@@ -177,6 +177,32 @@ class SupervisorNotificationTests(unittest.TestCase):
         self.assertNotIn("image", data)
         self.assertNotIn("adventure", json.dumps(payload).lower())
 
+    def test_fixed_panel_paths_are_normalized_and_legacy_paths_are_preserved(self):
+        reference = "a" * 43
+        paths = (
+            ("/7a3f9c1b_boomyers_mystery_phone", "/7a3f9c1b_boomyers_mystery_phone"),
+            ("/7a3f9c1b_boomyers_mystery_phone/", "/7a3f9c1b_boomyers_mystery_phone"),
+            ("/app/boomyers", "/app/boomyers"),
+            ("/app/boomyers/", "/app/boomyers"),
+            (
+                "/hassio/ingress/boomyers/",
+                "/hassio/ingress/boomyers/",
+            ),
+        )
+        for path, expected in paths:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    supervisor_notifications.validate_ingress_base(path),
+                    expected,
+                )
+                payload = supervisor_notifications.special_notification_payload(
+                    reference, ingress_base=path
+                )
+                self.assertEqual(
+                    payload["data"]["clickAction"],
+                    f"{expected}?notification_ref={reference}",
+                )
+
     def test_local_image_path_is_optional_and_strictly_validated(self):
         for path in (
             "/local/boomyers-emblem.png",
@@ -206,8 +232,13 @@ class SupervisorNotificationTests(unittest.TestCase):
         for reference, base in (
             ("short", supervisor_notifications.DEFAULT_INGRESS_BASE),
             ("a" * 43, "https://example.test/"),
+            ("a" * 43, "http://example.test/"),
             ("a" * 43, "/api/hassio_ingress/session-token/"),
             ("a" * 43, "/hassio/ingress/boomyers/?unsafe=1"),
+            ("a" * 43, "/panel#fragment"),
+            ("a" * 43, "/panel with-space"),
+            ("a" * 43, "/panel/../other"),
+            ("a" * 43, "/.."),
         ):
             with self.subTest(reference=reference, base=base):
                 with self.assertRaises(ValueError):

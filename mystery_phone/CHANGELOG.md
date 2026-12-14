@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.48
+
+- Fix Android incoming-call links for modern Home Assistant sidebar panels and open pending calls on the Answer / Decline screen.
+
 ## 0.1.47
 
 - Polish Android incoming-call notifications, mobile dispatch shortcuts, downloads, and Guest Lockdown controls.

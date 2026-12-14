@@ -186,12 +186,33 @@
   let specialLiveLock = true;
   let specialLiveLockTitle = "BooMyers Manor Exchange";
   let specialLiveLockExpiry = defaultGuestLockExpiry();
-  let specialIngressBase = (() => {
-    const match = window.location.pathname.match(
-      /^\/hassio\/ingress\/[a-z0-9][a-z0-9_-]{1,63}\/?/,
+  function normalizeIngressBase(path) {
+    if (typeof path !== "string" || path.includes("..")) return null;
+    const legacy = path.match(
+      /^\/hassio\/ingress\/([A-Za-z0-9_.-]{1,120})\/$/,
     );
-    return match ? `${match[0].replace(/\/?$/, "/")}` : "";
-  })();
+    if (legacy && legacy[1] !== ".") return path;
+    const appPanel = path.match(/^\/app\/([A-Za-z0-9_.-]{1,120})\/?$/);
+    if (appPanel && appPanel[1] !== ".") return `/app/${appPanel[1]}`;
+    const panel = path.match(/^\/([A-Za-z0-9_.-]{1,120})\/?$/);
+    if (panel && panel[1] !== ".") return `/${panel[1]}`;
+    return null;
+  }
+  function detectIngressBase() {
+    const paths = [];
+    try {
+      paths.push(window.parent.location.pathname);
+    } catch {
+      // Fall back to the path visible inside the panel frame.
+    }
+    paths.push(window.location.pathname);
+    for (const path of paths) {
+      const base = normalizeIngressBase(path);
+      if (base) return base;
+    }
+    return "";
+  }
+  let specialIngressBase = detectIngressBase();
   let specialCallImageUrl = "";
   let specialCallImageLoaded = false;
   let specialPanelInfoLoaded = false;
@@ -966,11 +987,6 @@
     if (!specialCallImageLoaded) {
       specialCallImageUrl = state.owner_mobile_notification_image_url || "";
       specialCallImageLoaded = true;
-    }
-    if (pendingDelivery?.status === "visual_pending"
-      && ["special_ring_test", "tutorial_only", "live_special"].includes(pendingDelivery.purpose)) {
-      currentPage = "incoming";
-      window.history.replaceState({ page: "incoming" }, "", "#incoming");
     }
     return state;
   }
@@ -1821,6 +1837,7 @@
   }
 
   async function render() {
+    const initialLoad = state === null;
     app.replaceChildren();
     const page = currentPageFromHash();
     const enteringChristmas = (
@@ -1859,6 +1876,15 @@
         },
       );
       return;
+    }
+    if (
+      initialLoad
+      && (window.location.hash === "" || window.location.hash === "#dashboard")
+      && state?.current_delivery?.status === "visual_pending"
+    ) {
+      currentPage = "incoming";
+      lastRenderedPage = "incoming";
+      window.history.replaceState({ page: "incoming" }, "", "#incoming");
     }
     if (enteringChristmas && christmasPackageChoice) {
       if (!busy) {
@@ -7190,10 +7216,12 @@
       );
       return;
     }
-    if (!/^\/hassio\/ingress\/[a-z0-9][a-z0-9_-]{1,63}\/$/.test(specialIngressBase)) {
-      notify("The panel path is not valid. What to do next: Enter the fixed BooMyers ingress panel path ending in a slash.", "warning", true);
+    const normalizedIngressBase = normalizeIngressBase(specialIngressBase);
+    if (!normalizedIngressBase) {
+      notify("The panel path is not valid. What to do next: Enter a fixed Home Assistant panel path such as /<addon_slug>, not a temporary session link.", "warning", true);
       return;
     }
+    specialIngressBase = normalizedIngressBase;
     if (specialCallImageUrl && !/^\/local\/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)$/i.test(specialCallImageUrl)) {
       notify("The emblem path is not valid. What to do next: Use a Home Assistant /local image path ending in PNG, JPG, JPEG, or WEBP.", "warning", true);
       return;
@@ -7712,9 +7740,10 @@
     emblemInput.addEventListener("input", () => { specialCallImageUrl = emblemInput.value.trim(); });
     ingressOptions.append(
       node("summary", "", "Mobile link settings"),
-      node("p", "muted-copy", "Only change this if your Home Assistant panel uses a different fixed ingress path. Never enter a temporary session link."),
+      node("p", "muted-copy", "Use the fixed Home Assistant panel path shown in your address bar. Never enter a temporary session link."),
       ingressLabel,
       ingressInput,
+      node("p", "muted-copy", "Modern Home Assistant uses /<addon_slug> for the BooMyers sidebar panel."),
       emblemLabel,
       emblemInput,
       node("p", "muted-copy", "Copy the emblem to /config/www/boomyers-emblem.png and enter /local/boomyers-emblem.png to show it in Android notifications."),
