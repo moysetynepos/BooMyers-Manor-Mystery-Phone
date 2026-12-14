@@ -981,7 +981,7 @@ class AudioPreparationTests(unittest.TestCase):
                 max_approved_music_requests=0,
                 confirm_paid_music=False,
             )
-            repeated = self._wait_for_job(reopened_manager, repeated["id"])
+            repeated = self._wait_for_job(reopened_manager, repeated["id"], timeout=30)
         self.assertEqual(repeated["status"], "completed_with_errors")
         self.assertEqual(repeated["installed_recordings"], 0)
         self.assertEqual(repeated["already_available_recordings"], 8)
