@@ -1720,6 +1720,7 @@ class BatchProducer:
         self.disk_usage = disk_usage
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
         self._lock = threading.RLock()
+        self._checkpoint_lock = threading.RLock()
         self._worker = None
         self._audition_lock = threading.RLock()
         self._audition_worker = None
@@ -7081,7 +7082,9 @@ class BatchProducer:
             return None
         for path in self._job_paths(job_id):
             try:
-                job = json.loads(path.read_text(encoding="utf-8"))
+                with self._checkpoint_lock:
+                    content = path.read_text(encoding="utf-8")
+                job = json.loads(content)
                 return self._public_job(job)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
@@ -8236,7 +8239,9 @@ class BatchProducer:
             raise BatchProductionError("job_id_invalid", "The batch job identifier is invalid.")
         for path in self._job_paths(job_id):
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                with self._checkpoint_lock:
+                    content = path.read_text(encoding="utf-8")
+                return json.loads(content)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
         raise BatchProductionError("job_unavailable", "The batch job is unavailable.") from None
@@ -8285,11 +8290,12 @@ class BatchProducer:
         return descriptor
 
     def _save_job(self, job):
-        job["updated_at"] = time.time()
-        _atomic_write(
-            self.jobs_root / f"{job['job_id']}.json",
-            _canonical_json(job),
-        )
+        with self._checkpoint_lock:
+            job["updated_at"] = time.time()
+            _atomic_write(
+                self.jobs_root / f"{job['job_id']}.json",
+                _canonical_json(job),
+            )
 
     def _recover_orphans(self):
         if not self._acquire_process_lock():
