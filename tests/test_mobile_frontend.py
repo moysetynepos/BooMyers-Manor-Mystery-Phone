@@ -23,6 +23,15 @@ ARCHIVE_HTML = (ROOT / "mystery_phone" / "audio_library.html").read_text(
 ARCHIVE_JAVASCRIPT = (ROOT / "mystery_phone" / "audio_library.js").read_text(
     encoding="utf-8"
 )
+GUEST_HTML = (ROOT / "mystery_phone" / "special-guest.html").read_text(
+    encoding="utf-8"
+)
+GUEST_JAVASCRIPT = (ROOT / "mystery_phone" / "special-guest.js").read_text(
+    encoding="utf-8"
+)
+GUEST_STYLESHEET = (ROOT / "mystery_phone" / "special-guest.css").read_text(
+    encoding="utf-8"
+)
 
 
 def _function_source(name):
@@ -55,7 +64,398 @@ def _archive_function_source(name):
     return ARCHIVE_JAVASCRIPT[start.start():end]
 
 
+def _guest_function_source(name):
+    start = re.search(
+        rf"(?m)^  (?:async )?function {re.escape(name)}\(",
+        GUEST_JAVASCRIPT,
+    )
+    if not start:
+        raise AssertionError(f"Could not find private-call function {name}.")
+    following = re.search(
+        r"(?m)^  (?:async )?function [A-Za-z_$][\w$]*\(",
+        GUEST_JAVASCRIPT[start.end():],
+    )
+    end = start.end() + following.start() if following else len(GUEST_JAVASCRIPT)
+    return GUEST_JAVASCRIPT[start.start():end]
+
+
 class MobileFrontendTests(unittest.TestCase):
+    def test_ring_test_has_no_story_audio_and_guest_screen_has_no_catalogue(self):
+        answer = _function_source("answerIncomingDelivery")
+        self.assertIn("isRingOnlyTest(pendingDelivery)", answer)
+        ring_branch = answer.split("if (isRingOnlyTest(pendingDelivery))", 1)[1]
+        self.assertIn("setAudioSource(null)", ring_branch.split("return;", 1)[0])
+        load_state = _function_source("loadState")
+        self.assertIn('pendingDelivery?.status === "visual_pending"', load_state)
+        self.assertIn('"special_ring_test"', load_state)
+        self.assertIn('if (!audio.paused) audio.pause()', _function_source("setAudioSource"))
+        self.assertIn("Ring & call screen test succeeded", _function_source("renderIncoming"))
+        self.assertIn("No story audio was played.", _function_source("renderIncoming"))
+        self.assertRegex(
+            JAVASCRIPT,
+            r'reportActionRow\(\s*button\(\s*"Download Ring Test Report"',
+        )
+
+        self.assertNotRegex(GUEST_HTML, r"<\s*select\b")
+        self.assertNotRegex(GUEST_JAVASCRIPT, r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(")
+        self.assertIn("dialog:not([open]) { display: none; }", GUEST_STYLESHEET)
+        self.assertRegex(GUEST_STYLESHEET, r"\.application-dialog\[open\]\s*\{\s*display:\s*flex")
+        for forbidden in ("adventure", "catalogue", "archive"):
+            self.assertNotIn(forbidden, GUEST_HTML.lower())
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for private-call player tests.")
+    def test_private_call_player_preserves_playback_and_lock_expiry(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+(async () => {
+const audio = {
+  paused: false, ended: false, currentTime: 9, src: "old-audio",
+  loads: 0, plays: 0,
+  load() { this.loads += 1; },
+  play() { this.plays += 1; return Promise.resolve(); },
+};
+const callAudioElement = audio;
+const audioPanel = { hidden: false };
+const title = { textContent: "" };
+const status = { textContent: "" };
+const nextStep = { textContent: "" };
+const progress = { textContent: "" };
+const previewEnd = { hidden: false };
+const completionMessage = { hidden: true };
+const panels = {
+  "#waiting-view": { hidden: false },
+  "#incoming-view": { hidden: false },
+  "#active-view": { hidden: false },
+  "#completion-view": { hidden: false },
+};
+const controls = new Map();
+const keypadButtons = [{ disabled: false }, { disabled: false }];
+const keypad = { querySelectorAll: () => keypadButtons };
+const timers = [];
+let reloads = 0;
+let playbackEvents = 0;
+const context = {
+  audio, audioPanel, title, status, nextStep, progress, previewEnd,
+  completionMessage, keypad, busy: false, audioSource: "old-audio",
+  completionAudioComplete: false, playbackCompletionPending: false,
+  chainedHandoffPending: false, reloadAfterAudio: false,
+  ringRestartTimer: null, ringStartPending: false, ringSource: "",
+  call: { status: "active" },
+  waitingView: panels["#waiting-view"],
+  incomingView: panels["#incoming-view"],
+  activeView: panels["#active-view"],
+  completionView: panels["#completion-view"],
+  window: {
+    location: { reload() { reloads += 1; } },
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+    clearTimeout() {},
+  },
+  document: {
+    querySelector(selector) {
+      if (panels[selector]) return panels[selector];
+      if (!controls.has(selector)) controls.set(selector, { hidden: false, disabled: false });
+      return controls.get(selector);
+    },
+  },
+  show(view) {
+    panels["#waiting-view"].hidden = view !== "waiting";
+    panels["#incoming-view"].hidden = view !== "incoming";
+    panels["#active-view"].hidden = view !== "active";
+    panels["#completion-view"].hidden = view !== "completion";
+  },
+  showNotice(text) { context.notice = text; },
+  startRingtone() { context.ringtoneStarts = (context.ringtoneStarts || 0) + 1; },
+  stopRingtone() {},
+  recordPlayback() { playbackEvents += 1; },
+  fetch: async () => ({ status: 409 }),
+};
+vm.createContext(context);
+vm.runInContext(
+  __FUNCTIONS__,
+  context,
+  { timeout: 1000 },
+);
+context.render({
+  status: "active",
+  call: { audio_url: "new-audio", stage_number: 1, stage_count: 2, lives_left: 3 },
+});
+assert.equal(audio.src, "old-audio");
+assert.equal(audio.loads, 0);
+assert.equal(context.audioPanel.hidden, false);
+
+audio.paused = true;
+context.render({
+  status: "paused",
+  call: { audio_url: "new-audio", stage_number: 1, stage_count: 2, lives_left: 3 },
+});
+assert.equal(audio.src, "new-audio");
+assert.equal(audio.loads, 1);
+assert.equal(controls.get("#clear-answer").disabled, true);
+assert.equal(controls.get("#submit-answer").disabled, true);
+assert.equal(controls.get("#replay-call").disabled, true);
+assert.equal(controls.get("#hint-call").disabled, true);
+assert.equal(controls.get("#recap-call").disabled, true);
+assert.ok(keypadButtons.every((button) => button.disabled));
+assert.equal(controls.get("#resume-call").disabled, false);
+
+audio.currentTime = 14;
+context.setCallAudio("new-audio", true);
+assert.equal(audio.currentTime, 0);
+assert.equal(audio.plays, 1);
+
+context.render({ status: "completion", call: { audio_url: "ending-audio" } });
+assert.equal(context.completionMessage.hidden, true);
+assert.equal(context.audioPanel.hidden, false);
+audio.ended = true;
+context.completionAudioComplete = true;
+context.render({ status: "completion", call: { audio_url: "ending-audio" } });
+assert.equal(context.completionMessage.hidden, false);
+audio.paused = false;
+audio.ended = false;
+context.playbackCompletionPending = true;
+context.chainedHandoffPending = true;
+context.render({ status: "completion", call: { audio_url: "ending-audio" } });
+assert.equal(nextStep.textContent, "What to do next: Keep listening until the call finishes.");
+context.playbackCompletionPending = false;
+context.chainedHandoffPending = false;
+
+context.notice = "Keep this warning";
+context.render({ status: "incoming", call: {} });
+assert.equal(context.notice, "Keep this warning");
+audio.paused = false;
+audio.ended = false;
+await context.refresh();
+assert.equal(context.reloadAfterAudio, true);
+assert.equal(reloads, 0);
+context.handleCallAudioEnded();
+assert.equal(reloads, 1);
+assert.equal(playbackEvents, 0);
+
+context.call = { status: "incoming" };
+context.handleRingtoneEnded();
+context.handleRingtoneEnded();
+assert.equal(timers.length, 1);
+assert.equal(timers[0].delay, 1700);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        functions = "\n".join(
+            _guest_function_source(name)
+            for name in (
+                "setCallAudio",
+                "setPuzzleControlsEnabled",
+                "render",
+                "refresh",
+                "handleCallAudioEnded",
+                "handleRingtoneEnded",
+            )
+        )
+        source = source.replace("__FUNCTIONS__", json.dumps(functions))
+        with tempfile.TemporaryDirectory(prefix="boomyers-private-player-") as directory:
+            script_path = Path(directory) / "private-player-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for private-call player tests.")
+    def test_paused_guest_call_allows_resume_only(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+(async () => {
+const requests = [];
+const context = {
+  busy: false,
+  call: { status: "paused", call: { state_version: "paused-state" } },
+  request: async (path, body) => {
+    requests.push({ path, body });
+    return { audio_url: "api/boomyers/audio/0123456789abcdef0123456789abcdef" };
+  },
+  actionId: () => "abcdef0123456789abcdef0123456789",
+  setCallAudio() {},
+  refresh: async () => {},
+  render() {},
+  showNotice() {},
+};
+vm.createContext(context);
+vm.runInContext(__FUNCTION__, context, { timeout: 1000 });
+await context.performAction("hint");
+await context.performAction("answer", { answer: "1234" });
+assert.equal(requests.length, 0);
+await context.performAction("resume");
+assert.equal(requests.length, 1);
+assert.equal(requests[0].path, "api/boomyers/guest-action");
+assert.equal(requests[0].body.action, "resume");
+assert.equal(requests[0].body.state_version, "paused-state");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace(
+            "__FUNCTION__", json.dumps(_guest_function_source("performAction"))
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-paused-actions-") as directory:
+            script_path = Path(directory) / "paused-actions-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for private-call player tests.")
+    def test_private_call_notices_persist_and_completed_playback_can_retry(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const { URL } = require("node:url");
+(async () => {
+const token = "0123456789abcdef0123456789abcdef";
+const notice = { hidden: true, textContent: "" };
+const timers = [];
+let requestCount = 0;
+const context = {
+  callNotice: notice,
+  noticeTimer: null,
+  completedPlaybackTokens: new Set(),
+  URL,
+  audioSource: `api/boomyers/audio/${token}`,
+  call: { status: "completion" },
+  playbackCompletionPending: false,
+  chainedHandoffPending: false,
+  reloadAfterAudio: false,
+  window: {
+    location: { href: "https://example.test/hassio/ingress/addon/" },
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+    clearTimeout() {},
+  },
+  request: async () => {
+    requestCount += 1;
+    if (requestCount === 1) throw new Error("temporary network issue");
+    return { chained_handoff: false };
+  },
+  refresh: async () => {},
+  showNotice(text) { context.lastNotice = text; },
+  setCallAudio() {},
+};
+vm.createContext(context);
+vm.runInContext(__FUNCTIONS__, context, { timeout: 1000 });
+context.showNotice("Tap Play above to listen.", true);
+assert.equal(notice.hidden, false);
+assert.equal(context.noticeTimer, null);
+assert.equal(timers.length, 0);
+context.clearNotice();
+assert.equal(notice.hidden, true);
+
+await context.recordPlayback("completed");
+assert.equal(context.completedPlaybackTokens.has(token), false);
+await context.recordPlayback("completed");
+assert.equal(context.completedPlaybackTokens.has(token), true);
+assert.equal(requestCount, 2);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        record_playback = _guest_function_source("recordPlayback").split(
+            '\n  document.querySelector("#answer-call")', 1
+        )[0]
+        functions = "\n".join((
+            _guest_function_source("showNotice"),
+            _guest_function_source("clearNotice"),
+            record_playback,
+        ))
+        source = source.replace("__FUNCTIONS__", json.dumps(functions))
+        with tempfile.TemporaryDirectory(prefix="boomyers-playback-retry-") as directory:
+            script_path = Path(directory) / "playback-retry-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_private_call_audio_is_outside_active_view_and_ring_gap_is_not_looped(self):
+        audio_panel = re.search(
+            r'<section id="audio-panel".*?</section>',
+            GUEST_HTML,
+            re.DOTALL,
+        )
+        active_view = GUEST_HTML.index('<section id="active-view"')
+        self.assertIsNotNone(audio_panel)
+        self.assertLess(audio_panel.start(), active_view)
+        self.assertNotRegex(GUEST_HTML, r'<audio[^>]*id="ringtone"[^>]*\bloop\b')
+        self.assertIn('audio.addEventListener("ended", handleCallAudioEnded)', GUEST_JAVASCRIPT)
+        self.assertIn("window.setTimeout(() => {", _guest_function_source("handleRingtoneEnded"))
+        self.assertIn("}, 1700);", _guest_function_source("handleRingtoneEnded"))
+
+    def test_special_dispatch_choices_and_owner_copy_are_fresh_and_safe(self):
+        choose_package = _function_source("chooseSpecialPackage")
+        self.assertIn(
+            'await api("api/boomyers/special-dispatch/adventures")',
+            choose_package,
+        )
+        self.assertIn("item.status || \"Active special\"", _function_source("specialPackageLabel"))
+        dispatch = _function_source("sendSpecialRingTest")
+        self.assertIn("Number.isFinite(unlockDate.getTime())", dispatch)
+        self.assertIn(
+            "Choose a different package for the lead-in tutorial and the main call.",
+            dispatch,
+        )
+        self.assertIn(
+            'specialLiveLockTitle.trim()\n            || "BooMyers Manor Exchange"',
+            dispatch,
+        )
+        self.assertIn(
+            'return "No lead-in (optional)"',
+            _function_source("specialPackageLabel"),
+        )
+        guest_lock_controls = _function_source("renderGuestLockControls")
+        self.assertIn(
+            'titleInput.value.trim() || "BooMyers Manor Exchange"',
+            guest_lock_controls,
+        )
+        self.assertIn("Number.isFinite(unlockDate.getTime())", guest_lock_controls)
+        self.assertIn('card("Special call mobile dispatch", null)', JAVASCRIPT)
+        self.assertIn(
+            "The special call was declined. What to do next:",
+            _function_source("declineIncomingDelivery"),
+        )
+        self.assertRegex(
+            JAVASCRIPT,
+            r'reportActionRow\(\s*button\(\s*"Download Ring Test Report"',
+        )
+        answer_actions = GUEST_HTML.split(
+            '<div class="answer-actions">', 1
+        )[1].split("</div>", 1)[0]
+        self.assertLess(
+            answer_actions.index('id="clear-answer"'),
+            answer_actions.index('id="submit-answer"'),
+        )
+        self.assertIn('audio.addEventListener("play", () => {\n    clearNotice();', GUEST_JAVASCRIPT)
+
     def test_sound_archive_is_compact_and_uses_safe_custom_controls(self):
         self.assertIn("Browse recordings", ARCHIVE_HTML)
         self.assertIn("More filters", ARCHIVE_HTML)

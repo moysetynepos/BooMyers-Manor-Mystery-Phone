@@ -155,6 +155,27 @@ def load_options(options_path=OPTIONS_PATH):
             "Speech request interval must be from 0 to 30 seconds."
         )
     options["silent_test_mode"] = False
+    options.setdefault("owner_ha_usernames", [])
+    if (
+        not isinstance(options["owner_ha_usernames"], list)
+        or len(options["owner_ha_usernames"]) > 32
+        or any(
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > 200
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            for name in options["owner_ha_usernames"]
+        )
+    ):
+        raise RuntimeError("Owner Home Assistant usernames must be a list of names.")
+    options.setdefault("guest_lock_owner_pin", "")
+    if options["guest_lock_owner_pin"] is None:
+        options["guest_lock_owner_pin"] = ""
+    if (
+        not isinstance(options["guest_lock_owner_pin"], str)
+        or len(options["guest_lock_owner_pin"]) > 128
+    ):
+        raise RuntimeError("The guest lock owner PIN must be text of at most 128 characters.")
     for name in (
         "owner_mobile_notification_service",
         "owner_mobile_notification_target",
@@ -163,6 +184,22 @@ def load_options(options_path=OPTIONS_PATH):
         options.setdefault(name, "")
         if not isinstance(options[name], str):
             raise RuntimeError(f"{name} must be a string.")
+    options.setdefault("owner_mobile_notification_image_url", "")
+    emblem_url = options["owner_mobile_notification_image_url"]
+    if not isinstance(emblem_url, str) or (
+        emblem_url
+        and (
+            not re.fullmatch(
+                r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)",
+                emblem_url,
+                re.IGNORECASE,
+            )
+            or any(part in {".", ".."} for part in emblem_url.split("/"))
+        )
+    ):
+        raise RuntimeError(
+            "The Android notification emblem must be a valid /local image path."
+        )
     options.setdefault("physical_telephone_extension", "8000")
     options.setdefault("linphone_extension", "")
     physical_extension = options["physical_telephone_extension"]
@@ -409,6 +446,19 @@ def recover_interrupted_delivery_work():
     if DELIVERY_COORDINATOR:
         DELIVERY_COORDINATOR.cancel_all()
     for attempt in DELIVERY_JOURNAL.recover_after_restart():
+        if attempt.get("purpose") == "special_ring_test":
+            application = getattr(AUDIO_MANAGEMENT_SERVER, "mobile_application", None)
+            result = dict(attempt.get("special_notification_result") or {})
+            clear = attempt.get("special_notification_clear")
+            if isinstance(clear, dict):
+                result["notification_clear"] = clear.get("status")
+                result["notification_clear_diagnostic"] = clear.get("diagnostic")
+            if application is None or not application._record_special_ring_test_report(
+                "cancelled_after_restart", result=result
+            ):
+                LOG.error(
+                    "Interrupted special ring test report could not be saved stage=restart_recovery."
+                )
         if attempt.get("transition_id") and engine.gameplay_delivery_is_current(
             attempt
         ) and engine.gameplay_delivery_attempt_is_current(

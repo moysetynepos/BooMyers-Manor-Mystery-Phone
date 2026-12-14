@@ -1,6 +1,7 @@
 """Versioned, provider-independent prepared-adventure packages and registry."""
 
 from contextlib import contextmanager
+import copy
 import hashlib
 import hmac
 import json
@@ -2749,6 +2750,106 @@ class PreparedAdventureStore:
                 "played": bool(record.get("played_at")),
                 "cover_available": isinstance(adventure.get("cover_art"), str),
             })
+        return result
+
+    def active_special_selection(self, adventure_id, revision=None):
+        """Return an explicitly active special with its separate readiness gates."""
+        if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
+            return None
+        registry = self._read_registry()
+        record = registry["adventures"].get(adventure_id)
+        if (
+            not isinstance(record, dict)
+            or record.get("event_kind") != "special"
+            or record.get("enabled") is not True
+        ):
+            return None
+        active_revision = record.get("active_revision")
+        if revision is None:
+            revision = active_revision
+        if type(revision) is not int or revision < 1 or revision != active_revision:
+            return None
+        revision_info = record.get("revisions", {}).get(str(revision))
+        if (
+            not isinstance(revision_info, dict)
+            or revision_info.get("validation_status") != "ready"
+            or revision_info.get("publication_status") != "published"
+            or revision_info.get("enabled") is not True
+        ):
+            return None
+        _, _, adventure = self._read_installed_adventure(
+            adventure_id, revision, revision_info
+        )
+        metadata = adventure.get("metadata")
+        if (
+            not isinstance(metadata, dict)
+            or adventure.get("event_kind") != "special"
+            or adventure.get("adventure_id") != adventure_id
+            or adventure.get("revision") != revision
+            or metadata.get("title") != record.get("title")
+            or metadata.get("description") != record.get("description")
+            or metadata.get("theme_id") != record.get("theme_id")
+            or metadata.get("difficulty") != record.get("difficulty")
+        ):
+            raise PreparedAdventureError(
+                "published_metadata_mismatch",
+                "The active special revision does not match its registry identity.",
+                adventure_id=adventure_id,
+                revision=revision,
+                stage="special_revision_integrity",
+                retry_possible=False,
+                next_action="Preserve the active revision and restore a matching validated package from backup.",
+            )
+        if _is_christmas_special(adventure, record):
+            control_state = self._read_christmas_state()
+            if (
+                control_state.get("armed_adventure_id") != adventure_id
+                or control_state.get("armed_revision") != revision
+            ):
+                return None
+            checks, _, _ = self._christmas_package_checks(
+                registry,
+                control_state,
+                adventure_id,
+                revision,
+                None,
+                None,
+            )
+            if not all(
+                checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
+            ):
+                return None
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
+        if not isinstance(profile, dict) or not profile.get("selectable"):
+            return None
+        return {
+            "adventure_id": adventure_id,
+            "revision": revision,
+            "title": metadata["title"],
+            "theme_id": metadata["theme_id"],
+            "theme_name": profile["display_name"],
+            "difficulty": metadata["difficulty"],
+            "case": copy.deepcopy(adventure.get("case")),
+        }
+
+    def active_special_adventures(self):
+        """List only explicitly active specials; ordinary menus remain unchanged."""
+        registry = self._read_registry()
+        result = []
+        for adventure_id, record in sorted(registry["adventures"].items()):
+            if not isinstance(record, dict) or record.get("event_kind") != "special":
+                continue
+            selection = self.active_special_selection(adventure_id)
+            if selection is None:
+                continue
+            result.append({
+                key: selection[key]
+                for key in ("adventure_id", "revision", "title", "difficulty")
+            } | {"status": "Active special"})
         return result
 
     def public_puzzle_history(self):

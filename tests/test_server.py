@@ -1577,6 +1577,28 @@ class MysteryPhoneServerTests(unittest.TestCase):
         server.DELIVERY_COORDINATOR.consider.assert_not_called()
         ready_webhook.assert_not_called()
 
+    def test_restart_reports_uncertain_special_ring_without_sending_again(self):
+        job_id, attempt_id = "123456789012", "a" * 32
+        server.DELIVERY_JOURNAL.reserve_visual_delivery(
+            job_id, attempt_id, request_id="b" * 32, action="start",
+            expected_state_version="c" * 32, purpose="special_ring_test",
+            notification_service="notify.mobile_app_example",
+            notification_target="owner",
+        )
+        server.DELIVERY_JOURNAL.set_notification_reference(job_id, attempt_id, "d" * 64)
+        application = Mock()
+        application._record_special_ring_test_report.return_value = True
+        with patch.object(server, "AUDIO_MANAGEMENT_SERVER", Mock(mobile_application=application)):
+            with patch.object(server, "send_ready_webhook") as ready_webhook:
+                server.recover_interrupted_delivery_work()
+        recovered = server.DELIVERY_JOURNAL.get(job_id)
+        self.assertEqual(recovered["status"], "cancelled")
+        self.assertEqual(recovered["mobile_notification_request_status"], "uncertain")
+        application._record_special_ring_test_report.assert_called_once_with(
+            "cancelled_after_restart", result=recovered["special_notification_result"]
+        )
+        ready_webhook.assert_not_called()
+
     def test_audio_cleanup_keeps_recent_files_latest_recording_and_queued_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
             old_path = Path(directory) / "111111111111.wav"

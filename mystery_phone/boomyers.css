@@ -744,6 +744,7 @@ a { color: var(--brass-highlight); }
 }
 .incoming-call-panel { display: grid; width: min(100%, 560px); gap: 10px; margin-inline: auto; text-align: center; }
 .incoming-call-mark { display: grid; width: 76px; height: 76px; place-items: center; margin-inline: auto; border: 1px solid var(--brass); border-radius: 50%; background: #332719; color: var(--brass-highlight); }
+.incoming-call-emblem { width: 74px; height: 74px; border-radius: 50%; object-fit: cover; }
 .incoming-call-title { margin: 0; font: 700 25px/1.2 Georgia, "Times New Roman", serif; }
 .ringtone-status { min-height: 24px; margin: 0; color: var(--text-secondary); font-size: 13px; }
 .incoming-call-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }

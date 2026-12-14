@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 import wave
@@ -22,6 +23,7 @@ from mystery_phone import (
     audio_collections,
     audio_library,
     audio_mixer,
+    batch_producer,
     engine,
     prepared_adventures,
 )
@@ -260,6 +262,53 @@ class BatchProducerTests(unittest.TestCase):
                 _atomic_replace("temporary", "destination")
         self.assertEqual(replace.call_count, 6)
         self.assertEqual(sleep.call_count, 5)
+
+    def test_job_progress_waits_for_checkpoint_replacement(self):
+        job_id = "a" * 32
+        self.producer._save_job({"job_id": job_id, "status": "queued"})
+        original_write = batch_producer._atomic_write
+        original_read = Path.read_text
+        writing = threading.Event()
+        release = threading.Event()
+        reading = threading.Event()
+        finished = threading.Event()
+
+        def held_write(path, content):
+            writing.set()
+            if not release.wait(5):
+                raise TimeoutError("Checkpoint test did not release the writer.")
+            return original_write(path, content)
+
+        def windows_style_read(path, *args, **kwargs):
+            if writing.is_set() and not release.is_set():
+                error = PermissionError("Checkpoint is being replaced.")
+                error.winerror = 32
+                raise error
+            return original_read(path, *args, **kwargs)
+
+        def read_progress():
+            reading.set()
+            try:
+                return self.producer.get_job(job_id)
+            finally:
+                finished.set()
+
+        with (
+            patch.object(batch_producer, "_atomic_write", side_effect=held_write),
+            patch.object(Path, "read_text", autospec=True, side_effect=windows_style_read),
+            patch.object(self.producer, "_public_job", side_effect=lambda job: job),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            write = pool.submit(self.producer._save_job, {"job_id": job_id, "status": "completed"})
+            try:
+                self.assertTrue(writing.wait(5))
+                read = pool.submit(read_progress)
+                self.assertTrue(reading.wait(5))
+                self.assertFalse(finished.wait(.1))
+            finally:
+                release.set()
+            write.result(timeout=5)
+            self.assertEqual(read.result(timeout=5)["status"], "completed")
 
     def test_response_writes_close_cleanly_when_a_client_disconnects(self):
         class DisconnectedWriter:
@@ -1884,6 +1933,10 @@ class BatchProducerTests(unittest.TestCase):
                 "mystery_phone.batch_producer._atomic_replace",
                 wraps=_atomic_replace,
             ) as atomic_replace,
+            patch(
+                "mystery_phone.batch_producer.uuid.uuid4",
+                return_value=SimpleNamespace(hex="a" * 32),
+            ),
         ):
             queued = self.producer.start_job(plan["plan_hash"], mode="mock")
             job = self._wait(queued["job_id"])
@@ -5082,6 +5135,10 @@ class BatchProducerTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     status, body = request(
                         f"api/batch-production/jobs/{simulated['job_id']}/progress"
+                    )
+                    self.assertEqual(
+                        status, 200,
+                        f"Progress request returned HTTP {status}: {body.decode('utf-8', 'replace')}",
                     )
                     progress = json.loads(body)
                     if progress["status"] in {

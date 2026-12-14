@@ -524,6 +524,13 @@ def _offline_ringtone_metadata():
     }
 
 
+def is_builtin_ringtone(asset):
+    return (
+        asset.get("id") == "shared.ringtone.rotary_twin_bell"
+        and asset.get("owner_supplied") is False
+    )
+
+
 def _procedural_samples(asset_id):
     """Return small deterministic original sound effects, not commercial recordings."""
     sample_rate = 24000
@@ -2386,9 +2393,11 @@ class AudioLibrary:
         asset_id = "shared.ringtone.rotary_twin_bell"
         current = self.get_asset(asset_id)
         if (
-            current is None
-            or current.get("owner_supplied") is not False
-            or current.get("metadata_revision") != 1
+            current is not None
+            and (
+                current.get("owner_supplied") is not False
+                or current.get("metadata_revision") != 1
+            )
         ):
             return
         if __package__:
@@ -2396,6 +2405,14 @@ class AudioLibrary:
         else:
             from prepared_fixture import rotary_twin_bell_wav
         content = rotary_twin_bell_wav()
+        if current is None:
+            self.add_recording(
+                asset_id,
+                content,
+                "rotary-twin-bell.wav",
+                _offline_ringtone_metadata(),
+            )
+            return
         if current.get("content_sha256") == _sha256(content):
             return
         self.replace_recording(
@@ -3141,6 +3158,88 @@ class AudioLibrary:
         except OSError as error:
             raise AudioLibraryError("The recording is unavailable.") from error
 
+    def mobile_ringtone_wav(self):
+        """Build a bounded looping ringtone from the approved local bell."""
+        asset_id = "shared.ringtone.rotary_twin_bell"
+        with self._lock:
+            asset = self.get_asset(asset_id)
+            if (
+                not asset
+                or not self.is_revision_available(asset_id, asset.get("revision"))
+            ):
+                raise AudioLibraryError(
+                    "The enabled, approved twin-bell recording is unavailable."
+                )
+            master = self.read_audio(
+                asset_id, kind="master", revision=asset["revision"]
+            )
+            if hashlib.sha256(master).hexdigest() != asset["content_sha256"]:
+                raise AudioLibraryError("The twin-bell master no longer matches its saved revision.")
+            extension = Path(asset["file_reference"]).suffix.lower()
+            if extension not in SUPPORTED_EXTENSIONS:
+                raise AudioLibraryError("The twin-bell master has an unsupported format.")
+
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="mobile-ringtone-", dir=self.root / "temporary"
+            ) as directory:
+                master_path = Path(directory) / f"master{extension}"
+                telephone_path = Path(directory) / "telephone.wav"
+                master_path.write_bytes(master)
+                self._convert_telephone(master_path, telephone_path)
+                content = telephone_path.read_bytes()
+        except (EOFError, struct.error, wave.Error) as error:
+            raise AudioLibraryError(
+                "The twin-bell master could not be converted to a complete WAV file."
+            ) from error
+
+        try:
+            with wave.open(io.BytesIO(content), "rb") as source:
+                rate = source.getframerate()
+                count = source.getnframes()
+                if (
+                    source.getnchannels() != 1
+                    or source.getsampwidth() != 2
+                    or rate != TELEPHONE_FORMAT["sample_rate_hz"]
+                    or source.getcomptype() != "NONE"
+                    or not 1 <= count <= rate * 5
+                ):
+                    raise AudioLibraryError(
+                        "The twin-bell recording has an unsupported format or length."
+                    )
+                frames = source.readframes(count)
+            if len(frames) != count * 2:
+                raise AudioLibraryError("The twin-bell recording is incomplete.")
+            samples = struct.iter_unpack("<h", frames)
+            audible = [
+                index for index, (sample,) in enumerate(samples) if abs(sample) > 16
+            ]
+            if not audible:
+                raise AudioLibraryError("The twin-bell recording is silent.")
+            first = max(0, audible[0] - rate // 50)
+            last = min(count, audible[-1] + 1 + rate * 8 // 100)
+            cycle = frames[first * 2:last * 2] + b"\0\0" * (rate * 17 // 10)
+            cycles = max(1, round(18 * rate / (len(cycle) // 2)))
+            repeated = cycle * cycles
+            output = io.BytesIO()
+            with wave.open(output, "wb") as result:
+                result.setnchannels(1)
+                result.setsampwidth(2)
+                result.setframerate(rate)
+                result.writeframes(repeated)
+            content = output.getvalue()
+            with wave.open(io.BytesIO(content), "rb") as result:
+                if (
+                    result.getnframes() != len(repeated) // 2
+                    or result.readframes(result.getnframes()) != repeated
+                ):
+                    raise AudioLibraryError("The finished ringtone could not be verified.")
+            return content
+        except (EOFError, OSError, struct.error, wave.Error) as error:
+            raise AudioLibraryError(
+                "The twin-bell recording could not be read as a complete WAV file."
+            ) from error
+
     def _revision_for(self, asset, revision):
         if revision is None or revision == asset["revision"]:
             current = next(
@@ -3341,6 +3440,7 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if self._eligible(asset, theme_id, character_ids, interpretation_id)
+            and not is_builtin_ringtone(asset)
             and (
                 category_filter is None
                 or asset["category"] in category_filter
@@ -3514,6 +3614,7 @@ class AudioLibrary:
         candidates = [
             asset for asset in self.list_assets(include_disabled=False)
             if (category is None or asset["category"] == category)
+            and not is_builtin_ringtone(asset)
             and asset["category"] not in excluded_categories
             and asset["category"] not in {"puzzle_sound", "reusable_speech"}
             and self._has_valid_recording(asset)

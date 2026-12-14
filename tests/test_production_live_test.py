@@ -1,4 +1,6 @@
 import contextlib
+import copy
+from datetime import datetime
 import io
 import json
 import tempfile
@@ -30,6 +32,15 @@ def model_response(value, tokens):
             "totalTokenCount": sum(tokens),
         },
     }
+
+
+def report_spoiler_scan(report):
+    sanitized = copy.deepcopy(report)
+    for attempt in sanitized["request_attempts"]:
+        timestamp = attempt.pop("started_at")
+        if not isinstance(timestamp, str) or datetime.fromisoformat(timestamp).utcoffset() is None:
+            raise ValueError("A request timestamp must be timezone-aware ISO-8601.")
+    return json.dumps(sanitized, sort_keys=True)
 
 
 class ProductionLiveTestControls(unittest.TestCase):
@@ -208,7 +219,9 @@ class ProductionLiveTestControls(unittest.TestCase):
         responses[0]["candidates"][0]["content"]["parts"].insert(
             0, {"text": "private model thought", "thought": True}
         )
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory) / "artifacts"
+            directory.mkdir()
             with (
                 patch.object(
                     production_live_test,
@@ -295,11 +308,25 @@ class ProductionLiveTestControls(unittest.TestCase):
                     recovery_reference,
                     r"\Ageneration-recovery/[0-9a-f]{32}\.json\Z",
                 )
-            spoiler_scan = json.dumps(report_data, sort_keys=True)
+            spoiler_scan = report_spoiler_scan(report_data)
             for stage in case["stages"]:
                 self.assertNotIn(stage["answer"], spoiler_scan)
             self.assertNotIn("private-test-key", saved_report)
             self.assertNotIn(str(directory), saved_report)
+
+    def test_spoiler_scan_distinguishes_timestamps_from_real_answer_leaks(self):
+        report = {
+            "request_attempts": [{
+                "started_at": "2026-12-14T00:26:15.173020+00:00",
+            }],
+            "next_action": "Keep the local report.",
+        }
+        self.assertNotIn("3020", report_spoiler_scan(report))
+        report["next_action"] = "The answer is 3020."
+        self.assertIn("3020", report_spoiler_scan(report))
+        report["request_attempts"][0]["started_at"] = "3020"
+        with self.assertRaises(ValueError):
+            report_spoiler_scan(report)
 
     def test_delayed_provider_response_reports_active_stage_and_elapsed_time(self):
         case = valid_case()

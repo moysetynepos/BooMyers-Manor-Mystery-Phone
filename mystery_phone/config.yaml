@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.44"
+version: "0.1.45"
 slug: boomyers_mystery_phone
 description: Pick up the phone and solve atmospheric mysteries at BooMyers Manor
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -11,6 +11,7 @@ ingress_port: 8766
 panel_title: BooMyers
 panel_icon: mdi:phone-classic
 panel_admin: true
+homeassistant_api: true
 init: false
 startup: services
 boot: auto
@@ -54,6 +55,9 @@ options:
   owner_mobile_notification_service: ""
   owner_mobile_notification_target: ""
   partner_mobile_notification_service: ""
+  owner_mobile_notification_image_url: ""
+  owner_ha_usernames: []
+  guest_lock_owner_pin: ""
 schema:
   gemini_api_key: password
   elevenlabs_api_key: password?
@@ -88,3 +92,7 @@ schema:
   owner_mobile_notification_service: str
   owner_mobile_notification_target: str
   partner_mobile_notification_service: str
+  owner_mobile_notification_image_url: str
+  owner_ha_usernames:
+    - str
+  guest_lock_owner_pin: password?

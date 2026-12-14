@@ -5,6 +5,7 @@ from email.parser import BytesParser
 import csv
 import errno
 import hashlib
+import http.cookies
 import io
 import json
 import logging
@@ -24,7 +25,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
     from . import creative_resources
+    from . import mobile_interface
     from . import prepared_fixture
+    from . import special_event_lock
+    from . import supervisor_notifications
     from .mobile_interface import (
         APPLICATION_VERSION,
         BooMyersApplication,
@@ -73,7 +77,10 @@ if __package__:
     )
 else:
     import creative_resources
+    import mobile_interface
     import prepared_fixture
+    import special_event_lock
+    import supervisor_notifications
     from mobile_interface import (
         APPLICATION_VERSION,
         BooMyersApplication,
@@ -1498,6 +1505,18 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.library = library
         self.engine = engine
         self.options = options
+        self.special_event_lock = special_event_lock.SpecialEventLock(
+            Path(getattr(engine, "BASE_DIR", library.root.parent))
+            / "special_event_lock.json"
+        )
+        self.special_owner_sessions = special_event_lock.OwnerSessions()
+        try:
+            self.special_event_lock.state()
+        except special_event_lock.SpecialEventLockError as error:
+            LOG.error(
+                "Guest lock startup check failed stage=lock_state error_type=%s.",
+                type(error).__name__,
+            )
         self.max_upload_bytes = max_upload_bytes
         self.trusted_proxy_ip = trusted_proxy_ip
         self.enabled = options.get("audio_library_management_enabled", True)
@@ -1623,6 +1642,10 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
 class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     server_version = "BooMyersAudioLibrary/1"
 
+    def handle_one_request(self):
+        with self.server.special_event_lock.request_scope():
+            return super().handle_one_request()
+
     def setup(self):
         self.request.settimeout(MANAGEMENT_SOCKET_TIMEOUT_SECONDS)
         super().setup()
@@ -1689,6 +1712,25 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def _send_json(self, status, value):
         content = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, content, "application/json; charset=utf-8")
+
+    def _send_special_cookie_json(self, value, cookies):
+        content = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self._headers("application/json; charset=utf-8", len(content))
+        path = self.headers["X-Ingress-Path"].rstrip("/") + "/"
+        secure = (
+            "; Secure"
+            if self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+            == "https"
+            else ""
+        )
+        for name, token, lifetime in cookies:
+            self.send_header(
+                "Set-Cookie",
+                f"{name}={token}; Path={path}; Max-Age={lifetime}; HttpOnly; SameSite=Strict{secure}",
+            )
+        self.end_headers()
+        self._write_response_body(content)
 
     def _send_error(
         self,
@@ -1762,6 +1804,101 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
             self._send_error(403, "Cross-site management requests are not allowed.")
             return False
+        try:
+            lock_state = self.server.special_event_lock.state()
+        except special_event_lock.SpecialEventLockError as error:
+            LOG.error(
+                "Guest lock check failed stage=lock_state error_type=%s.",
+                type(error).__name__,
+            )
+            self._send_error(
+                503,
+                "The private-call screen could not be checked safely.",
+                code="guest_lock_unavailable",
+                next_action="Keep the saved files unchanged and ask the owner to check the add-on.",
+            )
+            return False
+        self._guest_lock_state = lock_state
+        self._owner_authorized = False
+        self._guest_locked = False
+        owners = self.server.options.get("owner_ha_usernames", [])
+        current_ha_username = self.headers.get("X-Remote-User-Name")
+        owner_names = {
+            name.strip().casefold()
+            for name in owners
+            if isinstance(name, str) and name.strip()
+        } if isinstance(owners, list) else set()
+        owner_by_name = bool(
+            isinstance(current_ha_username, str)
+            and current_ha_username.strip().casefold() in owner_names
+        )
+        self._owner_authorized = owner_by_name
+        if lock_state["active"]:
+            cookie = http.cookies.SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie", ""))
+            except http.cookies.CookieError:
+                cookie = http.cookies.SimpleCookie()
+            identity = self.headers.get("X-Remote-User-Id") or None
+            token = cookie.get("boomyers_owner")
+            owner_by_pin = self.server.special_owner_sessions.authorized(
+                token.value if token else None, lock_state["lock_id"], identity
+            )
+            self._owner_authorized = bool(owner_by_name or owner_by_pin)
+            preview = cookie.get("boomyers_guest_preview")
+            self._guest_locked = not self._owner_authorized or bool(
+                preview and preview.value == "1"
+            )
+            if self._guest_locked:
+                path = self._path()
+                guest_gets = {
+                    "/", "/index.html", "/special-guest.js", "/special-guest.css",
+                    "/special-call-emblem.png", "/favicon.ico",
+                    "/api/boomyers/guest-state",
+                    "/api/boomyers/guest-lock-state",
+                    "/api/boomyers/ringtone.wav",
+                }
+                guest_posts = {
+                    "/api/boomyers/guest-unlock",
+                    "/api/boomyers/guest-answer",
+                    "/api/boomyers/guest-action",
+                    "/api/boomyers/guest-playback-event",
+                }
+                if self._owner_authorized:
+                    guest_posts.add("/api/boomyers/guest-preview")
+                guest_audio = re.fullmatch(
+                    r"/api/boomyers/audio/([0-9a-f]{32})", path
+                )
+                if self.command == "GET" and guest_audio:
+                    application = self.server.mobile_application
+                    if (
+                        application is not None
+                        and application.guest_audio_token_allowed(
+                            guest_audio.group(1),
+                            lock_activated_at=lock_state.get("activated_at"),
+                        )
+                    ):
+                        return True
+                if (
+                    self.command == "GET" and path in guest_gets
+                    or self.command == "POST" and path in guest_posts
+                ):
+                    return True
+                if self.command == "GET" and not path.startswith("/api/"):
+                    self.send_response(303)
+                    self._headers("text/plain; charset=utf-8", 0)
+                    self.send_header(
+                        "Location", self.headers["X-Ingress-Path"].rstrip("/") + "/"
+                    )
+                    self.end_headers()
+                else:
+                    self._send_error(
+                        403,
+                        "This page is unavailable while the call is private.",
+                        code="guest_locked",
+                        next_action="Keep this screen open, or ask the owner for help.",
+                    )
+                return False
         return True
 
     def _path(self):
@@ -1891,11 +2028,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         usage_counts = self.server.lyria_presets._usage_counts()
         results = []
         for asset in self.server.library.list_assets():
-            if (
-                asset["id"] == "shared.ringtone.rotary_twin_bell"
-                and asset.get("owner_supplied") is False
-            ):
-                continue
             approval_status = asset.get("technical_metadata", {}).get(
                 "approval_status"
             )
@@ -2308,6 +2440,120 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def _serve_boomyers_get(self, path):
+        if path == "/api/boomyers/guest-state":
+            if not self._guest_lock_state["active"]:
+                return self._send_error(
+                    409,
+                    "The private-call screen is not active.",
+                    next_action="Refresh BooMyers to return to the usual screen.",
+                )
+            application = self.server.mobile_application
+            call = (
+                application.guest_call_state(
+                    lock_activated_at=self._guest_lock_state.get("activated_at")
+                )
+                if application is not None
+                else {"status": "waiting"}
+            )
+            return self._send_json(200, {
+                "title": self._guest_lock_state["title"],
+                "status": call.get("status", "waiting"),
+                "preview": self._guest_locked and self._owner_authorized,
+                "call": call,
+                "next_action": call.get(
+                    "next_action",
+                    "Keep this screen open while you wait for the call.",
+                ),
+            })
+        if path == "/api/boomyers/guest-lock-state":
+            if not self._owner_authorized:
+                return self._send_json(403, {
+                    "error": "Only an owner can view these private-call settings.",
+                    "next_action": "Add the exact Home Assistant login username shown here to the owner list, then reload BooMyers.",
+                    "current_ha_username": (
+                        self.headers.get("X-Remote-User-Name") or None
+                    ),
+                })
+            return self._send_json(200, {
+                "active": self._guest_lock_state["active"],
+                "title": self._guest_lock_state["title"],
+                "auto_unlock_at": self._guest_lock_state["auto_unlock_at"],
+                "active_session_only": self._guest_lock_state["active_session_only"],
+                "lock_id": self._guest_lock_state["lock_id"],
+            })
+        if path in {"/special-guest.js", "/special-guest.css"}:
+            asset_path = Path(__file__).with_name(path[1:])
+            content_type = (
+                "text/javascript; charset=utf-8"
+                if path.endswith(".js")
+                else "text/css; charset=utf-8"
+            )
+            return self._send_bytes(200, asset_path.read_bytes(), content_type)
+        if path == "/api/boomyers/mobile-notification-services":
+            return self._send_json(
+                200, supervisor_notifications.discover_mobile_services()
+            )
+        if path == "/api/boomyers/mobile-panel-info":
+            return self._send_json(
+                200, supervisor_notifications.discover_addon_ingress_base()
+            )
+        if path == "/api/boomyers/special-dispatch/adventures":
+            if not self._owner_authorized:
+                return self._send_error(
+                    403,
+                    "Only an owner can review special-call choices.",
+                    code="owner_access_required",
+                    next_action="Open BooMyers with an owner Home Assistant account.",
+                )
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                return self._send_json(
+                    200, {"adventures": application.special_dispatch_adventures()}
+                )
+            except mobile_interface.MobileInterfaceError as error:
+                return self._send_error(
+                    error.status,
+                    str(error),
+                    code=error.code,
+                    next_action=error.next_action,
+                )
+        if path == "/api/boomyers/mobile-call-emblem.png":
+            asset_path = Path(__file__).with_name("icon.png")
+            try:
+                content = asset_path.read_bytes()
+            except OSError as error:
+                LOG.warning(
+                    "Mobile call emblem could not be read stage=local_asset error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The call emblem could not be downloaded.",
+                    next_action="Restore the add-on image file and try the download again.",
+                )
+            return self._send_download(
+                content, "image/png", "boomyers-emblem.png"
+            )
+        if path == "/api/boomyers/special-ring-test/report":
+            report = Path(
+                getattr(self.server.engine, "BASE_DIR", self.server.library.root.parent)
+            ) / "test-results" / "special-mobile-dispatch" / "latest.txt"
+            try:
+                content = report.read_bytes()
+            except OSError:
+                return self._send_error(
+                    404,
+                    "The ring-test report is not available.",
+                    next_action="Run a ring test first, then download its report.",
+                )
+            return self._send_download(
+                content, "text/plain; charset=utf-8", "boomyers-special-ring-test.txt"
+            )
+        if path == "/special-call-emblem.png":
+            asset_path = Path(__file__).with_name("icon.png")
+            return self._send_bytes(200, asset_path.read_bytes(), "image/png")
         if path == "/favicon.ico":
             self.send_response(204)
             self.send_header("Cache-Control", "no-store")
@@ -2315,7 +2561,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path in {"/", "/index.html"}:
-            asset_path = Path(__file__).with_name("boomyers.html")
+            asset_path = Path(__file__).with_name(
+                "special-guest.html" if self._guest_locked else "boomyers.html"
+            )
             return self._send_bytes(
                 200, asset_path.read_bytes(), "text/html; charset=utf-8"
             )
@@ -2344,7 +2592,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if application is None:
                 return
             try:
-                return self._send_json(200, application.state())
+                state = application.state()
+                state["current_ha_username"] = (
+                    self.headers.get("X-Remote-User-Name") or None
+                )
+                return self._send_json(200, state)
             except (OSError, RuntimeError, ValueError) as error:
                 LOG.error(
                     "Mobile state read failed stage=registry error_type=%s.",
@@ -2375,6 +2627,115 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     503, "The local telephone ringtone could not be synthesized."
                 )
             return self._send_bytes(200, content, "audio/wav")
+        if path == "/api/boomyers/mobile-ringtone.wav":
+            report_path = (
+                Path(
+                    getattr(
+                        self.server.engine,
+                        "BASE_DIR",
+                        self.server.library.root.parent,
+                    )
+                )
+                / "test-results" / "mobile-ringtone" / "latest.txt"
+            )
+            timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            try:
+                content = self.server.library.mobile_ringtone_wav()
+            except (AudioLibraryError, OSError, ValueError) as error:
+                LOG.warning(
+                    "Mobile ringtone preparation failed stage=local_audio error_type=%s.",
+                    type(error).__name__,
+                )
+                report_saved = False
+                try:
+                    prepared_adventures._write_atomic(
+                        report_path,
+                        (
+                            "Mobile ringtone preparation: failed\n"
+                            f"Time (UTC): {timestamp}\n"
+                            "Stage: local recording validation\n"
+                            "Expected: enabled, approved, complete twin-bell audio\n"
+                            f"Actual: {str(error) if isinstance(error, AudioLibraryError) else 'local processing error'}\n"
+                            f"Failure type: {type(error).__name__}\n"
+                            "What to do next: Check that the twin-bell recording "
+                            "in the Sound Archive is enabled and approved, or replace "
+                            "a damaged recording, then try again.\n"
+                        ).encode("utf-8"),
+                    )
+                    report_saved = True
+                except OSError as report_error:
+                    LOG.error(
+                        "Mobile ringtone report could not be saved error_type=%s.",
+                        type(report_error).__name__,
+                    )
+                return self._send_error(
+                    503,
+                    (
+                        "The mobile ringtone could not be prepared."
+                        if report_saved
+                        else "The mobile ringtone and its local report could not be prepared."
+                    ),
+                    code="mobile_ringtone_unavailable",
+                    next_action=(
+                        "Check the twin-bell recording in the Sound Archive is enabled "
+                        "and approved, or replace a damaged recording, then try again."
+                    ),
+                    stage="local_audio",
+                )
+            try:
+                prepared_adventures._write_atomic(
+                    report_path,
+                    (
+                        "Mobile ringtone preparation: successful\n"
+                        f"Time (UTC): {timestamp}\n"
+                        "Stage: WAV rendering and validation\n"
+                        "Source: enabled, approved local twin-bell recording\n"
+                        "What to do next: Copy the downloaded file to the phone "
+                        "and choose it in Android notification settings.\n"
+                    ).encode("utf-8"),
+                )
+            except OSError as error:
+                LOG.error(
+                    "Mobile ringtone report could not be saved error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The ringtone was prepared, but its local report could not be saved.",
+                    code="mobile_ringtone_report_unavailable",
+                    next_action="Check the add-on's storage and try the download again.",
+                )
+            return self._send_download(
+                content, "audio/wav", "boomyers-mobile-ringtone.wav"
+            )
+        if path == "/api/boomyers/mobile-ringtone/report":
+            report_path = (
+                Path(
+                    getattr(
+                        self.server.engine,
+                        "BASE_DIR",
+                        self.server.library.root.parent,
+                    )
+                )
+                / "test-results" / "mobile-ringtone" / "latest.txt"
+            )
+            try:
+                report = report_path.read_bytes()
+            except FileNotFoundError:
+                return self._send_error(
+                    404,
+                    "There is no ringtone report yet.",
+                    next_action="Try Download Mobile Ringtone first.",
+                )
+            except OSError:
+                return self._send_error(
+                    503,
+                    "The ringtone report could not be read.",
+                    next_action="Check the add-on's storage and try again.",
+                )
+            return self._send_download(
+                report, "text/plain; charset=utf-8", "boomyers-ringtone-report.txt"
+            )
         if path == "/api/boomyers/christmas/readiness":
             application = self._mobile_application()
             if application is None:
@@ -2571,10 +2932,320 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 403,
                 "A same-origin BooMyers action header is required.",
             )
+        if path == "/api/boomyers/guest-unlock":
+            if not self._guest_lock_state["active"]:
+                return self._send_error(
+                    409,
+                    "The private-call screen is not active.",
+                    next_action="Refresh BooMyers to return to the usual screen.",
+                )
+            try:
+                body = self._json_body(maximum=1024)
+            except ValueError:
+                return self._send_error(
+                    400,
+                    "The unlock request could not be read.",
+                    next_action="Close this window and try again.",
+                )
+            if set(body) != {"pin"}:
+                return self._send_error(
+                    400,
+                    "The unlock request could not be read.",
+                    next_action="Close this window and try again.",
+                )
+            token, error = self.server.special_owner_sessions.grant(
+                self.server.options.get("guest_lock_owner_pin", ""),
+                body["pin"],
+                self._guest_lock_state["lock_id"],
+                self.headers.get("X-Remote-User-Id") or None,
+            )
+            if token is None:
+                return self._send_error(
+                    429 if error == "rate_limited" else 403,
+                    "The owner unlock could not be accepted.",
+                    code=error,
+                    next_action=(
+                        "Wait five minutes before trying again, or use an owner account."
+                        if error == "rate_limited"
+                        else "Wait for an owner session to expire, or use an owner account."
+                        if error == "session_limit"
+                        else "Check the owner PIN, or use an owner account."
+                    ),
+                )
+            return self._send_special_cookie_json(
+                {"message": "Owner access is ready.", "next_action": "The usual screen will reopen."},
+                [
+                    ("boomyers_owner", token, 3600),
+                    ("boomyers_guest_preview", "", 0),
+                ],
+            )
+        if path == "/api/boomyers/guest-lock":
+            if not self._owner_authorized:
+                return self._send_error(
+                    403,
+                    "Only an owner can change the private-call screen.",
+                    next_action="Open BooMyers with an owner account.",
+                )
+            try:
+                body = self._json_body(maximum=2048)
+                if not isinstance(body, dict):
+                    raise ValueError("The private-call choice is invalid.")
+                if body.get("enabled") is True:
+                    if set(body) - {"enabled", "title", "auto_unlock_at", "active_session_only"}:
+                        raise ValueError("Unsupported private-call setting.")
+                    title = body.get("title")
+                    if not isinstance(title, str) or not title.strip():
+                        title = "BooMyers Manor Exchange"
+                    lock_state = self.server.special_event_lock.activate(
+                        title,
+                        auto_unlock_at=body.get("auto_unlock_at"),
+                        active_session_only=body.get("active_session_only", False),
+                    )
+                elif body.get("enabled") is False:
+                    if set(body) != {"enabled", "lock_id"}:
+                        raise ValueError("Unsupported private-call setting.")
+                    lock_state = self.server.special_event_lock.clear(body["lock_id"])
+                else:
+                    raise ValueError("The private-call choice is invalid.")
+            except (ValueError, special_event_lock.SpecialEventLockError) as error:
+                return self._send_error(
+                    409,
+                    str(error) or "The private-call setting could not be changed.",
+                    next_action="Refresh the Control Room and try again.",
+                )
+            return self._send_json(200, {
+                "active": lock_state["active"],
+                "title": lock_state["title"],
+                "auto_unlock_at": lock_state["auto_unlock_at"],
+                "active_session_only": lock_state["active_session_only"],
+                "lock_id": lock_state["lock_id"],
+            })
+        if path == "/api/boomyers/guest-preview":
+            if not self._guest_lock_state["active"] or not self._owner_authorized:
+                return self._send_error(
+                    403,
+                    "Only an owner can change the private-screen preview.",
+                    next_action="Open BooMyers with an owner account.",
+                )
+            try:
+                body = self._json_body(maximum=1024)
+            except ValueError:
+                body = {}
+            if set(body) != {"enabled"} or type(body.get("enabled")) is not bool:
+                return self._send_error(
+                    400,
+                    "The private-screen preview choice is invalid.",
+                    next_action="Refresh and choose the preview again.",
+                )
+            return self._send_special_cookie_json(
+                {"message": "The private-screen preview was changed.", "next_action": "The screen will refresh."},
+                [("boomyers_guest_preview", "1" if body["enabled"] else "", 3600 if body["enabled"] else 0)],
+            )
+        if path in {
+            "/api/boomyers/guest-answer",
+            "/api/boomyers/guest-action",
+            "/api/boomyers/guest-playback-event",
+        }:
+            if not self._guest_lock_state["active"]:
+                return self._send_error(
+                    409,
+                    "The private-call screen is not active.",
+                    next_action="Refresh BooMyers to return to the usual screen.",
+                )
+            application = self._mobile_application()
+            if application is None:
+                return self._send_error(
+                    503,
+                    "The private call is not available.",
+                    next_action="Keep the screen open and ask the owner to check the add-on.",
+                )
+            try:
+                body = self._json_body(maximum=1024)
+                if path == "/api/boomyers/guest-answer":
+                    result = application.guest_answer_call(body)
+                    safe = {
+                        "status": result["status"],
+                        "message": result.get("message"),
+                        "audio_url": result.get("audio_url"),
+                        "next_action": result.get("next_action"),
+                    }
+                elif path == "/api/boomyers/guest-action":
+                    safe = application.guest_call_action(body)
+                else:
+                    if (
+                        not isinstance(body, dict)
+                        or set(body) != {"token", "event"}
+                    ):
+                        raise mobile_interface.MobileInterfaceError(
+                            "guest_playback_event_invalid",
+                            "The call playback status is invalid.",
+                            status=400,
+                            next_action="Refresh the private call screen and try again.",
+                        )
+                    result = application.record_playback_event(
+                        body["token"], body["event"]
+                    )
+                    safe = {
+                        "status": result.get("status"),
+                        "chained_handoff": result.get("chained_handoff") is True,
+                        "audio_url": result.get("audio_url"),
+                    }
+                return self._send_json(200, safe)
+            except mobile_interface.MobileInterfaceError as error:
+                return self._send_error(
+                    error.status,
+                    str(error),
+                    code=error.code,
+                    next_action=error.next_action,
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.warning(
+                    "Private call action failed stage=guest_player error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The private call action could not be completed.",
+                    next_action="Keep the saved call unchanged and ask the owner to check the local report.",
+                )
+        if path == "/api/boomyers/special-dispatch" and not self._owner_authorized:
+            return self._send_error(
+                403,
+                "Only an owner can send a special call.",
+                code="owner_access_required",
+                next_action="Open BooMyers with an owner Home Assistant account.",
+            )
         application = self._mobile_application()
         if application is None:
             return
         try:
+            if path == "/api/boomyers/special-dispatch":
+                body = self._json_body()
+                if not self._owner_authorized:
+                    return self._send_error(
+                        403,
+                        "Only an owner can send a special call.",
+                        code="owner_access_required",
+                        next_action="Open BooMyers with an owner Home Assistant account.",
+                    )
+                if not isinstance(body, dict):
+                    return self._send_error(
+                        400,
+                        "The special-call request is invalid.",
+                        next_action="Refresh the Control Room and choose the call again.",
+                    )
+
+                def dispatch_special_call():
+                    live_mode = body.get("mode") == "live_special"
+                    if not live_mode and any(
+                        key in body
+                        for key in ("guest_lock", "guest_lock_title", "auto_unlock_at")
+                    ):
+                        raise mobile_interface.MobileInterfaceError(
+                            "invalid_guest_lock_choice",
+                            "Guest Lockdown settings apply only to a live special call.",
+                            status=400,
+                            next_action="Remove the Guest Lockdown choices or select a live special call.",
+                        )
+                    lock_requested = body.get("guest_lock", live_mode)
+                    if lock_requested is not False and lock_requested is not True:
+                        raise mobile_interface.MobileInterfaceError(
+                            "invalid_guest_lock_choice",
+                            "The Guest Lockdown choice is invalid.",
+                            status=400,
+                            next_action="Choose whether to use Guest Lockdown and try again.",
+                        )
+                    dispatch_body = {
+                        key: value
+                        for key, value in body.items()
+                        if key not in {
+                            "guest_lock", "guest_lock_title", "auto_unlock_at"
+                        }
+                    }
+                    new_lock_id = None
+                    try:
+                        if live_mode and lock_requested:
+                            lock_state = self.server.special_event_lock.state()
+                            if not lock_state["active"]:
+                                current = application.engine.load_state()
+                                if (
+                                    isinstance(current, dict)
+                                    and current.get("terminal_outcome")
+                                    not in {"success", "failure"}
+                                ):
+                                    raise mobile_interface.MobileInterfaceError(
+                                        "active_adventure_conflict",
+                                        "Another call is active or paused.",
+                                        status=409,
+                                        next_action="Resume or deliberately end the existing call before dispatching a special call.",
+                                    )
+                                lock_state = self.server.special_event_lock.activate(
+                                    (
+                                        body["guest_lock_title"].strip()
+                                        if isinstance(body.get("guest_lock_title"), str)
+                                        and body["guest_lock_title"].strip()
+                                        else "BooMyers Manor Exchange"
+                                    ),
+                                    auto_unlock_at=body.get("auto_unlock_at"),
+                                )
+                                new_lock_id = lock_state["lock_id"]
+                        return application.dispatch_special_ring_test(
+                            dispatch_body
+                        )
+                    except special_event_lock.SpecialEventLockError as error:
+                        raise mobile_interface.MobileInterfaceError(
+                            "guest_lock_activation_failed",
+                            "Guest Lockdown could not be saved safely.",
+                            status=503,
+                            next_action="No new call was sent. Check the private-call settings before trying again.",
+                        ) from error
+                    except (
+                        mobile_interface.MobileInterfaceError,
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                    ) as error:
+                        if new_lock_id:
+                            attempts = (
+                                application.delivery_journal.all_attempts()
+                                if application.delivery_journal
+                                else []
+                            )
+                            staged = any(
+                                item.get("request_id")
+                                == dispatch_body.get("action_id")
+                                and item.get("status")
+                                in {
+                                    "visual_pending",
+                                    "answer_claimed",
+                                    "answered",
+                                    "playback_started",
+                                }
+                                for item in attempts
+                            )
+                            if not staged:
+                                try:
+                                    self.server.special_event_lock.clear(
+                                        new_lock_id
+                                    )
+                                except special_event_lock.SpecialEventLockError as clear_error:
+                                    if isinstance(
+                                        error, mobile_interface.MobileInterfaceError
+                                    ):
+                                        error.next_action += (
+                                            " Guest Lockdown could not be rolled back; "
+                                            "ask the owner to unlock it."
+                                        )
+                                    else:
+                                        raise mobile_interface.MobileInterfaceError(
+                                            "guest_lock_rollback_failed",
+                                            "The special call failed and Guest Lockdown could not be cleared.",
+                                            status=503,
+                                            next_action="Ask the owner to open BooMyers and turn Guest Lockdown off.",
+                                        ) from clear_error
+                        raise
+
+                return self._delivery_response(application, dispatch_special_call)
             if path == "/api/boomyers/actions":
                 body = self._json_body()
                 return self._send_json(200, application.act(body))
@@ -3279,11 +3950,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             asset_id, audio_kind = match.groups()
             asset = self.server.library.get_asset(asset_id)
             if not asset:
-                return self._send_error(404, "Recording not found.")
-            if (
-                asset_id == "shared.ringtone.rotary_twin_bell"
-                and asset.get("owner_supplied") is False
-            ):
                 return self._send_error(404, "Recording not found.")
             if not audio_kind:
                 try:

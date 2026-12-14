@@ -1,5 +1,14 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.45
+
+- Add owner-only mobile dispatch for prepared special calls, with spoiler-safe Guest Lockdown and tutorial-to-main handoff.
+- Prevent dispatch deadlocks, preserve current call audio during refresh, and hand off after success or failure endings.
+- Hide pre-lock rehearsal endings, prioritize new calls after completed games, and keep Resume available during paused calls.
+- Show the classic telephone icon in special-call notification status bars.
+- Add Supervisor panel discovery and downloadable twin-bell ringtone and call emblem for Android setup.
+- Real Android notification, screen-wake, and background delivery still require owner-device testing.
+
 ## 0.1.44
 
 - Restore authenticated mobile downloads and one-tap report copying, and improve spacing above the review bar.

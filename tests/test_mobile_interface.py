@@ -1,13 +1,17 @@
 import hashlib
+import io
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
+import uuid
 import unittest
 import wave
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -20,6 +24,7 @@ from mystery_phone import (
     creative_resources,
     engine,
     prepared_adventures,
+    supervisor_notifications,
 )
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
@@ -49,6 +54,41 @@ class MobilePublicAccessTests(unittest.TestCase):
         result = self.store.import_packages([package])[0]
         self.assertEqual(result["import_operation_status"], "imported")
         self.revision = result["revision"]
+
+    def test_special_adventures_stay_out_of_public_menus_until_explicitly_active(self):
+        source = build_fixture_package(
+            self.root / "special-fixture.zip",
+            adventure_id="private-special-fixture",
+            event_kind="special",
+        )
+        imported = self.store.import_packages([source])[0]
+        self.assertEqual(self.store.active_special_adventures(), [])
+        self.assertNotIn(
+            "private-special-fixture",
+            {item["adventure_id"] for item in self.store.public_adventures()},
+        )
+
+        self.store.publish_special(
+            "private-special-fixture",
+            imported["revision"],
+            confirm=True,
+        )
+        self.store.activate_special(
+            "private-special-fixture",
+            imported["revision"],
+            confirm=True,
+        )
+        self.assertEqual(
+            [
+                item["adventure_id"]
+                for item in self.store.active_special_adventures()
+            ],
+            ["private-special-fixture"],
+        )
+        self.assertNotIn(
+            "private-special-fixture",
+            {item["adventure_id"] for item in self.store.public_adventures()},
+        )
 
     def test_disabled_adventure_is_visible_only_to_its_pinned_session(self):
         registry = self.store._read_registry()
@@ -247,6 +287,484 @@ class SoundArchiveIngressTests(unittest.TestCase):
         with urlopen(request, timeout=15) as response:
             body = response.read()
             return response.status, body, response.headers
+
+    def _add_ringtone(self):
+        return self.library.get_asset("shared.ringtone.rotary_twin_bell")
+
+    def test_mobile_service_discovery_is_ingress_only_and_has_manual_fallback(self):
+        path = "/api/boomyers/mobile-notification-services"
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": ""}):
+            status, content, headers = self._get(path)
+        result = json.loads(content)
+        self.assertEqual(status, 200)
+        self.assertFalse(result["available"])
+        self.assertEqual(result["services"], [])
+        self.assertIn("yourself", result["next_action"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        with self.assertRaises(HTTPError) as error:
+            urlopen(self.base_url + path, timeout=5)
+        self.assertEqual(error.exception.code, 403)
+        with patch.dict(os.environ, {"SUPERVISOR_TOKEN": ""}):
+            status, content, _ = self._get("/api/boomyers/mobile-panel-info")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(content)["available"])
+
+    def test_special_call_emblem_is_served_through_ingress(self):
+        status, content, headers = self._get("/special-call-emblem.png")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "image/png")
+        self.assertEqual(content, Path(audio_management.__file__).with_name("icon.png").read_bytes())
+
+    def test_mobile_call_emblem_download_has_safe_attachment_headers(self):
+        status, content, headers = self._get(
+            "/api/boomyers/mobile-call-emblem.png"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "image/png")
+        self.assertEqual(headers["Content-Length"], str(len(content)))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertEqual(
+            content,
+            Path(audio_management.__file__).with_name("icon.png").read_bytes(),
+        )
+
+    def test_owner_http_request_can_activate_and_clear_guest_lock(self):
+        self.server.options["owner_ha_usernames"] = ["owner-account"]
+
+        def request(path, body):
+            return urlopen(Request(
+                self.base_url + self.ingress_path + path,
+                data=json.dumps(body).encode(),
+                method="POST",
+                headers={
+                    "X-Ingress-Path": self.ingress_path,
+                    "X-Remote-User-Name": "owner-account",
+                    "Content-Type": "application/json",
+                    "X-BooMyers-Request": "same-origin",
+                },
+            ), timeout=5)
+
+        with request("/api/boomyers/guest-lock", {
+            "enabled": True,
+            "title": "   ",
+            "auto_unlock_at": "2099-01-01T00:00:00Z",
+            "active_session_only": False,
+        }) as response:
+            active = json.loads(response.read())
+        self.assertTrue(active["active"])
+        self.assertEqual(active["title"], "BooMyers Manor Exchange")
+        with request("/api/boomyers/guest-preview", {
+            "enabled": True,
+        }) as response:
+            self.assertIn("boomyers_guest_preview=1", response.headers["Set-Cookie"])
+        with request("/api/boomyers/guest-preview", {
+            "enabled": False,
+        }) as response:
+            self.assertIn("boomyers_guest_preview=", response.headers["Set-Cookie"])
+        with request("/api/boomyers/guest-lock", {
+            "enabled": False, "lock_id": active["lock_id"],
+        }) as response:
+            cleared = json.loads(response.read())
+        self.assertFalse(cleared["active"])
+        self.assertFalse(self.server.special_event_lock.state()["active"])
+
+    def test_live_dispatch_and_state_read_do_not_deadlock(self):
+        state_entered = threading.Event()
+        release_state = threading.Event()
+        completed = []
+        failures = []
+
+        class ConcurrentApplication:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self._silent_test_lock = threading.RLock()
+                self.engine = SimpleNamespace(load_state=lambda: None)
+                self.delivery_journal = None
+
+            def state(self):
+                state_entered.set()
+                if not release_state.wait(5):
+                    raise TimeoutError("state request was not released")
+                with self._lock:
+                    return {"ready": True}
+
+            def dispatch_special_ring_test(self, body):
+                with self._silent_test_lock, self._lock:
+                    return {"status": "sent", "mode": body["mode"]}
+
+            def record_report(self, failure=None):
+                return True
+
+        self.server.options["owner_ha_usernames"] = ["owner-account"]
+        self.server.mobile_application = ConcurrentApplication()
+        base_headers = {
+            "X-Ingress-Path": self.ingress_path,
+            "X-Remote-User-Name": "owner-account",
+        }
+
+        def fetch_state():
+            request = Request(
+                self.base_url + self.ingress_path + "/api/boomyers/state",
+                headers=base_headers,
+            )
+            with urlopen(request, timeout=5) as response:
+                completed.append(("state", json.loads(response.read())))
+
+        def dispatch():
+            request = Request(
+                self.base_url
+                + self.ingress_path
+                + "/api/boomyers/special-dispatch",
+                data=json.dumps({
+                    "mode": "live_special",
+                    "guest_lock": True,
+                    "service": "notify.mobile_app_example",
+                    "main_adventure_id": "dispatch-main",
+                }).encode(),
+                method="POST",
+                headers={
+                    **base_headers,
+                    "Content-Type": "application/json",
+                    "X-BooMyers-Request": "same-origin",
+                },
+            )
+            with urlopen(request, timeout=5) as response:
+                completed.append(("dispatch", json.loads(response.read())))
+
+        state_thread = threading.Thread(
+            target=lambda: self._capture_thread_failure(fetch_state, failures)
+        )
+        dispatch_thread = threading.Thread(
+            target=lambda: self._capture_thread_failure(dispatch, failures)
+        )
+        state_thread.start()
+        self.assertTrue(state_entered.wait(5))
+        dispatch_thread.start()
+        try:
+            with self.server.special_event_lock._access:
+                activation_started = self.server.special_event_lock._access.wait_for(
+                    lambda: self.server.special_event_lock._activation_pending,
+                    timeout=3,
+                )
+        finally:
+            release_state.set()
+        state_thread.join(timeout=5)
+        dispatch_thread.join(timeout=5)
+        try:
+            self.assertTrue(activation_started, "dispatch did not enter lock activation")
+            self.assertFalse(state_thread.is_alive(), "state request deadlocked")
+            self.assertFalse(dispatch_thread.is_alive(), "dispatch request deadlocked")
+            self.assertEqual(failures, [])
+            self.assertEqual({name for name, _ in completed}, {"state", "dispatch"})
+            self.assertTrue(self.server.special_event_lock.state()["active"])
+        finally:
+            lock_state = self.server.special_event_lock.state()
+            if lock_state["active"]:
+                self.server.special_event_lock.clear(lock_state["lock_id"])
+
+    @staticmethod
+    def _capture_thread_failure(operation, failures):
+        try:
+            operation()
+        except Exception as error:
+            failures.append(error)
+
+    def test_live_dispatch_conflict_does_not_leave_guest_lock_active(self):
+        self.server.options["owner_ha_usernames"] = ["owner-account"]
+        journal = DeliveryJournal(self.root / "dispatch-deliveries.json")
+        self.server.mobile_application = BooMyersApplication(engine, journal)
+        request = Request(
+            self.base_url + self.ingress_path + "/api/boomyers/special-dispatch",
+            data=json.dumps({
+                "mode": "live_special",
+                "service": "notify.mobile_app_example",
+                "main_adventure_id": "unavailable-special",
+            }).encode(),
+            method="POST",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "X-Remote-User-Name": "owner-account",
+                "X-BooMyers-Request": "same-origin",
+                "Content-Type": "application/json",
+            },
+        )
+        with patch.object(engine, "load_state", return_value={"terminal_outcome": None}):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=5)
+
+        self.assertEqual(error.exception.code, 409)
+        self.assertFalse(self.server.special_event_lock.state()["active"])
+        self.assertEqual(journal.all_attempts(), [])
+
+    def test_special_call_choices_and_dispatch_are_owner_only(self):
+        requests = (
+            ("GET", "/api/boomyers/special-dispatch/adventures"),
+            ("POST", "/api/boomyers/special-dispatch"),
+        )
+        for method, path in requests:
+            with self.subTest(method=method, path=path):
+                request = Request(
+                    self.base_url + self.ingress_path + path,
+                    data=b"{}" if method == "POST" else None,
+                    method=method,
+                    headers={
+                        "X-Ingress-Path": self.ingress_path,
+                        "X-BooMyers-Request": "same-origin",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(request, timeout=5)
+                self.assertEqual(error.exception.code, 403)
+                body = json.loads(error.exception.read())
+                self.assertEqual(body["code"], "owner_access_required")
+
+    def test_guest_lock_omits_dashboard_and_blocks_non_call_apis(self):
+        self.server.special_event_lock.activate("A special call")
+        _, html, _ = self._get("/")
+        _, state, _ = self._get("/api/boomyers/guest-state")
+        self.assertIn(b"special-guest.js", html)
+        self.assertEqual(json.loads(state)["title"], "A special call")
+        for content in (html, state):
+            content = content.lower().replace(b"theme-color", b"ui-color")
+            for forbidden in (b"theme", b"adventure", b"catalogue", b"archive"):
+                self.assertNotIn(forbidden, content)
+        for method, path in (
+            ("GET", "/api/boomyers/state"),
+            ("GET", "/api/options"),
+            ("GET", "/api/boomyers/mobile-notification-services"),
+            ("GET", "/api/boomyers/audio/" + "a" * 32),
+            ("POST", "/api/boomyers/actions"),
+            ("PATCH", "/api/assets/example"),
+            ("PUT", "/api/assets/example/recording"),
+            ("DELETE", "/api/assets/example"),
+        ):
+            with self.subTest(method=method, path=path):
+                request = Request(
+                    self.base_url + self.ingress_path + path,
+                    data=b"{}" if method != "GET" else None,
+                    method=method,
+                    headers={"X-Ingress-Path": self.ingress_path},
+                )
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(request, timeout=5)
+                self.assertEqual(error.exception.code, 403)
+                response = error.exception.read().lower()
+                for forbidden in (b"theme", b"adventure", b"catalogue", b"archive"):
+                    self.assertNotIn(forbidden, response)
+        _, redirected, _ = self._get("/sound-archive")
+        self.assertEqual(redirected, html)
+
+    def test_guest_lock_owner_name_pin_and_preview_are_isolated(self):
+        self.server.options.update({
+            "owner_ha_usernames": ["owner-account"],
+            "guest_lock_owner_pin": "2468",
+        })
+        self.server.special_event_lock.activate("A special call")
+
+        def request(path, *, method="GET", body=None, extra_headers=None):
+            headers = {"X-Ingress-Path": self.ingress_path}
+            headers.update(extra_headers or {})
+            if body is not None:
+                headers.update({
+                    "Content-Type": "application/json",
+                    "X-BooMyers-Request": "same-origin",
+                })
+            return urlopen(Request(
+                self.base_url + self.ingress_path + path,
+                data=json.dumps(body).encode() if body is not None else None,
+                method=method,
+                headers=headers,
+            ), timeout=5)
+
+        owner_headers = {"X-Remote-User-Name": "owner-account"}
+        with request("/", extra_headers=owner_headers) as response:
+            self.assertIn(b"boomyers.js", response.read())
+        spoof_headers = {
+            "X-Remote-User-Name": "another-account",
+            "X-Remote-User-Display-Name": "owner-account",
+        }
+        with request("/", extra_headers=spoof_headers) as response:
+            self.assertIn(b"special-guest.js", response.read())
+        with self.assertRaises(HTTPError) as denied:
+            request("/api/boomyers/guest-lock-state", extra_headers=spoof_headers)
+        self.assertEqual(denied.exception.code, 403)
+        self.assertEqual(
+            json.loads(denied.exception.read())["current_ha_username"],
+            "another-account",
+        )
+        with request("/", extra_headers={
+            "X-Remote-User-Name": "OWNER-ACCOUNT",
+        }) as response:
+            self.assertIn(b"boomyers.js", response.read())
+        self.server.mobile_application = SimpleNamespace(state=lambda: {})
+        with request("/api/boomyers/state", extra_headers={
+            "X-Remote-User-Name": "OWNER-ACCOUNT",
+        }) as response:
+            self.assertEqual(
+                json.loads(response.read())["current_ha_username"],
+                "OWNER-ACCOUNT",
+            )
+        with request(
+            "/api/boomyers/guest-preview", method="POST",
+            body={"enabled": True}, extra_headers=owner_headers,
+        ) as response:
+            preview_cookie = response.headers.get("Set-Cookie").split(";", 1)[0]
+        preview_headers = {**owner_headers, "Cookie": preview_cookie}
+        with request("/", extra_headers=preview_headers) as response:
+            self.assertIn(b"special-guest.js", response.read())
+        with request(
+            "/api/boomyers/guest-preview", method="POST",
+            body={"enabled": False}, extra_headers=preview_headers,
+        ) as response:
+            self.assertIn("Max-Age=0", response.headers.get("Set-Cookie"))
+        with request(
+            "/api/boomyers/guest-unlock", method="POST",
+            body={"pin": "2468"},
+            extra_headers={"X-Remote-User-Id": "user-one", "X-Forwarded-Proto": "https"},
+        ) as response:
+            owner_cookie = response.headers.get_all("Set-Cookie")[0]
+            self.assertIn("HttpOnly", owner_cookie)
+            self.assertIn("SameSite=Strict", owner_cookie)
+            self.assertIn("Secure", owner_cookie)
+        cookie = owner_cookie.split(";", 1)[0]
+        with request("/", extra_headers={
+            "Cookie": cookie, "X-Remote-User-Id": "user-one",
+        }) as response:
+            self.assertIn(b"boomyers.js", response.read())
+        with request("/", extra_headers={
+            "Cookie": cookie, "X-Remote-User-Id": "user-two",
+        }) as response:
+            self.assertIn(b"special-guest.js", response.read())
+
+    def test_corrupt_guest_lock_blocks_all_access_instead_of_exposing_dashboard(self):
+        self.server.special_event_lock.path.write_text("{", encoding="utf-8")
+        with self.assertRaises(HTTPError) as error:
+            self._get("/")
+        self.assertEqual(error.exception.code, 503)
+        self.assertNotIn(b"boomyers.js", error.exception.read())
+
+    def test_mobile_ringtone_download_has_local_audio_cadence_and_safe_headers(self):
+        self._add_ringtone()
+        status, content, headers = self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "audio/wav")
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="boomyers-mobile-ringtone.wav"',
+        )
+        self.assertEqual(int(headers["Content-Length"]), len(content))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        with wave.open(io.BytesIO(content), "rb") as ringtone:
+            self.assertEqual((ringtone.getnchannels(), ringtone.getsampwidth()), (1, 2))
+            rate = ringtone.getframerate()
+            self.assertEqual(rate, 8000)
+            self.assertGreaterEqual(ringtone.getnframes() / rate, 16)
+            self.assertLessEqual(ringtone.getnframes() / rate, 20.5)
+            samples = [
+                value for (value,) in struct.iter_unpack(
+                    "<h", ringtone.readframes(ringtone.getnframes())
+                )
+            ]
+        zero_runs = []
+        run = 0
+        for sample in samples:
+            if sample == 0:
+                run += 1
+            elif run:
+                zero_runs.append(run)
+                run = 0
+        zero_runs.append(run)
+        self.assertGreaterEqual(sum(run >= rate * 1.7 for run in zero_runs), 5)
+        self.assertGreater(max(abs(sample) for sample in samples), 1000)
+        report = self.root / "test-results" / "mobile-ringtone" / "latest.txt"
+        self.assertIn("successful", report.read_text(encoding="utf-8"))
+        status, content, headers = self._get("/api/boomyers/mobile-ringtone/report")
+        self.assertEqual(status, 200)
+        self.assertIn("successful", content.decode("utf-8"))
+        self.assertEqual(
+            headers["Content-Disposition"],
+            'attachment; filename="boomyers-ringtone-report.txt"',
+        )
+
+    def test_mobile_ringtone_is_built_from_verified_master_not_replaced_derivative(self):
+        asset = self._add_ringtone()
+        _, expected, _ = self._get("/api/boomyers/mobile-ringtone.wav")
+        replacement = io.BytesIO()
+        with wave.open(replacement, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(8000)
+            audio.writeframes(b"\0\0" * 24000)
+        self.library._safe_path(asset["telephone_file_reference"]).write_bytes(
+            replacement.getvalue()
+        )
+        _, actual, _ = self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(actual, expected)
+
+    def test_seeded_ringtone_is_not_implicitly_selected_for_adventures(self):
+        theme_id = next(iter(creative_resources.THEME_PROFILES))
+        self.assertEqual(
+            self.library.prompt_catalog(theme_id, categories="ringtone"),
+            [],
+        )
+        self.assertIsNone(self.library.select_cue_by_tags(
+            "call",
+            "british twin bell ringtone",
+            theme_id,
+            category="ringtone",
+        ))
+
+    def test_mobile_ringtone_download_fails_closed_for_missing_disabled_and_bad_audio(self):
+        path = "/api/boomyers/mobile-ringtone.wav"
+        get_asset = self.library.get_asset
+        with patch.object(
+            self.library,
+            "get_asset",
+            side_effect=lambda asset_id: (
+                None if asset_id == "shared.ringtone.rotary_twin_bell"
+                else get_asset(asset_id)
+            ),
+        ):
+            with self.assertRaises(HTTPError) as missing:
+                self._get(path)
+        self.assertEqual(missing.exception.code, 503)
+        self.assertEqual(json.loads(missing.exception.read())["code"], "mobile_ringtone_unavailable")
+        report = self.root / "test-results" / "mobile-ringtone" / "latest.txt"
+        self.assertIn("failed", report.read_text(encoding="utf-8"))
+
+        asset = self._add_ringtone()
+        self.library.disable_asset(asset["id"], asset["metadata_revision"])
+        with self.assertRaises(HTTPError) as disabled:
+            self._get(path)
+        self.assertEqual(disabled.exception.code, 503)
+
+        self.library.update_metadata(asset["id"], {"enabled": True})
+        asset = self.library.get_asset(asset["id"])
+        self.library._safe_path(asset["file_reference"]).write_bytes(
+            b"not the verified master" * 4
+        )
+        with self.assertRaises(HTTPError) as damaged:
+            self._get(path)
+        self.assertEqual(damaged.exception.code, 503)
+        self.assertIn("failed", report.read_text(encoding="utf-8"))
+
+    def test_mobile_ringtone_reports_a_failed_report_write(self):
+        self._get("/api/boomyers/mobile-ringtone.wav")
+        with patch.object(
+            audio_management.prepared_adventures,
+            "_write_atomic",
+            side_effect=OSError("private storage detail"),
+        ):
+            with self.assertRaises(HTTPError) as failed:
+                self._get("/api/boomyers/mobile-ringtone.wav")
+        self.assertEqual(failed.exception.code, 503)
+        body = json.loads(failed.exception.read())
+        self.assertEqual(body["code"], "mobile_ringtone_report_unavailable")
+        self.assertNotIn("private storage detail", json.dumps(body))
 
     def test_sound_archive_page_load_get_burst_completes_through_ingress(self):
         status, collection_body, _ = self._get(
@@ -558,6 +1076,938 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         ])
         self.revision = imported[0]["revision"]
         self.application = BooMyersApplication(engine)
+
+    def _activate_special(self, adventure_id):
+        source = build_fixture_package(
+            self.root / f"{adventure_id}.zip",
+            adventure_id=adventure_id,
+            event_kind="special",
+        )
+        imported = self.store.import_packages([source])[0]
+        revision = imported["revision"]
+        self.store.publish_special(adventure_id, revision, confirm=True)
+        self.store.activate_special(adventure_id, revision, confirm=True)
+        return revision
+
+    def _import_unpublished_christmas_special(self, adventure_id):
+        source = build_fixture_package(
+            self.root / f"{adventure_id}-source.zip",
+            adventure_id=adventure_id,
+            event_kind="special",
+        )
+        with zipfile.ZipFile(source, "r") as archive:
+            files = {
+                entry.filename: archive.read(entry)
+                for entry in archive.infolist()
+                if not entry.is_dir()
+            }
+        adventure = json.loads(files["adventure.json"])
+        adventure["season"] = "Christmas test content"
+        files["adventure.json"] = json.dumps(
+            adventure, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        files["manifest.json"] = json.dumps({
+            "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
+            "files": {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in sorted(files.items())
+                if name != "manifest.json"
+            },
+        }, sort_keys=True).encode("utf-8")
+        package = self.root / f"{adventure_id}-christmas.zip"
+        with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_STORED) as archive:
+            for name, content in sorted(files.items()):
+                archive.writestr(name, content)
+        return self.store.import_packages([package])[0]
+
+    def _dispatch_special_call(self, application, body):
+        accepted = {
+            "notification": "accepted",
+            "notification_diagnostic": None,
+            "wake_screen": "not_requested",
+            "wake_screen_diagnostic": None,
+        }
+        with patch.object(
+            supervisor_notifications,
+            "send_special_notification",
+            return_value=accepted,
+        ):
+            result = application.dispatch_special_ring_test(body)
+            self._wait_special_notification(application)
+        return result
+
+    def _wait_special_notification(self, application):
+        deadline = time.monotonic() + 5
+        while application._special_ring_inflight and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        self.assertFalse(application._special_ring_inflight)
+
+    def _complete_ordinary_adventure(self, application):
+        state = engine.load_state()
+        application.act({
+            "action": "start",
+            "action_id": uuid.uuid4().hex,
+            "state_version": application._state_version(state),
+            "adventure_id": FIXTURE_ID,
+            "allow_replay": False,
+        })
+        while True:
+            state = engine.load_state()
+            if state.get("terminal_outcome") in {"success", "failure"}:
+                return state
+            answer = state["case"]["stages"][state["current_stage"]]["answer"]
+            application.act({
+                "action": "answer",
+                "answer": answer,
+                "action_id": uuid.uuid4().hex,
+                "state_version": application._state_version(state),
+            })
+
+    def test_tutorial_only_dispatch_starts_only_the_selected_active_special(self):
+        revision = self._activate_special("dispatch-tutorial")
+        journal = DeliveryJournal(self.root / "tutorial-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        body = {
+            "mode": "tutorial_only",
+            "service": "notify.mobile_app_example",
+            "adventure_id": "dispatch-tutorial",
+            "action_id": "d" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        }
+        incoming = self._dispatch_special_call(application, body)
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        self.assertEqual(attempt["special_call_mode"], "tutorial_only")
+        self.assertEqual(attempt["adventure_id"], "dispatch-tutorial")
+        self.assertEqual(attempt["revision"], revision)
+        self.assertEqual(application.guest_call_state()["status"], "incoming")
+
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.answer_visual_delivery({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertTrue(answered["audio_url"])
+        self.assertEqual(
+            answered["state"]["current_audio_url"], answered["audio_url"]
+        )
+        answer_token = answered["audio_url"].rsplit("/", 1)[-1]
+        self.assertTrue(application.guest_audio_token_allowed(answer_token))
+        active = engine.load_state()
+        self.assertEqual(active["prepared_adventure_id"], "dispatch-tutorial")
+        self.assertTrue(active["special_event_session"])
+        self.assertNotIn("chained_next_adventure", active)
+        self.assertEqual(active["current_stage"], 0)
+        self.assertEqual(active["lives_left"], active["max_lives"])
+        self.assertNotIn(
+            "dispatch-tutorial",
+            {
+                item["adventure_id"]
+                for item in application.catalog({"status": "all"})["adventures"]
+            },
+        )
+        self.assertEqual(
+            application._selected_random_adventure({})["adventure_id"],
+            FIXTURE_ID,
+        )
+        self.assertEqual(self.provider_calls, [])
+
+    def test_unpublished_christmas_special_stays_hidden_and_cannot_be_dispatched(self):
+        imported = self._import_unpublished_christmas_special(
+            "save-santa-unpublished"
+        )
+        self.assertEqual(imported["validation_status"], "ready")
+        registry_record = self.store._read_registry()["adventures"][
+            "save-santa-unpublished"
+        ]
+        self.assertEqual(registry_record["event_kind"], "special")
+        self.assertFalse(registry_record["enabled"])
+        self.assertIsNone(
+            self.store.active_special_selection("save-santa-unpublished")
+        )
+        self.assertNotIn(
+            "save-santa-unpublished",
+            {item["adventure_id"] for item in self.store.public_adventures()},
+        )
+
+        journal = DeliveryJournal(self.root / "unpublished-christmas.json")
+        application = BooMyersApplication(engine, journal)
+        self.assertNotIn(
+            "save-santa-unpublished",
+            {
+                item["adventure_id"]
+                for item in application.special_dispatch_adventures()
+            },
+        )
+        self.assertNotIn(
+            "save-santa-unpublished",
+            {
+                item["adventure_id"]
+                for item in application.catalog({"status": "all"})["adventures"]
+            },
+        )
+        self.assertEqual(
+            application._selected_random_adventure({})["adventure_id"],
+            FIXTURE_ID,
+        )
+        for mode, fields in (
+            ("tutorial_only", {"adventure_id": "save-santa-unpublished"}),
+            ("live_special", {"main_adventure_id": "save-santa-unpublished"}),
+        ):
+            with self.subTest(mode=mode):
+                with self.assertRaises(MobileInterfaceError) as error:
+                    application.dispatch_special_ring_test({
+                        "mode": mode,
+                        **fields,
+                        "service": "notify.mobile_app_example",
+                        "action_id": "d" * 32,
+                        "state_version": application._state_version(None),
+                        "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+                    })
+                self.assertIn("unavailable", error.exception.code)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_live_special_without_leadin_starts_main_call_directly(self):
+        revision = self._activate_special("dispatch-main-alone")
+        journal = DeliveryJournal(self.root / "main-special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": "dispatch-main-alone",
+            "tutorial_adventure_id": "",
+            "action_id": "c" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        self.assertIsNone(attempt.get("special_chained_next_adventure"))
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.answer_visual_delivery({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertTrue(answered["audio_url"])
+        self.assertEqual(
+            answered["state"]["current_audio_url"], answered["audio_url"]
+        )
+        answer_token = answered["audio_url"].rsplit("/", 1)[-1]
+        self.assertTrue(application.guest_audio_token_allowed(answer_token))
+        state = engine.load_state()
+        self.assertEqual(state["prepared_adventure_id"], "dispatch-main-alone")
+        self.assertEqual(state["prepared_revision"], revision)
+        self.assertNotIn("chained_next_adventure", state)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_live_special_rejects_same_tutorial_and_main_package(self):
+        self._activate_special("dispatch-same-package")
+        journal = DeliveryJournal(self.root / "same-special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        with self.assertRaises(MobileInterfaceError) as error:
+            application.dispatch_special_ring_test({
+                "mode": "live_special",
+                "service": "notify.mobile_app_example",
+                "main_adventure_id": "dispatch-same-package",
+                "tutorial_adventure_id": "dispatch-same-package",
+                "action_id": "1" * 32,
+                "state_version": application._state_version(None),
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+        self.assertEqual(error.exception.code, "invalid_special_dispatch")
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(
+            error.exception.next_action,
+            "Select a separate lead-in or choose No lead-in.",
+        )
+        self.assertEqual(journal.all_attempts(), [])
+
+    def test_live_special_dispatch_hands_off_after_tutorial_playback_and_reload(self):
+        tutorial_revision = self._activate_special("dispatch-leadin")
+        main_revision = self._activate_special("dispatch-main")
+        journal = DeliveryJournal(self.root / "live-special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        body = {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": "dispatch-main",
+            "tutorial_adventure_id": "dispatch-leadin",
+            "action_id": "e" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        }
+        incoming = self._dispatch_special_call(application, body)
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        self.assertEqual(attempt["special_call_mode"], "live_special")
+        self.assertEqual(attempt["adventure_id"], "dispatch-leadin")
+        self.assertEqual(attempt["revision"], tutorial_revision)
+        self.assertEqual(
+            attempt["special_chained_next_adventure"],
+            {"adventure_id": "dispatch-main", "revision": main_revision},
+        )
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertEqual(answered["status"], "answered")
+        tutorial = engine.load_state()
+        self.assertEqual(tutorial["prepared_adventure_id"], "dispatch-leadin")
+        self.assertEqual(
+            tutorial["chained_next_adventure"],
+            {"adventure_id": "dispatch-main", "revision": main_revision},
+        )
+        self.assertEqual(tutorial["lives_left"], tutorial["max_lives"])
+
+        reopened = BooMyersApplication(
+            engine, DeliveryJournal(journal.path)
+        )
+        call = reopened.guest_call_state()
+        self.assertEqual(call["status"], "active")
+        self.assertTrue(call["audio_url"])
+        opening_token = call["audio_url"].rsplit("/", 1)[-1]
+        reopened.record_playback_event(opening_token, "started")
+        reopened.record_playback_event(opening_token, "completed")
+        safe_guest_state = json.dumps(call, sort_keys=True)
+        self.assertNotIn("dispatch-leadin", safe_guest_state)
+        self.assertNotIn("dispatch-main", safe_guest_state)
+        self.assertNotIn("Mara Vale", safe_guest_state)
+        audio_token = call["audio_url"].rsplit("/", 1)[-1]
+        self.assertTrue(reopened.guest_audio_token_allowed(audio_token))
+        self.assertFalse(reopened.guest_audio_token_allowed("f" * 32))
+        stale_action_token = None
+        for _ in range(tutorial["stage_count"] + 1):
+            state = engine.load_state()
+            stage_index = state["current_stage"]
+            answer_code = state["case"]["stages"][stage_index]["answer"]
+            call = reopened.guest_call_state()
+            action = reopened.guest_call_action({
+                "action": "answer",
+                "answer": answer_code,
+                "action_id": uuid.uuid4().hex,
+                "state_version": call["state_version"],
+            })
+            if action["call_status"] == "completion":
+                token = action["audio_url"].rsplit("/", 1)[-1]
+                reopened.record_playback_event(token, "started")
+                self.assertEqual(
+                    engine.load_state()["last_transition"].get("event_id"),
+                    "ending:success",
+                )
+                self.assertEqual(
+                    reopened._audio_tokens[token].get("event_id"),
+                    "ending:success",
+                )
+                self.assertIsNotNone(stale_action_token)
+                self.assertNotEqual(
+                    reopened._audio_tokens[stale_action_token].get("event_id"),
+                    "ending:success",
+                )
+                delayed = reopened.record_playback_event(
+                    stale_action_token, "completed"
+                )
+                self.assertFalse(delayed.get("chained_handoff"))
+                self.assertEqual(
+                    engine.load_state()["prepared_adventure_id"],
+                    "dispatch-leadin",
+                )
+                completed = reopened.record_playback_event(token, "completed")
+                self.assertTrue(completed["chained_handoff"])
+                break
+            action_token = action["audio_url"].rsplit("/", 1)[-1]
+            stale_action_token = action_token
+            reopened.record_playback_event(action_token, "started")
+            playback = reopened.record_playback_event(
+                action_token, "completed"
+            )
+            self.assertFalse(playback.get("chained_handoff"))
+            after = engine.load_state()
+            self.assertGreater(
+                after["current_stage"],
+                stage_index,
+                json.dumps({
+                    "answer": answer_code,
+                    "result": action,
+                    "before": state["last_transition"],
+                    "after": after["last_transition"],
+                    "playback": playback,
+                }, sort_keys=True),
+            )
+        else:
+            self.fail("The tutorial did not complete within its prepared stage count.")
+
+        handed_off = engine.load_state()
+        self.assertEqual(
+            handed_off["prepared_adventure_id"],
+            "dispatch-main",
+            msg=json.dumps({
+                "playback_result": completed,
+                "last_transition": handed_off.get("last_transition"),
+                "handoff_source": handed_off.get("chained_handoff_from"),
+                "chain": handed_off.get("chained_next_adventure"),
+            }, sort_keys=True),
+        )
+        self.assertEqual(handed_off["prepared_revision"], main_revision)
+        self.assertEqual(handed_off["current_stage"], 0)
+        self.assertEqual(handed_off["lives_left"], handed_off["max_lives"])
+        guest_main_state = reopened.guest_call_state()
+        self.assertEqual(guest_main_state["stage_number"], 1)
+        self.assertNotIn("dispatch-main", json.dumps(guest_main_state))
+        self.assertEqual(self.provider_calls, [])
+
+    def test_live_special_hands_off_after_tutorial_failure_ending_playback(self):
+        self._activate_special("dispatch-failing-leadin")
+        main_revision = self._activate_special("dispatch-failure-main")
+        journal = DeliveryJournal(self.root / "failure-handoff-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": "dispatch-failure-main",
+            "tutorial_adventure_id": "dispatch-failing-leadin",
+            "action_id": "b" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+
+        failure_playback = None
+        failure_state = None
+        for index in range(10):
+            state = engine.load_state()
+            stage = state["case"]["stages"][state["current_stage"]]
+            correct = stage["answer"]
+            wrong = next(
+                f"{value:04d}"
+                for value in range(9999, -1, -1)
+                if f"{value:04d}" != correct
+                and f"{value:04d}" not in engine.RESERVED_CODES
+            )
+            call = application.guest_call_state()
+            action = application.guest_call_action({
+                "action": "answer",
+                "answer": wrong,
+                "action_id": uuid.uuid4().hex,
+                "state_version": call["state_version"],
+            })
+            token = action["audio_url"].rsplit("/", 1)[-1]
+            application.record_playback_event(token, "started")
+            if action["call_status"] == "completion":
+                failure_state = engine.load_state()
+            failure_playback = application.record_playback_event(
+                token, "completed"
+            )
+            if action["call_status"] == "completion":
+                break
+        else:
+            self.fail("The tutorial did not reach its prepared failure ending.")
+
+        self.assertIsNotNone(failure_state)
+        self.assertEqual(failure_state["terminal_outcome"], "failure")
+        self.assertTrue(
+            failure_state["last_transition"]["event_id"].startswith("ending:failure")
+        )
+        self.assertTrue(failure_playback["chained_handoff"])
+        handed_off = engine.load_state()
+        self.assertEqual(
+            handed_off["prepared_adventure_id"], "dispatch-failure-main"
+        )
+        self.assertEqual(handed_off["prepared_revision"], main_revision)
+        self.assertEqual(handed_off["current_stage"], 0)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_guest_call_actions_return_and_persist_the_latest_audio_token(self):
+        self._activate_special("dispatch-action-audio")
+        journal = DeliveryJournal(self.root / "guest-action-audio.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "tutorial_only",
+            "service": "notify.mobile_app_example",
+            "adventure_id": "dispatch-action-audio",
+            "action_id": "a" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertTrue(answered["audio_url"])
+
+        current_state = engine.load_state()
+        answer = current_state["case"]["stages"][current_state["current_stage"]]["answer"]
+        wrong_answer = next(
+            f"{value:04d}"
+            for value in range(9999, -1, -1)
+            if f"{value:04d}" != answer
+            and f"{value:04d}" not in engine.RESERVED_CODES
+        )
+        observed_tokens = set()
+        for action, extra in (
+            ("answer", {"answer": wrong_answer}),
+            ("hint", {}),
+            ("recap", {}),
+            ("replay", {}),
+            ("pause", {}),
+            ("resume", {}),
+        ):
+            call = application.guest_call_state()
+            result = application.guest_call_action({
+                "action": action,
+                "action_id": uuid.uuid4().hex,
+                "state_version": call["state_version"],
+                **extra,
+            })
+            audio_url = result["audio_url"]
+            self.assertRegex(
+                audio_url,
+                r"^api/boomyers/audio/[0-9a-f]{32}$",
+                msg=f"{action} did not return a playable audio token",
+            )
+            token = audio_url.rsplit("/", 1)[-1]
+            self.assertNotIn(token, observed_tokens)
+            observed_tokens.add(token)
+            self.assertTrue(application.guest_audio_token_allowed(token))
+            self.assertIsNotNone(application.audio_for_token(token))
+            self.assertEqual(
+                application.guest_call_state()["audio_url"],
+                audio_url,
+                msg=f"{action} audio was replaced by a stale cached clip",
+            )
+        self.assertEqual(len(observed_tokens), 6)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_completed_ring_test_before_lock_activation_does_not_replace_waiting(self):
+        journal = DeliveryJournal(self.root / "stale-ring-test.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "test_ring_only",
+            "service": "notify.mobile_app_example",
+            "action_id": "c" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            application.answer_visual_delivery({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        completed_at = max(
+            event["at"]
+            for event in journal.get(attempt["job_id"])["events"]
+            if event["event"] == "ring_test_completed"
+        )
+        activation_time = datetime.fromtimestamp(
+            completed_at + 1, tz=timezone.utc
+        ).isoformat()
+        state = application.guest_call_state(
+            lock_activated_at=activation_time
+        )
+        self.assertEqual(state["status"], "waiting")
+
+    def test_completed_prelock_tutorial_rehearsal_is_hidden_from_guest_lock(self):
+        self._activate_special("dispatch-prelock-rehearsal")
+        journal = DeliveryJournal(self.root / "prelock-rehearsal.json")
+        application = BooMyersApplication(engine, journal)
+        incoming = self._dispatch_special_call(application, {
+            "mode": "tutorial_only",
+            "service": "notify.mobile_app_example",
+            "adventure_id": "dispatch-prelock-rehearsal",
+            "action_id": "f" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+
+        ending_audio_url = None
+        while True:
+            state = engine.load_state()
+            if state.get("terminal_outcome") in {"success", "failure"}:
+                break
+            stage = state["case"]["stages"][state["current_stage"]]
+            call = application.guest_call_state()
+            result = application.guest_call_action({
+                "action": "answer",
+                "answer": stage["answer"],
+                "action_id": uuid.uuid4().hex,
+                "state_version": call["state_version"],
+            })
+            if result["call_status"] == "completion":
+                ending_audio_url = result["audio_url"]
+                break
+
+        completed = engine.load_state()
+        self.assertTrue(completed["special_session_started_at"])
+        self.assertIn(completed["terminal_outcome"], {"success", "failure"})
+        self.assertIsInstance(completed["terminal_completed_at"], str)
+        datetime.fromisoformat(
+            completed["terminal_completed_at"].replace("Z", "+00:00")
+        )
+        self.assertTrue(ending_audio_url)
+        ending_token = ending_audio_url.rsplit("/", 1)[-1]
+        self.assertEqual(
+            application.guest_call_state()["status"], "completion"
+        )
+        self.assertTrue(application.guest_audio_token_allowed(ending_token))
+        application.record_playback_event(ending_token, "started")
+        application.record_playback_event(ending_token, "completed")
+
+        lock_state = audio_management.special_event_lock.SpecialEventLock(
+            self.root / "guest-lock.json"
+        ).activate("BooMyers Manor Exchange")
+        locked_call = application.guest_call_state(
+            lock_activated_at=lock_state["activated_at"]
+        )
+        self.assertEqual(locked_call["status"], "waiting")
+        self.assertNotIn("audio_url", locked_call)
+        self.assertFalse(application.guest_audio_token_allowed(
+            ending_token,
+            lock_activated_at=lock_state["activated_at"],
+        ))
+        self.assertEqual(self.provider_calls, [])
+
+    def test_pending_special_call_overrides_prior_completed_adventure(self):
+        self._activate_special("dispatch-after-completion")
+        journal = DeliveryJournal(self.root / "after-completed-game.json")
+        application = BooMyersApplication(engine, journal)
+        prior = self._complete_ordinary_adventure(application)
+        self.assertEqual(prior["terminal_outcome"], "success")
+
+        incoming = self._dispatch_special_call(application, {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": "dispatch-after-completion",
+            "tutorial_adventure_id": "",
+            "action_id": "9" * 32,
+            "state_version": application._state_version(prior),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+        attempt = journal.get(incoming["delivery"]["delivery_id"])
+        guest_call = application.guest_call_state()
+        self.assertEqual(guest_call["status"], "incoming")
+        self.assertEqual(guest_call["delivery_id"], attempt["job_id"])
+        current_delivery = application.state()["current_delivery"]
+        self.assertEqual(current_delivery["status"], "visual_pending")
+        self.assertEqual(current_delivery["delivery_id"], attempt["job_id"])
+
+        with patch.object(
+            supervisor_notifications,
+            "clear_special_notification",
+            return_value=("accepted", None),
+        ):
+            answered = application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            self._wait_special_notification(application)
+        self.assertEqual(answered["status"], "answered")
+        self.assertTrue(answered["audio_url"])
+        self.assertEqual(
+            engine.load_state()["prepared_adventure_id"],
+            "dispatch-after-completion",
+        )
+        self.assertEqual(self.provider_calls, [])
+
+    def test_special_ring_test_uses_one_notification_and_never_starts_story(self):
+        journal = DeliveryJournal(self.root / "special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        recorded = threading.Event()
+        cleared = threading.Event()
+        original_record = journal.record_special_notification_request
+
+        def record(*args):
+            value = original_record(*args)
+            recorded.set()
+            return value
+
+        result_value = {
+            "notification": "accepted",
+            "notification_diagnostic": None,
+            "wake_screen": "not_requested",
+            "wake_screen_diagnostic": None,
+            "next_action": "Check the phone.",
+        }
+        def clear(_service):
+            cleared.set()
+            return "accepted", None
+
+        with patch.object(journal, "record_special_notification_request", side_effect=record):
+            with patch.object(
+                supervisor_notifications, "send_special_notification", return_value=result_value
+            ) as send:
+                with patch.object(
+                    supervisor_notifications, "clear_special_notification", side_effect=clear
+                ):
+                    body = {
+                        "mode": "test_ring_only",
+                        "service": "notify.mobile_app_example",
+                        "wake_screen": False,
+                        "action_id": "a" * 32,
+                        "state_version": application._state_version(None),
+                        "ingress_base": "/hassio/ingress/custom_panel/",
+                    }
+                    started = application.dispatch_special_ring_test(body)
+                    delivery = started["delivery"]
+                    self.addCleanup(
+                        application._cancel_notification_expiry,
+                        delivery["delivery_id"], delivery["attempt_id"],
+                    )
+                    self.assertTrue(recorded.wait(5))
+                    duplicate = application.dispatch_special_ring_test(body)
+                    self.assertEqual(duplicate["status"], "duplicate")
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.kwargs["ingress_base"], body["ingress_base"])
+                    with self.assertRaises(MobileInterfaceError) as changed:
+                        application.dispatch_special_ring_test({
+                            **body, "ingress_base": "/hassio/ingress/other_panel/",
+                        })
+                    self.assertEqual(changed.exception.code, "special_dispatch_identity_conflict")
+                    reference = send.call_args.args[1]
+                    saved = journal.get(delivery["delivery_id"])
+                    self.assertEqual(
+                        saved["notification_reference_hash"],
+                        hashlib.sha256(reference.encode("ascii")).hexdigest(),
+                    )
+                    self.assertNotIn(reference, json.dumps(saved))
+                    opened = application.open_incoming_notification({"reference": reference})
+                    self.assertEqual(opened["delivery"]["purpose"], "special_ring_test")
+                    with self.assertRaises(MobileInterfaceError):
+                        application.open_incoming_notification({"reference": reference})
+                    answer = {
+                        "delivery_id": delivery["delivery_id"],
+                        "attempt_id": delivery["attempt_id"],
+                    }
+                    completed = application.answer_visual_delivery(answer)
+                    self.assertEqual(completed["delivery"]["status"], "ring_test_completed")
+                    self.assertIn("No story audio", completed["message"])
+                    self.assertIsNone(completed["audio_url"])
+                    self.assertIsNone(engine.load_state())
+                    self.assertEqual(application.answer_visual_delivery(answer)["status"], "duplicate")
+                    self.assertTrue(cleared.wait(5))
+                    deadline = time.monotonic() + 5
+                    while application._special_ring_inflight and time.monotonic() < deadline:
+                        threading.Event().wait(.01)
+                    self.assertFalse(application._special_ring_inflight)
+        self.assertEqual(self.provider_calls, [])
+        report = self.root / "test-results" / "special-mobile-dispatch" / "latest.txt"
+        self.assertIn("Story audio played by the ring test: no", report.read_text())
+
+    def test_special_ring_rejects_active_and_paused_adventures(self):
+        journal = DeliveryJournal(self.root / "special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        tutorial_revision = self._activate_special("dispatch-conflict-tutorial")
+        main_revision = self._activate_special("dispatch-conflict-main")
+        self.assertTrue(engine.start_prepared_adventure(FIXTURE_ID))
+        with patch.object(supervisor_notifications, "send_special_notification") as send:
+            for index in range(2):
+                current = engine.load_state()
+                body = {
+                    "mode": "test_ring_only",
+                    "service": "notify.mobile_app_example",
+                    "action_id": ("b" if index == 0 else "c") * 32,
+                    "state_version": application._state_version(current),
+                    "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+                }
+                with self.assertRaises(MobileInterfaceError) as error:
+                    application.dispatch_special_ring_test(body)
+                self.assertEqual(error.exception.code, "active_adventure_conflict")
+                if index == 0:
+                    self.assertTrue(engine.handle_mobile_action("0404", "d" * 32)["success"])
+            for index, choices in enumerate((
+                {
+                    "mode": "tutorial_only",
+                    "adventure_id": "dispatch-conflict-tutorial",
+                },
+                {
+                    "mode": "live_special",
+                    "main_adventure_id": "dispatch-conflict-main",
+                },
+            ), start=2):
+                current = engine.load_state()
+                body = {
+                    **choices,
+                    "service": "notify.mobile_app_example",
+                    "action_id": ("e" if index == 2 else "f") * 32,
+                    "state_version": application._state_version(current),
+                    "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+                }
+                with self.assertRaises(MobileInterfaceError) as error:
+                    application.dispatch_special_ring_test(body)
+                self.assertEqual(error.exception.code, "active_adventure_conflict")
+            send.assert_not_called()
+        self.assertEqual(tutorial_revision, 1)
+        self.assertEqual(main_revision, 1)
+        self.assertFalse(engine.load_state()["active"])
+        self.assertEqual(self.provider_calls, [])
+
+    def test_special_ring_reference_failure_cancels_unsent_reservation(self):
+        journal = DeliveryJournal(self.root / "special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        body = {
+            "mode": "test_ring_only",
+            "service": "notify.mobile_app_example",
+            "action_id": "a" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        }
+        with patch.object(journal, "set_notification_reference", side_effect=OSError("disk")):
+            with patch.object(supervisor_notifications, "send_special_notification") as send:
+                with self.assertRaises(MobileInterfaceError) as error:
+                    application.dispatch_special_ring_test(body)
+                send.assert_not_called()
+        self.assertEqual(error.exception.code, "special_ring_reference_failed")
+        self.assertEqual(journal.all_attempts()[0]["status"], "cancelled")
+        self.assertIsNone(engine.load_state())
+
+    def test_special_ring_does_not_interrupt_terminal_call_playback(self):
+        journal = DeliveryJournal(self.root / "special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        state = {"terminal_outcome": "success"}
+        body = {
+            "mode": "test_ring_only",
+            "service": "notify.mobile_app_example",
+            "action_id": "a" * 32,
+            "state_version": application._state_version(state),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        }
+        with patch.object(engine, "load_state", return_value=state):
+            with patch.object(application, "_physical_attempt", return_value={
+                "destination": "home_assistant", "status": "playback_started",
+            }):
+                with patch.object(supervisor_notifications, "send_special_notification") as send:
+                    with self.assertRaises(MobileInterfaceError) as error:
+                        application.dispatch_special_ring_test(body)
+                    send.assert_not_called()
+        self.assertEqual(error.exception.code, "active_adventure_conflict")
+        self.assertEqual(journal.all_attempts(), [])
+
+    def test_stale_terminal_visual_playback_does_not_block_special_dispatch(self):
+        journal = DeliveryJournal(self.root / "stale-terminal-delivery.json")
+        application = BooMyersApplication(engine, journal)
+        prior = self._complete_ordinary_adventure(application)
+        now = journal.clock()
+        with patch.object(application, "_physical_attempt", return_value={
+            "destination": "home_assistant",
+            "status": "playback_started",
+            "created_at": now - 601,
+        }):
+            incoming = self._dispatch_special_call(application, {
+                "mode": "test_ring_only",
+                "service": "notify.mobile_app_example",
+                "action_id": "2" * 32,
+                "state_version": application._state_version(prior),
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+        self.assertEqual(incoming["status"], "incoming")
+        self.assertEqual(len(journal.all_attempts()), 1)
+
+    def test_cancelled_inflight_ring_cannot_redial_or_enter_silent_mode(self):
+        journal = DeliveryJournal(self.root / "special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        sending = threading.Event()
+        release = threading.Event()
+        cleared = threading.Event()
+
+        def send(*args, **kwargs):
+            sending.set()
+            release.wait(5)
+            return {
+                "notification": "accepted",
+                "notification_diagnostic": None,
+                "wake_screen": "not_requested",
+                "wake_screen_diagnostic": None,
+            }
+
+        def clear(_service):
+            cleared.set()
+            return "accepted", None
+
+        body = {
+            "mode": "test_ring_only",
+            "service": "notify.mobile_app_example",
+            "action_id": "e" * 32,
+            "state_version": application._state_version(None),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        }
+        with patch.object(supervisor_notifications, "send_special_notification", side_effect=send) as sent:
+            with patch.object(supervisor_notifications, "clear_special_notification", side_effect=clear):
+                try:
+                    started = application.dispatch_special_ring_test(body)
+                    delivery = started["delivery"]
+                    self.addCleanup(
+                        application._cancel_notification_expiry,
+                        delivery["delivery_id"], delivery["attempt_id"],
+                    )
+                    self.assertTrue(sending.wait(5))
+                    self.assertTrue(engine.GAMEPLAY_STATE_LOCK.acquire(timeout=1))
+                    engine.GAMEPLAY_STATE_LOCK.release()
+                    application.decline_visual_delivery({
+                        "delivery_id": delivery["delivery_id"],
+                        "attempt_id": delivery["attempt_id"],
+                    })
+                    with self.assertRaises(MobileInterfaceError) as error:
+                        application.dispatch_special_ring_test({**body, "action_id": "f" * 32})
+                    self.assertEqual(error.exception.code, "special_notification_in_flight")
+                    with self.assertRaises(MobileInterfaceError) as error:
+                        application.set_silent_test_mode({"enabled": True, "expected_enabled": False})
+                    self.assertEqual(error.exception.code, "special_notification_in_flight")
+                finally:
+                    release.set()
+                self.assertTrue(cleared.wait(5))
+                deadline = time.monotonic() + 5
+                while application._special_ring_inflight and time.monotonic() < deadline:
+                    threading.Event().wait(.01)
+                self.assertFalse(application._special_ring_inflight)
+                sent.assert_called_once()
+        self.assertIsNone(engine.load_state())
+        self.assertEqual(self.provider_calls, [])
 
     def test_paid_provider_production_requires_all_explicit_prerequisites(self):
         self.application.options.update({
