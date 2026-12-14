@@ -80,17 +80,165 @@ def _guest_function_source(name):
 
 
 class MobileFrontendTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for path tests.")
+    def test_fixed_panel_paths_detect_and_normalize_without_session_tokens(self):
+        detect_match = re.search(
+            r"(?ms)^  function detectIngressBase\(\) \{\n(.*?)^  \}",
+            JAVASCRIPT,
+        )
+        self.assertIsNotNone(detect_match)
+        functions = "\n".join(
+            (
+                _function_source("normalizeIngressBase"),
+                "function detectIngressBase() {\n"
+                + detect_match.group(1)
+                + "\n}",
+            )
+        )
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const functionSource = __FUNCTION_SOURCE__;
+function detect(parentPath, innerPath = "/") {
+  const window = {
+    parent: { location: { pathname: parentPath } },
+    location: { pathname: innerPath },
+  };
+  const context = { window };
+  vm.createContext(context);
+  vm.runInContext(functionSource, context);
+  return vm.runInContext("detectIngressBase()", context);
+}
+function normalize(path) {
+  const context = {};
+  vm.createContext(context);
+  vm.runInContext(functionSource, context);
+  return context.normalizeIngressBase(path);
+}
+assert.equal(detect("/7a3f9c1b_boomyers_mystery_phone/"), "/7a3f9c1b_boomyers_mystery_phone");
+assert.equal(detect("/app/boomyers/"), "/app/boomyers");
+assert.equal(detect("/", "/hassio/ingress/boomyers/"), "/hassio/ingress/boomyers/");
+assert.equal(normalize("/addon/"), "/addon");
+assert.equal(normalize("/app/addon/"), "/app/addon");
+assert.equal(normalize("/hassio/ingress/addon"), "/hassio/ingress/addon/");
+assert.equal(normalize("/hassio/ingress/addon/"), "/hassio/ingress/addon/");
+for (const path of [
+  "https://example.test/",
+  "http://example.test/",
+  "/api/hassio_ingress/session-token/",
+  "/addon?token=x",
+  "/addon#incoming",
+  "/addon/../other",
+  "/addon with-space",
+]) {
+  assert.equal(normalize(path), null);
+}
+"""
+        source = source.replace("__FUNCTION_SOURCE__", json.dumps(functions))
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "panel-path-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for startup tests.")
+    def test_initial_pending_visual_delivery_routes_to_incoming_only_from_dashboard(self):
+        render = _function_source("render")
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+async function check(initialHash, status, expectedPage, expectedHash) {
+  const calls = [];
+  const window = {
+    location: { hash: initialHash },
+    history: {
+      replaceState(_state, _title, url) {
+        const index = url.indexOf("#");
+        window.location.hash = index < 0 ? "" : url.slice(index);
+      },
+    },
+  };
+  const context = {
+    app: { replaceChildren() {} },
+    window,
+    state: null,
+    currentPage: "dashboard",
+    lastRenderedPage: null,
+    pendingDelivery: null,
+    busy: false,
+    christmasTransport: "home_assistant",
+    christmasPackageChoice: null,
+    currentPageFromHash() {
+      return { page: window.location.hash.slice(1) || "dashboard" };
+    },
+    stopRingtone() {},
+    stopDeliveryPolling() {},
+    showErrorPage(error) { throw error; },
+  };
+  context.loadState = async () => {
+    context.state = {
+      current_delivery: status ? { status } : null,
+      christmas_readiness_transport: "home_assistant",
+    };
+    context.pendingDelivery = context.state.current_delivery;
+  };
+  for (const name of [
+    "renderAdventureDetail", "renderDashboard", "renderTelephone",
+    "renderDirectDialKeypad", "renderLibrary", "renderTheme", "renderSoundArchive",
+    "renderProduction", "renderChristmas", "renderControlRoom", "renderArchives",
+    "renderPlayer", "renderAnswerKeypad", "renderIncoming", "renderDelivery",
+  ]) {
+    context[name] = () => calls.push(name);
+  }
+  vm.createContext(context);
+  vm.runInContext(`(${__RENDER__})()`, context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.currentPage, expectedPage);
+  assert.equal(window.location.hash, expectedHash);
+  assert.deepEqual(calls, [expectedPage === "incoming" ? "renderIncoming" : `render${expectedPage[0].toUpperCase()}${expectedPage.slice(1)}`]);
+}
+(async () => {
+  await check("", "visual_pending", "incoming", "#incoming");
+  await check("#dashboard", "visual_pending", "incoming", "#incoming");
+  await check("#telephone", "visual_pending", "telephone", "#telephone");
+  await check("", null, "dashboard", "");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        source = source.replace("__RENDER__", render)
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "startup-routing-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ring_test_has_no_story_audio_and_guest_screen_has_no_catalogue(self):
         answer = _function_source("answerIncomingDelivery")
         self.assertIn("isRingOnlyTest(pendingDelivery)", answer)
         ring_branch = answer.split("if (isRingOnlyTest(pendingDelivery))", 1)[1]
         self.assertIn("setAudioSource(null)", ring_branch.split("return;", 1)[0])
-        load_state = _function_source("loadState")
-        self.assertIn('pendingDelivery?.status === "visual_pending"', load_state)
-        self.assertIn('"special_ring_test"', load_state)
+        render = _function_source("render")
+        self.assertIn('state?.current_delivery?.status === "visual_pending"', render)
+        self.assertIn('"special_ring_test"', _function_source("isRingOnlyTest"))
         self.assertIn('if (!audio.paused) audio.pause()', _function_source("setAudioSource"))
         self.assertIn("Ring & call screen test succeeded", _function_source("renderIncoming"))
         self.assertIn("No story audio was played.", _function_source("renderIncoming"))
+        self.assertIn("/<addon_slug>", JAVASCRIPT)
+        self.assertIn("Modern Home Assistant uses /<addon_slug>", JAVASCRIPT)
         self.assertRegex(
             JAVASCRIPT,
             r'reportActionRow\(\s*button\(\s*"Download Ring Test Report"',
@@ -727,7 +875,7 @@ vm.runInContext(__FUNCTIONS__, context);
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            'notificationUrl.searchParams.get("action")',
+            'notificationLink?.url.searchParams.get("action")',
             JAVASCRIPT,
         )
         self.assertIn(
@@ -780,12 +928,25 @@ const elements = new Map(selectors.map((selector) => [selector, new Element()]))
 const events = [];
 const timeoutDelays = [];
 const token = "a".repeat(43);
+const parentWindow = {
+  location: {
+    href: `https://ha.example/boomyers_mystery_phone?external_auth=1&notification_ref=${token}&action=decline#panel`,
+    pathname: "/boomyers_mystery_phone",
+  },
+  history: {
+    state: { panel: "sidebar" },
+    replaceState(state, title, url) {
+      events.push({ type: "parent-replace", state, title, url });
+    },
+  },
+};
 const window = {
   location: {
-    href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${token}&action=decline`,
-    pathname: "/hassio/ingress/boomyers/",
+    href: "https://ha.example/api/hassio_ingress/session-token/",
+    pathname: "/api/hassio_ingress/session-token/",
     reload() { events.push("reload"); },
   },
+  parent: parentWindow,
   history: {
     replaceState(state, title, url) {
       events.push({ type: "replace", state, title, url });
@@ -841,10 +1002,12 @@ vm.runInContext(__SCRIPT__, context);
 (async () => {
   for (let attempt = 0; attempt < 8; attempt += 1) await Promise.resolve();
   const replacement = events.find((event) => event.type === "replace");
-  assert.equal(replacement.type, "replace");
-  assert.equal(Object.keys(replacement.state).length, 0);
-  assert.equal(replacement.title, "");
-  assert.equal(replacement.url, "/hassio/ingress/boomyers/");
+  assert.equal(replacement, undefined, "the inner ingress URL should not be rewritten");
+  const parentReplacement = events.find((event) => event.type === "parent-replace");
+  assert.equal(parentReplacement.type, "parent-replace");
+  assert.deepEqual(parentReplacement.state, { panel: "sidebar" });
+  assert.equal(parentReplacement.title, "");
+  assert.equal(parentReplacement.url, "/boomyers_mystery_phone?external_auth=1#panel");
   const requests = events.filter((event) => event.type === "fetch");
   assert.deepEqual(requests.map((event) => event.path), [
     "api/boomyers/guest-decline",
@@ -880,22 +1043,41 @@ vm.runInContext(__SCRIPT__, context);
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for notification boot tests.")
     def test_notification_startup_does_not_render_before_reference_open_finishes(self):
         startup = JAVASCRIPT.split(
-            "  currentPage = currentPageFromHash().page;",
+            "  function findNotificationLink() {",
             1,
         )[1].split("\n})();", 1)[0]
+        startup = "  function findNotificationLink() {" + startup
         source = r"""
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
 const events = [];
 let resolveOpen;
+const token = "a".repeat(43);
+const parentWindow = {
+  location: {
+    href: `https://ha.example/0ad961d6_boomyers_mystery_phone?external_auth=1&notification_ref=${token}&action=decline#panel`,
+    pathname: "/0ad961d6_boomyers_mystery_phone",
+  },
+  history: {
+    state: { panel: "sidebar" },
+    replaceState(state, title, url) {
+      events.push({ type: "parent-replace", state, title, url });
+    },
+  },
+};
 const context = {
   URL,
   window: {
     location: {
-      href: `https://ha.example/hassio/ingress/boomyers/?notification_ref=${"a".repeat(43)}&action=decline`,
-      pathname: "/hassio/ingress/boomyers/",
+      href: "https://ha.example/api/hassio_ingress/session-token/",
+      pathname: "/api/hassio_ingress/session-token/",
     },
-    history: { replaceState() { events.push("clean-url"); } },
+    parent: parentWindow,
+    history: {
+      replaceState(state, title, url) {
+        events.push({ type: "inner-replace", state, title, url });
+      },
+    },
   },
   currentPageFromHash() { return { page: "dashboard" }; },
   async openNotificationReference(reference, decline) {
@@ -908,9 +1090,20 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(__STARTUP__, context);
-assert.deepEqual(events, [
-  "clean-url",
-  { type: "open", reference: "a".repeat(43), decline: true },
+assert.deepEqual(JSON.parse(JSON.stringify(events.slice(0, 3))), [
+  {
+    type: "parent-replace",
+    state: { panel: "sidebar" },
+    title: "",
+    url: `/0ad961d6_boomyers_mystery_phone?external_auth=1#panel`,
+  },
+  {
+    type: "inner-replace",
+    state: { page: "incoming" },
+    title: "",
+    url: "/api/hassio_ingress/session-token/#incoming",
+  },
+  { type: "open", reference: token, decline: true },
 ]);
 assert.equal(events.includes("render"), false);
 assert.equal(events.includes("loadState"), false);

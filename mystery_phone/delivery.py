@@ -596,6 +596,17 @@ class DeliveryJournal:
         ):
             raise ValueError("Invalid screen owner identifier.")
         if purpose == "special_ring_test":
+            if notification_ingress_base is not None:
+                try:
+                    notification_ingress_base = (
+                        supervisor_notifications.validate_ingress_base(
+                            notification_ingress_base
+                        )
+                    )
+                except ValueError as error:
+                    raise ValueError(
+                        "Invalid special ring test notification."
+                    ) from error
             if (
                 action != "start"
                 or not isinstance(notification_service, str)
@@ -604,14 +615,6 @@ class DeliveryJournal:
                     notification_service,
                 )
                 or type(wake_screen) is not bool
-                or notification_ingress_base is not None
-                and (
-                    not isinstance(notification_ingress_base, str)
-                    or not re.fullmatch(
-                        r"/hassio/ingress/[a-z0-9][a-z0-9_-]{1,63}/",
-                        notification_ingress_base,
-                    )
-                )
             ):
                 raise ValueError("Invalid special ring test notification.")
             if special_call_mode not in {

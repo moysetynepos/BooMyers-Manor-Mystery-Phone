@@ -27,7 +27,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.47"
+APPLICATION_VERSION = "0.1.48"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -3380,8 +3380,8 @@ class BooMyersApplication:
                 next_action="Select or enter a notify.mobile_app_* service and try again.",
             )
         try:
-            supervisor_notifications.special_notification_payload(
-                "a" * 43, ingress_base=ingress_base
+            ingress_base = supervisor_notifications.validate_ingress_base(
+                ingress_base
             )
         except ValueError as error:
             raise MobileInterfaceError(

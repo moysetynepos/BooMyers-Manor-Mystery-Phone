@@ -2064,6 +2064,67 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.provider_calls, [])
 
+    def test_special_dispatch_accepts_fixed_panel_paths_and_rejects_unsafe_urls(self):
+        valid_paths = (
+            "/7a3f9c1b_boomyers_mystery_phone",
+            "/app/7a3f9c1b_boomyers_mystery_phone",
+            "/hassio/ingress/7a3f9c1b_boomyers_mystery_phone/",
+        )
+        for index, ingress_base in enumerate(valid_paths):
+            with self.subTest(ingress_base=ingress_base):
+                journal = DeliveryJournal(
+                    self.root / f"fixed-panel-path-{index}.json"
+                )
+                application = BooMyersApplication(engine, journal)
+                started = self._dispatch_special_call(application, {
+                    "mode": "test_ring_only",
+                    "service": "notify.mobile_app_example",
+                    "action_id": f"{index + 1:032x}",
+                    "state_version": application._state_version(None),
+                    "ingress_base": ingress_base,
+                })
+                delivery = started["delivery"]
+                self.addCleanup(
+                    application._cancel_notification_expiry,
+                    delivery["delivery_id"],
+                    delivery["attempt_id"],
+                )
+                self.assertEqual(
+                    journal.get(delivery["delivery_id"])["special_ingress_base"],
+                    ingress_base,
+                )
+
+        invalid_paths = (
+            "https://example.test/",
+            "http://example.test/",
+            "/api/hassio_ingress/session-token/",
+            "/panel?notification_ref=token",
+            "/panel#incoming",
+            "/panel/../other",
+            "/panel with-space",
+        )
+        for index, ingress_base in enumerate(invalid_paths):
+            with self.subTest(ingress_base=ingress_base):
+                journal = DeliveryJournal(
+                    self.root / f"invalid-panel-path-{index}.json"
+                )
+                application = BooMyersApplication(engine, journal)
+                with patch.object(
+                    supervisor_notifications, "send_special_notification"
+                ) as send:
+                    with self.assertRaises(MobileInterfaceError) as error:
+                        application.dispatch_special_ring_test({
+                            "mode": "test_ring_only",
+                            "service": "notify.mobile_app_example",
+                            "action_id": f"{index + 100:032x}",
+                            "state_version": application._state_version(None),
+                            "ingress_base": ingress_base,
+                        })
+                self.assertEqual(error.exception.code, "invalid_special_ingress")
+                send.assert_not_called()
+                self.assertEqual(journal.all_attempts(), [])
+        self.assertEqual(self.provider_calls, [])
+
     def test_unpublished_christmas_special_stays_hidden_and_cannot_be_dispatched(self):
         imported = self._import_unpublished_christmas_special(
             "save-santa-unpublished"
