@@ -154,6 +154,7 @@ class SupervisorNotificationTests(unittest.TestCase):
         self.assertEqual(data["priority"], "high")
         self.assertEqual(data["channel"], "boomyers_incoming_call")
         self.assertEqual(data["importance"], "high")
+        self.assertEqual(data["notification_icon"], "mdi:phone-classic")
         self.assertIs(data["sticky"], True)
         self.assertEqual(data["tag"], "boomyers_special_call")
         self.assertEqual(

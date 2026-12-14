@@ -162,6 +162,7 @@ def special_notification_payload(
             "priority": "high",
             "channel": "boomyers_incoming_call",
             "importance": "high",
+            "notification_icon": "mdi:phone-classic",
             "sticky": True,
             "tag": "boomyers_special_call",
             "clickAction": call_url,
