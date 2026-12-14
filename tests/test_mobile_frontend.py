@@ -421,8 +421,16 @@ assert.equal(requestCount, 2);
         dispatch = _function_source("sendSpecialRingTest")
         self.assertIn("Number.isFinite(unlockDate.getTime())", dispatch)
         self.assertIn(
+            "Choose a different package for the lead-in tutorial and the main call.",
+            dispatch,
+        )
+        self.assertIn(
             'specialLiveLockTitle.trim()\n            || "BooMyers Manor Exchange"',
             dispatch,
+        )
+        self.assertIn(
+            'return "No lead-in (optional)"',
+            _function_source("specialPackageLabel"),
         )
         guest_lock_controls = _function_source("renderGuestLockControls")
         self.assertIn(

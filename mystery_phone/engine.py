@@ -5860,6 +5860,11 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
     committed = copy.deepcopy(state)
     committed.pop("pending_transition", None)
     _apply_transition_updates(committed, pending.get("updates", {}))
+    if (
+        committed.get("terminal_outcome") in {"success", "failure"}
+        and not committed.get("terminal_completed_at")
+    ):
+        committed["terminal_completed_at"] = _utc_now()
 
     accepted = action == "correct_answer"
     if accepted:

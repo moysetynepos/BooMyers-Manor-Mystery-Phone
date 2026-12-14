@@ -6895,13 +6895,14 @@
     }
   }
 
-  function specialPackageLabel(adventureId) {
+  function specialPackageLabel(adventureId, optional = false) {
+    if (!adventureId && optional) return "No lead-in (optional)";
     const item = (specialDispatchPackages || []).find(
       (candidate) => candidate.adventure_id === adventureId,
     );
     return item
       ? `${item.title} · ${item.status || "Active special"} · revision ${item.revision}`
-      : "Choose an active special call";
+      : "Choose a prepared special call";
   }
 
   async function chooseSpecialPackage(target, optional = false) {
@@ -6924,13 +6925,15 @@
         });
       }
       if (!specialDispatchPackages.length && !optional) {
-        notify("No active special calls are available. What to do next: Keep special events inactive until their separate readiness phase is approved.", "warning", true);
+        notify("No prepared special calls are available. What to do next: Keep special events inactive until their separate readiness phase is approved.", "warning", true);
         return;
       }
       chooseOne(
-        optional ? "Choose an optional lead-in" : "Choose an active special call",
+        optional ? "Choose an optional lead-in" : "Choose a prepared special call",
         options,
-        target === "main" ? specialMainId : specialTutorialId,
+        optional && !specialTutorialId
+          ? ""
+          : target === "main" ? specialMainId : specialTutorialId,
         (value) => {
           if (target === "main") specialMainId = value;
           else specialTutorialId = value;
@@ -6958,6 +6961,18 @@
       || specialCallMode === "live_special" && !specialMainId
     ) {
       notify("Choose the special call first. What to do next: Open the picker and select an available call.", "warning", true);
+      return;
+    }
+    if (
+      specialCallMode === "live_special"
+      && specialTutorialId
+      && specialTutorialId === specialMainId
+    ) {
+      notify(
+        "Choose a different package for the lead-in tutorial and the main call. What to do next: Select a separate lead-in or choose No lead-in.",
+        "warning",
+        true,
+      );
       return;
     }
     if (!/^\/hassio\/ingress\/[a-z0-9][a-z0-9_-]{1,63}\/$/.test(specialIngressBase)) {
@@ -7390,7 +7405,7 @@
         ),
         themedSelector(
           "Optional lead-in tutorial",
-          specialPackageLabel(specialTutorialId),
+          specialPackageLabel(specialTutorialId, true),
           () => chooseSpecialPackage("tutorial", true),
         ),
       );
@@ -7461,7 +7476,7 @@
         "body-copy",
         specialCallMode === "test_ring_only"
           ? "This test plays no story audio. What to do next: Find or enter your phone's mobile service, then send a test."
-          : "Only explicitly active, prepared special calls can be selected here. What to do next: Choose a call and a mobile service.",
+          : "Choose a prepared special call and a mobile service. What to do next: Select the main call and, if wanted, a different lead-in tutorial.",
       ),
       modeSelector,
       ...specialChoiceFields,

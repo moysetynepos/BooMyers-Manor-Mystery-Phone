@@ -1309,6 +1309,28 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertNotIn("chained_next_adventure", state)
         self.assertEqual(self.provider_calls, [])
 
+    def test_live_special_rejects_same_tutorial_and_main_package(self):
+        self._activate_special("dispatch-same-package")
+        journal = DeliveryJournal(self.root / "same-special-deliveries.json")
+        application = BooMyersApplication(engine, journal)
+        with self.assertRaises(MobileInterfaceError) as error:
+            application.dispatch_special_ring_test({
+                "mode": "live_special",
+                "service": "notify.mobile_app_example",
+                "main_adventure_id": "dispatch-same-package",
+                "tutorial_adventure_id": "dispatch-same-package",
+                "action_id": "1" * 32,
+                "state_version": application._state_version(None),
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+        self.assertEqual(error.exception.code, "invalid_special_dispatch")
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(
+            error.exception.next_action,
+            "Select a separate lead-in or choose No lead-in.",
+        )
+        self.assertEqual(journal.all_attempts(), [])
+
     def test_live_special_dispatch_hands_off_after_tutorial_playback_and_reload(self):
         tutorial_revision = self._activate_special("dispatch-leadin")
         main_revision = self._activate_special("dispatch-main")
@@ -1664,6 +1686,10 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         completed = engine.load_state()
         self.assertTrue(completed["special_session_started_at"])
         self.assertIn(completed["terminal_outcome"], {"success", "failure"})
+        self.assertIsInstance(completed["terminal_completed_at"], str)
+        datetime.fromisoformat(
+            completed["terminal_completed_at"].replace("Z", "+00:00")
+        )
         self.assertTrue(ending_audio_url)
         ending_token = ending_audio_url.rsplit("/", 1)[-1]
         self.assertEqual(
@@ -1901,6 +1927,26 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                     send.assert_not_called()
         self.assertEqual(error.exception.code, "active_adventure_conflict")
         self.assertEqual(journal.all_attempts(), [])
+
+    def test_stale_terminal_visual_playback_does_not_block_special_dispatch(self):
+        journal = DeliveryJournal(self.root / "stale-terminal-delivery.json")
+        application = BooMyersApplication(engine, journal)
+        prior = self._complete_ordinary_adventure(application)
+        now = journal.clock()
+        with patch.object(application, "_physical_attempt", return_value={
+            "destination": "home_assistant",
+            "status": "playback_started",
+            "created_at": now - 601,
+        }):
+            incoming = self._dispatch_special_call(application, {
+                "mode": "test_ring_only",
+                "service": "notify.mobile_app_example",
+                "action_id": "2" * 32,
+                "state_version": application._state_version(prior),
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+        self.assertEqual(incoming["status"], "incoming")
+        self.assertEqual(len(journal.all_attempts()), 1)
 
     def test_cancelled_inflight_ring_cannot_redial_or_enter_silent_mode(self):
         journal = DeliveryJournal(self.root / "special-deliveries.json")

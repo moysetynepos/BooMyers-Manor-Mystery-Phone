@@ -3106,6 +3106,14 @@ class BooMyersApplication:
             revision = selection["revision"]
         elif special_mode == "live_special":
             main_id = body.get("main_adventure_id")
+            tutorial_id = body.get("tutorial_adventure_id")
+            if tutorial_id and tutorial_id == main_id:
+                raise MobileInterfaceError(
+                    "invalid_special_dispatch",
+                    "Choose a different package for the lead-in tutorial and the main call.",
+                    status=400,
+                    next_action="Select a separate lead-in or choose No lead-in.",
+                )
             main_selection = self._active_special_selection(main_id)
             if main_selection is None:
                 raise MobileInterfaceError(
@@ -3114,7 +3122,6 @@ class BooMyersApplication:
                     status=409,
                     next_action="Keep special events inactive until their separate readiness phase is approved.",
                 )
-            tutorial_id = body.get("tutorial_adventure_id")
             if tutorial_id:
                 tutorial_selection = self._active_special_selection(
                     tutorial_id
@@ -3246,8 +3253,32 @@ class BooMyersApplication:
                     next_action="Resume or deliberately end the existing call before testing another.",
                 )
             current_delivery = self._physical_attempt(state)
+            terminal_delivery_is_stale = False
+            if (
+                isinstance(state, dict)
+                and state.get("terminal_outcome") in {"success", "failure"}
+                and isinstance(current_delivery, dict)
+                and current_delivery.get("status")
+                in {"answered", "playback_started"}
+            ):
+                timestamps = [
+                    value
+                    for value in (
+                        current_delivery.get("updated_at"),
+                        current_delivery.get("created_at"),
+                    )
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                ]
+                clock = getattr(self.delivery_journal, "clock", None)
+                now = clock() if callable(clock) else time.time()
+                terminal_delivery_is_stale = bool(
+                    timestamps and now - max(timestamps) > 600
+                )
             if (
                 current_delivery
+                and not terminal_delivery_is_stale
                 and current_delivery.get("destination") == "home_assistant"
                 and current_delivery.get("status") in {"answered", "playback_started"}
             ):
