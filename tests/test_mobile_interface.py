@@ -595,6 +595,43 @@ class SoundArchiveIngressTests(unittest.TestCase):
             self.server.special_event_lock.state()["lock_id"]
         )
 
+    def test_guest_lockdown_special_events_error_is_spoiler_free_for_guests(self):
+        self.server.options["owner_ha_usernames"] = ["owner-account"]
+        self.server.special_event_lock.activate("Private call")
+        request = Request(
+            self.base_url + self.ingress_path + "/api/boomyers/special-events",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "X-BooMyers-Request": "same-origin",
+            },
+        )
+        with self.assertRaises(HTTPError) as guest_error:
+            urlopen(request, timeout=5)
+        self.assertEqual(guest_error.exception.code, 403)
+        guest_body = json.loads(guest_error.exception.read())
+        self.assertEqual(guest_body["code"], "guest_locked")
+        self.assertNotIn("christmas", json.dumps(guest_body).lower())
+        self.assertNotIn("special", json.dumps(guest_body).lower())
+
+        owner_request = Request(
+            self.base_url + self.ingress_path + "/api/boomyers/special-events",
+            headers={
+                "X-Ingress-Path": self.ingress_path,
+                "X-Remote-User-Name": "owner-account",
+                "X-BooMyers-Request": "same-origin",
+            },
+        )
+        with self.assertRaises(HTTPError) as owner_error:
+            urlopen(owner_request, timeout=5)
+        self.assertEqual(owner_error.exception.code, 403)
+        self.assertEqual(
+            json.loads(owner_error.exception.read())["code"],
+            "guest_lockdown_active",
+        )
+        self.server.special_event_lock.clear(
+            self.server.special_event_lock.state()["lock_id"]
+        )
+
     def test_guest_lock_omits_dashboard_and_blocks_non_call_apis(self):
         self.server.special_event_lock.activate("A special call")
         _, html, _ = self._get("/")
@@ -1163,6 +1200,44 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.store.activate_special(adventure_id, revision, confirm=True)
         return revision
 
+    def _import_non_christmas_special(
+        self, adventure_id, *, revision=1, title=None
+    ):
+        source = build_fixture_package(
+            self.root / f"{adventure_id}-revision-{revision}.zip",
+            adventure_id=adventure_id,
+            revision=revision,
+            event_kind="special",
+        )
+        if title is None:
+            return self.store.import_packages([source])[0]
+        with zipfile.ZipFile(source, "r") as archive:
+            files = {
+                entry.filename: archive.read(entry)
+                for entry in archive.infolist()
+                if not entry.is_dir()
+            }
+        adventure = json.loads(files["adventure.json"])
+        adventure["metadata"]["title"] = title
+        files["adventure.json"] = json.dumps(
+            adventure, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        files["manifest.json"] = json.dumps({
+            "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
+            "files": {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in sorted(files.items())
+                if name != "manifest.json"
+            },
+        }, sort_keys=True).encode("utf-8")
+        package = self.root / f"{adventure_id}-revision-{revision}-retitled.zip"
+        with zipfile.ZipFile(
+            package, "w", compression=zipfile.ZIP_STORED
+        ) as archive:
+            for name, content in sorted(files.items()):
+                archive.writestr(name, content)
+        return self.store.import_packages([package])[0]
+
     def _import_unpublished_christmas_special(self, adventure_id):
         source = build_fixture_package(
             self.root / f"{adventure_id}-source.zip",
@@ -1296,7 +1371,8 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
     def test_mobile_two_package_christmas_handoff_needs_no_telephone_origination(self):
         tutorial_id = "operator-welcome-tutorial"
         christmas_id = "christmas-main-show"
-        tutorial_revision = self._activate_special(tutorial_id)
+        tutorial = self._import_non_christmas_special(tutorial_id)
+        tutorial_revision = tutorial["revision"]
         christmas = self._import_unpublished_christmas_special(christmas_id)
         options = {
             "audio_library_management_enabled": True,
@@ -1326,6 +1402,11 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertNotIn("case", specials["special_events"][0])
         self.assertNotIn("description", specials["special_events"][0])
+        self.assertFalse(specials["special_events"][0]["active_for_dispatch"])
+        self.assertEqual(
+            specials["special_events"][0]["publication_status"],
+            "awaiting_explicit_publication",
+        )
 
         with self.assertRaises(HTTPError) as christmas_activation:
             self._mobile_api_request(
@@ -1595,13 +1676,27 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
     def test_special_deactivation_refuses_active_or_paused_game(self):
         special_id = "deactivation-check"
-        revision = self._activate_special(special_id)
+        imported = self._import_non_christmas_special(special_id)
+        revision = imported["revision"]
         options = {
             "audio_library_management_enabled": True,
             "owner_ha_usernames": ["owner-account"],
             "dashboard_telephone_delivery_enabled": False,
         }
         _, base_url, ingress_path, _ = self._start_mobile_ingress(options)
+        _, specials = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/special-events",
+            owner=True,
+        )
+        special = specials["special_events"][0]
+        self.assertEqual(special["adventure_id"], special_id)
+        self.assertFalse(special["active_for_dispatch"])
+        self.assertEqual(
+            special["publication_status"],
+            "awaiting_explicit_publication",
+        )
         _, activated = self._mobile_api_request(
             base_url,
             ingress_path,
@@ -1645,6 +1740,36 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                     json.loads(error.exception.read())["code"],
                     "special_adventure_in_progress",
                 )
+        chained_game = {
+            "prepared_adventure_id": "another-active-special",
+            "prepared_revision": 1,
+            "terminal_outcome": None,
+            "active": True,
+            "paused": False,
+            "chained_next_adventure": {
+                "adventure_id": special_id,
+                "revision": revision,
+            },
+        }
+        with patch.object(engine, "load_state", return_value=chained_game):
+            with self.assertRaises(HTTPError) as chained_error:
+                self._mobile_api_request(
+                    base_url,
+                    ingress_path,
+                    "/api/boomyers/special-events/deactivate",
+                    method="POST",
+                    owner=True,
+                    body={
+                        "adventure_id": special_id,
+                        "revision": revision,
+                        "confirm": True,
+                    },
+                )
+        self.assertEqual(chained_error.exception.code, 409)
+        self.assertEqual(
+            json.loads(chained_error.exception.read())["code"],
+            "special_adventure_in_progress",
+        )
         _, deactivated = self._mobile_api_request(
             base_url,
             ingress_path,
@@ -1664,6 +1789,93 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 item["adventure_id"]
                 for item in self.application.special_dispatch_adventures()
             },
+        )
+
+    def test_special_revision_update_and_chained_deactivation_guard(self):
+        special_id = "operator-welcome-updated"
+        first = self._import_non_christmas_special(special_id)
+        second = self._import_non_christmas_special(
+            special_id,
+            revision=2,
+            title="Operator Welcome Updated",
+        )
+        self.assertEqual(second["import_operation_status"], "imported")
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        _, base_url, ingress_path, _ = self._start_mobile_ingress(options)
+        _, listed = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/special-events",
+            owner=True,
+        )
+        revisions = {
+            item["revision"]: item
+            for item in listed["special_events"]
+            if item["adventure_id"] == special_id
+        }
+        self.assertEqual(set(revisions), {first["revision"], second["revision"]})
+        self.assertFalse(revisions[2]["active_for_dispatch"])
+        self.assertEqual(
+            revisions[2]["publication_status"],
+            "awaiting_explicit_publication",
+        )
+        self.assertEqual(revisions[2]["title"], "Operator Welcome Updated")
+
+        _, activated = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/special-events/activate",
+            method="POST",
+            owner=True,
+            body={
+                "adventure_id": special_id,
+                "revision": 2,
+                "confirm": True,
+            },
+        )
+        self.assertTrue(activated["special"]["active_for_dispatch"])
+        self.assertEqual(activated["special"]["title"], "Operator Welcome Updated")
+        registry_record = self.store._read_registry()["adventures"][special_id]
+        self.assertEqual(registry_record["active_revision"], 2)
+        self.assertEqual(registry_record["title"], "Operator Welcome Updated")
+        self.assertEqual(
+            self.store.active_special_selection(special_id)["revision"],
+            2,
+        )
+
+        chained_game = {
+            "prepared_adventure_id": "active-lead-in",
+            "prepared_revision": 1,
+            "terminal_outcome": None,
+            "active": True,
+            "paused": False,
+            "chained_next_adventure": {
+                "adventure_id": special_id,
+                "revision": 2,
+            },
+        }
+        with patch.object(engine, "load_state", return_value=chained_game):
+            with self.assertRaises(HTTPError) as error:
+                self._mobile_api_request(
+                    base_url,
+                    ingress_path,
+                    "/api/boomyers/special-events/deactivate",
+                    method="POST",
+                    owner=True,
+                    body={
+                        "adventure_id": special_id,
+                        "revision": 2,
+                        "confirm": True,
+                    },
+                )
+        self.assertEqual(error.exception.code, 409)
+        self.assertEqual(
+            json.loads(error.exception.read())["code"],
+            "special_adventure_in_progress",
         )
 
     def test_tutorial_only_dispatch_starts_only_the_selected_active_special(self):
@@ -2450,6 +2662,136 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertEqual(incoming["status"], "incoming")
         self.assertEqual(len(journal.all_attempts()), 1)
+
+    def test_expired_and_stale_visual_deliveries_do_not_block_mobile_christmas_arming(self):
+        now = [1000.0]
+        attempts = []
+        journal = SimpleNamespace(
+            clock=lambda: now[0],
+            all_attempts=lambda: attempts,
+        )
+        options = {
+            "dashboard_telephone_delivery_enabled": False,
+            "silent_test_mode": False,
+        }
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options=options,
+        )
+        christmas_id = "christmas-readiness-stale-delivery"
+        christmas = self._import_unpublished_christmas_special(christmas_id)
+        gameplay_state = {"terminal_outcome": "success"}
+        mobile_ready = application._home_assistant_christmas_transport_ready(
+            gameplay_state=gameplay_state
+        )
+        self.assertTrue(mobile_ready)
+        self.store.publish_christmas_special(
+            christmas_id,
+            christmas["revision"],
+            confirm=True,
+            options=options,
+            gameplay_state=gameplay_state,
+            transport="home_assistant",
+            mobile_transport_ready=mobile_ready,
+        )
+        self.store.mark_christmas_rehearsed(
+            christmas_id, christmas["revision"]
+        )
+
+        attempts[:] = [
+            {
+                "status": "visual_pending",
+                "destination": "home_assistant",
+                "purpose": "gameplay",
+                "created_at": now[0] - 700,
+                "updated_at": now[0] - 700,
+                "expires_at": now[0] - 1,
+            },
+            {
+                "status": "playback_started",
+                "destination": "home_assistant",
+                "purpose": "gameplay",
+                "created_at": now[0] - 700,
+                "updated_at": now[0] - 601,
+            },
+        ]
+        mobile_ready = application._home_assistant_christmas_transport_ready(
+            gameplay_state=gameplay_state
+        )
+        self.assertTrue(mobile_ready)
+        self.assertTrue(
+            application._home_assistant_christmas_transport_ready(
+                gameplay_state=None
+            )
+        )
+        armed = self.store.arm_christmas(
+            christmas_id,
+            christmas["revision"],
+            confirm=True,
+            options=options,
+            gameplay_state=gameplay_state,
+            transport="home_assistant",
+            mobile_transport_ready=mobile_ready,
+        )
+        self.assertTrue(armed["checks"]["transport_safety_ready"])
+        self.assertTrue(armed["armed"])
+
+        self.store.disarm_christmas()
+        blocked_attempts = (
+            [
+                {
+                    "status": "visual_pending",
+                    "destination": "home_assistant",
+                    "created_at": now[0] - 1,
+                    "updated_at": now[0] - 1,
+                    "expires_at": now[0] + 1,
+                },
+            ],
+            [
+                {
+                    "status": "playback_started",
+                    "destination": "home_assistant",
+                    "purpose": "gameplay",
+                    "created_at": now[0] - 60,
+                    "updated_at": now[0] - 30,
+                },
+            ],
+            [
+                {
+                    "status": "playback_started",
+                    "destination": "home_assistant",
+                    "purpose": "christmas_soundcheck",
+                    "created_at": now[0] - 700,
+                    "updated_at": now[0] - 601,
+                },
+            ],
+            [
+                {
+                    "status": "playback_started",
+                    "destination": "home_assistant",
+                    "purpose": "gameplay",
+                },
+            ],
+        )
+        for blocked in blocked_attempts:
+            with self.subTest(attempt=blocked[0]):
+                attempts[:] = blocked
+                mobile_ready = application._home_assistant_christmas_transport_ready(
+                    gameplay_state=gameplay_state
+                )
+                self.assertFalse(mobile_ready)
+                readiness = self.store.inspect_christmas_readiness(
+                    christmas_id,
+                    christmas["revision"],
+                    options=options,
+                    gameplay_state=gameplay_state,
+                    transport="home_assistant",
+                    mobile_transport_ready=mobile_ready,
+                )
+                self.assertFalse(
+                    readiness["checks"]["transport_safety_ready"]
+                )
 
     def test_cancelled_inflight_ring_cannot_redial_or_enter_silent_mode(self):
         journal = DeliveryJournal(self.root / "special-deliveries.json")

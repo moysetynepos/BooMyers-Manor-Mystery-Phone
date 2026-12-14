@@ -1845,25 +1845,18 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 token.value if token else None, lock_state["lock_id"], identity
             )
             self._owner_authorized = bool(owner_by_name or owner_by_pin)
-        if self._path() in {
+        special_events_path = self._path() in {
             "/api/boomyers/special-events",
             "/api/boomyers/special-events/activate",
             "/api/boomyers/special-events/deactivate",
-        }:
+        }
+        if special_events_path and not lock_state["active"]:
             if not self._owner_authorized:
                 self._send_error(
                     403,
-                    "Only an owner can manage non-Christmas special events.",
+                    "Only an owner can manage special events.",
                     code="owner_access_required",
                     next_action="Open BooMyers with an owner Home Assistant account.",
-                )
-                return False
-            if lock_state["active"]:
-                self._send_error(
-                    403,
-                    "Special-event controls are unavailable during Guest Lockdown.",
-                    code="guest_lockdown_active",
-                    next_action="Turn off Guest Lockdown after the private call has ended.",
                 )
                 return False
         if lock_state["active"]:
@@ -1871,6 +1864,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             self._guest_locked = not self._owner_authorized or bool(
                 preview and preview.value == "1"
             )
+            if special_events_path and self._owner_authorized:
+                self._send_error(
+                    403,
+                    "Special-event controls are unavailable during Guest Lockdown.",
+                    code="guest_lockdown_active",
+                    next_action="Turn off Guest Lockdown after the private call has ended.",
+                )
+                return False
             if self._guest_locked:
                 path = self._path()
                 guest_gets = {

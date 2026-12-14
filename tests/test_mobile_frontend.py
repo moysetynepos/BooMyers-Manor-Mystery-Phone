@@ -460,7 +460,15 @@ assert.equal(requestCount, 2);
         controls = _function_source("renderManagedSpecialEvents")
         activate = _function_source("confirmActivateManagedSpecial")
         deactivate = _function_source("confirmDeactivateManagedSpecial")
-        self.assertIn("state.owner_controls_available !== true", controls)
+        self.assertIn("if (!ownerControlsAvailable) return null", controls)
+        self.assertIn(
+            "ownerControlsAvailable = state?.owner_controls_available === true",
+            _function_source("loadState"),
+        )
+        self.assertIn(
+            "state.owner_controls_available = ownerControlsAvailable",
+            _function_source("updateApplicationState"),
+        )
         self.assertIn('api("api/boomyers/special-events")', JAVASCRIPT)
         self.assertIn(
             'api("api/boomyers/special-events/activate"',
@@ -475,6 +483,14 @@ assert.equal(requestCount, 2);
         self.assertIn("confirmAction({", activate)
         self.assertIn("confirmAction({", deactivate)
         self.assertIn("active_for_dispatch", controls)
+        self.assertNotIn("if (!drawer.open) return drawer", controls)
+        self.assertIn("Loading validated local specials…", controls)
+        self.assertIn("button button-primary button-wide", controls)
+        self.assertIn("button button-danger button-wide", controls)
+        self.assertIn("specialTutorialId === item.adventure_id", deactivate)
+        self.assertIn("specialTutorialId = \"\"", deactivate)
+        self.assertIn("specialMainId === item.adventure_id", deactivate)
+        self.assertIn("specialMainId = \"\"", deactivate)
         self.assertNotRegex(JAVASCRIPT, r"\b(?:window\.)?confirm\s*\(")
         self.assertNotRegex(
             JAVASCRIPT,

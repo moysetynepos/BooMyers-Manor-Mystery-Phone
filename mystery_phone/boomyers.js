@@ -108,6 +108,8 @@
   };
   let state = null;
   let catalog = null;
+  let ownerControlsAvailable = false;
+  let lastRenderedPage = null;
   let selectedAdventure = null;
   let keypadDraft = "";
   let directDialDraft = "";
@@ -955,6 +957,8 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
+    ownerControlsAvailable = state?.owner_controls_available === true;
+    state.christmas_readiness_transport = "home_assistant";
     pendingDelivery = state.current_delivery || null;
     if (!specialCallImageLoaded) {
       specialCallImageUrl = state.owner_mobile_notification_image_url || "";
@@ -1267,7 +1271,7 @@
 
   async function testRingtone() {
     try {
-      state = await api("api/boomyers/state");
+      updateApplicationState(await api("api/boomyers/state"));
     } catch (error) {
       notify(
         `Silent Test Mode could not be verified; no ringtone was played. ${error.message}`,
@@ -1487,7 +1491,7 @@
         const previousStatus = pendingDelivery?.status;
         pendingDelivery = result.delivery;
         deliveryAvailability = result.availability || "unknown";
-        if (result.state) state = result.state;
+        if (result.state) updateApplicationState(result.state);
         if (
           result.soundcheck
           && pendingDelivery?.status === "playback_completed"
@@ -1543,7 +1547,7 @@
           ...extra,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       deliveryAvailability = result.availability || "unknown";
       deliveryPollCount = 0;
@@ -1816,6 +1820,12 @@
   async function render() {
     app.replaceChildren();
     const page = currentPageFromHash();
+    const enteringChristmas = (
+      page.page === "christmas"
+      && lastRenderedPage !== "christmas"
+    );
+    if (enteringChristmas) christmasTransport = "home_assistant";
+    lastRenderedPage = page.page;
     if (page.page !== "incoming") stopRingtone();
     if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
@@ -1846,6 +1856,20 @@
         },
       );
       return;
+    }
+    if (enteringChristmas && christmasPackageChoice) {
+      if (!busy) {
+        await chooseChristmasPackage(christmasPackageChoice, false);
+      } else if (
+        state.christmas_readiness_transport !== "home_assistant"
+      ) {
+        state.christmas_readiness = {
+          ...state.christmas_readiness,
+          checks: {},
+          ready: false,
+        };
+        state.christmas_readiness_transport = "home_assistant";
+      }
     }
     const renderers = {
       dashboard: renderDashboard,
@@ -2629,7 +2653,7 @@
           ...extra,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       if ((action === "pause" || action === "end") && !audio.paused) {
         audio.dataset.userPause = "true";
         audio.pause();
@@ -2757,7 +2781,7 @@
           attempt_id: pendingDelivery.attempt_id,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       if (isRingOnlyTest(pendingDelivery)) {
         setAudioSource(null);
@@ -2784,7 +2808,7 @@
           }),
         });
         pendingDelivery = status.delivery;
-        state = status.state;
+        updateApplicationState(status.state);
         currentPage = "incoming";
         render();
       } catch {
@@ -2810,7 +2834,7 @@
           attempt_id: pendingDelivery.attempt_id,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       if (
         pendingDelivery?.purpose === "special_ring_test"
@@ -3055,7 +3079,7 @@
         }),
       });
       pendingDelivery = result.delivery;
-      state = result.state;
+      updateApplicationState(result.state);
       notify(result.message, result.delivery.call_may_still_ring ? "warning" : "success", true);
       render();
     } catch (error) {
@@ -3075,7 +3099,7 @@
         expected_enabled: state?.silent_test_mode === true,
       }),
     });
-    state = result.state;
+    updateApplicationState(result.state);
     notify(
       enabled
         ? "Silent Test Mode is active. Telephone delivery and browser ringing are blocked."
@@ -3520,7 +3544,7 @@
           state_version: state.state_version,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       setAudioSource(result.audio_url || state.current_audio_url);
       directDialDraft = "";
       directDialActionId = "";
@@ -6459,7 +6483,7 @@
     });
   }
 
-  async function chooseChristmasPackage(item) {
+  async function chooseChristmasPackage(item, renderAfter = true) {
     if (busy) return;
     christmasPackageChoice = {
       adventure_id: item.adventure_id,
@@ -6474,11 +6498,12 @@
       });
       const result = await api(`api/boomyers/christmas/readiness?${query}`);
       state.christmas_readiness = result.readiness;
+      state.christmas_readiness_transport = christmasTransport;
     } catch (error) {
       notify(`Readiness could not be refreshed: ${error.message}`, "error", true);
     } finally {
       busy = false;
-      render();
+      if (renderAfter) render();
     }
   }
 
@@ -6491,14 +6516,15 @@
   }
 
   function updateApplicationState(nextState) {
-    const ownerControlsAvailable = state?.owner_controls_available === true;
+    if (typeof nextState?.owner_controls_available === "boolean") {
+      ownerControlsAvailable = nextState.owner_controls_available;
+    }
     state = nextState;
-    if (
-      ownerControlsAvailable
-      && state
-      && typeof state === "object"
-    ) {
-      state.owner_controls_available = true;
+    if (state && typeof state === "object") {
+      state.owner_controls_available = ownerControlsAvailable;
+      if (state.christmas_readiness) {
+        state.christmas_readiness_transport = "home_assistant";
+      }
     }
   }
 
@@ -6976,6 +7002,7 @@
     if (managedSpecialEventsLoading) return;
     managedSpecialEventsLoading = true;
     managedSpecialEventsError = "";
+    if (renderAfter) render();
     try {
       const result = await api("api/boomyers/special-events");
       if (!Array.isArray(result.special_events)) {
@@ -7012,6 +7039,7 @@
         if (result.special?.active_for_dispatch !== true) {
           throw new Error("The special was not confirmed active for dispatch.");
         }
+        specialDispatchPackages = null;
         await refreshManagedSpecialEvents(false);
         notify("The special is active for owner-only special calls.", "success", true);
         render();
@@ -7036,6 +7064,9 @@
             confirm: true,
           }),
         });
+        specialDispatchPackages = null;
+        if (specialTutorialId === item.adventure_id) specialTutorialId = "";
+        if (specialMainId === item.adventure_id) specialMainId = "";
         await refreshManagedSpecialEvents(false);
         notify("The special is no longer available for special calls.", "success", true);
         render();
@@ -7044,7 +7075,7 @@
   }
 
   function renderManagedSpecialEvents() {
-    if (state.owner_controls_available !== true) return null;
+    if (!ownerControlsAvailable) return null;
     const drawer = node("details", "production-drawer");
     drawer.open = managedSpecialEventsOpen;
     drawer.append(
@@ -7056,8 +7087,6 @@
         void refreshManagedSpecialEvents();
       }
     });
-    if (!drawer.open) return drawer;
-
     drawer.append(
       node(
         "p",
@@ -7075,6 +7104,8 @@
       const error = node("p", "state-warning", managedSpecialEventsError);
       error.setAttribute("role", "alert");
       drawer.append(error);
+    } else if (managedSpecialEventsLoading && managedSpecialEvents === null) {
+      drawer.append(node("p", "muted-copy", "Loading validated local specials…"));
     } else if (managedSpecialEvents === null) {
       drawer.append(node("p", "muted-copy", "Open this section to load validated local specials."));
     } else if (!managedSpecialEvents.length) {
@@ -7099,13 +7130,13 @@
           item.active_for_dispatch
             ? button(
               "Deactivate",
-              "button button-danger",
+              "button button-danger button-wide",
               () => confirmDeactivateManagedSpecial(item),
               { disabled: busy || managedSpecialEventsLoading },
             )
             : button(
               "Activate for Special Calls",
-              "button button-primary",
+              "button button-primary button-wide",
               () => confirmActivateManagedSpecial(item),
               { disabled: busy || managedSpecialEventsLoading },
             ),
@@ -7190,7 +7221,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(request),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       setAudioSource(null);
@@ -7272,6 +7303,10 @@
               active_session_only: false,
             }),
           });
+          ownerControlsAvailable = false;
+          managedSpecialEvents = null;
+          managedSpecialEventsOpen = false;
+          if (state) state.owner_controls_available = false;
           notify("Guest Lockdown is on. What to do next: Preview the guest screen before sharing this panel.", "success", true);
           status.textContent = `Guest Lockdown is on. Automatic unlock: ${result.auto_unlock_at || "not scheduled"}.`;
           offButton.hidden = false;
@@ -7300,7 +7335,7 @@
           });
           notify("Guest Lockdown is off. What to do next: The usual dashboard is available again.", "success", true);
           currentLockId = "";
-          render();
+          await loadState();
         } catch (error) {
           status.textContent = `${formatErrorForDisplay(error, "Guest Lockdown could not be turned off.")} What to do next: Refresh the Control Room and try again.`;
         } finally {
@@ -7920,7 +7955,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reference }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       if (isRingOnlyTest(pendingDelivery)) setAudioSource(null);

@@ -2798,14 +2798,30 @@ class PreparedAdventureStore:
             adventure_id, revision, revision_info
         )
         metadata = adventure.get("metadata")
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        profile = (
+            creative_resources.THEME_PROFILES.get(record.get("theme_id"))
+            if isinstance(record.get("theme_id"), str)
+            else None
+        )
         if (
             not isinstance(metadata, dict)
             or adventure.get("event_kind") != "special"
             or adventure.get("adventure_id") != adventure_id
             or adventure.get("revision") != revision
-            or metadata.get("title") != record.get("title")
             or metadata.get("theme_id") != record.get("theme_id")
-            or metadata.get("difficulty") != record.get("difficulty")
+            or not isinstance(profile, dict)
+            or profile.get("selectable") is not True
+            or (
+                record.get("active_revision") == revision
+                and (
+                    metadata.get("title") != record.get("title")
+                    or metadata.get("difficulty") != record.get("difficulty")
+                )
+            )
         ):
             raise PreparedAdventureError(
                 "published_metadata_mismatch",
@@ -3365,8 +3381,10 @@ class PreparedAdventureStore:
             )
         with self._locked():
             registry = self._read_registry()
-            record, target, adventure, _ = self._validated_special_revision(
-                registry, adventure_id, revision
+            record, target, adventure, metadata = (
+                self._validated_special_revision(
+                    registry, adventure_id, revision
+                )
             )
             if target.get("publication_status") != "published":
                 raise PreparedAdventureError(
@@ -3388,6 +3406,9 @@ class PreparedAdventureStore:
                 )
             record["active_revision"] = revision
             record["enabled"] = True
+            record["title"] = metadata["title"]
+            record["description"] = metadata["description"]
+            record["difficulty"] = metadata["difficulty"]
             target["enabled"] = True
             self._write_registry(registry)
         return {"adventure_id": adventure_id, "revision": revision, "activation_status": "active"}
@@ -3418,11 +3439,20 @@ class PreparedAdventureStore:
                     stage="special_deactivation",
                     next_action="Use the Christmas Control Room to disarm the selected revision.",
                 )
-            if (
+            active_game = (
                 isinstance(gameplay_state, dict)
-                and gameplay_state.get("prepared_adventure_id") == adventure_id
                 and gameplay_state.get("terminal_outcome")
                 not in {"success", "failure"}
+            )
+            chained_next = (
+                gameplay_state.get("chained_next_adventure")
+                if active_game
+                else None
+            )
+            if active_game and (
+                gameplay_state.get("prepared_adventure_id") == adventure_id
+                or isinstance(chained_next, dict)
+                and chained_next.get("adventure_id") == adventure_id
             ):
                 raise PreparedAdventureError(
                     "special_adventure_in_progress",

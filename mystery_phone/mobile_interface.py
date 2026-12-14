@@ -1651,7 +1651,9 @@ class BooMyersApplication:
                 gameplay_state=state,
                 transport="home_assistant",
                 mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready()
+                    self._home_assistant_christmas_transport_ready(
+                        gameplay_state=state
+                    )
                 ),
             )
         )
@@ -4142,7 +4144,7 @@ class BooMyersApplication:
             )
         return transport
 
-    def _home_assistant_christmas_transport_ready(self):
+    def _home_assistant_christmas_transport_ready(self, gameplay_state=None):
         if (
             self.delivery_journal is None
             or self.options.get("silent_test_mode") is True
@@ -4168,11 +4170,64 @@ class BooMyersApplication:
                 type(error).__name__,
             )
             return False
-        return isinstance(attempts, list) and all(
-            isinstance(attempt, dict)
-            and attempt.get("status") in TERMINAL_STATES
-            for attempt in attempts
+        if not isinstance(attempts, list):
+            return False
+        clock = getattr(self.delivery_journal, "clock", None)
+        try:
+            now = clock() if callable(clock) else time.time()
+        except (OSError, OverflowError, RuntimeError, TypeError, ValueError):
+            return False
+
+        def finite_timestamp(value):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return False
+            try:
+                return math.isfinite(value)
+            except (OverflowError, TypeError, ValueError):
+                return False
+
+        if not finite_timestamp(now):
+            return False
+        finished_game = gameplay_state is None or (
+            isinstance(gameplay_state, dict)
+            and gameplay_state.get("terminal_outcome") in {"success", "failure"}
         )
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                return False
+            status = attempt.get("status")
+            if not isinstance(status, str):
+                return False
+            if status in TERMINAL_STATES:
+                continue
+            timestamps = [
+                value
+                for value in (
+                    attempt.get("updated_at"),
+                    attempt.get("created_at"),
+                )
+                if finite_timestamp(value)
+            ]
+            if status == "visual_pending":
+                expires_at = attempt.get("expires_at")
+                if not timestamps or not finite_timestamp(expires_at):
+                    return False
+                if expires_at <= now:
+                    continue
+                return False
+            if (
+                attempt.get("destination") == "home_assistant"
+                and status in {"answered", "playback_started"}
+                and attempt.get("purpose") != "christmas_soundcheck"
+                and finished_game
+                and timestamps
+                and now - max(timestamps) > 600
+            ):
+                continue
+            if not timestamps:
+                return False
+            return False
+        return True
 
     def _record_christmas_operation(self, failure=None):
         try:
@@ -4190,14 +4245,17 @@ class BooMyersApplication:
         transport = self._christmas_transport(
             {"transport": transport}
         )
+        gameplay_state = self.engine.load_state()
         readiness = self._store().inspect_christmas_readiness(
             adventure_id,
             revision,
             options=self.options,
-            gameplay_state=self.engine.load_state(),
+            gameplay_state=gameplay_state,
             transport=transport,
             mobile_transport_ready=(
-                self._home_assistant_christmas_transport_ready()
+                self._home_assistant_christmas_transport_ready(
+                    gameplay_state=gameplay_state
+                )
                 if transport == "home_assistant"
                 else False
             ),
@@ -4215,15 +4273,18 @@ class BooMyersApplication:
                 next_action="Use the themed confirmation dialog to publish explicitly.",
             )
         try:
+            gameplay_state = self.engine.load_state()
             readiness = self._store().publish_christmas_special(
                 adventure_id,
                 revision,
                 confirm=True,
                 options=self.options,
-                gameplay_state=self.engine.load_state(),
+                gameplay_state=gameplay_state,
                 transport=transport,
                 mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready()
+                    self._home_assistant_christmas_transport_ready(
+                        gameplay_state=gameplay_state
+                    )
                     if transport == "home_assistant"
                     else False
                 ),
@@ -4257,15 +4318,18 @@ class BooMyersApplication:
                 next_action="Use the themed confirmation dialog to arm explicitly.",
             )
         try:
+            gameplay_state = self.engine.load_state()
             readiness = self._store().arm_christmas(
                 adventure_id,
                 revision,
                 confirm=True,
                 options=self.options,
-                gameplay_state=self.engine.load_state(),
+                gameplay_state=gameplay_state,
                 transport=transport,
                 mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready()
+                    self._home_assistant_christmas_transport_ready(
+                        gameplay_state=gameplay_state
+                    )
                     if transport == "home_assistant"
                     else False
                 ),
