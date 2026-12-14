@@ -1933,6 +1933,10 @@ class BatchProducerTests(unittest.TestCase):
                 "mystery_phone.batch_producer._atomic_replace",
                 wraps=_atomic_replace,
             ) as atomic_replace,
+            patch(
+                "mystery_phone.batch_producer.uuid.uuid4",
+                return_value=SimpleNamespace(hex="a" * 32),
+            ),
         ):
             queued = self.producer.start_job(plan["plan_hash"], mode="mock")
             job = self._wait(queued["job_id"])
