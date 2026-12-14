@@ -108,6 +108,8 @@
   };
   let state = null;
   let catalog = null;
+  let ownerControlsAvailable = false;
+  let lastRenderedPage = null;
   let selectedAdventure = null;
   let keypadDraft = "";
   let directDialDraft = "";
@@ -175,6 +177,10 @@
   let specialWakeScreen = false;
   let specialCallMode = "test_ring_only";
   let specialDispatchPackages = null;
+  let managedSpecialEvents = null;
+  let managedSpecialEventsError = "";
+  let managedSpecialEventsLoading = false;
+  let managedSpecialEventsOpen = false;
   let specialTutorialId = "";
   let specialMainId = "";
   let specialLiveLock = true;
@@ -951,6 +957,8 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
+    ownerControlsAvailable = state?.owner_controls_available === true;
+    state.christmas_readiness_transport = "home_assistant";
     pendingDelivery = state.current_delivery || null;
     if (!specialCallImageLoaded) {
       specialCallImageUrl = state.owner_mobile_notification_image_url || "";
@@ -1263,7 +1271,7 @@
 
   async function testRingtone() {
     try {
-      state = await api("api/boomyers/state");
+      updateApplicationState(await api("api/boomyers/state"));
     } catch (error) {
       notify(
         `Silent Test Mode could not be verified; no ringtone was played. ${error.message}`,
@@ -1483,7 +1491,7 @@
         const previousStatus = pendingDelivery?.status;
         pendingDelivery = result.delivery;
         deliveryAvailability = result.availability || "unknown";
-        if (result.state) state = result.state;
+        if (result.state) updateApplicationState(result.state);
         if (
           result.soundcheck
           && pendingDelivery?.status === "playback_completed"
@@ -1539,7 +1547,7 @@
           ...extra,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       deliveryAvailability = result.availability || "unknown";
       deliveryPollCount = 0;
@@ -1812,6 +1820,12 @@
   async function render() {
     app.replaceChildren();
     const page = currentPageFromHash();
+    const enteringChristmas = (
+      page.page === "christmas"
+      && lastRenderedPage !== "christmas"
+    );
+    if (enteringChristmas) christmasTransport = "home_assistant";
+    lastRenderedPage = page.page;
     if (page.page !== "incoming") stopRingtone();
     if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
@@ -1842,6 +1856,20 @@
         },
       );
       return;
+    }
+    if (enteringChristmas && christmasPackageChoice) {
+      if (!busy) {
+        await chooseChristmasPackage(christmasPackageChoice, false);
+      } else if (
+        state.christmas_readiness_transport !== "home_assistant"
+      ) {
+        state.christmas_readiness = {
+          ...state.christmas_readiness,
+          checks: {},
+          ready: false,
+        };
+        state.christmas_readiness_transport = "home_assistant";
+      }
     }
     const renderers = {
       dashboard: renderDashboard,
@@ -2625,7 +2653,7 @@
           ...extra,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       if ((action === "pause" || action === "end") && !audio.paused) {
         audio.dataset.userPause = "true";
         audio.pause();
@@ -2753,7 +2781,7 @@
           attempt_id: pendingDelivery.attempt_id,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       if (isRingOnlyTest(pendingDelivery)) {
         setAudioSource(null);
@@ -2780,7 +2808,7 @@
           }),
         });
         pendingDelivery = status.delivery;
-        state = status.state;
+        updateApplicationState(status.state);
         currentPage = "incoming";
         render();
       } catch {
@@ -2806,7 +2834,7 @@
           attempt_id: pendingDelivery.attempt_id,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       if (
         pendingDelivery?.purpose === "special_ring_test"
@@ -3051,7 +3079,7 @@
         }),
       });
       pendingDelivery = result.delivery;
-      state = result.state;
+      updateApplicationState(result.state);
       notify(result.message, result.delivery.call_may_still_ring ? "warning" : "success", true);
       render();
     } catch (error) {
@@ -3071,7 +3099,7 @@
         expected_enabled: state?.silent_test_mode === true,
       }),
     });
-    state = result.state;
+    updateApplicationState(result.state);
     notify(
       enabled
         ? "Silent Test Mode is active. Telephone delivery and browser ringing are blocked."
@@ -3516,7 +3544,7 @@
           state_version: state.state_version,
         }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       setAudioSource(result.audio_url || state.current_audio_url);
       directDialDraft = "";
       directDialActionId = "";
@@ -6455,7 +6483,7 @@
     });
   }
 
-  async function chooseChristmasPackage(item) {
+  async function chooseChristmasPackage(item, renderAfter = true) {
     if (busy) return;
     christmasPackageChoice = {
       adventure_id: item.adventure_id,
@@ -6466,14 +6494,16 @@
       const query = new URLSearchParams({
         adventure_id: item.adventure_id,
         revision: String(item.revision),
+        transport: christmasTransport,
       });
       const result = await api(`api/boomyers/christmas/readiness?${query}`);
       state.christmas_readiness = result.readiness;
+      state.christmas_readiness_transport = christmasTransport;
     } catch (error) {
       notify(`Readiness could not be refreshed: ${error.message}`, "error", true);
     } finally {
       busy = false;
-      render();
+      if (renderAfter) render();
     }
   }
 
@@ -6483,6 +6513,19 @@
       revision: item.revision,
       ...extra,
     };
+  }
+
+  function updateApplicationState(nextState) {
+    if (typeof nextState?.owner_controls_available === "boolean") {
+      ownerControlsAvailable = nextState.owner_controls_available;
+    }
+    state = nextState;
+    if (state && typeof state === "object") {
+      state.owner_controls_available = ownerControlsAvailable;
+      if (state.christmas_readiness) {
+        state.christmas_readiness_transport = "home_assistant";
+      }
+    }
   }
 
   function confirmPublishChristmas(item) {
@@ -6495,9 +6538,12 @@
         const result = await api("api/boomyers/christmas/publish", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+          body: JSON.stringify(christmasPackageRequest(item, {
+            confirm: true,
+            transport: christmasTransport,
+          })),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         christmasPackageChoice = {
           adventure_id: item.adventure_id,
           revision: item.revision,
@@ -6617,9 +6663,12 @@
         const result = await api("api/boomyers/christmas/arm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, { confirm: true })),
+          body: JSON.stringify(christmasPackageRequest(item, {
+            confirm: true,
+            transport: christmasTransport,
+          })),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         notify("Owner arming is saved. Scheduled delivery remains disabled in this release.", "success", true);
         render();
       },
@@ -6639,7 +6688,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ confirm: true }),
         });
-        state = result.state;
+        updateApplicationState(result.state);
         notify("Christmas Eve is disarmed. Scheduled delivery remains disabled.", "success", true);
         render();
       },
@@ -6650,7 +6699,7 @@
     app.append(sectionHeading(
       "gift",
       "Christmas Eve",
-      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Scheduled delivery is disabled in this release.",
+      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Home Assistant mobile arming does not require physical telephone origination; scheduled delivery remains disabled.",
     ));
     const readiness = state.christmas_readiness || {
       checks: {},
@@ -6711,7 +6760,9 @@
       audio_ready: "Required local WAV recordings pass validation; no review is pending",
       reviews_approved: "Editorial and puzzle reviews are approved by distinct reviewers",
       published_enabled: "Special package is explicitly published and enabled",
-      transport_safety_ready: "Telephone safety and destination are ready; no game is active",
+      transport_safety_ready: christmasTransport === "home_assistant"
+        ? "Home Assistant delivery is healthy; no active game or Silent Test Mode"
+        : "Selected telephone safety settings and destination are ready; no game is active",
       rehearsal_complete: "Spoiler-free operator soundcheck completed for this exact revision",
     };
     const checksList = node("div", "christmas-readiness-list");
@@ -6756,7 +6807,7 @@
     );
     const rehearsalCard = card("Spoiler-free soundcheck", null);
     rehearsalCard.append(
-      node("p", "body-copy", "Choose a transport. This plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
+      node("p", "body-copy", "Choose a transport. Mobile Player uses local Home Assistant playback and does not require enabling physical telephone origination. The soundcheck plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
     );
     const transportSelector = node("div", "christmas-transport-selector");
     const transportChoices = [
@@ -6774,7 +6825,8 @@
         `button button-secondary christmas-transport-choice${christmasTransport === transport ? " is-selected" : ""}`,
         () => {
           christmasTransport = transport;
-          render();
+          if (selected) void chooseChristmasPackage(selected);
+          else render();
         },
         { disabled: !enabled || busy },
       );
@@ -6946,6 +6998,156 @@
     }
   }
 
+  async function refreshManagedSpecialEvents(renderAfter = true) {
+    if (managedSpecialEventsLoading) return;
+    managedSpecialEventsLoading = true;
+    managedSpecialEventsError = "";
+    if (renderAfter) render();
+    try {
+      const result = await api("api/boomyers/special-events");
+      if (!Array.isArray(result.special_events)) {
+        throw new Error("The special-event list was not valid.");
+      }
+      managedSpecialEvents = result.special_events;
+    } catch (error) {
+      managedSpecialEventsError = formatErrorForDisplay(
+        error,
+        "Validated non-Christmas special packages could not be loaded.",
+      );
+    } finally {
+      managedSpecialEventsLoading = false;
+      if (renderAfter) render();
+    }
+  }
+
+  function confirmActivateManagedSpecial(item) {
+    confirmAction({
+      icon: "package",
+      title: "Activate this special for calls?",
+      message: `${item.title} will be explicitly published and made available to owner-only special mobile dispatch. It stays out of normal menus and Random Surprise.`,
+      confirm: "Activate for Special Calls",
+      onConfirm: async () => {
+        const result = await api("api/boomyers/special-events/activate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            adventure_id: item.adventure_id,
+            revision: item.revision,
+            confirm: true,
+          }),
+        });
+        if (result.special?.active_for_dispatch !== true) {
+          throw new Error("The special was not confirmed active for dispatch.");
+        }
+        specialDispatchPackages = null;
+        await refreshManagedSpecialEvents(false);
+        notify("The special is active for owner-only special calls.", "success", true);
+        render();
+      },
+    });
+  }
+
+  function confirmDeactivateManagedSpecial(item) {
+    confirmAction({
+      icon: "warning",
+      title: "Deactivate this special?",
+      message: `${item.title} will be removed from special-call choices. An active or paused game using this special must finish before it can be deactivated.`,
+      confirm: "Deactivate",
+      destructive: true,
+      onConfirm: async () => {
+        await api("api/boomyers/special-events/deactivate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            adventure_id: item.adventure_id,
+            revision: item.revision,
+            confirm: true,
+          }),
+        });
+        specialDispatchPackages = null;
+        if (specialTutorialId === item.adventure_id) specialTutorialId = "";
+        if (specialMainId === item.adventure_id) specialMainId = "";
+        await refreshManagedSpecialEvents(false);
+        notify("The special is no longer available for special calls.", "success", true);
+        render();
+      },
+    });
+  }
+
+  function renderManagedSpecialEvents() {
+    if (!ownerControlsAvailable) return null;
+    const drawer = node("details", "production-drawer");
+    drawer.open = managedSpecialEventsOpen;
+    drawer.append(
+      node("summary", "", "Manage Non-Christmas Special Calls"),
+    );
+    drawer.addEventListener("toggle", () => {
+      if (drawer.open === managedSpecialEventsOpen) return;
+      managedSpecialEventsOpen = drawer.open;
+      if (drawer.open && managedSpecialEvents === null) {
+        void refreshManagedSpecialEvents();
+      }
+    });
+    drawer.append(
+      node(
+        "p",
+        "muted-copy",
+        "Only validated non-Christmas specials are listed. Activation never adds a special to the ordinary library, theme menus, or Random Surprise.",
+      ),
+      button(
+        managedSpecialEventsLoading ? "Refreshing Special List…" : "Refresh Special List",
+        "button-secondary button-wide",
+        () => void refreshManagedSpecialEvents(),
+        { disabled: managedSpecialEventsLoading || busy },
+      ),
+    );
+    if (managedSpecialEventsError) {
+      const error = node("p", "state-warning", managedSpecialEventsError);
+      error.setAttribute("role", "alert");
+      drawer.append(error);
+    } else if (managedSpecialEventsLoading && managedSpecialEvents === null) {
+      drawer.append(node("p", "muted-copy", "Loading validated local specials…"));
+    } else if (managedSpecialEvents === null) {
+      drawer.append(node("p", "muted-copy", "Open this section to load validated local specials."));
+    } else if (!managedSpecialEvents.length) {
+      drawer.append(node("p", "muted-copy", "No validated non-Christmas special revisions are imported."));
+    } else {
+      for (const item of managedSpecialEvents) {
+        const packageCard = card(`${item.title} · revision ${item.revision}`, null);
+        packageCard.append(
+          statusRow("Difficulty", item.difficulty || "Unavailable"),
+          statusRow(
+            "Publication",
+            item.publication_status === "published"
+              ? "Published"
+              : "Awaiting explicit publication",
+          ),
+          statusRow("Enabled", item.enabled ? "Yes" : "No"),
+          statusRow(
+            "Special-call dispatch",
+            item.active_for_dispatch ? "Active" : "Inactive",
+            item.active_for_dispatch ? "state-positive" : "state-warning",
+          ),
+          item.active_for_dispatch
+            ? button(
+              "Deactivate",
+              "button button-danger button-wide",
+              () => confirmDeactivateManagedSpecial(item),
+              { disabled: busy || managedSpecialEventsLoading },
+            )
+            : button(
+              "Activate for Special Calls",
+              "button button-primary button-wide",
+              () => confirmActivateManagedSpecial(item),
+              { disabled: busy || managedSpecialEventsLoading },
+            ),
+        );
+        drawer.append(packageCard);
+      }
+    }
+    return drawer;
+  }
+
   async function sendSpecialRingTest() {
     if (busy) return;
     if (state?.active_adventure && ["active", "paused"].includes(state.active_adventure.status)) {
@@ -7020,7 +7222,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(request),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       setAudioSource(null);
@@ -7102,6 +7304,10 @@
               active_session_only: false,
             }),
           });
+          ownerControlsAvailable = false;
+          managedSpecialEvents = null;
+          managedSpecialEventsOpen = false;
+          if (state) state.owner_controls_available = false;
           notify("Guest Lockdown is on. What to do next: Preview the guest screen before sharing this panel.", "success", true);
           status.textContent = `Guest Lockdown is on. Automatic unlock: ${result.auto_unlock_at || "not scheduled"}.`;
           offButton.hidden = false;
@@ -7130,7 +7336,7 @@
           });
           notify("Guest Lockdown is off. What to do next: The usual dashboard is available again.", "success", true);
           currentLockId = "";
-          render();
+          await loadState();
         } catch (error) {
           status.textContent = `${formatErrorForDisplay(error, "Guest Lockdown could not be turned off.")} What to do next: Refresh the Control Room and try again.`;
         } finally {
@@ -7500,6 +7706,8 @@
       ),
     );
     app.append(specialTest);
+    const managedSpecialEvents = renderManagedSpecialEvents();
+    if (managedSpecialEvents) app.append(managedSpecialEvents);
 
     const silent = card("Silent Test Mode and non-spoiler test delivery", null);
     const silentMode = state.silent_test_mode === true;
@@ -7748,7 +7956,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reference }),
       });
-      state = result.state;
+      updateApplicationState(result.state);
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       if (isRingOnlyTest(pendingDelivery)) setAudioSource(null);

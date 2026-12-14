@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.46
+
+- Add owner-only activation controls for validated non-Christmas mobile specials.
+- Allow Home Assistant-only Christmas soundcheck and arming without enabling telephone origination.
+
 ## 0.1.45
 
 - Add owner-only mobile dispatch for prepared special calls, with spoiler-safe Guest Lockdown and tutorial-to-main handoff.

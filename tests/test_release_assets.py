@@ -69,9 +69,9 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.45"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.45")
-        for version in ("0.1.45", "0.1.44", "0.1.43", "0.1.42", "0.1.41"):
+        self.assertRegex(config, r'(?m)^version: "0\.1\.46"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.46")
+        for version in ("0.1.46", "0.1.45", "0.1.44", "0.1.43", "0.1.42"):
             with self.subTest(version=version):
                 section = re.search(
                     rf"(?s)## {re.escape(version)}\n.*?(?=\n## |\Z)",
@@ -79,6 +79,16 @@ class ReleaseAssetTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(section)
                 self.assertRegex(section.group(0), r"(?m)^- ")
+
+    def test_mobile_release_keeps_telephone_origination_disabled(self):
+        config = (ROOT / "mystery_phone" / "config.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(config, r"(?m)^panel_admin: true$")
+        self.assertRegex(
+            config,
+            r"(?m)^\s+dashboard_telephone_delivery_enabled: false$",
+        )
 
     def test_addon_description_and_optional_elevenlabs_key_are_configured(self):
         config = (ROOT / "mystery_phone" / "config.yaml").read_text(

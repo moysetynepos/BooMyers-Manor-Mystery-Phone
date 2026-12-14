@@ -166,6 +166,98 @@ class ChristmasReadinessTests(unittest.TestCase):
         self.assertFalse(invalid["checks"]["transport_safety_ready"])
         self.assertFalse(invalid["ready"])
 
+    def test_mobile_transport_readiness_is_independent_of_telephone_origination(self):
+        self.store.import_packages([self.package()])[0]
+        mobile = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "dashboard_telephone_delivery_enabled": False,
+                "physical_telephone_extension": "",
+            },
+            transport="home_assistant",
+            mobile_transport_ready=True,
+        )
+        self.assertTrue(mobile["checks"]["transport_safety_ready"])
+
+        telephone_options = {
+            **self.options,
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        telephone = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options=telephone_options,
+            transport="physical_telephone",
+            mobile_transport_ready=True,
+        )
+        self.assertFalse(telephone["checks"]["transport_safety_ready"])
+
+        linphone = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "linphone_extension": "",
+            },
+            transport="linphone",
+        )
+        self.assertFalse(linphone["checks"]["transport_safety_ready"])
+        linphone_ready = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "linphone_extension": "8002",
+            },
+            transport="linphone",
+        )
+        self.assertTrue(linphone_ready["checks"]["transport_safety_ready"])
+
+        blocked_mobile = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "dashboard_telephone_delivery_enabled": False,
+                "silent_test_mode": True,
+            },
+            transport="home_assistant",
+            mobile_transport_ready=True,
+        )
+        self.assertFalse(blocked_mobile["checks"]["transport_safety_ready"])
+        scheduled_mobile = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "dashboard_telephone_delivery_enabled": False,
+                "scheduled_christmas_delivery_enabled": True,
+            },
+            transport="home_assistant",
+            mobile_transport_ready=True,
+        )
+        self.assertFalse(scheduled_mobile["checks"]["transport_safety_ready"])
+        self.assertFalse(
+            prepared_adventures.CHRISTMAS_SCHEDULED_DELIVERY_ENABLED
+        )
+        active_mobile = self.store.inspect_christmas_readiness(
+            "synthetic-special",
+            1,
+            options={
+                **self.options,
+                "dashboard_telephone_delivery_enabled": False,
+            },
+            gameplay_state={
+                "prepared_adventure_id": "another-adventure",
+                "terminal_outcome": None,
+            },
+            transport="home_assistant",
+            mobile_transport_ready=True,
+        )
+        self.assertFalse(active_mobile["checks"]["transport_safety_ready"])
+
     def test_package_hash_audio_review_and_publication_checks_are_individual(self):
         self.store.import_packages([self.package()])[0]
         readiness = self.store.inspect_christmas_readiness(options=self.options)
