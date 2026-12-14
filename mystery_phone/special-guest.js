@@ -438,7 +438,7 @@
     busy = true;
     try {
       await request("api/boomyers/guest-decline", { reference });
-      showNotice("The incoming call was declined.", true);
+      showNotice("The incoming call was declined.");
     } catch {
       showNotice(
         "This incoming call is no longer available. What to do next: Keep this screen open while you wait for the next call.",

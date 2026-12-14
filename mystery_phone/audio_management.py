@@ -2247,6 +2247,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, ValueError) as error:
             self._save_delivery_report(application, error)
             raise
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("state"), dict)
+        ):
+            result["state"]["owner_controls_available"] = (
+                self._owner_authorized
+                and not self._guest_lock_state["active"]
+            )
         if persist_success and not self._save_delivery_report(application):
             result["diagnostic_warning"] = (
                 "The delivery operation succeeded, but its automatic report "

@@ -6522,6 +6522,16 @@
     if (typeof nextState?.owner_controls_available === "boolean") {
       ownerControlsAvailable = nextState.owner_controls_available;
     }
+    if (!specialRingService && nextState?.owner_mobile_notification_service) {
+      specialRingService = nextState.owner_mobile_notification_service;
+    }
+    if (
+      !specialCallImageLoaded
+      && typeof nextState?.owner_mobile_notification_image_url === "string"
+    ) {
+      specialCallImageUrl = nextState.owner_mobile_notification_image_url;
+      specialCallImageLoaded = true;
+    }
     state = nextState;
     if (state && typeof state === "object") {
       state.owner_controls_available = ownerControlsAvailable;

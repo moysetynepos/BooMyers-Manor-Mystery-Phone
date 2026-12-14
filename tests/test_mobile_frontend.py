@@ -553,6 +553,57 @@ vm.runInContext(__LOAD_STATE__, context);
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for application state tests.")
+    def test_notification_boot_state_prefills_owner_services_without_overwriting_user_values(self):
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const context = {
+  state: null,
+  ownerControlsAvailable: false,
+  specialRingService: "",
+  specialCallImageLoaded: false,
+  specialCallImageUrl: "",
+};
+vm.createContext(context);
+vm.runInContext(__UPDATE_APPLICATION_STATE__, context);
+context.updateApplicationState({
+  owner_controls_available: true,
+  owner_mobile_notification_service: "notify.mobile_app_pixel_10_pro",
+  owner_mobile_notification_image_url: "/local/boomyers-emblem.png",
+});
+assert.equal(context.ownerControlsAvailable, true);
+assert.equal(context.specialRingService, "notify.mobile_app_pixel_10_pro");
+assert.equal(context.specialCallImageUrl, "/local/boomyers-emblem.png");
+assert.equal(context.specialCallImageLoaded, true);
+
+context.specialRingService = "notify.mobile_app_manually_selected";
+context.specialCallImageUrl = "/local/manually-selected.png";
+context.updateApplicationState({
+  owner_controls_available: false,
+  owner_mobile_notification_service: "notify.mobile_app_new_owner_phone",
+  owner_mobile_notification_image_url: "/local/new-emblem.png",
+});
+assert.equal(context.ownerControlsAvailable, false);
+assert.equal(context.specialRingService, "notify.mobile_app_manually_selected");
+assert.equal(context.specialCallImageUrl, "/local/manually-selected.png");
+"""
+        source = source.replace(
+            "__UPDATE_APPLICATION_STATE__",
+            json.dumps(_function_source("updateApplicationState")),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-notification-state-") as directory:
+            script_path = Path(directory) / "notification-state-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for notification action tests.")
     def test_notification_decline_action_redeems_then_declines_without_answering(self):
         open_reference = _function_source("openNotificationReference").split(
@@ -727,6 +778,7 @@ const selectors = [
 ];
 const elements = new Map(selectors.map((selector) => [selector, new Element()]));
 const events = [];
+const timeoutDelays = [];
 const token = "a".repeat(43);
 const window = {
   location: {
@@ -739,7 +791,10 @@ const window = {
       events.push({ type: "replace", state, title, url });
     },
   },
-  setTimeout(callback) { return 1; },
+  setTimeout(callback, delay) {
+    timeoutDelays.push(delay);
+    return timeoutDelays.length;
+  },
   clearTimeout() {},
   setInterval(callback) { return 1; },
 };
@@ -801,6 +856,8 @@ vm.runInContext(__SCRIPT__, context);
       < events.findIndex((event) => event.path === "api/boomyers/guest-state"),
   );
   assert.equal(elements.get("#call-notice").textContent, "The incoming call was declined.");
+  assert.equal(elements.get("#call-notice").hidden, false);
+  assert.ok(timeoutDelays.includes(6000));
   assert.equal(ringtone.playCount, 0);
 })().catch((error) => {
   console.error(error);

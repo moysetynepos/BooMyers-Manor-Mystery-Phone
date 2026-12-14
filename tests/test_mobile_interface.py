@@ -3450,6 +3450,87 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             f"{status!r}; got {journal.get(job_id)!r}."
         )
 
+    def test_notification_open_response_sets_owner_controls_for_requester(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        server, base_url, ingress_path, journal = self._start_mobile_ingress(
+            options
+        )
+        application = server.mobile_application
+        references = []
+
+        def send_notification(service, reference, **kwargs):
+            references.append(reference)
+            return {
+                "notification": "accepted",
+                "notification_diagnostic": None,
+                "wake_screen": "not_requested",
+                "wake_screen_diagnostic": None,
+            }
+
+        def dispatch(action_id):
+            _, result = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/special-dispatch",
+                method="POST",
+                owner=True,
+                body={
+                    "mode": "test_ring_only",
+                    "service": "notify.mobile_app_owner_phone",
+                    "action_id": action_id,
+                    "state_version": application.state()["state_version"],
+                    "ingress_base": (
+                        "/hassio/ingress/7a3f9c1b_boomyers/"
+                    ),
+                },
+            )
+            self._wait_special_notification(application)
+            return result
+
+        with patch.object(
+            supervisor_notifications,
+            "send_special_notification",
+            side_effect=send_notification,
+        ):
+            first = dispatch(uuid.uuid4().hex)
+            _, owner_opened = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/notifications/open",
+                method="POST",
+                owner=True,
+                body={"reference": references[-1]},
+            )
+            self.assertIs(
+                owner_opened["state"]["owner_controls_available"], True
+            )
+            application.decline_visual_delivery({
+                "delivery_id": first["delivery"]["delivery_id"],
+                "attempt_id": first["delivery"]["attempt_id"],
+            })
+            self._wait_special_notification(application)
+
+            dispatch(uuid.uuid4().hex)
+            _, guest_opened = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/notifications/open",
+                method="POST",
+                body={"reference": references[-1]},
+            )
+            self.assertIs(
+                guest_opened["state"]["owner_controls_available"], False
+            )
+
+        self.assertIsNone(application.state()["active_adventure"])
+        self.assertEqual(self.provider_calls, [])
+
     def test_mobile_notification_reference_is_single_use_and_requires_answer(self):
         journal, calls, dispatched = self._configure_mobile_notifications()
         state = self.application.state()
