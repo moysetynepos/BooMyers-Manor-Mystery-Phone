@@ -1221,6 +1221,34 @@ a { color: var(--brass-highlight); }
 .report-actions { display: flex; gap: 8px; align-items: stretch; }
 .report-actions > .button { flex: 1 1 0; min-width: 0; }
 .report-actions > .button-wide { width: auto; }
+.guest-lock-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.guest-lock-actions > .button {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.mobile-service-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+}
+.mobile-service-actions > .button {
+  flex: 1 1 145px;
+  min-width: 0;
+}
+.mobile-service-actions > .button-compact {
+  min-height: 40px;
+  padding: 8px 10px;
+  font-size: 13px;
+  overflow-wrap: normal;
+  word-break: normal;
+}
 .production-failure-summary {
   margin: 12px 0;
   padding: 12px 14px;

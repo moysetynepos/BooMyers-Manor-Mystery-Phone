@@ -957,6 +957,9 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
+    if (!specialRingService && state.owner_mobile_notification_service) {
+      specialRingService = state.owner_mobile_notification_service;
+    }
     ownerControlsAvailable = state?.owner_controls_available === true;
     state.christmas_readiness_transport = "home_assistant";
     pendingDelivery = state.current_delivery || null;
@@ -6519,6 +6522,16 @@
     if (typeof nextState?.owner_controls_available === "boolean") {
       ownerControlsAvailable = nextState.owner_controls_available;
     }
+    if (!specialRingService && nextState?.owner_mobile_notification_service) {
+      specialRingService = nextState.owner_mobile_notification_service;
+    }
+    if (
+      !specialCallImageLoaded
+      && typeof nextState?.owner_mobile_notification_image_url === "string"
+    ) {
+      specialCallImageUrl = nextState.owner_mobile_notification_image_url;
+      specialCallImageLoaded = true;
+    }
     state = nextState;
     if (state && typeof state === "object") {
       state.owner_controls_available = ownerControlsAvailable;
@@ -7278,7 +7291,7 @@
     const status = node("p", "body-copy", "Checking private-call settings...");
     const usernameHelp = node("p", "muted-copy");
     usernameHelp.hidden = true;
-    const actions = node("div", "report-actions");
+    const actions = node("div", "guest-lock-actions");
     const onButton = button(
       "Turn Guest Lockdown On",
       "button-primary button-wide",
@@ -7394,7 +7407,10 @@
         status.textContent = "Guest Lockdown is off.";
       }
     }).catch((error) => {
-      status.textContent = `${formatErrorForDisplay(error, "Owner controls are unavailable.")} What to do next: Add this Home Assistant username to the owner list and reload BooMyers.`;
+      status.textContent = formatErrorForDisplay(
+        error,
+        "Owner controls are unavailable. What to do next: Add this Home Assistant username to the owner list and reload BooMyers.",
+      );
       const username = typeof error.currentHaUsername === "string"
         ? error.currentHaUsername.trim()
         : "";
@@ -7527,6 +7543,16 @@
         "body-copy",
         "Send Test Ring Only to create the boomyers_incoming_call channel. In Home Assistant's Android notification settings, choose the twin-bell sound and vibration for that channel. Android controls notification permission and sound; delivery and background behaviour still need testing on your phone.",
       ),
+      node(
+        "p",
+        "muted-copy",
+        "If the Home Assistant app saves the downloaded file ending in .bin, rename it to .wav (or .png for the emblem), or download it in Chrome.",
+      ),
+      node(
+        "p",
+        "muted-copy",
+        "Before testing, check that the target phone's Notification and Ring volumes are turned up and Do Not Disturb is off.",
+      ),
     );
     notification.append(
       button(
@@ -7575,6 +7601,29 @@
     serviceInput.placeholder = "notify.mobile_app_...";
     serviceInput.autocomplete = "off";
     serviceInput.addEventListener("input", () => { specialRingService = serviceInput.value.trim(); });
+    const mobileServiceActions = node("div", "mobile-service-actions");
+    mobileServiceActions.append(
+      button(
+        "Find mobile services",
+        "button-secondary",
+        discoverSpecialRingServices,
+        { disabled: busy },
+      ),
+    );
+    for (const [serviceName, label] of [
+      ["owner_mobile_notification_service", "Use Owner Phone"],
+      ["partner_mobile_notification_service", "Use Partner Phone"],
+    ]) {
+      const service = state[serviceName];
+      if (typeof service === "string" && service) {
+        mobileServiceActions.append(
+          button(label, "button-secondary button-compact", () => {
+            specialRingService = service;
+            render();
+          }, { disabled: busy }),
+        );
+      }
+    }
     const modeNames = {
       test_ring_only: "Test Ring & Screen Only",
       tutorial_only: "Test Tutorial Only",
@@ -7688,7 +7737,7 @@
       ...specialChoiceFields,
       serviceLabel,
       serviceInput,
-      button("Find mobile services", "button-secondary button-wide", discoverSpecialRingServices, { disabled: busy }),
+      mobileServiceActions,
       ingressOptions,
       wakeLabel,
       node("p", "muted-copy", "Screen wake is optional and may require Android permission. Its behaviour has not been verified on your device."),
@@ -7948,7 +7997,7 @@
     });
   }
 
-  async function openNotificationReference(reference) {
+  async function openNotificationReference(reference, declineAfterOpen = false) {
     currentPage = "incoming";
     try {
       const result = await api("api/boomyers/notifications/open", {
@@ -7960,13 +8009,25 @@
       pendingDelivery = result.delivery;
       incomingNotificationError = "";
       if (isRingOnlyTest(pendingDelivery)) setAudioSource(null);
-      notify(
-        isRingOnlyTest(pendingDelivery)
-          ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
-          : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
-        "info",
-        true,
-      );
+      if (declineAfterOpen && pendingDelivery?.status === "visual_pending") {
+        await declineIncomingDelivery();
+        return;
+      }
+      if (declineAfterOpen) {
+        notify(
+          "This incoming call is no longer available. No adventure was started.",
+          "warning",
+          true,
+        );
+      } else {
+        notify(
+          isRingOnlyTest(pendingDelivery)
+            ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
+            : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
+          "info",
+          true,
+        );
+      }
     } catch (error) {
       pendingDelivery = null;
       incomingNotificationError = `${formatErrorForDisplay(error)} No adventure was started.`;
@@ -7978,6 +8039,7 @@
   currentPage = currentPageFromHash().page;
   const notificationUrl = new URL(window.location.href);
   const notificationReference = notificationUrl.searchParams.get("notification_ref");
+  const notificationAction = notificationUrl.searchParams.get("action");
   if (notificationReference) {
     window.history.replaceState(
       { page: "incoming" },
@@ -7985,8 +8047,10 @@
       `${window.location.pathname}#incoming`,
     );
     currentPage = "incoming";
-    render();
-    void openNotificationReference(notificationReference);
+    void openNotificationReference(
+      notificationReference,
+      notificationAction === "decline",
+    );
   } else {
     render();
   }

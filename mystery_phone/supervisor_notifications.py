@@ -155,23 +155,30 @@ def special_notification_payload(
     image_url = validate_local_image_url(image_url)
     call_url = f"{ingress_base}?notification_ref={reference}"
     payload = {
-        "title": "BooMyers Manor Exchange",
-        "message": "There is an incoming call.",
+        "title": "BooMyers Manor",
+        "message": "Incoming call.",
         "data": {
             "ttl": 0,
             "priority": "high",
             "channel": "boomyers_incoming_call",
             "importance": "high",
+            "color": "#bb9561",
             "notification_icon": "mdi:phone-classic",
             "sticky": True,
             "tag": "boomyers_special_call",
             "clickAction": call_url,
-            "actions": [{"action": "URI", "title": "Answer Call", "uri": call_url}],
+            "actions": [
+                {"action": "URI", "title": "Answer", "uri": call_url},
+                {
+                    "action": "URI",
+                    "title": "Decline",
+                    "uri": f"{call_url}&action=decline",
+                },
+            ],
         },
     }
     if image_url:
         payload["data"]["icon_url"] = image_url
-        payload["data"]["image"] = image_url
     return payload
 
 

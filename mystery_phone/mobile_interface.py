@@ -1,6 +1,7 @@
 """Authenticated-interface support for the prepared-adventure mobile player."""
 
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -26,7 +27,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.46"
+APPLICATION_VERSION = "0.1.47"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -58,6 +59,18 @@ def sfx_provider_execution_enabled(options):
         and isinstance(api_key, str)
         and bool(api_key.strip())
         and options.get("silent_test_mode") is not True
+    )
+
+
+def _validated_mobile_notification_service(options, option_name):
+    service = options.get(option_name, "")
+    if not isinstance(service, str):
+        return ""
+    service = service.strip()
+    return (
+        service
+        if re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
+        else ""
     )
 
 
@@ -1688,6 +1701,16 @@ class BooMyersApplication:
                 target: self._mobile_notification_available(target)
                 for target in ("owner", "partner")
             },
+            "owner_mobile_notification_service": (
+                _validated_mobile_notification_service(
+                    self.options, "owner_mobile_notification_service"
+                )
+            ),
+            "partner_mobile_notification_service": (
+                _validated_mobile_notification_service(
+                    self.options, "partner_mobile_notification_service"
+                )
+            ),
             "owner_mobile_notification_image_url": (
                 self.options.get("owner_mobile_notification_image_url", "")
                 if isinstance(
@@ -2124,14 +2147,10 @@ class BooMyersApplication:
         )
         if option_name is None:
             return False
-        service = self.options.get(option_name, "")
         return (
             self.options.get("owner_mobile_incoming_calls_enabled") is True
-            and isinstance(service, str)
             and bool(
-                re.fullmatch(
-                    r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service.strip()
-                )
+                _validated_mobile_notification_service(self.options, option_name)
             )
         )
 
@@ -2199,6 +2218,96 @@ class BooMyersApplication:
     def open_incoming_notification(self, body):
         with self._silent_test_lock:
             return self._open_incoming_notification(body)
+
+    def guest_decline_call(self, body):
+        with self._silent_test_lock:
+            if (
+                not isinstance(body, dict)
+                or set(body) != {"reference"}
+                or not isinstance(body["reference"], str)
+                or not MOBILE_NOTIFICATION_REFERENCE_PATTERN.fullmatch(
+                    body["reference"]
+                )
+                or not self.delivery_journal
+            ):
+                raise MobileInterfaceError(
+                    "invalid_guest_decline",
+                    "This incoming call is no longer available.",
+                    status=400,
+                    next_action="Keep this screen open and wait for the next call.",
+                )
+
+            reference_hash = hashlib.sha256(
+                body["reference"].encode("ascii")
+            ).hexdigest()
+            matches = [
+                attempt
+                for attempt in self.delivery_journal.all_attempts()
+                if isinstance(
+                    attempt.get("notification_reference_hash"), str
+                )
+                and re.fullmatch(
+                    r"[0-9a-f]{64}",
+                    attempt["notification_reference_hash"],
+                )
+                and hmac.compare_digest(
+                    attempt["notification_reference_hash"], reference_hash
+                )
+            ]
+            if (
+                len(matches) != 1
+                or matches[0].get("purpose") != "special_ring_test"
+                or matches[0].get("destination") != "home_assistant"
+                or matches[0].get("notification_reference_consumed") is True
+                or matches[0].get("status") != "visual_pending"
+            ):
+                raise MobileInterfaceError(
+                    "stale_guest_decline",
+                    "This incoming call is no longer available.",
+                    status=409,
+                    next_action="Keep this screen open and wait for the next call.",
+                )
+
+            attempt = matches[0]
+            expires_at = attempt.get("expires_at")
+            if (
+                isinstance(expires_at, bool)
+                or not isinstance(expires_at, (int, float))
+                or not math.isfinite(expires_at)
+            ):
+                raise MobileInterfaceError(
+                    "stale_guest_decline",
+                    "This incoming call is no longer available.",
+                    status=409,
+                    next_action="Keep this screen open and wait for the next call.",
+                )
+            if expires_at <= self.delivery_journal.clock():
+                self._expire_mobile_notification_locked(
+                    attempt["job_id"], attempt["attempt_id"]
+                )
+                raise MobileInterfaceError(
+                    "stale_guest_decline",
+                    "This incoming call is no longer available.",
+                    status=409,
+                    next_action="Keep this screen open and wait for the next call.",
+                )
+
+            result = self.decline_visual_delivery({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+            if result.get("status") != "cancelled" or result.get("changed") is not True:
+                raise MobileInterfaceError(
+                    "stale_guest_decline",
+                    "This incoming call is no longer available.",
+                    status=409,
+                    next_action="Keep this screen open and wait for the next call.",
+                )
+            return {
+                "status": "declined",
+                "message": "The incoming call was declined.",
+                "next_action": "Keep this screen open while you wait for the next call.",
+            }
 
     def _open_incoming_notification(self, body):
         reference = body.get("reference") if isinstance(body, dict) else None

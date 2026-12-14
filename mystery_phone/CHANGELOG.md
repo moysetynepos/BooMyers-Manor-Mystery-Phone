@@ -1,5 +1,9 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.47
+
+- Polish Android incoming-call notifications, mobile dispatch shortcuts, downloads, and Guest Lockdown controls.
+
 ## 0.1.46
 
 - Add owner-only activation controls for validated non-Christmas mobile specials.

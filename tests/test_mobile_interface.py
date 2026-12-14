@@ -1188,6 +1188,26 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.revision = imported[0]["revision"]
         self.application = BooMyersApplication(engine)
 
+    def test_mobile_state_exposes_only_validated_configured_services(self):
+        state = self.application.state()
+        self.assertEqual(state["owner_mobile_notification_service"], "")
+        self.assertEqual(state["partner_mobile_notification_service"], "")
+
+        self.application.options.update({
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": " notify.mobile_app_pixel_10_pro ",
+            "partner_mobile_notification_service": "notify.mobile_app_partner-phone",
+        })
+        state = self.application.state()
+
+        self.assertEqual(
+            state["owner_mobile_notification_service"],
+            "notify.mobile_app_pixel_10_pro",
+        )
+        self.assertEqual(state["partner_mobile_notification_service"], "")
+        self.assertTrue(state["mobile_notification_targets"]["owner"])
+        self.assertFalse(state["mobile_notification_targets"]["partner"])
+
     def _activate_special(self, adventure_id):
         source = build_fixture_package(
             self.root / f"{adventure_id}.zip",
@@ -1346,6 +1366,118 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         with urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read())
+
+    def test_guest_lockdown_decline_cancels_only_matching_notification(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        server, base_url, ingress_path, journal = self._start_mobile_ingress(
+            options
+        )
+        application = server.mobile_application
+        server.special_event_lock.activate("Private call")
+        references = []
+        notification_result = {
+            "notification": "accepted",
+            "notification_diagnostic": None,
+            "wake_screen": "not_requested",
+            "wake_screen_diagnostic": None,
+        }
+
+        def send_notification(service, reference, **kwargs):
+            references.append(reference)
+            return notification_result
+
+        def dispatch():
+            return application.dispatch_special_ring_test({
+                "mode": "test_ring_only",
+                "service": "notify.mobile_app_owner_phone",
+                "action_id": uuid.uuid4().hex,
+                "state_version": application.state()["state_version"],
+                "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+            })
+
+        def guest_decline(reference):
+            try:
+                status, result = self._mobile_api_request(
+                    base_url,
+                    ingress_path,
+                    "/api/boomyers/guest-decline",
+                    method="POST",
+                    body={"reference": reference},
+                )
+                return status, result
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        with (
+            patch.object(
+                supervisor_notifications,
+                "send_special_notification",
+                side_effect=send_notification,
+            ),
+            patch.object(
+                supervisor_notifications,
+                "clear_special_notification",
+                return_value=("accepted", None),
+            ) as clear_notification,
+        ):
+            first = dispatch()
+            self._wait_special_notification(application)
+            first_reference = references[-1]
+            self.assertEqual(len(first_reference), 43)
+            attempt_one = journal.get(first["delivery"]["delivery_id"])
+            self.assertEqual(attempt_one["status"], "visual_pending")
+
+            status, response = guest_decline(first_reference)
+            self.assertEqual(status, 200)
+            self.assertEqual(response, {
+                "status": "declined",
+                "message": "The incoming call was declined.",
+                "next_action": (
+                    "Keep this screen open while you wait for the next call."
+                ),
+            })
+            self._wait_special_notification(application)
+            self.assertEqual(
+                journal.get(first["delivery"]["delivery_id"])["status"],
+                "cancelled",
+            )
+            clear_notification.assert_called_once_with(
+                "notify.mobile_app_owner_phone"
+            )
+            self.assertTrue(server.special_event_lock.state()["active"])
+
+            second = dispatch()
+            self._wait_special_notification(application)
+            second_reference = references[-1]
+            self.assertNotEqual(first_reference, second_reference)
+            status, _ = guest_decline(first_reference)
+            self.assertEqual(status, 409)
+            status, _ = guest_decline("z" * 43)
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                journal.get(second["delivery"]["delivery_id"])["status"],
+                "visual_pending",
+            )
+
+            status, response = guest_decline(second_reference)
+            self.assertEqual(status, 200)
+            self.assertEqual(response["status"], "declined")
+            self._wait_special_notification(application)
+            self.assertEqual(
+                journal.get(second["delivery"]["delivery_id"])["status"],
+                "cancelled",
+            )
+            self.assertEqual(clear_notification.call_count, 2)
+
+        self.assertTrue(server.special_event_lock.state()["active"])
+        self.assertIsNone(application.state()["active_adventure"])
+        self.assertEqual(self.provider_calls, [])
 
     def _complete_ordinary_adventure(self, application):
         state = engine.load_state()
@@ -3318,6 +3450,87 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             f"{status!r}; got {journal.get(job_id)!r}."
         )
 
+    def test_notification_open_response_sets_owner_controls_for_requester(self):
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.mobile_app_owner_phone",
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        server, base_url, ingress_path, journal = self._start_mobile_ingress(
+            options
+        )
+        application = server.mobile_application
+        references = []
+
+        def send_notification(service, reference, **kwargs):
+            references.append(reference)
+            return {
+                "notification": "accepted",
+                "notification_diagnostic": None,
+                "wake_screen": "not_requested",
+                "wake_screen_diagnostic": None,
+            }
+
+        def dispatch(action_id):
+            _, result = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/special-dispatch",
+                method="POST",
+                owner=True,
+                body={
+                    "mode": "test_ring_only",
+                    "service": "notify.mobile_app_owner_phone",
+                    "action_id": action_id,
+                    "state_version": application.state()["state_version"],
+                    "ingress_base": (
+                        "/hassio/ingress/7a3f9c1b_boomyers/"
+                    ),
+                },
+            )
+            self._wait_special_notification(application)
+            return result
+
+        with patch.object(
+            supervisor_notifications,
+            "send_special_notification",
+            side_effect=send_notification,
+        ):
+            first = dispatch(uuid.uuid4().hex)
+            _, owner_opened = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/notifications/open",
+                method="POST",
+                owner=True,
+                body={"reference": references[-1]},
+            )
+            self.assertIs(
+                owner_opened["state"]["owner_controls_available"], True
+            )
+            application.decline_visual_delivery({
+                "delivery_id": first["delivery"]["delivery_id"],
+                "attempt_id": first["delivery"]["attempt_id"],
+            })
+            self._wait_special_notification(application)
+
+            dispatch(uuid.uuid4().hex)
+            _, guest_opened = self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/notifications/open",
+                method="POST",
+                body={"reference": references[-1]},
+            )
+            self.assertIs(
+                guest_opened["state"]["owner_controls_available"], False
+            )
+
+        self.assertIsNone(application.state()["active_adventure"])
+        self.assertEqual(self.provider_calls, [])
+
     def test_mobile_notification_reference_is_single_use_and_requires_answer(self):
         journal, calls, dispatched = self._configure_mobile_notifications()
         state = self.application.state()
@@ -4232,7 +4445,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(state["delivery_destinations"]["home_assistant"]["available"])
 
-    def test_mobile_state_exposes_notification_availability_without_service_names(self):
+    def test_mobile_state_exposes_validated_notification_service_names(self):
         self.application.options.update({
             "owner_mobile_incoming_calls_enabled": True,
             "owner_mobile_notification_service": "notify.mobile_app_owner_secret",
@@ -4240,14 +4453,19 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         })
 
         state = self.application.state()
-        serialized = json.dumps(state)
 
         self.assertEqual(
             state["mobile_notification_targets"],
             {"owner": True, "partner": True},
         )
-        self.assertNotIn("notify.mobile_app_owner_secret", serialized)
-        self.assertNotIn("notify.mobile_app_partner_secret", serialized)
+        self.assertEqual(
+            state["owner_mobile_notification_service"],
+            "notify.mobile_app_owner_secret",
+        )
+        self.assertEqual(
+            state["partner_mobile_notification_service"],
+            "notify.mobile_app_partner_secret",
+        )
 
     def test_preview_endpoint_states_are_independent_of_home_assistant(self):
         cases = (

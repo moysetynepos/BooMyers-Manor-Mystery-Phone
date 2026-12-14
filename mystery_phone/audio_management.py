@@ -1884,6 +1884,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 guest_posts = {
                     "/api/boomyers/guest-unlock",
                     "/api/boomyers/guest-answer",
+                    "/api/boomyers/guest-decline",
                     "/api/boomyers/guest-action",
                     "/api/boomyers/guest-playback-event",
                 }
@@ -2246,6 +2247,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, ValueError) as error:
             self._save_delivery_report(application, error)
             raise
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("state"), dict)
+        ):
+            result["state"]["owner_controls_available"] = (
+                self._owner_authorized
+                and not self._guest_lock_state["active"]
+            )
         if persist_success and not self._save_delivery_report(application):
             result["diagnostic_warning"] = (
                 "The delivery operation succeeded, but its automatic report "
@@ -3105,6 +3114,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             )
         if path in {
             "/api/boomyers/guest-answer",
+            "/api/boomyers/guest-decline",
             "/api/boomyers/guest-action",
             "/api/boomyers/guest-playback-event",
         }:
@@ -3123,7 +3133,14 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             try:
                 body = self._json_body(maximum=1024)
-                if path == "/api/boomyers/guest-answer":
+                if path == "/api/boomyers/guest-decline":
+                    result = application.guest_decline_call(body)
+                    safe = {
+                        "status": result["status"],
+                        "message": result["message"],
+                        "next_action": result["next_action"],
+                    }
+                elif path == "/api/boomyers/guest-answer":
                     result = application.guest_answer_call(body)
                     safe = {
                         "status": result["status"],
