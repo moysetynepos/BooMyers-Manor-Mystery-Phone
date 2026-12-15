@@ -30,7 +30,7 @@ from mystery_phone.audio_preparation import (
     _audio_is_usable,
     _audio_review_reason,
 )
-from mystery_phone import audio_library, engine, prepared_adventures
+from mystery_phone import audio_library, creative_resources, engine, prepared_adventures
 from audio_production_acceptance import _report_is_spoiler_free
 from mystery_phone.audio_management import _asset_identifier, create_server
 from mystery_phone.audio_management import SUPERVISOR_INGRESS_IP
@@ -1119,6 +1119,192 @@ class AudioManagementTests(unittest.TestCase):
             _locked=nullcontext,
         )
         self.server.batch_producer = SimpleNamespace(store=store)
+
+    def test_archive_options_separate_active_creation_from_historical_filters(self):
+        response = self.request(
+            "/api/options",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(response.code, 200)
+        options = json.loads(response.read())
+        active_theme_ids = {item["id"] for item in options["themes"]}
+        archived_theme_ids = {item["id"] for item in options["archive_themes"]}
+        active_character_ids = {item["id"] for item in options["characters"]}
+        archived_character_ids = {
+            item["id"] for item in options["archive_characters"]
+        }
+
+        self.assertEqual(len(active_theme_ids), 20)
+        self.assertFalse(creative_resources.RETIRED_THEME_IDS & active_theme_ids)
+        self.assertEqual(len(archived_theme_ids), 25)
+        self.assertIn("league_of_gentlemen_psychoville", archived_theme_ids)
+        self.assertNotIn("pauline_campbell_jones", active_character_ids)
+        self.assertIn("pauline_campbell_jones", archived_character_ids)
+
+        body, content_type = self.multipart(
+            {
+                "display_name": "Retired Theme Recording",
+                "category": "ambience",
+                "themes": json.dumps(["haunted_seaside_pier"]),
+            },
+            filename="retired.wav",
+            file_content=make_wav(),
+        )
+        rejected = self.request(
+            "/api/assets",
+            method="POST",
+            body=body,
+            headers=self.ingress_headers({"Content-Type": content_type}),
+        )
+        self.assertEqual(rejected.code, 400)
+
+    def test_long_retired_theme_phrase_can_be_listed_opened_disabled_and_deleted(self):
+        theme_scope = "league_of_gentlemen_psychoville"
+        character_id = "pauline_campbell_jones"
+        asset_id = (
+            "character.pauline_campbell_jones.recap_lead_in."
+            "league_of_gentlemen_psychoville.listen_very_carefully_recap"
+        )
+        self.assertEqual(len(asset_id), 106)
+        metadata = {
+            "display_name": "Listen Very Carefully Recap",
+            "category": "reusable_speech",
+            "themes": [theme_scope],
+            "characters": [character_id],
+            "description": "A reusable recap lead-in.",
+            "intended_use": "Use only for its matching prepared phrase slot.",
+            "speech_overlap_behavior": "never_overlap_dialogue",
+            "enabled": True,
+            "owner_supplied": False,
+            "phrase_slot": "recap_lead_in",
+            "theme_scope": theme_scope,
+            "role": "character",
+            "character_id": character_id,
+            "voice_id": "Pulcherrima",
+            "tts_model": "gemini-3.8-flash-tts",
+            "spoken_text": "Listen very carefully.",
+            "performance_direction": "Speak with clipped authority.",
+        }
+        with patch.dict(
+            creative_resources.THEME_PROFILES[theme_scope],
+            {"selectable": True},
+        ):
+            asset = self.library.add_recording(
+                asset_id,
+                make_wav(),
+                "retired-phrase.wav",
+                metadata,
+            )
+        self.assertEqual(asset["id"], asset_id)
+
+        listed = self.request(
+            "/api/audio-library/recordings"
+            f"?theme={theme_scope}&character={character_id}",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(listed.code, 200)
+        self.assertIn(
+            asset_id,
+            {item["id"] for item in json.loads(listed.read())},
+        )
+        exported = self.request(
+            "/api/audio-library/catalogue.json",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(exported.code, 200)
+        self.assertIn(
+            asset_id,
+            {
+                item["asset_id"]
+                for item in json.loads(exported.read())["recordings"]
+            },
+        )
+
+        details = self.request(
+            f"/api/assets/{asset_id}",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(details.code, 200)
+        detail = json.loads(details.read())
+        self.assertEqual(detail["id"], asset_id)
+        self.assertEqual(detail["recording_file_health"]["status"], "available")
+
+        disabled = self.request(
+            f"/api/assets/{asset_id}/disable",
+            method="POST",
+            headers=self.ingress_headers({
+                "If-Match": str(asset["metadata_revision"]),
+            }),
+        )
+        self.assertEqual(disabled.code, 200)
+        self.assertFalse(json.loads(disabled.read())["enabled"])
+
+        self.set_usage_counts({})
+        deleted = self.request(
+            f"/api/assets/{asset_id}?revision={asset['revision']}",
+            method="DELETE",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(deleted.code, 200)
+        self.assertIsNone(self.library.get_asset(asset_id))
+
+    def test_asset_id_at_shared_limit_is_routable(self):
+        prefix = "fixture."
+        asset_id = prefix + ("a" * (audio_library.MAX_ASSET_ID_LENGTH - len(prefix)))
+        self.assertEqual(len(asset_id), audio_library.MAX_ASSET_ID_LENGTH)
+        make_asset(self.library, asset_id, display_name="Maximum Length ID")
+
+        details = self.request(
+            f"/api/assets/{asset_id}",
+            headers=self.ingress_headers(),
+        )
+        self.assertEqual(details.code, 200)
+        self.assertEqual(json.loads(details.read())["id"], asset_id)
+
+    def test_missing_or_corrupt_recording_files_are_inspectable_and_deletable(self):
+        missing_asset = make_asset(self.library, "custom.sfx.missing_audio")
+        missing_master = self.library._safe_path(missing_asset["file_reference"])
+        missing_master.unlink()
+
+        corrupt_asset = make_asset(
+            self.library,
+            "custom.sfx.corrupt_audio",
+            wav=make_wav(frequency=550),
+        )
+        corrupt_telephone = self.library._safe_path(
+            corrupt_asset["telephone_file_reference"]
+        )
+        corrupt_telephone.write_bytes(b"not a telephone WAV")
+
+        for asset, expected_status in (
+            (missing_asset, "missing"),
+            (corrupt_asset, "broken"),
+        ):
+            with self.subTest(asset_id=asset["id"]):
+                details = self.request(
+                    f"/api/assets/{asset['id']}",
+                    headers=self.ingress_headers(),
+                )
+                self.assertEqual(details.code, 200)
+                recording = json.loads(details.read())
+                self.assertEqual(
+                    recording["recording_file_health"]["status"],
+                    expected_status,
+                )
+                self.assertTrue(
+                    recording["recording_file_health"]["message"]
+                )
+
+        self.set_usage_counts({})
+        for asset in (missing_asset, corrupt_asset):
+            with self.subTest(delete=asset["id"]):
+                deleted = self.request(
+                    f"/api/assets/{asset['id']}?revision={asset['revision']}",
+                    method="DELETE",
+                    headers=self.ingress_headers(),
+                )
+                self.assertEqual(deleted.code, 200)
+                self.assertIsNone(self.library.get_asset(asset["id"]))
 
     @staticmethod
     def multipart(fields, filename=None, file_content=None):

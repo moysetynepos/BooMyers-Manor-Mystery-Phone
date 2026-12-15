@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.49
+
+- Retire four themes without reassigning their codes; keep long-ID or
+  missing/corrupt Sound Archive entries inspectable and safely removable.
+
 ## 0.1.48
 
 - Fix Android incoming-call links across modern Home Assistant sidebar panels and ingress frames, and open pending calls on the Answer / Decline screen.

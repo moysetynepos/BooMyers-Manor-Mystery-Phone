@@ -993,7 +993,7 @@ def _lyria_music_asset(
         ),
         "description": description,
         "intended_use": intended_use,
-        "themes": ["save_santa", "christmas_murder_mystery", "christmas_ghost_story"],
+        "themes": ["save_santa", "christmas_ghost_story"],
         "characters": [],
         "interpretations": [],
         "prohibited_uses": [
@@ -1391,7 +1391,7 @@ CHRISTMAS_ASSETS = (
         "footsteps walking crunchy snow sound recording",
         "Human footsteps crunching across snow.",
         "Outdoor winter movement; not animal hooves or sleigh movement.",
-        ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        ("save_santa", "christmas_ghost_story"),
         source_query_alternatives=(
             "boots crunching snow footsteps",
             "walking in snow boots",
@@ -1412,7 +1412,7 @@ CHRISTMAS_ASSETS = (
         "winter wind gust outdoor ambience sound recording",
         "A described outdoor winter wind without intelligible speech.",
         "A brief outdoor transition or quiet bed beneath dialogue.",
-        ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        ("save_santa", "christmas_ghost_story"),
         source_query_alternatives=(
             "winter breeze outdoor wind gust",
             "cold winter wind outdoors",
@@ -1497,7 +1497,7 @@ CHRISTMAS_ASSETS = (
         "fireplace fire crackling sound recording",
         "A natural fire crackle suitable for a warm indoor scene.",
         "A quiet indoor bed, ducked under dialogue and used sparingly.",
-        ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        ("save_santa", "christmas_ghost_story"),
         source_query_alternatives=(
             "fireplace crackling hearth fire",
             "wood fire crackling fireplace",
@@ -1517,7 +1517,7 @@ CHRISTMAS_ASSETS = (
         "quiet cosy indoor room tone ambience sound recording",
         "A quiet indoor room tone without intelligible speech.",
         "A warm indoor scene where silence would feel unnatural.",
-        ("save_santa", "christmas_murder_mystery"),
+        ("save_santa",),
         source_query_alternatives=(
             "cozy warm indoor room ambience",
             "quiet interior room tone",
@@ -1610,7 +1610,7 @@ CHRISTMAS_ASSETS = (
         "footsteps wooden floor walking sound recording",
         "Footsteps on wooden boards.",
         "Movement inside a workshop or manor, distinct from snow, hooves, or pursuit.",
-        ("save_santa", "christmas_murder_mystery", "christmas_ghost_story"),
+        ("save_santa", "christmas_ghost_story"),
         source_query_alternatives=(
             "footsteps wooden floor walking",
             "boots on wooden boards footsteps",
@@ -1954,11 +1954,7 @@ def collection_manifest():
                 "shared.music.suspense_sting",
                 "shared.music.closing_resolution",
             ),
-            "theme_ids": (
-                "save_santa",
-                "christmas_murder_mystery",
-                "christmas_ghost_story",
-            ),
+            "theme_ids": ("save_santa", "christmas_ghost_story"),
             "priority": 1,
         },
         "shared_audio_essentials": {
@@ -1986,6 +1982,8 @@ def collection_manifest():
     }
     theme_assets = {}
     for theme_id, profile in creative_resources.THEME_PROFILES.items():
+        if profile.get("selectable") is not True:
+            continue
         theme_assets[theme_id] = theme_collection_assets(theme_id, profile)
         collections[f"theme.{theme_id}"] = {
             "id": f"theme.{theme_id}",
@@ -2023,7 +2021,6 @@ def collection_manifest():
         }
     prioritized = {
         "save_santa",
-        "christmas_murder_mystery",
         "christmas_ghost_story",
         *sum(THEME_GROUPS.values(), ()),
     }

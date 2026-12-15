@@ -3304,7 +3304,7 @@ class MysteryEngineTests(unittest.TestCase):
             history_path = Path(directory) / "case_history.json"
             state = active_state(valid_case())
             answer = state["case"]["stages"][0]["answer"]
-            replacement = active_state(valid_case(), theme_code="12")
+            replacement = active_state(valid_case(), theme_code="13")
             replacement["case_id"] = "replacement-after-failure"
 
             with (
@@ -3329,11 +3329,11 @@ class MysteryEngineTests(unittest.TestCase):
                 with patch.object(
                     engine, "render_call", side_effect=self.write_synthetic_audio
                 ):
-                    engine.handle_dial("1201")
+                    engine.handle_dial("1301")
                 new_case = engine.load_state()
 
             generate.assert_called_once_with(
-                "12", 1, "offline-test-key", persist_active=False
+                "13", 1, "offline-test-key", persist_active=False
             )
             self.assertEqual(new_case["case_id"], "replacement-after-failure")
             self.assertNotIn("pending_transition", new_case)
@@ -3387,7 +3387,7 @@ class MysteryEngineTests(unittest.TestCase):
             state = active_state(valid_case())
             answer = state["case"]["stages"][0]["answer"]
             answer_job = "123456789012"
-            new_state = active_state(valid_case(), theme_code="12")
+            new_state = active_state(valid_case(), theme_code="13")
             new_state["case_id"] = "replacement-case"
 
             with (
@@ -3421,11 +3421,11 @@ class MysteryEngineTests(unittest.TestCase):
                     )
                 )
 
-                engine.handle_dial("1201", str(media_directory / "123456789013.wav"))
+                engine.handle_dial("1301", str(media_directory / "123456789013.wav"))
                 replacement = engine.load_state()
 
             generate.assert_called_once_with(
-                "12", 1, "offline-test-key", persist_active=False
+                "13", 1, "offline-test-key", persist_active=False
             )
             self.assertEqual(replacement["case_id"], "replacement-case")
             self.assertTrue(

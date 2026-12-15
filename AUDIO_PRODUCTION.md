@@ -200,7 +200,7 @@ The Production Office creates local Sound Archive assets from a root-level
 `{"effects": [...]}` batch containing 1–40 entries. Each entry requires a
 lowercase `slug`, Title Case `title`, `category` (`sfx` or `ambience`), and a
 1–450 character `prompt`. Optional fields are `theme_scope` (`generic` or one
-of the 24 active theme IDs), `duration_seconds` (null/omitted for
+of the 20 active theme IDs), `duration_seconds` (null/omitted for
 auto-duration, otherwise 0.5–30), `loop`, `prompt_influence` (0.0–1.0), and
 short `tags`. Stable asset IDs are `custom.<category>.<slug>`.
 

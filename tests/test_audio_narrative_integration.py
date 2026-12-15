@@ -255,8 +255,8 @@ class AudioNarrativeIntegrationTests(unittest.TestCase):
         )
         wrong_theme = make_asset(
             self.library,
-            "christmas_murder_mystery.foreign_theme",
-            themes=["christmas_murder_mystery"],
+            "christmas_ghost_story.foreign_theme",
+            themes=["christmas_ghost_story"],
         )
         disabled = make_asset(
             self.library,

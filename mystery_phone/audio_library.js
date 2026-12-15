@@ -895,6 +895,12 @@ function populateMetadata(asset) {
   byId("asset-revision").textContent = `Revision ${asset.revision}`;
   byId("asset-usage").textContent = `Used ${asset.usage_count || 0} times`;
   setRecordingStatus(byId("asset-status"), asset);
+  const fileHealth = asset.recording_file_health || {};
+  const fileWarning = byId("recording-file-warning");
+  fileWarning.hidden = !["missing", "broken"].includes(fileHealth.status);
+  fileWarning.textContent = fileWarning.hidden
+    ? ""
+    : fileHealth.message || "The saved recording file is unavailable.";
   const wording = asset.spoken_text || asset.speech_text || "";
   const spokenWording = byId("spoken-wording");
   spokenWording.hidden = !wording;
@@ -1928,11 +1934,13 @@ async function start() {
     ]);
     themes = options.themes || [];
     characters = options.characters || [];
-    fillOptions(byId("theme-filter"), themes, true);
-    fillOptions(byId("themes"), themes);
+    const archiveThemes = options.archive_themes || themes;
+    const archiveCharacters = options.archive_characters || characters;
+    fillOptions(byId("theme-filter"), archiveThemes, true);
+    fillOptions(byId("themes"), archiveThemes);
     fillOptions(byId("new-themes"), themes);
-    fillOptions(byId("character-filter"), characters, true);
-    fillOptions(byId("characters"), characters);
+    fillOptions(byId("character-filter"), archiveCharacters, true);
+    fillOptions(byId("characters"), archiveCharacters);
     fillOptions(byId("new-characters"), characters);
     fillOptions(
       byId("category-filter"),

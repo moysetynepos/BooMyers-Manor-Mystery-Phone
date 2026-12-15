@@ -56,7 +56,14 @@ TELEPHONE_FORMAT = {
     "container": "wav",
 }
 SUPPORTED_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
-ASSET_ID_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
+MAX_ASSET_ID_LENGTH = 160
+_ASSET_ID_PATTERN_SOURCE = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
+ASSET_ID_PATTERN = re.compile(
+    rf"(?=.{{1,{MAX_ASSET_ID_LENGTH}}}\Z){_ASSET_ID_PATTERN_SOURCE}\Z"
+)
+ASSET_ID_PATH_PATTERN = (
+    rf"(?=.{{1,{MAX_ASSET_ID_LENGTH}}}(?:/|$)){_ASSET_ID_PATTERN_SOURCE}"
+)
 VOICE_PHRASE_SLOTS = frozenset({
     "opening",
     "directory",
@@ -1686,6 +1693,21 @@ class AudioLibrary:
         known_themes = set(creative_resources.THEME_PROFILES)
         if any(not isinstance(theme, str) or theme not in known_themes for theme in themes):
             raise AudioLibraryError("An asset is associated with an unknown theme.")
+        previous_themes = previous.get("themes", [])
+        if not isinstance(previous_themes, list):
+            previous_themes = []
+        selectable_themes = {
+            theme_id
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if profile.get("selectable") is True
+        }
+        if any(
+            theme not in selectable_themes and theme not in previous_themes
+            for theme in themes
+        ):
+            raise AudioLibraryError(
+                "New recordings can only be associated with an active canonical theme."
+            )
         themes = list(dict.fromkeys(themes))
         tags = _bounded_string_list(
             metadata.get("tags", previous.get("tags", [])),
@@ -2223,7 +2245,11 @@ class AudioLibrary:
             for theme_id, profile in creative_resources.THEME_PROFILES.items()
             if isinstance(profile, dict) and profile.get("selectable") is True
         }
-        if theme_scope != "generic" and theme_scope not in active_themes:
+        if (
+            theme_scope != "generic"
+            and theme_scope not in active_themes
+            and theme_scope != previous.get("theme_scope")
+        ):
             raise AudioLibraryError(
                 "Choose generic scope or an active canonical theme."
             )
@@ -3158,6 +3184,105 @@ class AudioLibrary:
         except OSError as error:
             raise AudioLibraryError("The recording is unavailable.") from error
 
+    def recording_file_health(self, asset):
+        with self._lock:
+            if not isinstance(asset, dict):
+                return {
+                    "status": "broken",
+                    "message": "The Sound Archive entry has no valid recording revision.",
+                    "unavailable_components": ["recording metadata"],
+                }
+            revision = self._revision_for(asset, asset.get("revision"))
+            if revision is None:
+                return {
+                    "status": "broken",
+                    "message": "The Sound Archive entry has no valid recording revision.",
+                    "unavailable_components": ["recording metadata"],
+                }
+
+            missing = []
+            broken = []
+            for component, field in (
+                ("original audio", "file_reference"),
+                ("telephone audio", "telephone_file_reference"),
+            ):
+                try:
+                    path = self._safe_path(revision.get(field))
+                    file_size = path.stat().st_size
+                except FileNotFoundError:
+                    missing.append(component)
+                    continue
+                except (AudioLibraryError, OSError):
+                    broken.append(component)
+                    continue
+                maximum_size = (
+                    MAX_UPLOAD_BYTES
+                    if field == "file_reference"
+                    else (
+                        TELEPHONE_FORMAT["sample_rate_hz"]
+                        * TELEPHONE_FORMAT["sample_width_bytes"]
+                        * MAX_ASSET_DURATION_SECONDS
+                        + 65536
+                    )
+                )
+                if (
+                    not path.is_file()
+                    or file_size <= 0
+                    or file_size > maximum_size
+                ):
+                    broken.append(component)
+                    continue
+                try:
+                    content = path.read_bytes()
+                except OSError:
+                    broken.append(component)
+                    continue
+                if field == "file_reference":
+                    if _sha256(content) != revision.get("content_sha256"):
+                        broken.append(component)
+                    continue
+                try:
+                    with wave.open(io.BytesIO(content), "rb") as recording:
+                        frame_count = recording.getnframes()
+                        valid_format = (
+                            recording.getnchannels() == 1
+                            and recording.getsampwidth() == 2
+                            and recording.getframerate()
+                            == TELEPHONE_FORMAT["sample_rate_hz"]
+                            and recording.getcomptype() == "NONE"
+                            and 1
+                            <= frame_count
+                            <= TELEPHONE_FORMAT["sample_rate_hz"]
+                            * MAX_ASSET_DURATION_SECONDS
+                        )
+                        frames = recording.readframes(frame_count)
+                    if not valid_format or len(frames) != frame_count * 2:
+                        broken.append(component)
+                except (EOFError, OSError, struct.error, wave.Error):
+                    broken.append(component)
+
+            components = sorted(set(missing + broken))
+            if broken:
+                status = "broken"
+                message = (
+                    "The Sound Archive entry is intact, but its saved audio is unreadable "
+                    "or fails integrity checks. It can still be managed or deleted if unused."
+                )
+            elif missing:
+                status = "missing"
+                message = (
+                    "The Sound Archive entry is intact, but its saved audio file is missing. "
+                    "It can still be managed or deleted if unused."
+                )
+            else:
+                status = "available"
+                message = ""
+            return {
+                "status": status,
+                "message": message,
+                "unavailable_components": components,
+            }
+
     def mobile_ringtone_wav(self):
         """Build a bounded looping ringtone from the approved local bell."""
         asset_id = "shared.ringtone.rotary_twin_bell"
@@ -3750,6 +3875,18 @@ class AudioLibrary:
             for theme_id, profile in creative_resources.THEME_PROFILES.items()
         ]
 
+    def selectable_themes(self):
+        return [
+            {
+                "id": theme_id,
+                "name": profile.get(
+                    "display_name", theme_id.replace("_", " ").title()
+                ),
+            }
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if profile.get("selectable") is True
+        ]
+
 
 def export_audio_library_bundle(library, destination):
     """Write enabled, technically valid recordings with their full revision history."""
@@ -4095,6 +4232,7 @@ def import_audio_library_bundle(
 
 __all__ = [
     "ASSET_ID_PATTERN",
+    "ASSET_ID_PATH_PATTERN",
     "CUSTOM_ASSET_ID_PATTERN",
     "CORE_FOLEY_ASSET_ID_PATTERN",
     "AudioLibrary",
@@ -4106,6 +4244,7 @@ __all__ = [
     "MAX_CUES_PER_SCENE",
     "MAX_PROMPT_ASSETS",
     "MAX_ASSET_COUNT",
+    "MAX_ASSET_ID_LENGTH",
     "MAX_UPLOAD_BYTES",
     "REUSABLE_SPEECH_KEYS",
     "reusable_speech_text_sha256",

@@ -44,6 +44,7 @@ if __package__:
         OPERATOR_SPEECH_MESSAGES,
     )
     from .audio_library import (
+        ASSET_ID_PATH_PATTERN,
         ASSET_ID_PATTERN,
         CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
@@ -96,6 +97,7 @@ else:
         OPERATOR_SPEECH_MESSAGES,
     )
     from audio_library import (
+        ASSET_ID_PATH_PATTERN,
         ASSET_ID_PATTERN,
         CUSTOM_ASSET_ID_PATTERN,
         AudioLibraryConflict,
@@ -2034,7 +2036,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         }
         valid_characters = {
             creative_resources.canonical_character_picker_id(item["id"])
-            for item in creative_resources.character_picker_options()
+            for item in creative_resources.character_picker_options(
+                include_retired=True
+            )
         }
         character_key = (
             creative_resources.canonical_character_picker_id(character)
@@ -2111,8 +2115,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 break
         return results
 
-    @staticmethod
-    def _recording_json(asset, usage_counts=None):
+    def _recording_json(
+        self, asset, usage_counts=None, *, include_file_health=False
+    ):
         result = _jsonable_asset(asset)
         result["asset_id"] = asset["id"]
         usage = (usage_counts or {}).get(asset["id"], {})
@@ -2120,6 +2125,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             usage.get("used_in_adventures", [])
         )
         result["usage_count"] = usage.get("usage_count", 0)
+        if include_file_health:
+            result["recording_file_health"] = (
+                self.server.library.recording_file_health(asset)
+            )
         return result
 
     def _catalogue_export(self):
@@ -2193,8 +2202,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         categories = sorted({asset["category"] for asset in library.list_assets()})
         characters = creative_resources.character_picker_options()
         return {
-            "themes": library.available_themes(),
+            "themes": library.selectable_themes(),
+            "archive_themes": library.available_themes(),
             "characters": characters,
+            "archive_characters": creative_resources.character_picker_options(
+                include_retired=True
+            ),
             "categories": categories,
         }
 
@@ -4050,7 +4063,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     "Prepared-adventure audio usage could not be verified.",
                 )
         match = re.fullmatch(
-            r"/api/assets/([a-z0-9._-]{1,100})(?:/(master|telephone))?",
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})(?:/(master|telephone))?",
             path,
         )
         if match:
@@ -4063,7 +4076,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     return self._send_json(
                         200,
                         self._recording_json(
-                            asset, self.server.lyria_presets._usage_counts()
+                            asset,
+                            self.server.lyria_presets._usage_counts(),
+                            include_file_health=True,
                         ),
                     )
                 except LyriaPresetError as error:
@@ -5141,7 +5156,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return _library_io_error(self, error)
             return self._send_json(202, job)
         approve_match = re.fullmatch(
-            r"/api/assets/([a-z0-9._-]{1,100})/approve",
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})/approve",
             path,
         )
         if approve_match:
@@ -5174,7 +5189,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return self._send_json(200, _jsonable_asset(asset))
 
         enable_match = re.fullmatch(
-            r"/api/assets/([a-z0-9._-]{1,100})/enable",
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})/enable",
             path,
         )
         if enable_match:
@@ -5215,7 +5230,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_error(404, str(error))
             return self._send_json(200, _jsonable_asset(asset))
 
-        disable_match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/disable", path)
+        disable_match = re.fullmatch(
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})/disable", path
+        )
         if disable_match:
             try:
                 expected_revision = self._expected_metadata_revision()
@@ -5292,7 +5309,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         if not self._authorize():
             return
-        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})", self._path())
+        match = re.fullmatch(
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})", self._path()
+        )
         if not match:
             return self._send_error(404, "Not found.")
         try:
@@ -5339,7 +5358,9 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self._authorize():
             return
-        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})/recording", self._path())
+        match = re.fullmatch(
+            rf"/api/assets/({ASSET_ID_PATH_PATTERN})/recording", self._path()
+        )
         if not match:
             return self._send_error(404, "Not found.")
         try:
@@ -5518,7 +5539,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "storage_usage": storage,
             })
 
-        match = re.fullmatch(r"/api/assets/([a-z0-9._-]{1,100})", path)
+        match = re.fullmatch(rf"/api/assets/({ASSET_ID_PATH_PATTERN})", path)
         if not match:
             return self._send_error(404, "Not found.")
         revision_values = self._query().get("revision", [])

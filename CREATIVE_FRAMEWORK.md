@@ -16,23 +16,26 @@ The catalogue is versioned source data, not a content-library service.
 ## Canonical theme identities and legacy codes
 
 The historical Assignment 21 catalogue contains 25 theme profiles plus
-Random Surprise. Current normal selection has 24 active theme identities plus
-Random Surprise; Classic Pirates is retired. The table preserves canonical
-identities and code assignments, not a guarantee that an adventure package is
-available. Each active theme keeps its five established difficulty choices,
-`TT01` through `TT05`; `TT` below is the two-digit theme code.
+Random Surprise. Normal selection now has 20 active theme identities plus
+Random Surprise. Classic Pirates, Christmas Murder Mystery, The League of
+Gentlemen / Psychoville, Haunted Seaside Pier, and Murder on the Midnight
+Crossing are retired but retain their canonical identities and reserved codes.
+The table preserves canonical identities and code assignments, not a guarantee
+that an adventure package is available. Each active theme keeps its five
+established difficulty choices, `TT01` through `TT05`; `TT` below is the
+two-digit theme code.
 
-| Theme code | Difficulty codes | Selectable theme and profile |
+| Theme code | Difficulty codes | Theme status and profile |
 | --- | --- | --- |
 | `11` | `1101`–`1105` | Save Santa — `save_santa`: American Santa (70) or British Father Christmas (30) |
-| `12` | `1201`–`1205` | Christmas Murder Mystery — `christmas_murder_mystery`: period or modern |
+| `12` | `1201`–`1205` | **Retired: Christmas Murder Mystery** — `christmas_murder_mystery`: period or modern |
 | `13` | `1301`–`1305` | Christmas Ghost Story — `christmas_ghost_story`: Dickensian Victorian, classic British supernatural, or American supernatural |
 | `21` | `2101`–`2105` | **Retired: Classic Pirates** — `classic_pirates`; code preserved and never reassigned |
 | `22` | `2201`–`2205` | Ghost Ship Pirates / The Fog — `ghost_ship_pirates_the_fog`: original 1980 film continuity or fictionalized North East original |
 | `23` | `2301`–`2305` | Stephen King Horror — `stephen_king_horror`: one eligible work/continuity, published under King's own name through *Cell* (2006) |
-| `24` | `2401`–`2405` | The League of Gentlemen / Psychoville — `league_of_gentlemen_psychoville`: choose one programme; no crossover |
+| `24` | `2401`–`2405` | **Retired: The League of Gentlemen / Psychoville** — `league_of_gentlemen_psychoville`: choose one programme; no crossover |
 | `25` | `2501`–`2505` | Gothic Haunted Mansion — `gothic_haunted_mansion`: American Haunted Mansion attraction |
-| `26` | `2601`–`2605` | Haunted Seaside Pier — `haunted_seaside_pier`: historical or modern pier |
+| `26` | `2601`–`2605` | **Retired: Haunted Seaside Pier** — `haunted_seaside_pier`: historical or modern pier |
 | `27` | `2701`–`2705` | Village That Vanished — `village_that_vanished`: isolated folk-horror disappearance |
 | `28` | `2801`–`2805` | Silent Hill — `silent_hill`: compatible game continuities, including separately modelled original/remake interpretations; no films |
 | `29` | `2901`–`2905` | Resident Evil — `resident_evil`: compatible video-game continuities only; no live-action characterizations |
@@ -40,7 +43,7 @@ available. Each active theme keeps its five established difficulty choices,
 | `32` | `3201`–`3205` | Murdoch Mysteries — `murdoch_mysteries`: compatible early, middle, or later series era |
 | `33` | `3301`–`3305` | Agatha Christie Whodunnit — `agatha_christie_whodunnit`: Miss Marple or standalone original mystery; no Poirot |
 | `34` | `3401`–`3405` | BooMyers Manor Cat Caper — `boomyers_manor_cat_caper`: domestic caper using available private cat profiles |
-| `35` | `3501`–`3505` | Murder on the Midnight Crossing — `murder_on_midnight_crossing`: overnight train, ferry, or steamship |
+| `35` | `3501`–`3505` | **Retired: Murder on the Midnight Crossing** — `murder_on_midnight_crossing`: overnight train, ferry, or steamship |
 | `36` | `3601`–`3605` | Great British Cat Conspiracy — `great_british_cat_conspiracy`: large-scale feline espionage, distinct from the domestic caper |
 | `41` | `4101`–`4105` | 1940s Wartime Coastal Wireless — `wartime_coastal_wireless_1940s`: coherent 1939–1945 radio-drama setting |
 | `42` | `4201`–`4205` | 1930s Haunted Hotel — `haunted_hotel_1930s`: original American Hollywood Tower Hotel attraction |
@@ -55,11 +58,16 @@ All canonical theme identities and existing dial-code assignments are
 preserved. The nine allocations made by Assignment 21A are `26`, `27`, `28`,
 `29`, `35`, `36`, `45`, `46`, and `47`. A code remains reserved even when its
 theme is retired or no prepared adventure is available.
-The 130 adventure/difficulty combinations and five Random Surprise choices
-were checked against system/replay/Christmas commands and Easter-egg codes;
-there are no conflicts. New theme choices are also reserved against puzzle
-answers. Random Surprise selects among the 25 adventure themes, carries the
-requested difficulty into the selected case, and cannot select itself.
+
+All 130 dial allocations remain reserved: 125 historical theme/difficulty
+codes across all 25 themes, including retired themes, and five Random Surprise
+choices. The allocations were checked against system/replay/Christmas commands
+and Easter-egg codes; there are no conflicts. There are 105 active launch
+codes: five difficulties for each of 20 themes plus five Random Surprise
+choices.
+New theme choices are also reserved against puzzle answers. Random Surprise
+selects among the 20 active adventure themes, carries the requested difficulty
+into the selected case, and cannot select itself.
 
 The spoken `0000` directory has been updated. The printable Switchboard
 Directory/card is not maintained in this repository; update that owner-held

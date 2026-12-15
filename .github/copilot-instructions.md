@@ -52,8 +52,10 @@ compatibility only.
 The current theme profile and historical dial assignments remain stable.
 Theme 24 (`league_of_gentlemen_psychoville`) covers *The League of Gentlemen*
 and *Psychoville* only; *Inside No. 9* is permanently excluded, with no
-crossover. Classic Pirates theme 21 is retired and reserved: do not make it
-normally selectable, include it in Random Surprise, or reassign its dial.
+crossover. Theme 24 is retired and reserved, as are themes 12, 21, 26, and 35;
+none may be normally selectable, included in Random Surprise, or have its dial
+reassigned. Historical profiles and archived recordings remain available for
+owner review and cleanup.
 Assignment 25C is complete and accepted. Assignment 26 is now the active scope:
 implement reviewed authored-script batch audio production and deterministic
 five-layer mixing for Windows 11 and Home Assistant, reusing the existing
