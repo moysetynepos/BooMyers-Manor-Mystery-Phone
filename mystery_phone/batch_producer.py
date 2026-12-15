@@ -1359,7 +1359,11 @@ def _sound_archive_reference_issues(library, adventure, production):
                 current = f"{asset['id']} (revision {latest})"
         issues.append({
             "field": field,
-            "asset_id": asset_id[:100] if isinstance(asset_id, str) else None,
+            "asset_id": (
+                asset_id[:audio_library.MAX_ASSET_ID_LENGTH]
+                if isinstance(asset_id, str)
+                else None
+            ),
             "revision": revision,
             "reason": reason,
             "suggestions": suggestions(
@@ -1807,7 +1811,7 @@ class BatchProducer:
         assets = []
         active_theme_ids = {
             theme["id"]
-            for theme in self.library.available_themes()
+            for theme in self.library.selectable_themes()
             if isinstance(theme, dict) and isinstance(theme.get("id"), str)
         }
         for asset in self.library.list_assets(include_disabled=True):
@@ -3192,7 +3196,7 @@ class BatchProducer:
             )
         active_themes = {
             theme["id"]
-            for theme in self.library.available_themes()
+            for theme in self.library.selectable_themes()
             if isinstance(theme, dict) and isinstance(theme.get("id"), str)
         }
         required_fields = {

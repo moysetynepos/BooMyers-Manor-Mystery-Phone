@@ -1455,6 +1455,7 @@ a { color: var(--brass-highlight); }
 .archive-page .recording-status-enabled { border-color: #627858; background: #202a1e; color: #d7e4c9; }
 .archive-page .recording-status-disabled { border-color: #6b5b48; background: #29231d; color: #d4c6aa; }
 .archive-page .recording-status-needs-review { border-color: #a77c3f; background: #382817; color: #f0d7a2; }
+.archive-page .recording-file-warning { margin: 8px 0; padding: 9px 10px; border: 1px solid #8c643e; border-radius: 9px; background: #382817; color: #f0d7a2; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .archive-page .recording-category { color: var(--brass-highlight); font-size: 13px; font-weight: 650; }
 .archive-page .recording-usage { color: var(--text-muted); font-size: 12px; }
 .archive-page .spoken-wording { margin: 8px 0 10px; padding: 9px 10px; border-left: 2px solid var(--brass); color: var(--ivory); line-height: 1.45; overflow-wrap: anywhere; }

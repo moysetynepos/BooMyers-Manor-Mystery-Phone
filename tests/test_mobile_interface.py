@@ -4471,7 +4471,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         }
 
         themes_by_id = {theme["id"]: theme for theme in catalog["themes"]}
-        self.assertEqual(len(themes_by_id), 24)
+        self.assertEqual(len(themes_by_id), 20)
         self.assertEqual(set(themes_by_id), selectable)
         self.assertEqual(
             themes_by_id["village_that_vanished"]["ready_count"], 1
@@ -4487,6 +4487,9 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertNotIn(
             "classic_pirates",
             themes_by_id,
+        )
+        self.assertFalse(
+            set(creative_resources.RETIRED_THEME_IDS) & set(themes_by_id)
         )
         self.assertNotIn("inside_no_9", themes_by_id)
         empty_catalog = self.application.catalog({

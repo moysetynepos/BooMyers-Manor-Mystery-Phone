@@ -3842,9 +3842,17 @@ VILLAIN_VARIANT_PREFERENCES = {
 EXPLICIT_CHARACTER_NAME_EXCLUSIONS = {
     "agatha_christie_whodunnit": {"hercule poirot", "poirot"},
 }
-# Code 21 remains reserved for historical compatibility, but is no longer an
-# active theme selection or Random Surprise candidate.
-THEME_PROFILES["classic_pirates"]["selectable"] = False
+# Retired themes retain their canonical profiles and dial codes for historical
+# compatibility, but are not active selections or Random Surprise candidates.
+RETIRED_THEME_IDS = frozenset({
+    "classic_pirates",
+    "christmas_murder_mystery",
+    "league_of_gentlemen_psychoville",
+    "haunted_seaside_pier",
+    "murder_on_midnight_crossing",
+})
+for retired_theme_id in RETIRED_THEME_IDS:
+    THEME_PROFILES[retired_theme_id]["selectable"] = False
 
 
 THEME_ID_BY_DIAL_CODE = {
@@ -3933,10 +3941,11 @@ def canonical_character_picker_id(character_id):
     return matching_ids[0] if matching_ids else profile_id
 
 
-def character_picker_options():
+def character_picker_options(*, include_retired=False):
     character_ids = sorted({
         character_id
         for theme in THEME_PROFILES.values()
+        if include_retired or theme.get("selectable") is True
         for character_id in theme.get("character_ids", [])
     })
     picker_ids = sorted({
@@ -4247,7 +4256,7 @@ def selection_metadata(context):
 
 def validate_creative_resources():
     """Raise a content-free ValueError if the local resource graph is inconsistent."""
-    character_options = character_picker_options()
+    character_options = character_picker_options(include_retired=True)
     if (
         any(
             alias in CHARACTER_PROFILES
@@ -4261,9 +4270,9 @@ def validate_creative_resources():
     ):
         raise ValueError("The built-in character picker contains duplicate or invalid entries.")
     if len(THEME_PROFILES) != 25:
-        raise ValueError("The creative bible must define 25 individual theme profiles.")
+        raise ValueError("The creative bible must retain 25 historical theme profiles.")
     if len(THEME_ID_BY_DIAL_CODE) != 26:
-        raise ValueError("The dial-code registry must contain 25 themes and Random Surprise.")
+        raise ValueError("The dial-code registry must contain 25 reserved themes and Random Surprise.")
     if (
         set(GEMINI_PREBUILT_VOICE_GENDERS) != set(GEMINI_PREBUILT_VOICE_TRAITS)
         or any(gender not in {"male", "female"}
@@ -4309,8 +4318,12 @@ def validate_creative_resources():
         for theme_id, profile in THEME_PROFILES.items()
         if profile["selectable"]
     }
-    if selectable_theme_ids != set(THEME_PROFILES) - {"classic_pirates"}:
-        raise ValueError("Only Classic Pirates may be retired from selection.")
+    if (
+        len(RETIRED_THEME_IDS) != 5
+        or not RETIRED_THEME_IDS.issubset(THEME_PROFILES)
+        or selectable_theme_ids != set(THEME_PROFILES) - RETIRED_THEME_IDS
+    ):
+        raise ValueError("The active theme set does not match the reserved retirement list.")
     if len(dial_codes) != len(set(dial_codes)):
         raise ValueError("Theme dial codes must be unique.")
     for theme_id, profile in THEME_PROFILES.items():

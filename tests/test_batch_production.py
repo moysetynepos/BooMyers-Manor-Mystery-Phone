@@ -1467,7 +1467,7 @@ class BatchProducerTests(unittest.TestCase):
 
     def test_seasonal_music_guidance_accepts_theme_but_blocks_secret_and_panpipes(self):
         adventure = json.loads(json.dumps(self.adventure))
-        adventure["metadata"]["theme_id"] = "christmas_murder_mystery"
+        adventure["metadata"]["theme_id"] = "christmas_ghost_story"
         production = {
             "music_cues": [{
                 "event_id": "opening",
@@ -5779,6 +5779,52 @@ class BatchProducerTests(unittest.TestCase):
             self.producer.create_phrase_plan([valid] * 41)
         self.assertEqual(too_many.exception.code, "phrase_batch_too_large")
         self.assertIn("no more than 40", str(too_many.exception))
+
+    def test_phrase_plan_uses_shared_asset_id_limit_and_rejects_retired_theme_scope(self):
+        phrase = self._phrase_spec(
+            slug="a" * 90,
+            title="Boundary Phrase",
+            phrase_slot="opening",
+            theme_scope="save_santa",
+            role="character",
+            character_id="m" * 40,
+            voice_id="Pulcherrima",
+            spoken_text="The line is clear.",
+        )
+        plan = self.producer.create_phrase_plan([phrase])
+        descriptor = json.loads(
+            (
+                self.producer.phrase_plans_root
+                / f"{plan['plan_hash']}.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            len(descriptor["items"][0]["asset_id"]),
+            audio_library.MAX_ASSET_ID_LENGTH,
+        )
+
+        too_long_phrase = {
+            **phrase,
+            "slug": "a" * 91,
+            "title": "Overlong Phrase",
+        }
+        with self.assertRaises(BatchProductionError) as too_long:
+            self.producer.create_phrase_plan([too_long_phrase])
+        self.assertEqual(too_long.exception.code, "phrase_naming_invalid")
+
+        retired_phrase = self._phrase_spec(
+            slug="pauline-recap",
+            title="Pauline Recap",
+            phrase_slot="recap_lead_in",
+            theme_scope="league_of_gentlemen_psychoville",
+            role="character",
+            character_id="pauline_campbell_jones",
+            voice_id="Pulcherrima",
+            spoken_text="Listen very carefully.",
+        )
+        with self.assertRaises(BatchProductionError) as retired_scope:
+            self.producer.create_phrase_plan([retired_phrase])
+        self.assertEqual(retired_scope.exception.code, "phrase_theme_invalid")
 
     def test_phrase_batch_execution_is_gated_and_saves_each_item_before_429(self):
         phrases = [

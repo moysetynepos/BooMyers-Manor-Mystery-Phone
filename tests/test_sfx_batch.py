@@ -431,7 +431,7 @@ class SoundEffectsBatchTests(unittest.TestCase):
             for theme_id, profile in creative_resources.THEME_PROFILES.items()
             if profile.get("selectable") is True
         }
-        self.assertEqual(len(active_theme_ids), 24)
+        self.assertEqual(len(active_theme_ids), 20)
         plan = self.producer.create_sfx_plan([
             self._effect(theme_scope="classic_pirates"),
         ])

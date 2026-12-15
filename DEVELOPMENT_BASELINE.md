@@ -51,7 +51,7 @@ an owner installation. The following distinctions apply to that baseline:
 | Mobile interface | Authenticated ingress application with responsive seven-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
 | Sound Archive | Assignment 25 links into the existing authenticated local audio library. Its existing preparation features remain distinct from ordinary gameplay and require their established explicit safeguards. |
 | Delivery methods | Assignment 25B adds three separately selected transports over the same prepared-adventure engine: Home Assistant visual playback, an independently configured Linphone SIP endpoint, and the existing physical telephone endpoint. The original Assignment 25/25A baseline had no dashboard-originated telephone path. |
-| Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21) is retired from normal selection and Random Surprise, not reassigned. |
+| Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21), Christmas Murder Mystery (12), The League of Gentlemen / Psychoville (24), Haunted Seaside Pier (26), and Murder on the Midnight Crossing (35) are retired from normal selection and Random Surprise; their codes are not reassigned. |
 | Rehearsal media | Deterministic generated WAV tones exercise technical paths only. They are not approved dialogue, acting, music, or production-quality audio. |
 | Verification | Offline Python and local fixture-backed browser checks do not prove Home Assistant Supervisor ingress or Android Companion App behavior. |
 | Deployment and owner acceptance | No Home Assistant, Asterisk, PAP2, telephone, Android, Z: drive, or Jellyfin installation was changed or accepted by Assignment 25 repository work. |
@@ -357,7 +357,7 @@ icon dependencies.
   operating-system file pickers and genuine authentication/security prompts
   are permitted.
 - Browse themes from the canonical selectable theme registry, not from the
-  currently populated adventure list. Show all 24 active ordinary themes,
+  currently populated adventure list. Show all 20 active ordinary themes,
   including empty themes with actual ready/unplayed counts and an explicit
   “NO ADVENTURES AVAILABLE” state. Use spoiler-safe local cover artwork where
   available and a consistent local fallback otherwise. Keep theme browsing
