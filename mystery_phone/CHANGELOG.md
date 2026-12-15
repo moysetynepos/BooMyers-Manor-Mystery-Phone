@@ -1,5 +1,11 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.50
+
+- Check, produce, and import Christmas special stories and seasonal music in
+  The Production Office while keeping specials hidden until explicitly
+  published and armed in Christmas Eve.
+
 ## 0.1.49
 
 - Retire four themes without reassigning their codes; keep long-ID or
