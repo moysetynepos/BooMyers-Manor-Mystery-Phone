@@ -17,6 +17,7 @@ import wave
 from pathlib import Path
 from unittest.mock import patch
 
+from mystery_phone import creative_resources
 from mystery_phone.audio_collections import (
     CHRISTMAS_PROCEDURAL_ASSETS,
     LYRIA_3_CLIP_MODEL,
@@ -483,6 +484,24 @@ class AudioPreparationTests(unittest.TestCase):
             "ordinary human movement",
             assets["resident_evil.zombie.shuffle"]["intended_use"],
         )
+
+    def test_audio_creation_collections_exclude_retired_themes(self):
+        retired_theme_ids = creative_resources.RETIRED_THEME_IDS
+        collections = collection_manifest()
+
+        for theme_id in retired_theme_ids:
+            self.assertNotIn(f"theme.{theme_id}", collections)
+        for collection in collections.values():
+            with self.subTest(collection=collection["id"]):
+                self.assertFalse(
+                    retired_theme_ids & set(collection.get("theme_ids", ()))
+                )
+                self.assertFalse(
+                    any(
+                        retired_theme_ids & set(asset.get("themes", ()))
+                        for asset in collection.get("assets", ())
+                    )
+                )
 
     def test_preview_reports_existing_missing_and_unresolved_rights_without_network(self):
         manager = AudioPreparationManager(
