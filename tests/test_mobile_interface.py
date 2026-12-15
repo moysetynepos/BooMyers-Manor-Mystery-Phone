@@ -1672,6 +1672,15 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(armed["readiness"]["armed"])
         self.assertFalse(options["dashboard_telephone_delivery_enabled"])
+        ordinary_catalog = application.catalog({"status": "all"})
+        self.assertNotIn(
+            christmas_id,
+            {item["adventure_id"] for item in ordinary_catalog["adventures"]},
+        )
+        self.assertEqual(
+            application._selected_random_adventure({})["adventure_id"],
+            FIXTURE_ID,
+        )
         dispatch_choices = application.special_dispatch_adventures()
         self.assertEqual(
             {item["adventure_id"] for item in dispatch_choices},

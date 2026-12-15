@@ -362,17 +362,6 @@ def _atomic_write(path, content, *, mode=0o600):
         raise
 
 
-def _no_christmas_material(value):
-    if isinstance(value, dict):
-        return any(_no_christmas_material(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_no_christmas_material(item) for item in value)
-    if isinstance(value, str):
-        lowered = value.casefold()
-        return any(term in lowered for term in CHRISTMAS_SECRET_GUARD)
-    return False
-
-
 def _read_source(value):
     if isinstance(value, dict):
         return copy.deepcopy(value)
@@ -459,20 +448,6 @@ def _safe_prompt(prompt, answers, *, seasonal_music=False):
             "The guarded music direction exceeds the supported length.",
         )
     return result
-
-
-def _contains_guarded_story_material(adventure, production):
-    reviewed_production = copy.deepcopy(production)
-    if isinstance(reviewed_production, dict):
-        cues = reviewed_production.get("music_cues")
-        if isinstance(cues, list):
-            for cue in cues:
-                if isinstance(cue, dict):
-                    cue.pop("prompt", None)
-    return _no_christmas_material({
-        "adventure": adventure,
-        "production": reviewed_production,
-    })
 
 
 def re_sub_nonimitation(value):
@@ -2005,11 +1980,6 @@ class BatchProducer:
         production["character_tts_model"] = character_tts_model
         production["operator_tts_model"] = operator_tts_model
         production["voice_reuse_mode"] = voice_reuse_mode
-        if _contains_guarded_story_material(source, production):
-            raise BatchProductionError(
-                "guarded_special_content",
-                "Christmas story and guarded special-event content is not accepted; seasonal music directions are handled separately.",
-            )
         _validate_sound_archive_references(self.library, source, production)
         try:
             adventure_id, adventure_revision, _ = prepared_adventures._validate_metadata(
@@ -6810,15 +6780,22 @@ class BatchProducer:
                     else None
                 )
                 adventure_title = self._summary_identity(metadata.get("title"))
+                special_event = (
+                    isinstance(adventure, dict)
+                    and adventure.get("event_kind") == "special"
+                )
                 adventure_title = (
-                    adventure_title or adventure_id or package_id
+                    "Prepared special"
+                    if special_event
+                    else adventure_title or adventure_id or package_id
                 )
                 job = {
                     "job_id": job_id,
                     "plan_hash": plan_hash,
                     "adventure_title": adventure_title,
-                    "adventure_id": adventure_id,
-                    "package_id": package_id,
+                    "adventure_id": None if special_event else adventure_id,
+                    "package_id": None if special_event else package_id,
+                    "spoiler_safe": special_event,
                     "mode": mode,
                     "status": "queued",
                     "stage": "queued",
@@ -6899,46 +6876,55 @@ class BatchProducer:
         metadata = adventure.get("metadata", {})
         if not isinstance(metadata, dict):
             metadata = {}
-        descriptor_adventure_id = (
-            self._summary_identity(descriptor.get("adventure_id"))
-            if isinstance(descriptor, dict)
-            else None
+        special_event = (
+            job.get("spoiler_safe") is True
+            or adventure.get("event_kind") == "special"
         )
-        descriptor_package_id = (
-            self._summary_identity(descriptor.get("package_id"))
-            if isinstance(descriptor, dict)
-            else None
-        )
-        descriptor_title = (
-            self._summary_identity(descriptor.get("title"))
-            if isinstance(descriptor, dict)
-            else None
-        )
-        adventure_id = self._summary_identity(
-            result.get("adventure_id")
-        ) or self._summary_identity(
-            adventure.get("adventure_id")
-        ) or descriptor_adventure_id
-        package_id = self._summary_identity(
-            result.get("package_id")
-        ) or self._summary_identity(
-            adventure.get("package_id")
-        ) or descriptor_package_id
-        adventure_title = (
-            self._summary_identity(result.get("adventure_title"))
-            or self._summary_identity(job.get("title"))
-            or self._summary_identity(metadata.get("title"))
-            or self._summary_identity(adventure.get("title"))
-            or descriptor_title
-            or adventure_id
-            or package_id
-        )
-        if adventure_title:
-            result["adventure_title"] = adventure_title
-        if adventure_id:
-            result["adventure_id"] = adventure_id
-        if package_id:
-            result["package_id"] = package_id
+        if special_event:
+            result["adventure_title"] = "Prepared special"
+            result.pop("adventure_id", None)
+            result.pop("package_id", None)
+        else:
+            descriptor_adventure_id = (
+                self._summary_identity(descriptor.get("adventure_id"))
+                if isinstance(descriptor, dict)
+                else None
+            )
+            descriptor_package_id = (
+                self._summary_identity(descriptor.get("package_id"))
+                if isinstance(descriptor, dict)
+                else None
+            )
+            descriptor_title = (
+                self._summary_identity(descriptor.get("title"))
+                if isinstance(descriptor, dict)
+                else None
+            )
+            adventure_id = self._summary_identity(
+                result.get("adventure_id")
+            ) or self._summary_identity(
+                adventure.get("adventure_id")
+            ) or descriptor_adventure_id
+            package_id = self._summary_identity(
+                result.get("package_id")
+            ) or self._summary_identity(
+                adventure.get("package_id")
+            ) or descriptor_package_id
+            adventure_title = (
+                self._summary_identity(result.get("adventure_title"))
+                or self._summary_identity(job.get("title"))
+                or self._summary_identity(metadata.get("title"))
+                or self._summary_identity(adventure.get("title"))
+                or descriptor_title
+                or adventure_id
+                or package_id
+            )
+            if adventure_title:
+                result["adventure_title"] = adventure_title
+            if adventure_id:
+                result["adventure_id"] = adventure_id
+            if package_id:
+                result["package_id"] = package_id
 
         failure_summary = _job_failure_summary(job)
         result["failure_summary"] = failure_summary
@@ -8294,6 +8280,17 @@ class BatchProducer:
         return descriptor
 
     def _save_job(self, job):
+        if job.get("spoiler_safe") is True:
+            failures = job.get("failures")
+            if isinstance(failures, list):
+                for failure in failures:
+                    if (
+                        isinstance(failure, dict)
+                        and isinstance(failure.get("message"), str)
+                    ):
+                        failure["message"] = (
+                            "Failure detail omitted for spoiler safety."
+                        )
         with self._checkpoint_lock:
             job["updated_at"] = time.time()
             _atomic_write(
@@ -10564,8 +10561,26 @@ class BatchProducer:
 
     def _write_import_report(self, job, import_result):
         report_path = self.reports_root / f"import-{job['job_id']}.txt"
+        report_result = import_result
+        try:
+            descriptor = self._load_plan(job.get("plan_hash"))
+        except BatchProductionError:
+            descriptor = None
+        adventure = (
+            descriptor.get("adventure", {})
+            if isinstance(descriptor, dict)
+            else {}
+        )
+        if (
+            job.get("spoiler_safe") is True
+            or isinstance(adventure, dict)
+            and adventure.get("event_kind") == "special"
+        ):
+            report_result = dict(import_result)
+            report_result["package_id"] = "prepared special"
+            report_result.pop("adventure_id", None)
         prepared_adventures.support_report(
-            [import_result],
+            [report_result],
             report_path,
             operation="batch package import",
         )
@@ -10656,6 +10671,9 @@ class BatchProducer:
 
     def _write_report(self, job, descriptor):
         failures = job.get("failures", [])
+        special_event = (
+            descriptor.get("adventure", {}).get("event_kind") == "special"
+        )
         lines = [
             f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
             f"Job: {job['job_id']}",
@@ -10733,7 +10751,9 @@ class BatchProducer:
                         else ""
                     )
                     + (
-                        f": {item['message']}"
+                        ": message omitted for spoiler safety"
+                        if special_event and isinstance(item.get("message"), str)
+                        else f": {item['message']}"
                         if isinstance(item.get("message"), str)
                         else ""
                     )
