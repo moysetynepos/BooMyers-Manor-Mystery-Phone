@@ -1501,7 +1501,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "state_version": application._state_version(state),
             })
 
-    def test_mobile_christmas_readiness_is_discovered_with_tutorial_active(self):
+    def test_mobile_two_package_christmas_handoff_needs_no_telephone_origination(self):
         tutorial_id = "operator-welcome-tutorial"
         christmas_id = "christmas-main-show"
         tutorial = self._import_non_christmas_special(tutorial_id)
@@ -1711,7 +1711,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         dispatch_choices = application.special_dispatch_adventures()
         self.assertEqual(
             {item["adventure_id"] for item in dispatch_choices},
-            {tutorial_id},
+            {tutorial_id, christmas_id},
         )
         _, api_dispatch_choices = self._mobile_api_request(
             base_url,
@@ -1723,6 +1723,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             {
                 item["adventure_id"]
                 for item in api_dispatch_choices["adventures"]
+            },
+            {tutorial_id, christmas_id},
+        )
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in self.store.special_event_packages()
             },
             {tutorial_id},
         )
@@ -1746,7 +1753,8 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 body={
                     "mode": "live_special",
                     "service": "notify.mobile_app_example",
-                    "main_adventure_id": tutorial_id,
+                    "main_adventure_id": christmas_id,
+                    "tutorial_adventure_id": tutorial_id,
                     "guest_lock": True,
                     "guest_lock_title": "BooMyers Manor Exchange",
                     "action_id": uuid.uuid4().hex,
@@ -1764,7 +1772,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(dispatch_attempt["special_call_mode"], "live_special")
         self.assertEqual(dispatch_attempt["adventure_id"], tutorial_id)
-        self.assertIsNone(dispatch_attempt.get("special_chained_next_adventure"))
+        self.assertEqual(
+            dispatch_attempt["special_chained_next_adventure"],
+            {
+                "adventure_id": christmas_id,
+                "revision": christmas["revision"],
+            },
+        )
         with patch.object(
             supervisor_notifications,
             "clear_special_notification",
@@ -1820,9 +1834,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             self.fail("The tutorial did not complete within its prepared stage count.")
 
         handed_off = engine.load_state()
-        self.assertEqual(handed_off["prepared_adventure_id"], tutorial_id)
-        self.assertEqual(handed_off["prepared_revision"], tutorial_revision)
-        self.assertIn(handed_off["terminal_outcome"], {"success", "failure"})
+        self.assertEqual(handed_off["prepared_adventure_id"], christmas_id)
+        self.assertEqual(handed_off["prepared_revision"], christmas["revision"])
+        self.assertEqual(handed_off["current_stage"], 0)
+        self.assertEqual(handed_off["lives_left"], handed_off["max_lives"])
+        main_call = application.guest_call_state()
+        main_audio_token = main_call["audio_url"].rsplit("/", 1)[-1]
+        self.assertTrue(application.guest_audio_token_allowed(main_audio_token))
         self.assertEqual(self.provider_calls, [])
         self.assertTrue(
             all(

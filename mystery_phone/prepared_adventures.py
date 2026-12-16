@@ -3012,13 +3012,11 @@ class PreparedAdventureStore:
         }
 
     def active_special_adventures(self):
-        """List active non-Christmas specials for the separate call workflow."""
+        """List only explicitly active specials; ordinary menus remain unchanged."""
         registry = self._read_registry()
         result = []
         for adventure_id, record in sorted(registry["adventures"].items()):
             if not isinstance(record, dict) or record.get("event_kind") != "special":
-                continue
-            if _is_christmas_theme(record):
                 continue
             selection = self.active_special_selection(adventure_id)
             if selection is None:
@@ -3703,10 +3701,10 @@ class PreparedAdventureStore:
             return max(
                 items,
                 key=lambda item: (
-                    item["revision"],
                     item["imported_at"]
                     if isinstance(item["imported_at"], str)
                     else "",
+                    item["revision"],
                     item["adventure_id"],
                 ),
             )

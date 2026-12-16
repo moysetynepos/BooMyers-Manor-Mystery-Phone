@@ -306,6 +306,12 @@ class ChristmasReadinessTests(unittest.TestCase):
             self.store._christmas_target(candidates)["revision"],
             2,
         )
+        candidates[0]["imported_at"] = "2026-01-03T00:00:00Z"
+        self.assertEqual(
+            self.store._christmas_target(candidates)["revision"],
+            1,
+        )
+        candidates[0]["imported_at"] = "2026-01-01T00:00:00Z"
         candidates[0]["publication_status"] = "published"
         candidates[0]["active"] = True
         self.assertEqual(
@@ -552,6 +558,13 @@ class ChristmasReadinessTests(unittest.TestCase):
             },
             {tutorial_id},
         )
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in application.special_dispatch_adventures()
+            },
+            {tutorial_id},
+        )
         published = application.publish_christmas_special({
             "adventure_id": readiness["adventure_id"],
             "revision": readiness["revision"],
@@ -608,7 +621,7 @@ class ChristmasReadinessTests(unittest.TestCase):
                 item["adventure_id"]
                 for item in application.special_dispatch_adventures()
             },
-            {tutorial_id},
+            {tutorial_id, "synthetic-long-special"},
         )
         self.assertEqual(
             {
@@ -618,6 +631,20 @@ class ChristmasReadinessTests(unittest.TestCase):
             {tutorial_id},
         )
 
+        dispatched = engine.start_prepared_special_adventure(
+            "synthetic-long-special",
+            1,
+            output_wav=str(self.root / "special-dispatch.wav"),
+            action_id="b" * 32,
+        )
+        self.assertTrue(dispatched)
+        active = engine.load_state()
+        self.assertEqual(
+            active["prepared_adventure_id"],
+            "synthetic-long-special",
+        )
+        self.assertEqual(active["prepared_revision"], 1)
+        self.assertEqual(len(active["case"]["stages"]), 6)
         self.assertEqual(options["dashboard_telephone_delivery_enabled"], False)
         self.assertEqual(self.provider_calls, [])
 
