@@ -1189,6 +1189,97 @@ setImmediate(() => {
             render_christmas,
         )
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for UI tests.")
+    def test_christmas_screen_inspects_auto_discovered_unpublished_package(self):
+        render_christmas = _function_source("renderChristmas")
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const buttons = [];
+function element(label = "") {
+  return {
+    label,
+    children: [],
+    append(...items) { this.children.push(...items); },
+    setAttribute() {},
+  };
+}
+const context = {
+  app: element(),
+  busy: false,
+  christmasPackageChoice: null,
+  christmasSoundcheck: null,
+  christmasTransport: "home_assistant",
+  renderChristmasSource: __FUNCTION_SOURCE__,
+  state: {
+    christmas_readiness: {
+      adventure_id: "christmas-eve-save-santa",
+      revision: 1,
+      checks: {
+        package_present: true,
+        integrity_valid: true,
+        audio_ready: true,
+        reviews_approved: true,
+        published_enabled: false,
+        transport_safety_ready: true,
+        rehearsal_complete: false,
+      },
+      packages: [{
+        adventure_id: "christmas-eve-save-santa",
+        revision: 1,
+        publication_status: "awaiting_explicit_publication",
+        enabled: false,
+      }],
+      ready: false,
+      armed: false,
+    },
+    active_adventure: null,
+    current_delivery: null,
+    silent_test_mode: false,
+    delivery_destinations: {
+      home_assistant: { available: true, enabled: true },
+      linphone: { enabled: false },
+      physical_telephone: { enabled: false },
+    },
+  },
+  sectionHeading(_icon, title) { return element(title); },
+  card(title) { return element(title); },
+  node(_tag, _className, text) { return element(text); },
+  svgIcon(name) { return element(name); },
+  button(label, _className, _action, options = {}) {
+    const result = element(label);
+    result.disabled = options.disabled === true;
+    buttons.push(result);
+    return result;
+  },
+};
+vm.createContext(context);
+vm.runInContext(`(${context.renderChristmasSource})()`, context);
+function textOf(item) {
+  return [item.label, ...item.children.flatMap(textOf)].join(" ");
+}
+const rendered = textOf(context.app);
+assert.ok(rendered.includes("Selected package revision 1."));
+assert.ok(!rendered.includes("No Christmas special package is available to inspect."));
+assert.ok(buttons.some((item) => item.label === "Publish Special Package" && !item.disabled));
+assert.ok(buttons.some((item) => item.label === "Run Spoiler-Free Soundcheck" && item.disabled));
+"""
+        source = source.replace(
+            "__FUNCTION_SOURCE__",
+            json.dumps(render_christmas),
+        )
+        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
+            script_path = Path(directory) / "christmas-readiness-ui-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_sound_archive_is_compact_and_uses_safe_custom_controls(self):
         self.assertIn("Browse recordings", ARCHIVE_HTML)
         self.assertIn("More filters", ARCHIVE_HTML)

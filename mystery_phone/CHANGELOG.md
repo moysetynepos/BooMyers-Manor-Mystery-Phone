@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.52
+
+- Imported Christmas specials awaiting publication now appear automatically in
+  Christmas Eve, ready for owner publication, soundcheck, and arming.
+
 ## 0.1.51
 
 - Import the complete master-audio set for longer 6-to-10-stage stories,

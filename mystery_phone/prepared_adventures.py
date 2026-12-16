@@ -75,6 +75,15 @@ CHRISTMAS_CHECK_IDS = (
     "transport_safety_ready",
     "rehearsal_complete",
 )
+CHRISTMAS_SPECIAL_THEME_IDS = frozenset({
+    "save_santa",
+    "christmas_ghost_story",
+})
+CHRISTMAS_THEME_IDS = frozenset({
+    "save_santa",
+    "christmas_ghost_story",
+    "christmas_murder_mystery",
+})
 CHRISTMAS_PERSISTENT_CHECK_IDS = (
     "package_present",
     "integrity_valid",
@@ -572,24 +581,20 @@ def _is_christmas_special(adventure, record):
     if not isinstance(adventure, dict) or not isinstance(record, dict):
         return False
     metadata = adventure.get("metadata")
-    values = [
-        record.get("theme_id"),
-        adventure.get("season"),
-        adventure.get("collection"),
-    ]
-    if isinstance(metadata, dict):
-        values.extend(
-            metadata.get(field)
-            for field in ("season", "collection", "holiday", "special_event")
-        )
-    return any(
-        isinstance(value, str)
-        and any(
-            token in value.casefold()
-            for token in ("christmas", "xmas", "save_santa")
-        )
-        for value in values
+    theme_id = record.get("theme_id")
+    return bool(
+        record.get("event_kind") == "special"
+        and adventure.get("event_kind") == "special"
+        and isinstance(metadata, dict)
+        and isinstance(theme_id, str)
+        and theme_id in CHRISTMAS_SPECIAL_THEME_IDS
+        and metadata.get("theme_id") == theme_id
     )
+
+
+def _is_christmas_theme(record):
+    theme_id = record.get("theme_id") if isinstance(record, dict) else None
+    return isinstance(theme_id, str) and theme_id in CHRISTMAS_THEME_IDS
 
 
 def _read_package(source):
@@ -2875,6 +2880,7 @@ class PreparedAdventureStore:
                 if (
                     not isinstance(record, dict)
                     or record.get("event_kind") != "special"
+                    or _is_christmas_theme(record)
                 ):
                     continue
                 revisions = record.get("revisions")
@@ -2898,8 +2904,6 @@ class PreparedAdventureStore:
                             registry, adventure_id, revision
                         )
                     )
-                    if _is_christmas_special(adventure, checked_record):
-                        continue
                     result.append({
                         "adventure_id": adventure_id,
                         "revision": revision,
@@ -3008,11 +3012,13 @@ class PreparedAdventureStore:
         }
 
     def active_special_adventures(self):
-        """List only explicitly active specials; ordinary menus remain unchanged."""
+        """List active non-Christmas specials for the separate call workflow."""
         registry = self._read_registry()
         result = []
         for adventure_id, record in sorted(registry["adventures"].items()):
             if not isinstance(record, dict) or record.get("event_kind") != "special":
+                continue
+            if _is_christmas_theme(record):
                 continue
             selection = self.active_special_selection(adventure_id)
             if selection is None:
@@ -3633,12 +3639,20 @@ class PreparedAdventureStore:
                     pass
                 if _is_christmas_special(adventure, record):
                     info = record["revisions"][revision_text]
+                    if not isinstance(info, dict):
+                        continue
+                    publication_status = info.get("publication_status")
+                    if publication_status not in {
+                        "awaiting_explicit_publication",
+                        "published",
+                    }:
+                        continue
                     candidates.append({
                         "adventure_id": adventure_id,
                         "revision": int(revision_text),
-                        "publication_status": info.get(
-                            "publication_status", "unknown"
-                        ),
+                        "publication_status": publication_status,
+                        "validation_status": info.get("validation_status"),
+                        "imported_at": info.get("imported_at"),
                         "enabled": (
                             record.get("enabled") is True
                             and info.get("enabled") is True
@@ -3648,7 +3662,55 @@ class PreparedAdventureStore:
                     })
         return candidates
 
-    def _christmas_target(self, candidates, adventure_id=None, revision=None):
+    def _christmas_target(
+        self,
+        candidates,
+        adventure_id=None,
+        revision=None,
+        control_state=None,
+    ):
+        def preferred(items):
+            if not items:
+                return None
+
+            control = control_state if isinstance(control_state, dict) else {}
+            armed = [
+                item
+                for item in items
+                if item["adventure_id"] == control.get("armed_adventure_id")
+                and item["revision"] == control.get("armed_revision")
+            ]
+            if armed:
+                items = armed
+            else:
+                published = [
+                    item
+                    for item in items
+                    if item["publication_status"] == "published"
+                    and item["active"]
+                ]
+                if published:
+                    items = published
+                else:
+                    ready = [
+                        item
+                        for item in items
+                        if item["validation_status"] == "ready"
+                    ]
+                    if ready:
+                        items = ready
+
+            return max(
+                items,
+                key=lambda item: (
+                    item["revision"],
+                    item["imported_at"]
+                    if isinstance(item["imported_at"], str)
+                    else "",
+                    item["adventure_id"],
+                ),
+            )
+
         if adventure_id is not None:
             if (
                 not isinstance(adventure_id, str)
@@ -3660,14 +3722,10 @@ class PreparedAdventureStore:
                 if item["adventure_id"] == adventure_id
                 and (revision is None or item["revision"] == revision)
             ]
-            if revision is None:
-                active = [item for item in matches if item["active"]]
-                matches = active if active else matches[:1]
-            return matches[0] if len(matches) == 1 else None
-        active = [item for item in candidates if item["active"]]
-        if len(active) == 1:
-            return active[0]
-        return candidates[0] if len(candidates) == 1 else None
+            if revision is not None:
+                return matches[0] if len(matches) == 1 else None
+            return preferred(matches)
+        return preferred(candidates)
 
     def _christmas_package_checks(
         self,
@@ -3879,7 +3937,12 @@ class PreparedAdventureStore:
         mobile_transport_ready,
     ):
         candidates = self._christmas_package_candidates(registry)
-        target = self._christmas_target(candidates, adventure_id, revision)
+        target = self._christmas_target(
+            candidates,
+            adventure_id,
+            revision,
+            control_state,
+        )
         if target is None:
             checks = {name: False for name in CHRISTMAS_CHECK_IDS}
             target_id = None

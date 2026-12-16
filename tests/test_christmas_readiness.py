@@ -44,6 +44,7 @@ def _synthetic_special(path, *, adventure_id="synthetic-special", revision=1, ne
     )
     files = _read_package(source)
     adventure = json.loads(files["adventure.json"])
+    adventure["metadata"]["theme_id"] = "save_santa"
     adventure["season"] = "synthetic Christmas test"
     files["adventure.json"] = json.dumps(
         adventure, sort_keys=True, separators=(",", ":")
@@ -238,6 +239,90 @@ class ChristmasReadinessTests(unittest.TestCase):
         self.assertFalse(invalid["checks"]["transport_safety_ready"])
         self.assertFalse(invalid["ready"])
 
+    def test_christmas_discovery_ignores_other_themes_and_prefers_revision_safely(self):
+        non_christmas = {
+            "event_kind": "special",
+            "season": "Christmas test content",
+            "metadata": {"theme_id": "village_that_vanished"},
+        }
+        retired = {
+            "event_kind": "special",
+            "metadata": {"theme_id": "christmas_murder_mystery"},
+        }
+        self.assertFalse(
+            prepared_adventures._is_christmas_special(
+                non_christmas,
+                {"event_kind": "special", "theme_id": "village_that_vanished"},
+            )
+        )
+        self.assertFalse(
+            prepared_adventures._is_christmas_special(
+                retired,
+                {
+                    "event_kind": "special",
+                    "theme_id": "christmas_murder_mystery",
+                },
+            )
+        )
+        self.assertTrue(
+            prepared_adventures._is_christmas_special(
+                {
+                    "event_kind": "special",
+                    "metadata": {"theme_id": "christmas_ghost_story"},
+                },
+                {
+                    "event_kind": "special",
+                    "theme_id": "christmas_ghost_story",
+                },
+            )
+        )
+        self.assertTrue(
+            prepared_adventures._is_christmas_theme({
+                "theme_id": "christmas_murder_mystery",
+            })
+        )
+
+        candidates = [
+            {
+                "adventure_id": "save-santa-special",
+                "revision": 1,
+                "publication_status": "awaiting_explicit_publication",
+                "validation_status": "ready",
+                "imported_at": "2026-01-01T00:00:00Z",
+                "enabled": False,
+                "active": False,
+            },
+            {
+                "adventure_id": "save-santa-special",
+                "revision": 2,
+                "publication_status": "awaiting_explicit_publication",
+                "validation_status": "ready",
+                "imported_at": "2026-01-02T00:00:00Z",
+                "enabled": False,
+                "active": False,
+            },
+        ]
+        self.assertEqual(
+            self.store._christmas_target(candidates)["revision"],
+            2,
+        )
+        candidates[0]["publication_status"] = "published"
+        candidates[0]["active"] = True
+        self.assertEqual(
+            self.store._christmas_target(candidates)["revision"],
+            1,
+        )
+        self.assertEqual(
+            self.store._christmas_target(
+                candidates,
+                control_state={
+                    "armed_adventure_id": "save-santa-special",
+                    "armed_revision": 2,
+                },
+            )["revision"],
+            2,
+        )
+
     def test_mobile_transport_readiness_is_independent_of_telephone_origination(self):
         self.store.import_packages([self.package()])[0]
         mobile = self.store.inspect_christmas_readiness(
@@ -365,6 +450,17 @@ class ChristmasReadinessTests(unittest.TestCase):
             )
 
     def test_six_stage_special_import_soundcheck_and_arming_with_mobile_only(self):
+        tutorial_id = "operator-welcome-tutorial"
+        tutorial_source = build_fixture_package(
+            self.root / "tutorial-special.zip",
+            adventure_id=tutorial_id,
+            event_kind="special",
+        )
+        tutorial_import = self.store.import_packages([tutorial_source])[0]
+        self.assertEqual(tutorial_import["import_operation_status"], "imported")
+        self.store.publish_special(tutorial_id, 1, confirm=True)
+        self.store.activate_special(tutorial_id, 1, confirm=True)
+
         package = _synthetic_long_special(
             self.root / "special-six-stage.zip",
         )
@@ -419,16 +515,46 @@ class ChristmasReadinessTests(unittest.TestCase):
             journal,
             options=options,
         )
+        dashboard_readiness = application.state()["christmas_readiness"]
+        readiness = application.christmas_readiness()
+        self.assertEqual(
+            (dashboard_readiness["adventure_id"], dashboard_readiness["revision"]),
+            ("synthetic-long-special", 1),
+        )
+        self.assertEqual(readiness, dashboard_readiness)
+        for check in (
+            "package_present",
+            "integrity_valid",
+            "audio_ready",
+            "reviews_approved",
+        ):
+            self.assertTrue(readiness["checks"][check], check)
+        self.assertFalse(readiness["checks"]["published_enabled"])
+        self.assertFalse(readiness["checks"]["rehearsal_complete"])
+        self.assertEqual(readiness["event_count"], 67)
+        self.assertNotIn("case", readiness)
         self.assertIsNone(
             self.store.select(adventure_id="synthetic-long-special")
         )
         self.assertIsNone(self.store.select(random_surprise=True))
         self.assertEqual(application.catalog()["adventures"], [])
-        self.assertEqual(application.special_dispatch_adventures(), [])
-
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in application.special_dispatch_adventures()
+            },
+            {tutorial_id},
+        )
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in self.store.special_event_packages()
+            },
+            {tutorial_id},
+        )
         published = application.publish_christmas_special({
-            "adventure_id": "synthetic-long-special",
-            "revision": 1,
+            "adventure_id": readiness["adventure_id"],
+            "revision": readiness["revision"],
             "confirm": True,
             "transport": "home_assistant",
         })
@@ -441,8 +567,8 @@ class ChristmasReadinessTests(unittest.TestCase):
         request = {
             "action_id": "a" * 32,
             "state_version": application._state_version(state),
-            "adventure_id": "synthetic-long-special",
-            "revision": 1,
+            "adventure_id": readiness["adventure_id"],
+            "revision": readiness["revision"],
             "transport": "home_assistant",
         }
         started = application.start_christmas_soundcheck(request)
@@ -465,38 +591,33 @@ class ChristmasReadinessTests(unittest.TestCase):
         self.assertTrue(changed)
         application.record_christmas_soundcheck_delivery_outcome(completed)
 
-        readiness = application.christmas_readiness(
-            "synthetic-long-special",
-            1,
-            transport="home_assistant",
-        )
+        readiness = application.christmas_readiness()
         self.assertEqual(readiness["event_count"], 67)
         self.assertTrue(readiness["checks"]["audio_ready"])
         self.assertTrue(readiness["checks"]["rehearsal_complete"])
         armed = application.arm_christmas({
-            "adventure_id": "synthetic-long-special",
-            "revision": 1,
+            "adventure_id": readiness["adventure_id"],
+            "revision": readiness["revision"],
             "confirm": True,
             "transport": "home_assistant",
         })
         self.assertEqual(armed["status"], "armed")
         self.assertTrue(armed["readiness"]["armed"])
         self.assertEqual(
-            application.special_dispatch_adventures()[0]["adventure_id"],
-            "synthetic-long-special",
+            {
+                item["adventure_id"]
+                for item in application.special_dispatch_adventures()
+            },
+            {tutorial_id},
+        )
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in self.store.special_event_packages()
+            },
+            {tutorial_id},
         )
 
-        dispatched = engine.start_prepared_special_adventure(
-            "synthetic-long-special",
-            1,
-            output_wav=str(self.root / "special-dispatch.wav"),
-            action_id="b" * 32,
-        )
-        self.assertTrue(dispatched)
-        active = engine.load_state()
-        self.assertEqual(active["prepared_adventure_id"], "synthetic-long-special")
-        self.assertEqual(active["prepared_revision"], 1)
-        self.assertEqual(len(active["case"]["stages"]), 6)
         self.assertEqual(options["dashboard_telephone_delivery_enabled"], False)
         self.assertEqual(self.provider_calls, [])
 
