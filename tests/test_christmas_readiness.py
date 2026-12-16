@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import tempfile
@@ -8,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from mystery_phone import engine, prepared_adventures
+from mystery_phone import audio_library, engine, prepared_adventures
+from mystery_phone.batch_producer import BatchProducer
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.delivery import DeliveryJournal
 from mystery_phone.prepared_fixture import (
@@ -53,6 +55,76 @@ def _synthetic_special(path, *, adventure_id="synthetic-special", revision=1, ne
             "activation_blocked": True,
             "quality_measurements": {},
         }, sort_keys=True).encode("utf-8")
+    files["manifest.json"] = json.dumps({
+        "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
+        "files": {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in sorted(files.items())
+            if name != "manifest.json"
+        },
+    }, sort_keys=True).encode("utf-8")
+    return _write_package(path, files)
+
+
+def _synthetic_long_special(
+    path,
+    *,
+    adventure_id="synthetic-long-special",
+    stage_count=6,
+    original_master_count=None,
+):
+    source = _synthetic_special(path, adventure_id=adventure_id)
+    files = _read_package(source)
+    adventure = json.loads(files["adventure.json"])
+    case = adventure["case"]
+    original_stages = case["stages"]
+    answers = (
+        "2846", "7319", "1438", "2567", "3698",
+        "4729", "5843", "6957", "8174", "9286",
+    )
+    stages = [copy.deepcopy(stage) for stage in original_stages]
+    while len(stages) < stage_count:
+        stage_number = len(stages) + 1
+        stage = copy.deepcopy(original_stages[(stage_number - 1) % 2])
+        previous_answer = stage["answer"]
+        answer = answers[stage_number - 1]
+        stage["stage"] = stage_number
+        stage["answer"] = answer
+        for field in ("caller_speech", "solvability_proof"):
+            stage[field] = stage[field].replace(previous_answer, answer)
+        stages.append(stage)
+    for stage_number, stage in enumerate(stages, start=1):
+        stage["puzzle_style"] = engine.PUZZLE_STYLES[
+            (stage_number - 1) % len(engine.PUZZLE_STYLES)
+        ]
+    case["stages"] = stages
+
+    events = prepared_adventures.required_playback_events(case)
+    audio_source = files["audio/opening.wav"]
+    for event_id in events:
+        if event_id in adventure["playback_events"]:
+            continue
+        audio_name = f"audio/{event_id.replace(':', '-')}.wav"
+        files[audio_name] = audio_source
+        adventure["playback_events"][event_id] = {
+            "file": audio_name,
+            "content_refs": [],
+        }
+
+    master_count = (
+        len(events)
+        if original_master_count is None
+        else original_master_count
+    )
+    masters = []
+    for index in range(master_count):
+        master_name = f"masters/track-{index + 1:03d}.wav"
+        files[master_name] = audio_source
+        masters.append(master_name)
+    adventure["original_masters"] = masters
+    files["adventure.json"] = json.dumps(
+        adventure, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     files["manifest.json"] = json.dumps({
         "package_schema_version": prepared_adventures.PACKAGE_SCHEMA_VERSION,
         "files": {
@@ -291,6 +363,196 @@ class ChristmasReadinessTests(unittest.TestCase):
                 confirm=True,
                 options=self.options,
             )
+
+    def test_six_stage_special_import_soundcheck_and_arming_with_mobile_only(self):
+        package = _synthetic_long_special(
+            self.root / "special-six-stage.zip",
+        )
+        with zipfile.ZipFile(package) as archive:
+            package_adventure = json.loads(archive.read("adventure.json"))
+        self.assertEqual(len(package_adventure["playback_events"]), 67)
+        self.assertEqual(len(package_adventure["original_masters"]), 67)
+        library = audio_library.AudioLibrary(
+            self.root / "audio_library",
+            seed=False,
+        )
+        producer = BatchProducer(
+            library,
+            self.root / "batch",
+            store=self.store,
+        )
+        job_id = "7" * 32
+        saved_package = producer.packages_root / f"{job_id}.zip"
+        saved_package.write_bytes(package.read_bytes())
+        producer._save_job({
+            "job_id": job_id,
+            "status": "needs_review",
+            "stage": "review",
+            "completed_items": 67,
+            "total_items": 67,
+            "updated_at": 1.0,
+            "paths": {"import_status": "needs_review"},
+            "package_available": True,
+            "import_summary": "Awaiting package import.",
+        })
+
+        imported = producer.import_saved_package(job_id)
+
+        self.assertEqual(imported["status"], "completed")
+        self.assertEqual(imported["paths"]["import_status"], "ready")
+        record = self.store._read_registry()["adventures"][
+            "synthetic-long-special"
+        ]
+        self.assertEqual(
+            record["revisions"]["1"]["publication_status"],
+            "awaiting_explicit_publication",
+        )
+        self.assertFalse(record["enabled"])
+
+        options = {
+            **self.options,
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        journal = DeliveryJournal(self.root / "delivery_attempts.json")
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options=options,
+        )
+        self.assertIsNone(
+            self.store.select(adventure_id="synthetic-long-special")
+        )
+        self.assertIsNone(self.store.select(random_surprise=True))
+        self.assertEqual(application.catalog()["adventures"], [])
+        self.assertEqual(application.special_dispatch_adventures(), [])
+
+        published = application.publish_christmas_special({
+            "adventure_id": "synthetic-long-special",
+            "revision": 1,
+            "confirm": True,
+            "transport": "home_assistant",
+        })
+        self.assertEqual(published["status"], "published")
+        self.assertTrue(
+            published["readiness"]["checks"]["published_enabled"]
+        )
+
+        state = engine.load_state()
+        request = {
+            "action_id": "a" * 32,
+            "state_version": application._state_version(state),
+            "adventure_id": "synthetic-long-special",
+            "revision": 1,
+            "transport": "home_assistant",
+        }
+        started = application.start_christmas_soundcheck(request)
+        audio_token = started["audio_url"].rsplit("/", 1)[-1]
+        audio_path = Path(application._audio_tokens[audio_token]["path"])
+        self.assertEqual(audio_path.read_bytes(), operator_soundcheck_wav(8000))
+        attempt = journal.get(started["soundcheck_id"])
+        journal.record_event(
+            attempt["job_id"],
+            attempt["attempt_id"],
+            attempt["transition_id"],
+            "playback_started",
+        )
+        completed, changed = journal.record_event(
+            attempt["job_id"],
+            attempt["attempt_id"],
+            attempt["transition_id"],
+            "playback_completed",
+        )
+        self.assertTrue(changed)
+        application.record_christmas_soundcheck_delivery_outcome(completed)
+
+        readiness = application.christmas_readiness(
+            "synthetic-long-special",
+            1,
+            transport="home_assistant",
+        )
+        self.assertEqual(readiness["event_count"], 67)
+        self.assertTrue(readiness["checks"]["audio_ready"])
+        self.assertTrue(readiness["checks"]["rehearsal_complete"])
+        armed = application.arm_christmas({
+            "adventure_id": "synthetic-long-special",
+            "revision": 1,
+            "confirm": True,
+            "transport": "home_assistant",
+        })
+        self.assertEqual(armed["status"], "armed")
+        self.assertTrue(armed["readiness"]["armed"])
+        self.assertEqual(
+            application.special_dispatch_adventures()[0]["adventure_id"],
+            "synthetic-long-special",
+        )
+
+        dispatched = engine.start_prepared_special_adventure(
+            "synthetic-long-special",
+            1,
+            output_wav=str(self.root / "special-dispatch.wav"),
+            action_id="b" * 32,
+        )
+        self.assertTrue(dispatched)
+        active = engine.load_state()
+        self.assertEqual(active["prepared_adventure_id"], "synthetic-long-special")
+        self.assertEqual(active["prepared_revision"], 1)
+        self.assertEqual(len(active["case"]["stages"]), 6)
+        self.assertEqual(options["dashboard_telephone_delivery_enabled"], False)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_ten_stage_107_event_special_package_imports_within_archive_limits(self):
+        package = _synthetic_long_special(
+            self.root / "special-ten-stage.zip",
+            adventure_id="synthetic-ten-stage",
+            stage_count=10,
+        )
+
+        imported = self.store.import_packages([package])[0]
+
+        self.assertEqual(imported["import_operation_status"], "imported")
+        self.assertEqual(imported["validation_status"], "ready")
+        self.assertEqual(
+            imported["publication_status"],
+            "awaiting_explicit_publication",
+        )
+        self.assertEqual(imported["playback_readiness"], "ready")
+        with zipfile.ZipFile(package) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            adventure = json.loads(archive.read("adventure.json"))
+            self.assertEqual(len(archive.namelist()), 216)
+        self.assertEqual(len(adventure["playback_events"]), 107)
+        self.assertEqual(len(adventure["original_masters"]), 107)
+        self.assertEqual(len(manifest["files"]), 215)
+
+    def test_original_masters_above_128_fail_closed(self):
+        package = _synthetic_long_special(
+            self.root / "special-too-many-masters.zip",
+            original_master_count=129,
+        )
+
+        failed = self.store.import_packages([package])[0]
+
+        self.assertEqual(failed["import_operation_status"], "failed")
+        self.assertEqual(
+            failed["failed_condition"]["code"],
+            "original_masters_invalid",
+        )
+        self.assertEqual(failed["failed_condition"]["field"], "original_masters")
+        self.assertEqual(
+            failed["failed_condition"]["expected"],
+            "at most 128 package-relative master paths",
+        )
+        schema = json.loads(
+            (
+                Path(__file__).parents[1]
+                / "schemas"
+                / "prepared-adventure-v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            schema["properties"]["original_masters"]["maxItems"],
+            128,
+        )
 
     def test_explicit_publication_requires_confirmation_and_enables_exact_revision(self):
         self.store.import_packages([self.package()])

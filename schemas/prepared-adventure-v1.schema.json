@@ -228,6 +228,7 @@
     },
     "original_masters": {
       "type": "array",
+      "maxItems": 128,
       "items": {
         "type": "string",
         "pattern": "^masters/(?:(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+/)*(?!\\.{1,2}(?:/|$))[A-Za-z0-9._-]+\\.(flac|m4a|mp3|ogg|wav|webm)$"
