@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.51
+
+- Import the complete master-audio set for longer 6-to-10-stage stories,
+  including Christmas specials.
+
 ## 0.1.50
 
 - Check, produce, and import Christmas special stories and seasonal music in

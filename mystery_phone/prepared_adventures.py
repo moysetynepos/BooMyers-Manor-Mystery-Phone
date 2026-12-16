@@ -1591,12 +1591,12 @@ def _validate_cover(adventure, files, adventure_id, revision):
 
 def _validate_original_masters(adventure, files, adventure_id, revision):
     masters = adventure.get("original_masters", [])
-    if not isinstance(masters, list) or len(masters) > 64:
+    if not isinstance(masters, list) or len(masters) > 128:
         raise PreparedAdventureError(
             "original_masters_invalid",
             "The original-master reference list is invalid or too large.",
             field="original_masters",
-            expected="at most 64 package-relative master paths",
+            expected="at most 128 package-relative master paths",
             actual="invalid reference list",
             adventure_id=adventure_id,
             revision=revision,
