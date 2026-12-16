@@ -1271,6 +1271,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 if not entry.is_dir()
             }
         adventure = json.loads(files["adventure.json"])
+        adventure["metadata"]["theme_id"] = "save_santa"
         adventure["season"] = "Christmas test content"
         files["adventure.json"] = json.dumps(
             adventure, sort_keys=True, separators=(",", ":")
@@ -1596,6 +1597,32 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             FIXTURE_ID,
         )
 
+        _, discovered_response = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/christmas/readiness",
+            owner=True,
+        )
+        discovered = discovered_response["readiness"]
+        self.assertEqual(discovered["adventure_id"], christmas_id)
+        self.assertEqual(discovered["revision"], christmas["revision"])
+        for check in (
+            "package_present",
+            "integrity_valid",
+            "audio_ready",
+            "reviews_approved",
+        ):
+            self.assertTrue(discovered["checks"][check], check)
+        self.assertFalse(discovered["checks"]["published_enabled"])
+        self.assertFalse(discovered["checks"]["rehearsal_complete"])
+        self.assertEqual(
+            {
+                (item["adventure_id"], item["revision"])
+                for item in discovered["packages"]
+            },
+            {(christmas_id, christmas["revision"])},
+        )
+
         _, published = self._mobile_api_request(
             base_url,
             ingress_path,
@@ -1698,6 +1725,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 for item in api_dispatch_choices["adventures"]
             },
             {tutorial_id, christmas_id},
+        )
+        self.assertEqual(
+            {
+                item["adventure_id"]
+                for item in self.store.special_event_packages()
+            },
+            {tutorial_id},
         )
 
         with patch.object(
@@ -3153,6 +3187,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 if not entry.is_dir()
             }
         adventure = json.loads(files["adventure.json"])
+        adventure["metadata"]["theme_id"] = "save_santa"
         adventure["season"] = "synthetic Christmas test"
         files["adventure.json"] = json.dumps(
             adventure, ensure_ascii=False, sort_keys=True, indent=2
