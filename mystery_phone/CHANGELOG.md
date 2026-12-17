@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.53
+
+- Keep a spoiler-conscious history ledger, showrunner brief, and production
+  preflight advisories; retire Murdoch Mysteries from active selection.
+
 ## 0.1.52
 
 - Imported Christmas specials awaiting publication now appear automatically in

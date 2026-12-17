@@ -606,6 +606,43 @@ class AuthoredScriptMixerTests(unittest.TestCase):
         )
         self.assertEqual(diagnostics["trailing_tail_kind"], "silence")
 
+    def test_looped_timed_sound_effect_stays_bounded_to_scene_or_duration(self):
+        speech = _silence_wav(1.0)
+        cue_audio = _wav(0.2, frequency=220, amplitude=9000)
+        diagnostics = {}
+
+        mix_authored_script(
+            [{"audio": speech}],
+            sound_effects=[{
+                "audio": cue_audio,
+                "anchor_id": "between_segments",
+                "loop": True,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+
+        scene_cue = diagnostics["cues"][0]
+        self.assertTrue(scene_cue["looped"])
+        self.assertAlmostEqual(scene_cue["duration_seconds"], 1.0, places=2)
+
+        diagnostics = {}
+        mix_authored_script(
+            [{"audio": speech}],
+            sound_effects=[{
+                "audio": cue_audio,
+                "anchor_id": "between_segments",
+                "duration_seconds": 0.35,
+                "loop": True,
+                "speech_overlap_behavior": "duck_under_dialogue",
+            }],
+            diagnostics=diagnostics,
+        )
+
+        duration_cue = diagnostics["cues"][0]
+        self.assertTrue(duration_cue["looped"])
+        self.assertAlmostEqual(duration_cue["duration_seconds"], 0.35, places=2)
+
     def test_underscore_music_fades_only_during_trailing_music_tail(self):
         speech = _wav(0.4, amplitude=6000)
         cue = {

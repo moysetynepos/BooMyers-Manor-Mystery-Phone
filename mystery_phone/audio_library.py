@@ -948,7 +948,7 @@ _STARTER_ASSETS = (
         "category": "machinery",
         "description": "Two crisp original telegraph-like clicks.",
         "intended_use": "A short period laboratory, station-house, or telegraph-room cue.",
-        "themes": ["murdoch_mysteries"],
+        "themes": [],
         "loop_suitable": False,
         "speech_overlap_behavior": "between_dialogue_only",
         "selection_weight": 1.0,

@@ -3850,6 +3850,7 @@ RETIRED_THEME_IDS = frozenset({
     "league_of_gentlemen_psychoville",
     "haunted_seaside_pier",
     "murder_on_midnight_crossing",
+    "murdoch_mysteries",
 })
 for retired_theme_id in RETIRED_THEME_IDS:
     THEME_PROFILES[retired_theme_id]["selectable"] = False
@@ -4319,7 +4320,7 @@ def validate_creative_resources():
         if profile["selectable"]
     }
     if (
-        len(RETIRED_THEME_IDS) != 5
+        len(RETIRED_THEME_IDS) != 6
         or not RETIRED_THEME_IDS.issubset(THEME_PROFILES)
         or selectable_theme_ids != set(THEME_PROFILES) - RETIRED_THEME_IDS
     ):

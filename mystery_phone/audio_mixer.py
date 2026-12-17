@@ -1545,6 +1545,10 @@ def mix_authored_script(
                 or not math.isfinite(duration)
                 or duration <= 0
             ))
+            or (
+                "loop" in cue
+                and type(cue.get("loop")) is not bool
+            )
         ):
             if essential and kind == "sound_effect":
                 raise EssentialSFXError(
@@ -1637,9 +1641,38 @@ def mix_authored_script(
                 float(fade_out_seconds),
             )
             count = len(cue_samples)
+        elif cue.get("loop") is True:
+            scene_end = min(len(mixed), dialogue_timeline_end)
+            available_frames = max(0, scene_end - start)
+            loop_target = (
+                min(requested_frames, available_frames)
+                if duration is not None
+                else available_frames
+            )
+            count = min(loop_target, available_frames)
+            if count > raw_cue_frames:
+                cue_samples = _equal_power_loop(
+                    cue_samples,
+                    count,
+                    round(0.150 * MASTER_SAMPLE_RATE),
+                )
+                looped = True
+            else:
+                cue_samples = cue_samples[:count]
         else:
             count = min(len(cue_samples), requested_frames)
             cue_samples = cue_samples[:count]
+        if count <= 0:
+            if essential and kind == "sound_effect":
+                raise EssentialSFXError(
+                    f"Required sound-effect anchor {anchor} is outside its authored event."
+                )
+            cue_statuses.append({
+                "kind": kind,
+                "anchor": anchor[:80],
+                "status": "optional_timing_out_of_range",
+            })
+            return
         end = start + count
         overlap_behavior = cue.get("speech_overlap_behavior", "between_dialogue_only")
         requested_start = start
