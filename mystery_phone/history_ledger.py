@@ -144,6 +144,15 @@ _MUSICAL_TERMS = (
     "hymn", "carol", "synth", "score", "soundtrack", "ballroom", "band",
     "gramophone", "accordion", "harpsichord", "flute", "lullaby", "music_box",
 )
+_MUSICAL_TERM_PATTERN = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(
+        re.escape(term).replace("_", r"[\s_-]+")
+        for term in _MUSICAL_TERMS
+    )
+    + r")(?!\w)",
+    re.IGNORECASE,
+)
 _PRODUCTION_KEYS = {
     "tts_model",
     "character_tts_model",
@@ -244,6 +253,8 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
 
     characters = adventure.get("characters")
     character_by_key = {}
+    character_default_effects = {}
+    direction_effects = {}
     voice_effects = {}
 
     def add_voice(voice_id, effect="none", role=None):
@@ -265,26 +276,34 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
             continue
         role = character.get("role")
         voice_id = character.get("voice_id")
+        default_effect = character.get("voice_effect") or "none"
         keys = (
             character.get("id"),
             character.get("name"),
         )
         for key in keys:
             if isinstance(key, str):
-                character_by_key[_speaker_key(key)] = character
-        add_voice(voice_id, character.get("voice_effect", "none"), role)
+                normalized_key = _speaker_key(key)
+                character_by_key[normalized_key] = character
+                character_default_effects[normalized_key] = default_effect
+        add_voice(voice_id, default_effect, role)
 
     directions = case.get("character_voice_directions")
     for direction in directions if isinstance(directions, list) else []:
         if not isinstance(direction, dict):
             continue
-        character = character_by_key.get(_speaker_key(direction.get("speaker")))
+        speaker_key = _speaker_key(direction.get("speaker"))
+        character = character_by_key.get(speaker_key)
         if character:
-            add_voice(
-                character.get("voice_id"),
-                direction.get("voice_effect", "none"),
-                character.get("role"),
-            )
+            if "voice_effect" in direction:
+                direction_effect = direction.get("voice_effect")
+                if direction_effect:
+                    direction_effects[speaker_key] = direction_effect
+                    add_voice(
+                        character.get("voice_id"),
+                        direction_effect,
+                        character.get("role"),
+                    )
 
     scripts = [audio_script, adventure.get("audio_script")]
     for script in scripts:
@@ -308,9 +327,15 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
                 if character:
                     voice_id = voice_id or character.get("voice_id")
                     role = role or character.get("role")
+                effect = (
+                    turn.get("voice_effect")
+                    or direction_effects.get(_speaker_key(speaker))
+                    or character_default_effects.get(_speaker_key(speaker))
+                    or "none"
+                )
                 add_voice(
                     voice_id,
-                    turn.get("voice_effect", "none"),
+                    effect,
                     role,
                 )
 
@@ -370,16 +395,18 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
 
 
 def entry_date(entry):
-    value = entry.get("played_at") or entry.get("imported_at")
-    if not isinstance(value, str):
-        return datetime.min.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    parsed_dates = []
+    for value in (entry.get("played_at"), entry.get("imported_at")):
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed_dates.append(parsed.astimezone(timezone.utc))
+    return max(parsed_dates, default=datetime.min.replace(tzinfo=timezone.utc))
 
 
 def recent_entries(entries, *, now=None, days=30, latest=6, limit=8):
@@ -479,10 +506,15 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
     for entry in records:
         for voice in entry.get("voices", []):
             voice_id = voice.get("voice_id")
-            if voice_id not in voice_counts:
+            if voice_id not in voice_pairings:
                 continue
             voice_counts[voice_id] += 1
-            used_at = entry.get("played_at") or entry.get("imported_at")
+            used_date = entry_date(entry)
+            used_at = (
+                used_date.isoformat(timespec="seconds")
+                if used_date.year > 1
+                else None
+            )
             if entry_date(entry) >= entry_date(
                 {"imported_at": voice_last_used.get(voice_id)}
             ):
@@ -552,6 +584,9 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
         twist_text = "hidden (unplayed)" if protected and twist != "none" else twist
         lines.append(
             "- "
+            f"title={_redact_answer_text(entry.get('title', 'Untitled adventure'), codes)}; "
+            f"theme={active_profiles.get(entry.get('theme_id'), {}).get('display_name', entry.get('theme_id', 'Unknown theme'))}; "
+            f"date={entry_date(entry).date().isoformat()}; "
             f"format={dna.get('story_format', 'unspecified')}; "
             f"opposition={_antagonist_summary(dna)}; "
             f"hook={dna.get('opening_hook', 'unspecified')}; "
@@ -605,11 +640,11 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
     )
     tones = Counter(
         _redact_answer_text(
-            entry.get("story_dna", {}).get("tone"),
+            (entry.get("story_dna") or {}).get("tone"),
             entry.get("codes_used", []),
         )
         for entry in medium
-        if entry.get("story_dna", {}).get("tone")
+        if (entry.get("story_dna") or {}).get("tone")
     )
     lines.append(
         "- Tones: "
@@ -654,6 +689,8 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
                 twist = "hidden"
             lines.append(
                 "  "
+                f"title={_redact_answer_text(entry.get('title', 'Untitled adventure'), entry.get('codes_used', []))}; "
+                f"date={entry_date(entry).date().isoformat()} | "
                 f"{dna.get('story_format', 'unspecified')} | "
                 f"{_antagonist_summary(dna)} | "
                 f"{dna.get('opening_hook', 'unspecified')} | "
@@ -667,7 +704,7 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
     return "\n".join(lines)
 
 
-def variety_advisories(draft, entries, *, now=None):
+def variety_advisories(draft, entries, *, now=None, audio_script=None):
     """Return non-blocking variety and all-time code-collision advisories."""
     draft_id = draft.get("adventure_id") if isinstance(draft, dict) else None
     comparable = [
@@ -675,40 +712,83 @@ def variety_advisories(draft, entries, *, now=None):
     ]
     recent = recent_entries(comparable, now=now)
     advisories = []
-    draft_entry = entry_from_adventure(draft, "", audio_script=(
-        draft.get("production", {}).get("audio_script")
-        if isinstance(draft.get("production"), dict) else None
-    ))
+    if audio_script is None:
+        audio_script = (
+            draft.get("production", {}).get("audio_script")
+            if isinstance(draft.get("production"), dict) else None
+        )
+    draft_entry = entry_from_adventure(
+        draft, "", audio_script=audio_script
+    )
     if draft_entry is not None:
         recent_voice_ids = {
-            voice.get("voice_id")
+            voice_id
             for entry in recent[:3]
-            for voice in entry.get("voices", [])
+            for voice_id in {
+                voice.get("voice_id")
+                for voice in entry.get("voices", [])
+                if isinstance(voice, dict)
+            }
         }
         all_voice_counts = Counter(
             voice.get("voice_id")
             for entry in comparable
             for voice in entry.get("voices", [])
         )
+        min_roster_count = min(
+            (all_voice_counts[voice_id] for voice_id in VOICE_ROSTER),
+            default=0,
+        )
         used_draft_voices = {
-            voice.get("voice_id") for voice in draft_entry["voices"]
+            voice.get("voice_id")
+            for voice in draft_entry["voices"]
+            if isinstance(voice, dict)
         }
+        draft_voice_effects = {
+            voice["voice_id"]: voice.get("voice_effects", [])
+            for voice in draft_entry["voices"]
+            if isinstance(voice, dict)
+        }
+        recent_voice_counts = Counter(
+            voice_id
+            for entry in recent
+            for voice_id in {
+                voice.get("voice_id")
+                for voice in entry.get("voices", [])
+                if isinstance(voice, dict)
+            }
+        )
         overused = sorted(
             (
                 voice for voice in used_draft_voices
                 if voice in VOICE_ROSTER
-                and (voice in recent_voice_ids or all_voice_counts[voice] >= 3)
+                and (
+                    voice in recent_voice_ids
+                    or recent_voice_counts[voice] >= 2
+                    or all_voice_counts[voice] >= min_roster_count + 3
+                )
             ),
             key=lambda voice: (-all_voice_counts[voice], voice.casefold()),
         )
         if overused:
             suggestions = sorted(
-                VOICE_ROSTER,
+                (
+                    voice for voice in VOICE_ROSTER
+                    if voice not in used_draft_voices
+                ),
                 key=lambda voice: (all_voice_counts[voice], voice.casefold()),
             )[:5]
+            overused_labels = [
+                (
+                    f"{voice} ({', '.join(draft_voice_effects[voice])})"
+                    if draft_voice_effects.get(voice)
+                    else voice
+                )
+                for voice in overused
+            ]
             advisories.append(
                 "Overused recent voices: "
-                + ", ".join(overused)
+                + ", ".join(overused_labels)
                 + ". Consider these least-used voices: "
                 + ", ".join(suggestions)
                 + "."
@@ -730,17 +810,29 @@ def variety_advisories(draft, entries, *, now=None):
                 + " appeared in the recent cool-down window."
             )
         draft_families = set(draft_entry["puzzle_families"])
-        overlap = max(
-            (
-                len(draft_families & set(entry.get("puzzle_families", [])))
-                for entry in recent
-            ),
-            default=0,
-        )
-        if overlap >= 3:
+        overlapping_stories = []
+        for entry in recent:
+            shared_families = sorted(
+                draft_families & set(entry.get("puzzle_families", []))
+            )
+            if len(shared_families) < 3:
+                continue
+            family_labels = ", ".join(
+                f"{family} {PUZZLE_FAMILY_NAMES[family]}"
+                for family in shared_families
+            )
+            title = _redact_answer_text(
+                entry.get("title", "Untitled adventure"),
+                entry.get("codes_used", []),
+            )
+            overlapping_stories.append(
+                f'"{title}" ({family_labels})'
+            )
+        if overlapping_stories:
             advisories.append(
-                f"Puzzle-family overlap: this draft shares {overlap} families "
-                "with a recent story."
+                "Puzzle-family overlap with recent stories: "
+                + "; ".join(overlapping_stories)
+                + "."
             )
 
         draft_format = (
@@ -819,29 +911,34 @@ def _cue_events(value):
 
 
 def _asset_is_musical(asset_id, asset):
-    if not isinstance(asset, dict):
-        return False
-    category = asset.get("category")
-    if category == "music":
-        return True
-    values = [
-        asset_id,
-        asset.get("display_name"),
-        asset.get("title"),
-        asset.get("prompt"),
-        asset.get("source_prompt"),
-        asset.get("tags"),
-    ]
-    provenance = asset.get("source_provenance")
-    if isinstance(provenance, dict):
+    values = [asset_id]
+    if isinstance(asset, dict):
+        if asset.get("category") == "music":
+            return True
         values.extend(
-            provenance.get(key)
-            for key in ("source_prompt", "source_title", "source_description")
+            asset.get(key)
+            for key in (
+                "display_name",
+                "title",
+                "prompt",
+                "source_prompt",
+                "tags",
+            )
         )
+        provenance = asset.get("source_provenance")
+        if isinstance(provenance, dict):
+            values.extend(
+                provenance.get(key)
+                for key in (
+                    "source_prompt",
+                    "source_title",
+                    "source_description",
+                )
+            )
     text = " ".join(
         str(value) for value in values if isinstance(value, (str, list, tuple))
-    ).casefold()
-    return any(term in text for term in _MUSICAL_TERMS)
+    )
+    return bool(_MUSICAL_TERM_PATTERN.search(text))
 
 
 def _asset_is_ambience(asset_id, asset):
@@ -919,7 +1016,6 @@ def production_preflight_warnings(adventure, production, library=None):
                 warnings.append(
                     f"Event {cue['event_id']} combines generated music with a musical Sound Archive cue; consider choosing one music layer."
                 )
-                break
 
     if isinstance(sfx_cues, list):
         for cue in sfx_cues:

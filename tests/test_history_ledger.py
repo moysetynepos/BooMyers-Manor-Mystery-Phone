@@ -149,6 +149,40 @@ class HistoryLedgerHelperTests(unittest.TestCase):
             )
         )
 
+    def test_voice_effect_precedence_handles_missing_and_null_effects(self):
+        story = _story("voice-effect-precedence")
+        story["characters"][1]["voice_effect"] = None
+        story["case"]["character_voice_directions"] = [
+            {"speaker": "Mara Vale", "direction": "A calm, close delivery."}
+        ]
+        story["audio_script"] = {
+            "events": {
+                "stage:1": [
+                    {"speaker_id": "caller", "text": "Using the default."},
+                    {
+                        "speaker_id": "Mara Vale",
+                        "voice_effect": "radio",
+                        "text": "Using the explicit turn effect.",
+                    },
+                ]
+            }
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story, "2026-11-30T00:00:00+00:00"
+        )
+
+        voice = next(item for item in entry["voices"] if item["voice_id"] == "Achernar")
+        self.assertEqual(voice["voice_effects"], ["none", "radio"])
+
+        story["characters"][1]["voice_effect"] = "tannoy"
+        story["audio_script"]["events"]["stage:1"][1]["voice_effect"] = None
+        entry = history_ledger.entry_from_adventure(
+            story, "2026-11-30T00:00:00+00:00"
+        )
+        voice = next(item for item in entry["voices"] if item["voice_id"] == "Achernar")
+        self.assertEqual(voice["voice_effects"], ["tannoy"])
+
     def test_mechanic_family_mapping_and_legacy_fallback_are_deterministic(self):
         mechanics = (
             "keypad-word",
@@ -264,12 +298,31 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         theme_tally = brief.split("2. All-Time Active Theme", 1)[1].split(
             "\n3. Recent", 1
         )[0]
+        scoreboard_lines = [
+            line for line in scoreboard.splitlines()
+            if line.startswith("- ")
+        ]
 
         self.assertEqual(brief.count("1. All-Time 29-Voice Usage Scoreboard"), 1)
         self.assertEqual(
             sum(f"- {voice}:" in scoreboard for voice in history_ledger.VOICE_ROSTER),
             29,
         )
+        self.assertTrue(scoreboard_lines[0].endswith("0 stories; last never; no recent pairing"))
+        self.assertIn(
+            "- Achernar: 12 stories; last 2026-11-30T00:00:00+00:00;",
+            scoreboard_lines[-1],
+        )
+        self.assertIn("Achernar + radio", scoreboard_lines[-1])
+        self.assertIn(
+            "Title recent-0",
+            recent_window,
+        )
+        self.assertIn(
+            creative_resources.THEME_PROFILES[profile_ids[0]]["display_name"],
+            recent_window,
+        )
+        self.assertIn("date=2026-11-30", recent_window)
         self.assertEqual(
             sum(
                 line.startswith("- ")
@@ -280,7 +333,7 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         )
         self.assertIn("— no stories yet", theme_tally)
         self.assertIn("OVERDUE", theme_tally)
-        self.assertEqual(recent_window.count("- format="), 8)
+        self.assertEqual(recent_window.count("- title="), 8)
         self.assertIn("hidden (unplayed)", recent_window)
         self.assertIn("revealed turn", recent_window)
         self.assertNotIn("old archival format", recent_window)
@@ -288,6 +341,50 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         self.assertNotIn("archival", medium_window)
         for code in ("1000", "1001", "9876", "8765"):
             self.assertNotIn(code, brief)
+        snapshot = brief.split("5. Same-Theme", 1)[1]
+        self.assertIn("title=Title old-story; date=2026-05-15", snapshot)
+
+    def test_voice_scoreboard_uses_latest_import_or_play_date(self):
+        story = _story("scoreboard-date")
+        entry = history_ledger.entry_from_adventure(
+            story,
+            (NOW - timedelta(days=1)).isoformat(),
+            played_at=(NOW - timedelta(days=10)).isoformat(),
+        )
+
+        brief = history_ledger.build_showrunner_brief(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        scoreboard = brief.split("2. All-Time Active Theme", 1)[0]
+
+        self.assertIn(
+            "Achernar: 1 stories; last 2026-11-30T00:00:00+00:00;",
+            scoreboard,
+        )
+
+    def test_legacy_none_story_dna_is_safe_in_brief_and_variety_checks(self):
+        legacy = history_ledger.entry_from_adventure(
+            _story("legacy-no-story-dna", story_format="unused"),
+            (NOW - timedelta(days=1)).isoformat(),
+        )
+        legacy["story_dna"] = None
+        draft = _story("legacy-draft")
+        draft["metadata"]["story_dna"] = None
+
+        brief = history_ledger.build_showrunner_brief(
+            [legacy],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        advisories, collisions = history_ledger.variety_advisories(
+            draft, [legacy], now=NOW
+        )
+
+        self.assertIn("4. Medium Window", brief)
+        self.assertIsInstance(advisories, list)
+        self.assertIsInstance(collisions, list)
 
     def test_variety_advisories_cover_recent_overlap_and_all_time_codes(self):
         entries = []
@@ -346,7 +443,13 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         self.assertIn("Overused recent voices", combined)
         self.assertIn("least-used voices", combined)
         self.assertIn("Mechanic overlap", combined)
-        self.assertIn("Puzzle-family overlap", combined)
+        self.assertIn('Puzzle-family overlap with recent stories: "Title recent-prior-0"', combined)
+        self.assertIn("1 Wordplay & Keypad Letters", combined)
+        suggestion_text = next(
+            warning for warning in advisories
+            if "least-used voices" in warning
+        )
+        self.assertNotIn("Achernar", suggestion_text.split("least-used voices:", 1)[1])
         self.assertIn("Repeated story format", combined)
         self.assertIn("Repeated listening-stage slot", combined)
         self.assertIn("Stage 2 reuses a 4-digit code", combined)
@@ -367,6 +470,66 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 special, (NOW - timedelta(days=1)).isoformat()
             )
         )
+
+    def test_variety_voice_floor_adapts_to_balanced_library_growth(self):
+        entries = []
+        for index in range(30):
+            story = _story(
+                f"balanced-{index}",
+                voice_id=history_ledger.VOICE_ROSTER[index % 29],
+                imported_at=(NOW - timedelta(days=index + 1)).isoformat(),
+            )
+            entries.append(
+                history_ledger.entry_from_adventure(
+                    story, (NOW - timedelta(days=index + 1)).isoformat()
+                )
+            )
+        repeated_voice = history_ledger.VOICE_ROSTER[10]
+        extra_story = _story(
+            "balanced-extra",
+            voice_id=repeated_voice,
+            imported_at=(NOW - timedelta(days=40)).isoformat(),
+        )
+        entries.append(
+            history_ledger.entry_from_adventure(
+                extra_story, (NOW - timedelta(days=40)).isoformat()
+            )
+        )
+        draft = _story("balanced-draft", voice_id=repeated_voice)
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft, entries, now=NOW
+        )
+
+        self.assertFalse(any("Overused recent voices" in item for item in advisories))
+
+    def test_check_story_variety_advisory_includes_script_voice_effects(self):
+        prior = history_ledger.entry_from_adventure(
+            _story("voice-effect-prior"),
+            (NOW - timedelta(days=1)).isoformat(),
+        )
+        draft = _story("voice-effect-draft")
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [prior],
+            now=NOW,
+            audio_script={
+                "events": {
+                    "stage:1": [
+                        {
+                            "speaker_id": "caller",
+                            "voice_effect": "tannoy",
+                            "text": "A test line.",
+                        }
+                    ]
+                }
+            },
+        )
+
+        overused_warning = next(
+            item for item in advisories if "Overused recent voices" in item
+        )
+        self.assertIn("Achernar (radio, intercom, tannoy)", overused_warning)
 
     def test_production_preflight_warns_without_spoiler_content(self):
         class FakeLibrary:
@@ -493,6 +656,65 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         )
         self.assertTrue(
             any("combines generated music" in item for item in category_music)
+        )
+
+    def test_musical_clash_uses_word_boundaries_and_reports_each_event(self):
+        class FakeLibrary:
+            assets = {
+                "archive.abandoned": {
+                    "id": "archive.abandoned",
+                    "category": "ambience",
+                    "title": "Abandoned warehouse wind",
+                },
+                "archive.sharp": {
+                    "id": "archive.sharp",
+                    "category": "ambience",
+                    "title": "Sharp winter gale",
+                },
+                "archive.organ": {
+                    "id": "archive.organ",
+                    "category": "ambience",
+                    "title": "An organ in the hall",
+                },
+                "archive.music_box": {
+                    "id": "archive.music_box",
+                    "category": "ambience",
+                    "title": "Soft music box ambience",
+                },
+            }
+
+            def get_asset(self, asset_id):
+                return self.assets.get(asset_id)
+
+        adventure = _story("multiple-music-clashes")
+        warnings = history_ledger.production_preflight_warnings(
+            adventure,
+            {
+                "music_cues": [
+                    {"event_id": f"stage:{index}"}
+                    for index in range(1, 5)
+                ],
+                "sfx_cues": [
+                    {"event_id": "stage:1", "asset_id": "archive.organ"},
+                    {"event_id": "stage:2", "asset_id": "archive.music_box"},
+                    {"event_id": "stage:3", "asset_id": "archive.abandoned"},
+                    {"event_id": "stage:4", "asset_id": "archive.sharp"},
+                ],
+            },
+            FakeLibrary(),
+        )
+        clash_warnings = [
+            warning for warning in warnings
+            if "combines generated music" in warning
+        ]
+
+        self.assertEqual(len(clash_warnings), 2)
+        self.assertTrue(any("stage:1" in warning for warning in clash_warnings))
+        self.assertTrue(any("stage:2" in warning for warning in clash_warnings))
+        self.assertFalse(any("stage:3" in warning for warning in clash_warnings))
+        self.assertFalse(any("stage:4" in warning for warning in clash_warnings))
+        self.assertTrue(
+            history_ledger._asset_is_musical("archive.music_box", None)
         )
 
 

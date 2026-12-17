@@ -3838,9 +3838,19 @@ class PreparedAdventureStore:
                 revisions.sort()
             self._write_registry(registry)
             if record.get("event_kind") == "ordinary":
-                self._set_history_played_unlocked(
-                    adventure_id, revision, record["played_at"]
-                )
+                try:
+                    self._set_history_played_unlocked(
+                        adventure_id, revision, record["played_at"]
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    LOGGER.error(
+                        "Prepared adventure completed but its history ledger "
+                        "play marker could not be updated adventure_id=%s "
+                        "revision=%s error_type=%s.",
+                        adventure_id,
+                        revision,
+                        type(error).__name__,
+                    )
 
     def rollback(self, adventure_id, revision):
         with self._locked():

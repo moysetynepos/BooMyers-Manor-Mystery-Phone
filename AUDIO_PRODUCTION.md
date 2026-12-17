@@ -82,8 +82,11 @@ SFX anchors are `scene_opening`, `before_dialogue`, `between_segments`,
 `dramatic_interruption`. Dialogue pauses default to 300 ms and are
 configurable. Keep object-based `sfx_anchors` for the existing seven slots;
 `production.sfx_cues` can add multiple timed cues using
-`{event_id, asset_id, revision, start_seconds, gain_db, essential}` and an
-optional `duration_seconds`. Each cue is pinned to its library revision.
+`{event_id, asset_id, revision, start_seconds, gain_db, essential}` and optional
+`duration_seconds` and `loop` settings. A looped cue uses a 150 ms
+equal-power crossfade and is bounded by the scene dialogue end or its explicit
+duration; it still obeys its configured dialogue-overlap safety behavior. Each
+cue is pinned to its library revision.
 Authored event turn lists may also place `{type: "sfx", asset_id, revision}`
 between speech turns. `overlap_mode: "insert_beat"` (the default) inserts a
 non-overlapping effect with optional `pause_before_ms` and `pause_after_ms`;

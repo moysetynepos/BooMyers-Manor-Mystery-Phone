@@ -3068,7 +3068,11 @@ class BatchProducer:
             except (OSError, RuntimeError, ValueError) as error:
                 history_lookup_warning = type(error).__name__
         variety_warnings, code_collision_warnings = (
-            history_ledger.variety_advisories(source, history_entries)
+            history_ledger.variety_advisories(
+                source,
+                history_entries,
+                audio_script=production.get("audio_script"),
+            )
         )
         variety_warnings.extend(code_collision_warnings)
         preflight_warnings = history_ledger.production_preflight_warnings(
@@ -9063,6 +9067,7 @@ class BatchProducer:
                 "essential": cue.get("essential") is True,
                 "start_seconds": cue.get("start_seconds", 0.0),
                 "duration_seconds": cue.get("duration_seconds"),
+                "loop": cue.get("loop", False),
                 "gain_db": cue.get("gain_db", -10.0),
                 "duck_db": cue.get("duck_db", -8.0),
                 "speech_overlap_behavior": cue.get(

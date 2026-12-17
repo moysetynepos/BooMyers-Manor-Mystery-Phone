@@ -724,6 +724,25 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
         self.assertEqual(ledger["dismissed_entries"], [])
 
+    def test_play_completion_survives_history_ledger_write_failure(self):
+        package = self.package(
+            "history-ledger-write-failure.zip",
+            adventure_id="history-ledger-write-failure",
+        )
+        self.store.import_packages([package])
+
+        with patch.object(
+            self.store,
+            "_set_history_played_unlocked",
+            side_effect=OSError("simulated local ledger failure"),
+        ):
+            self.store.mark_played("history-ledger-write-failure", 1)
+
+        registry = self.store._read_registry()
+        self.assertIsNotNone(
+            registry["adventures"]["history-ledger-write-failure"]["played_at"]
+        )
+
     def test_corrupt_history_ledger_fails_closed_without_replacement(self):
         package = self.package(
             "history-corrupt.zip",

@@ -542,11 +542,36 @@ class BatchProducerTests(unittest.TestCase):
         self.store.import_packages([self.source_package])
         draft = json.loads(json.dumps(self.adventure))
         draft["adventure_id"] = "assignment26-variety-draft"
-
-        plan = self.producer.create_plan(
-            draft,
-            {"voice_model": "unsupported legacy spelling"},
+        speaker = next(
+            character
+            for character in draft["characters"]
+            if character.get("role") != "operator"
         )
+        audio_script = {
+            "schema_version": 1,
+            "events": {
+                "stage:1": [
+                    {
+                        "speaker": speaker["id"],
+                        "voice_effect": "tannoy",
+                        "text": "An authored test line.",
+                    }
+                ]
+            },
+        }
+
+        with patch.object(
+            batch_producer.history_ledger,
+            "variety_advisories",
+            wraps=batch_producer.history_ledger.variety_advisories,
+        ) as analyze_variety:
+            plan = self.producer.create_plan(
+                draft,
+                {
+                    "voice_model": "unsupported legacy spelling",
+                    "audio_script": audio_script,
+                },
+            )
 
         self.assertTrue(
             any(
@@ -559,6 +584,10 @@ class BatchProducerTests(unittest.TestCase):
                 "voice_model" in warning
                 for warning in plan["production_preflight_warnings"]
             )
+        )
+        self.assertEqual(
+            analyze_variety.call_args.kwargs["audio_script"],
+            audio_script,
         )
         self.assertTrue(plan["network_free"])
         self.assertEqual(plan["provider_calls"], 0)
