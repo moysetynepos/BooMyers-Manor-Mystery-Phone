@@ -1134,12 +1134,15 @@ class AudioManagementTests(unittest.TestCase):
             item["id"] for item in options["archive_characters"]
         }
 
-        self.assertEqual(len(active_theme_ids), 20)
+        self.assertEqual(len(active_theme_ids), 19)
         self.assertFalse(creative_resources.RETIRED_THEME_IDS & active_theme_ids)
         self.assertEqual(len(archived_theme_ids), 25)
+        self.assertIn("murdoch_mysteries", archived_theme_ids)
         self.assertIn("league_of_gentlemen_psychoville", archived_theme_ids)
         self.assertNotIn("pauline_campbell_jones", active_character_ids)
         self.assertIn("pauline_campbell_jones", archived_character_ids)
+        self.assertNotIn("william_murdoch", active_character_ids)
+        self.assertIn("william_murdoch", archived_character_ids)
 
         body, content_type = self.multipart(
             {

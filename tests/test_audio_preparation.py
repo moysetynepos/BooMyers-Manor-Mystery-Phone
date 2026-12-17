@@ -759,11 +759,11 @@ class AudioPreparationTests(unittest.TestCase):
         self.assertEqual(plan["counts"]["existing_valid_assets"], 0)
         self.assertEqual(
             plan["counts"]["eligible_existing_recordings"],
-            14 + len(OFFLINE_FOLEY_VARIANTS),
+            15 + len(OFFLINE_FOLEY_VARIANTS),
         )
         self.assertEqual(
             plan["counts"]["installed_procedural_recordings"],
-            14 + len(OFFLINE_FOLEY_VARIANTS),
+            15 + len(OFFLINE_FOLEY_VARIANTS),
         )
         self.assertNotIn(
             "shared.ringtone.rotary_twin_bell",

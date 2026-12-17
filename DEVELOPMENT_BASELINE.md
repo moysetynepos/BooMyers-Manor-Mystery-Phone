@@ -357,14 +357,14 @@ icon dependencies.
   operating-system file pickers and genuine authentication/security prompts
   are permitted.
 - Browse themes from the canonical selectable theme registry, not from the
-  currently populated adventure list. Show all 20 active ordinary themes,
+  currently populated adventure list. Show all 19 active ordinary themes,
   including empty themes with actual ready/unplayed counts and an explicit
   “NO ADVENTURES AVAILABLE” state. Use spoiler-safe local cover artwork where
   available and a consistent local fallback otherwise. Keep theme browsing
   distinct from filters, preserve a direct adventure-results view, and never
   generate content or silently change themes for an empty selection. Classic
-  Pirates remains retired; the League of Gentlemen / Psychoville remains
-  approved; Inside No. 9 remains excluded.
+  Pirates, Murdoch Mysteries, and the League of Gentlemen / Psychoville remain
+  retired; Inside No. 9 remains excluded.
 - Keep user-facing terminology concise and product-focused. Group unavailable
   future functionality into a small accurate availability notice; omit
   redundant nonfunctional controls and internal assignment/developer labels.

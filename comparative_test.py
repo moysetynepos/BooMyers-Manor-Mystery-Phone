@@ -33,7 +33,7 @@ import production_live_test
 
 INITIAL_MATRIX = (
     ("save_santa", 1),
-    ("murdoch_mysteries", 2),
+    ("victorian_sherlock_holmes", 2),
     ("silent_hill", 3),
 )
 PIPELINE_BUDGETS = {
@@ -4228,7 +4228,7 @@ def _choose(prompt, options):
 def _ask_theme_and_difficulty():
     matrix = [
         ("11", 1, "Save Santa — Level 1"),
-        ("32", 2, "Murdoch Mysteries — Level 2"),
+        ("31", 2, "Sherlock Holmes — Level 2"),
         ("28", 3, "Silent Hill — Level 3"),
     ]
     choices = [item[2] for item in matrix] + [
@@ -4242,7 +4242,14 @@ def _ask_theme_and_difficulty():
         theme_code = "50"
     else:
         theme_codes = sorted(
-            engine.THEMES,
+            (
+                code
+                for code in engine.THEMES
+                if code in creative_resources.THEME_ID_BY_DIAL_CODE
+                and creative_resources.THEME_PROFILES[
+                    creative_resources.THEME_ID_BY_DIAL_CODE[code]
+                ].get("selectable") is True
+            ),
             key=lambda code: creative_resources.THEME_ID_BY_DIAL_CODE.get(
                 code, ""
             ),

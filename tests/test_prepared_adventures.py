@@ -597,6 +597,150 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         selected = restarted_store.select(adventure_id="revision-test")
         self.assertEqual(selected["revision"], 1)
 
+    def test_history_ledger_import_play_delete_and_remove_lifecycle(self):
+        source = self.package(
+            "history-lifecycle-source.zip",
+            adventure_id="history-lifecycle",
+        )
+
+        def add_history_metadata(adventure):
+            adventure["metadata"]["story_dna"] = {
+                "story_format": "letters across a village exchange",
+                "antagonists": [
+                    {"archetype": "false ally", "delivery": "by post"}
+                ],
+                "opening_hook": "A message arrives at dusk.",
+                "tone": "measured suspense",
+                "victory_flavour": "a careful reunion",
+                "failure_flavour": "a quiet retreat",
+                "twist": "The second message was sent earlier.",
+            }
+            caller = adventure["characters"][1]
+            caller["voice_id"] = "Achernar"
+            caller["voice_effect"] = "radio"
+            adventure["case"]["character_voice_directions"] = [
+                {
+                    "speaker": "Mara Vale",
+                    "direction": "The caller speaks across a small room.",
+                    "voice_effect": "intercom",
+                }
+            ]
+            adventure["case"]["stages"][0].update(
+                puzzle_family=2,
+                puzzle_mechanic_id="listening-recall",
+                puzzle_style="sound_or_earlier_detail",
+            )
+            adventure["case"]["stages"][1].update(
+                puzzle_family=1,
+                puzzle_mechanic_id="keypad-word",
+            )
+
+        package = _rewrite_adventure(
+            source,
+            self.root / "history-lifecycle.zip",
+            add_history_metadata,
+        )
+
+        result = self.store.import_packages([package])[0]
+
+        self.assertEqual(result["import_operation_status"], "imported", result)
+        entry = self.store.history_ledger()[0]
+        self.assertEqual(entry["revision"], 1)
+        self.assertNotIn("codes_used", entry)
+        self.assertEqual(entry["puzzle_families"], [2, 1])
+        self.assertEqual(entry["listening_stages"], [1])
+        self.assertEqual(entry["keypad_word_stages"], [2])
+        self.assertEqual(
+            entry["voices"],
+            [{"voice_id": "Achernar", "voice_effects": ["radio", "intercom"]}],
+        )
+        self.assertNotIn("twist", entry["story_dna"])
+        self.assertTrue(entry["story_dna"]["twist_hidden"])
+
+        self.store.mark_played("history-lifecycle", 1)
+        played = self.store.history_ledger()[0]
+        self.assertIsNotNone(played["played_at"])
+        brief = self.store.showrunner_brief()
+        self.assertIn("The second message was sent earlier.", brief)
+        self.assertNotIn("2846", brief)
+        self.assertNotIn("7319", brief)
+
+        self.store.delete_adventure("history-lifecycle", confirm=True)
+        removed = self.store.history_ledger()[0]
+        self.assertTrue(removed["removed_from_library"])
+        self.assertIsNotNone(removed["removed_at"])
+
+        result = self.store.remove_history_entry("history-lifecycle", 1)
+
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(result["dismissed_from_backfill"])
+        self.assertEqual(self.store.history_ledger(), [])
+
+    def test_history_ledger_backfill_dismissal_and_new_revision(self):
+        ordinary = self.package(
+            "history-backfill.zip",
+            adventure_id="history-backfill",
+        )
+        special = self.package(
+            "history-special.zip",
+            adventure_id="history-special",
+            event_kind="special",
+        )
+        self.store.import_packages([ordinary, special])
+        original_entry = self.store.history_ledger()[0]
+        original_imported_at = original_entry["imported_at"]
+        self.store.mark_played("history-backfill", 1)
+        self.store.history_ledger_path.unlink()
+
+        backfilled = self.store.history_ledger()
+
+        self.assertEqual(
+            [entry["adventure_id"] for entry in backfilled],
+            ["history-backfill"],
+        )
+        self.assertEqual(backfilled[0]["imported_at"], original_imported_at)
+        self.assertIsNotNone(backfilled[0]["played_at"])
+        self.assertNotIn("codes_used", backfilled[0])
+
+        result = self.store.remove_history_entry("history-backfill", 1)
+
+        self.assertTrue(result["dismissed_from_backfill"])
+        self.assertTrue((self.store.root / "history-backfill").is_dir())
+        self.assertEqual(self.store.history_ledger(), [])
+
+        newer = self.package(
+            "history-backfill-v2.zip",
+            adventure_id="history-backfill",
+            revision=2,
+        )
+        imported = self.store.import_packages([newer])[0]
+
+        self.assertEqual(imported["import_operation_status"], "imported")
+        entries = self.store.history_ledger()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["revision"], 2)
+        self.assertFalse(entries[0]["removed_from_library"])
+        self.assertIsNotNone(entries[0]["played_at"])
+        ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
+        self.assertEqual(ledger["dismissed_entries"], [])
+
+    def test_corrupt_history_ledger_fails_closed_without_replacement(self):
+        package = self.package(
+            "history-corrupt.zip",
+            adventure_id="history-corrupt",
+        )
+        self.store.import_packages([package])
+        corrupt_content = b'{"version":'
+        self.store.history_ledger_path.write_bytes(corrupt_content)
+
+        with self.assertRaises(
+            prepared_adventures.PreparedAdventureError
+        ) as raised:
+            self.store.history_ledger()
+
+        self.assertEqual(raised.exception.code, "history_ledger_corrupt")
+        self.assertEqual(self.store.history_ledger_path.read_bytes(), corrupt_content)
+
     def test_failed_new_revision_preserves_previous_valid_revision(self):
         first = self.package("safe-v1.zip", adventure_id="safe-revision")
         self.store.import_packages([first])
@@ -666,7 +810,7 @@ class PreparedAdventurePackageTests(unittest.TestCase):
             retired,
             self.root / "retired-theme.zip",
             lambda adventure: adventure["metadata"].update(
-                theme_id="classic_pirates"
+                theme_id="murdoch_mysteries"
             ),
         )
         retired_result = self.store.import_packages([retired])[0]

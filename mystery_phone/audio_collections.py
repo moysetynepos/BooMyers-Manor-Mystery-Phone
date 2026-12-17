@@ -1916,7 +1916,6 @@ THEME_GROUPS = {
     "haunted_mansion_hotel": ("gothic_haunted_mansion", "haunted_hotel_1930s"),
     "silent_hill_resident_evil": ("silent_hill", "resident_evil"),
     "detectives_period_adventures": (
-        "murdoch_mysteries",
         "victorian_sherlock_holmes",
         "agatha_christie_whodunnit",
     ),

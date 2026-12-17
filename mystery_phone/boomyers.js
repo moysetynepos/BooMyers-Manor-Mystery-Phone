@@ -769,6 +769,7 @@
         },
       ],
     });
+    return feedback;
   }
 
   async function viewPlainTextReport(path, title) {
@@ -813,6 +814,137 @@
     } catch (error) {
       notify(
         formatErrorForDisplay(error, "The export could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
+  async function viewHistoryLedger() {
+    try {
+      const result = await api("api/prepared-adventures/history-ledger");
+      if (!Array.isArray(result?.entries)) {
+        throw new Error("The history ledger response was incomplete.");
+      }
+      const entries = result.entries;
+      const content = node("div", "history-ledger-viewer");
+      content.append(node(
+        "p",
+        "body-copy",
+        "This permanent local ledger contains ordinary adventures only. Removing an entry never deletes installed audio.",
+      ));
+      if (!entries.length) {
+        content.append(node("p", "muted-copy", "No ordinary adventure history is recorded."));
+      }
+      for (const entry of entries) {
+        const row = node("article", "history-ledger-entry");
+        row.append(
+          node(
+            "h3",
+            "history-ledger-title",
+            `${entry.title || "Untitled adventure"} · revision ${entry.revision}`,
+          ),
+          node(
+            "p",
+            "muted-copy",
+            `${entry.theme_id || "Unknown theme"} · difficulty ${entry.difficulty} · ${
+              entry.removed_from_library ? "removed from library" : "in library"
+            } · ${entry.played_at ? "played" : "unplayed"}`,
+          ),
+          node(
+            "p",
+            "body-copy",
+            JSON.stringify({
+              story_dna: entry.story_dna || null,
+              voices: entry.voices || [],
+              puzzle_families: entry.puzzle_families || [],
+              puzzle_mechanic_ids: entry.puzzle_mechanic_ids || [],
+              listening_stages: entry.listening_stages || [],
+              keypad_word_stages: entry.keypad_word_stages || [],
+            }),
+          ),
+          button(
+            "Remove from history",
+            "button-danger button-wide",
+            () => confirmAction({
+              icon: "archive",
+              title: "Remove from history",
+              message: "This removes only the ledger entry. Any installed story audio stays untouched; an installed revision will not be added by automatic backfill.",
+              confirm: "Remove History Entry",
+              destructive: true,
+              onConfirm: async () => {
+                await api("api/prepared-adventures/history/remove", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    adventure_id: entry.adventure_id,
+                    revision: entry.revision,
+                    confirm: true,
+                  }),
+                });
+                notify("The history entry was removed. Installed audio was not changed.", "success", true);
+                window.setTimeout(() => { void viewHistoryLedger(); }, 0);
+              },
+            }),
+          ),
+        );
+        content.append(row);
+      }
+      const serialized = JSON.stringify({ entries }, null, 2);
+      const report = node("pre", "report-viewer-text");
+      report.textContent = serialized;
+      report.tabIndex = 0;
+      report.setAttribute("aria-label", "Spoiler-safe adventure history");
+      const feedback = node("p", "report-copy-status");
+      feedback.setAttribute("role", "status");
+      feedback.setAttribute("aria-live", "polite");
+      content.append(
+        report,
+        button(
+          "Select All",
+          "button-secondary report-select-all",
+          () => selectReportText(report, feedback),
+        ),
+        feedback,
+      );
+      setDialog({
+        icon: "document",
+        title: "View / Copy History",
+        content,
+        actions: [
+          {
+            label: "Copy History",
+            className: "button-secondary",
+            onClick: () => copyReportText(serialized, feedback),
+          },
+          {
+            label: "Close",
+            className: "button-primary",
+            onClick: () => dialog.close(),
+          },
+        ],
+      });
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The history ledger could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
+  async function showShowrunnerBrief(copyImmediately) {
+    try {
+      const result = await api("api/prepared-adventures/showrunner-brief");
+      if (typeof result?.brief !== "string") {
+        throw new Error("The Showrunner Brief response was incomplete.");
+      }
+      const feedback = showReportDialog(result.brief, "Showrunner Brief");
+      if (copyImmediately) {
+        await copyReportText(result.brief, feedback);
+      }
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The Showrunner Brief could not be opened."),
         "error",
         true,
       );
@@ -3837,9 +3969,23 @@
         ),
         "api/prepared-adventures/history-export.json",
         "Adventure & Puzzle History",
-        { viewLabel: "View / Copy History", viewReport: viewJsonExport },
+        { viewLabel: "View / Copy History", viewReport: viewHistoryLedger },
       ),
     );
+    const briefActions = node("div", "report-actions");
+    briefActions.append(
+      button(
+        "Copy Showrunner Brief",
+        "button-primary button-wide",
+        () => { void showShowrunnerBrief(true); },
+      ),
+      button(
+        "View / Copy Brief",
+        "button-secondary button-wide",
+        () => { void showShowrunnerBrief(false); },
+      ),
+    );
+    historyExport.append(briefActions);
     tools.append(historyExport);
 
     const importCard = card("Import Story Package", null);
@@ -4093,6 +4239,26 @@
           String(batchPlan.reusable_phrases?.length || 0),
         ),
       );
+      for (const [title, warnings] of [
+        ["Variety Advisories", batchPlan.variety_advisories || []],
+        [
+          "Production JSON Preflight Warnings",
+          batchPlan.production_preflight_warnings || [],
+        ],
+      ]) {
+        const group = node("section", "preflight-warning-group");
+        group.append(node("h3", "section-heading", title));
+        if (warnings.length) {
+          const warningList = node("ul", "warning-list");
+          for (const warning of warnings) {
+            warningList.append(node("li", "body-copy", warning));
+          }
+          group.append(warningList);
+        } else {
+          group.append(node("p", "muted-copy", "No advisory warnings."));
+        }
+        panel.append(group);
+      }
     }
     const canStart = batchPlan || batchJob?.status === "paused";
     if (canStart && (
@@ -6467,6 +6633,16 @@
         node("h3", "", `Package ${item.package_index}: ${item.package_id}`),
         node("p", "", `Import: ${item.import_operation_status} · Validation: ${item.validation_status} · Publication: ${item.publication_status} · Playback: ${item.playback_readiness}`),
       );
+      if (item.history_ledger_status) {
+        outcome.append(node(
+          "p",
+          item.history_ledger_status === "unavailable" ? "state-warning" : "muted-copy",
+          `History ledger: ${item.history_ledger_status}`,
+        ));
+      }
+      if (item.history_ledger_warning) {
+        outcome.append(node("p", "availability-note", item.history_ledger_warning));
+      }
       if (item.failed_condition) {
         const condition = item.failed_condition;
         outcome.append(

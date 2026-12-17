@@ -538,6 +538,31 @@ class BatchProducerTests(unittest.TestCase):
         self.assertIn("plan_hash", plan)
         self.assertEqual(plan["estimated_cost_usd"]["known_lyria_usd"], 0)
 
+    def test_check_story_plan_returns_history_and_production_advisory_groups(self):
+        self.store.import_packages([self.source_package])
+        draft = json.loads(json.dumps(self.adventure))
+        draft["adventure_id"] = "assignment26-variety-draft"
+
+        plan = self.producer.create_plan(
+            draft,
+            {"voice_model": "unsupported legacy spelling"},
+        )
+
+        self.assertTrue(
+            any(
+                "reuses a 4-digit code" in warning
+                for warning in plan["variety_advisories"]
+            )
+        )
+        self.assertTrue(
+            any(
+                "voice_model" in warning
+                for warning in plan["production_preflight_warnings"]
+            )
+        )
+        self.assertTrue(plan["network_free"])
+        self.assertEqual(plan["provider_calls"], 0)
+
     def test_full_length_radio_drama_stage_passes_network_free_preflight(self):
         adventure = json.loads(json.dumps(self.adventure))
         stage = adventure["case"]["stages"][0]
@@ -4847,10 +4872,20 @@ class BatchProducerTests(unittest.TestCase):
                 item for item in history
                 if item["adventure_id"] == "management-history-fixture"
             )
-            self.assertEqual(
-                set(fixture),
-                {"adventure_id", "title", "theme_id", "difficulty", "played", "stages"},
-            )
+            self.assertTrue({
+                "adventure_id",
+                "revision",
+                "title",
+                "theme_id",
+                "difficulty",
+                "imported_at",
+                "played_at",
+                "removed_from_library",
+                "voices",
+                "puzzle_families",
+                "codes_used",
+            } - {"codes_used"} <= set(fixture))
+            self.assertNotIn("codes_used", fixture)
             self.assertNotIn("answer", body.decode("utf-8"))
             status, _ = request(
                 "api/batch-production/jobs/not-a-job/import",
@@ -6005,6 +6040,23 @@ class BatchProducerTests(unittest.TestCase):
         with self.assertRaises(BatchProductionError) as retired_scope:
             self.producer.create_phrase_plan([retired_phrase])
         self.assertEqual(retired_scope.exception.code, "phrase_theme_invalid")
+
+        murdoch_phrase = self._phrase_spec(
+            slug="murdoch-recording",
+            title="Murdoch Recording",
+            phrase_slot="recap_lead_in",
+            theme_scope="murdoch_mysteries",
+            role="character",
+            character_id="william_murdoch",
+            voice_id="Charon",
+            spoken_text="The station house is quiet.",
+        )
+        with self.assertRaises(BatchProductionError) as retired_murdoch_scope:
+            self.producer.create_phrase_plan([murdoch_phrase])
+        self.assertEqual(
+            retired_murdoch_scope.exception.code,
+            "phrase_theme_invalid",
+        )
 
     def test_phrase_batch_execution_is_gated_and_saves_each_item_before_429(self):
         phrases = [

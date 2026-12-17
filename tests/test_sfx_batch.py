@@ -431,15 +431,17 @@ class SoundEffectsBatchTests(unittest.TestCase):
             for theme_id, profile in creative_resources.THEME_PROFILES.items()
             if profile.get("selectable") is True
         }
-        self.assertEqual(len(active_theme_ids), 20)
-        plan = self.producer.create_sfx_plan([
-            self._effect(theme_scope="classic_pirates"),
-        ])
-        self.assertEqual(plan["invalid_count"], 1)
-        self.assertTrue(any(
-            "active canonical theme" in error
-            for error in plan["validation_errors"]
-        ))
+        self.assertEqual(len(active_theme_ids), 19)
+        for theme_id in creative_resources.RETIRED_THEME_IDS:
+            with self.subTest(theme_id=theme_id):
+                plan = self.producer.create_sfx_plan([
+                    self._effect(theme_scope=theme_id),
+                ])
+                self.assertEqual(plan["invalid_count"], 1)
+                self.assertTrue(any(
+                    "active canonical theme" in error
+                    for error in plan["validation_errors"]
+                ))
 
     def test_hot_silent_and_clipped_generated_effects_are_handled_safely(self):
         def save_effect(slug, title, content):

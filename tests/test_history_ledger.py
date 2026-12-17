@@ -1,0 +1,500 @@
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from mystery_phone import creative_resources, history_ledger
+
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+ACTIVE_THEME_ID = next(
+    theme_id
+    for theme_id, profile in creative_resources.THEME_PROFILES.items()
+    if profile.get("selectable") is True
+)
+
+
+def _story(
+    adventure_id,
+    *,
+    revision=1,
+    imported_at="2026-11-30T00:00:00+00:00",
+    theme_id=ACTIVE_THEME_ID,
+    voice_id="Achernar",
+    families=(1, 2, 3),
+    mechanics=("keypad_word", "listening_recall", "witness_contradiction"),
+    codes=("1234", "2345", "3456"),
+    story_format="radio correspondence",
+    twist="none",
+):
+    stages = []
+    for index, family in enumerate(families, start=1):
+        stage = {
+            "stage": index,
+            "answer": codes[index - 1] if index <= len(codes) else "6789",
+            "puzzle_family": family,
+            "puzzle_style": (
+                "sound_or_earlier_detail" if family == 2 else "legacy clue"
+            ),
+        }
+        if index <= len(mechanics) and mechanics[index - 1]:
+            stage["puzzle_mechanic_id"] = mechanics[index - 1]
+        stages.append(stage)
+    return {
+        "adventure_id": adventure_id,
+        "revision": revision,
+        "event_kind": "ordinary",
+        "metadata": {
+            "title": f"Title {adventure_id}",
+            "theme_id": theme_id,
+            "difficulty": 2,
+            "story_dna": {
+                "story_format": story_format,
+                "antagonists": [{"archetype": "false ally", "delivery": "by post"}],
+                "opening_hook": "A message arrives at dusk.",
+                "tone": "measured suspense",
+                "victory_flavour": "a careful reunion",
+                "failure_flavour": "a quiet retreat",
+                "twist": twist,
+            },
+        },
+        "characters": [
+            {
+                "id": "operator",
+                "name": "The Operator",
+                "role": "operator",
+                "voice_id": "Kore",
+            },
+            {
+                "id": "caller",
+                "name": "Mara Vale",
+                "role": "character",
+                "voice_id": voice_id,
+                "voice_effect": "radio",
+            },
+        ],
+        "case": {
+            "character_voice_directions": [
+                {"speaker": "Mara Vale", "voice_effect": "intercom"}
+            ],
+            "stages": stages,
+        },
+    }
+
+
+class HistoryLedgerHelperTests(unittest.TestCase):
+    def test_extracts_voice_effect_pairings_families_codes_and_redaction(self):
+        story = _story(
+            "extract-story",
+            families=(4, 1, 3, 5),
+            mechanics=(
+                "listening_recall",
+                "keypad_word",
+                "witness_contradiction",
+                "keypad_word",
+            ),
+            codes=("0001", "1234", "2345", "3456"),
+            twist="An unexpected second message.",
+        )
+        story["metadata"]["title"] = "Call 1234 at dusk"
+        story["metadata"]["story_dna"]["opening_hook"] = "Dial 1234 at dusk."
+        story["case"]["stages"][0]["puzzle_style"] = "clock_timetable"
+        story["case"]["stages"][3]["puzzle_style"] = "unmapped legacy style"
+        audio_script = {
+            "events": {
+                "stage:1": [
+                    {
+                        "speaker_id": "caller",
+                        "voice_effect": "tannoy",
+                        "text": "A short line.",
+                    }
+                ]
+            }
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story, "2026-11-30T00:00:00+00:00", audio_script=audio_script
+        )
+
+        self.assertEqual(entry["puzzle_families"][:3], [4, 1, 3])
+        self.assertEqual(entry["listening_stages"], [1])
+        self.assertEqual(entry["keypad_word_stages"], [2, 4])
+        self.assertEqual(entry["puzzle_mechanic_ids"], [
+            "listening_recall",
+            "keypad_word",
+            "witness_contradiction",
+            "keypad_word",
+        ])
+        self.assertEqual(entry["codes_used"], ["0001", "1234", "2345", "3456"])
+        self.assertEqual(len(entry["puzzle_families"]), 4)
+        voice = next(item for item in entry["voices"] if item["voice_id"] == "Achernar")
+        self.assertEqual(
+            voice["voice_effects"], ["radio", "intercom", "tannoy"]
+        )
+        self.assertNotIn("Kore", {item["voice_id"] for item in entry["voices"]})
+
+        public = history_ledger.public_entry(entry)
+        self.assertNotIn("codes_used", public)
+        self.assertNotIn("twist", public["story_dna"])
+        self.assertTrue(public["story_dna"]["twist_hidden"])
+        self.assertNotIn("1234", json.dumps(public))
+        brief = history_ledger.build_showrunner_brief(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        self.assertNotIn("1234", brief)
+        self.assertIsNone(
+            history_ledger.entry_from_adventure(
+                {**story, "event_kind": "special"}, "2026-11-30T00:00:00+00:00"
+            )
+        )
+
+    def test_mechanic_family_mapping_and_legacy_fallback_are_deterministic(self):
+        mechanics = (
+            "keypad-word",
+            "sound-pattern",
+            "witness-contradiction",
+            "timeline-constraint-chain",
+            "spatial-reasoning",
+            "object-relation-match",
+            "numeric-pattern",
+            "cross-stage-deduction",
+            "theme-special",
+            "survival-logic",
+            "folklore-mystery-lore",
+        )
+        story = _story(
+            "family-map-story",
+            families=tuple(range(1, 12)),
+            mechanics=mechanics,
+            codes=tuple(f"{index:04d}" for index in range(1, 12)),
+        )
+        for stage in story["case"]["stages"]:
+            stage.pop("puzzle_family")
+
+        first = history_ledger.entry_from_adventure(
+            story, "2026-11-30T00:00:00+00:00"
+        )
+        second = history_ledger.entry_from_adventure(
+            story, "2026-11-30T00:00:00+00:00"
+        )
+        self.assertEqual(first["puzzle_families"], list(range(1, 12)))
+        self.assertEqual(first["puzzle_families"], second["puzzle_families"])
+
+        legacy = _story(
+            "legacy-style-story",
+            families=(1,),
+            mechanics=("",),
+            codes=("2468",),
+        )
+        legacy["case"]["stages"][0].pop("puzzle_family")
+        legacy["case"]["stages"][0]["puzzle_style"] = "unmapped legacy style"
+        legacy_first = history_ledger.entry_from_adventure(
+            legacy, "2026-11-30T00:00:00+00:00"
+        )
+        legacy_second = history_ledger.entry_from_adventure(
+            legacy, "2026-11-30T00:00:00+00:00"
+        )
+        self.assertEqual(
+            legacy_first["puzzle_families"],
+            legacy_second["puzzle_families"],
+        )
+        self.assertEqual(len(legacy_first["puzzle_families"]), 1)
+
+    def test_showrunner_brief_has_bounded_windows_and_no_answer_values(self):
+        profile_ids = [
+            theme_id
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if profile.get("selectable") is True
+        ]
+        entries = []
+        for index in range(10):
+            story = _story(
+                f"recent-{index}",
+                theme_id=profile_ids[0],
+                story_format=f"recent format {index}",
+                twist="unplayed turn" if index == 0 else "none",
+                codes=(f"{1000 + index:04d}", "2345", "3456"),
+            )
+            entries.append(
+                history_ledger.entry_from_adventure(
+                    story,
+                    (NOW - timedelta(days=index + 1)).isoformat(),
+                )
+            )
+        played = _story(
+            "played-story",
+            theme_id=profile_ids[0],
+            story_format="played format",
+            twist="revealed turn",
+            codes=("9876", "8765", "7654"),
+        )
+        entries.append(
+            history_ledger.entry_from_adventure(
+                played,
+                (NOW - timedelta(days=2)).isoformat(),
+                played_at=(NOW - timedelta(days=2)).isoformat(),
+            )
+        )
+        old_story = _story(
+            "old-story",
+            theme_id=profile_ids[0],
+            story_format="old archival format",
+            imported_at=(NOW - timedelta(days=200)).isoformat(),
+        )
+        entries.append(
+            history_ledger.entry_from_adventure(
+                old_story,
+                (NOW - timedelta(days=200)).isoformat(),
+            )
+        )
+
+        brief = history_ledger.build_showrunner_brief(
+            entries,
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        recent_window = brief.split("3. Recent Cool-Down Window\n", 1)[1].split(
+            "\n4. Medium Window", 1
+        )[0]
+        medium_window = brief.split("4. Medium Window", 1)[1].split(
+            "\n5. Same-Theme", 1
+        )[0]
+        scoreboard = brief.split("2. All-Time Active Theme", 1)[0]
+        theme_tally = brief.split("2. All-Time Active Theme", 1)[1].split(
+            "\n3. Recent", 1
+        )[0]
+
+        self.assertEqual(brief.count("1. All-Time 29-Voice Usage Scoreboard"), 1)
+        self.assertEqual(
+            sum(f"- {voice}:" in scoreboard for voice in history_ledger.VOICE_ROSTER),
+            29,
+        )
+        self.assertEqual(
+            sum(
+                line.startswith("- ")
+                for line in theme_tally.splitlines()
+                if "Family " not in line
+            ),
+            19,
+        )
+        self.assertIn("— no stories yet", theme_tally)
+        self.assertIn("OVERDUE", theme_tally)
+        self.assertEqual(recent_window.count("- format="), 8)
+        self.assertIn("hidden (unplayed)", recent_window)
+        self.assertIn("revealed turn", recent_window)
+        self.assertNotIn("old archival format", recent_window)
+        self.assertIn("old archival format", brief.split("5. Same-Theme", 1)[1])
+        self.assertNotIn("archival", medium_window)
+        for code in ("1000", "1001", "9876", "8765"):
+            self.assertNotIn(code, brief)
+
+    def test_variety_advisories_cover_recent_overlap_and_all_time_codes(self):
+        entries = []
+        for index in range(3):
+            story = _story(
+                f"recent-prior-{index}",
+                imported_at=(NOW - timedelta(days=index + 1)).isoformat(),
+            )
+            entries.append(
+                history_ledger.entry_from_adventure(
+                    story, (NOW - timedelta(days=index + 1)).isoformat()
+                )
+            )
+        old_story = _story(
+            "old-prior",
+            imported_at=(NOW - timedelta(days=200)).isoformat(),
+            families=(5,),
+            mechanics=("layout",),
+            codes=("4444",),
+        )
+        entries.append(
+            history_ledger.entry_from_adventure(
+                old_story, (NOW - timedelta(days=200)).isoformat()
+            )
+        )
+        same_adventure = _story(
+            "draft-story",
+            imported_at=(NOW - timedelta(days=1)).isoformat(),
+            families=(6,),
+            mechanics=("gauge",),
+            codes=("9999",),
+        )
+        entries.append(
+            history_ledger.entry_from_adventure(
+                same_adventure, (NOW - timedelta(days=1)).isoformat()
+            )
+        )
+        draft = _story(
+            "draft-story",
+            families=(1, 2, 3, 4, 5),
+            mechanics=(
+                "keypad_word",
+                "listening_recall",
+                "witness_contradiction",
+                "clock",
+                "layout",
+            ),
+            codes=("1234", "2345", "3456", "4444", "9999"),
+        )
+
+        advisories, collisions = history_ledger.variety_advisories(
+            draft, entries, now=NOW
+        )
+
+        combined = "\n".join(advisories + collisions)
+        self.assertIn("Overused recent voices", combined)
+        self.assertIn("least-used voices", combined)
+        self.assertIn("Mechanic overlap", combined)
+        self.assertIn("Puzzle-family overlap", combined)
+        self.assertIn("Repeated story format", combined)
+        self.assertIn("Repeated listening-stage slot", combined)
+        self.assertIn("Stage 2 reuses a 4-digit code", combined)
+        self.assertIn("Stage 4 reuses a 4-digit code", combined)
+        self.assertNotIn("Stage 5 reuses a 4-digit code", combined)
+        self.assertNotIn("4444", combined)
+        self.assertNotIn("1234", combined)
+
+        special = {**draft, "event_kind": "special"}
+        special_advisories, special_collisions = history_ledger.variety_advisories(
+            special, entries, now=NOW
+        )
+        self.assertEqual(special_advisories, [])
+        self.assertTrue(special_collisions)
+        self.assertTrue(all("Stage " in warning for warning in special_collisions))
+        self.assertIsNone(
+            history_ledger.entry_from_adventure(
+                special, (NOW - timedelta(days=1)).isoformat()
+            )
+        )
+
+    def test_production_preflight_warns_without_spoiler_content(self):
+        class FakeLibrary:
+            assets = {
+                "archive.piano": {
+                    "id": "archive.piano",
+                    "category": "ambience",
+                    "title": "Soft piano",
+                },
+                "archive.music": {
+                    "id": "archive.music",
+                    "category": "music",
+                    "title": "Archive recording",
+                },
+                "archive.rain": {
+                    "id": "archive.rain",
+                    "category": "ambience",
+                    "title": "Rain against a window",
+                    "tags": ["weather"],
+                },
+                "archive.fire": {
+                    "id": "archive.fire",
+                    "category": "ambience",
+                    "title": "A distant fireplace",
+                },
+            }
+
+            def get_asset(self, asset_id):
+                return self.assets.get(asset_id)
+
+        adventure = _story("preflight-story")
+        adventure["voice_model"] = "deprecated"
+        adventure["characters"][1]["voice_model"] = "deprecated"
+        adventure["metadata"]["story_dna"]["story_format"] = "open-ended format"
+        adventure["case"]["stages"][0]["puzzle_family"] = 2
+        production = {
+            "voice_model": "deprecated",
+            "unsupported_test_key": True,
+            "music_cues": [{"event_id": "stage:1"}],
+            "music_gain_db": -14.0,
+            "sfx_cues": [
+                {
+                    "event_id": "stage:1",
+                    "asset_id": "archive.piano",
+                    "loop": False,
+                },
+                {
+                    "event_id": "stage:2",
+                    "asset_id": "archive.rain",
+                    "loop": False,
+                },
+                {
+                    "event_id": "ending:success",
+                    "asset_id": "archive.fire",
+                    "loop": True,
+                },
+            ],
+            "audio_script": {
+                "schema_version": 1,
+                "events": {
+                    "stage:1": [
+                        {"speaker_id": "Mara Vale", "text": "A" * 100},
+                        {"speaker_id": "operator", "text": "B" * 100},
+                    ],
+                    "replay:1": [
+                        {"speaker_id": "Mara Vale", "text": "C" * 50},
+                    ],
+                    "stage:2": [
+                        {"speaker_id": "Mara Vale", "text": "A longer scene."},
+                    ],
+                    "replay:2": [
+                        {"speaker_id": "Mara Vale", "text": "A shorter replay."},
+                    ],
+                },
+            },
+        }
+
+        warnings = history_ledger.production_preflight_warnings(
+            adventure, production, FakeLibrary()
+        )
+        joined = "\n".join(warnings)
+
+        unknown_key_warning = next(
+            item for item in warnings if "Unrecognised production keys" in item
+        )
+        self.assertIn("unsupported_test_key", unknown_key_warning)
+        self.assertNotIn("music_gain_db", unknown_key_warning)
+        self.assertEqual(
+            sum("Found the unsupported key 'voice_model'" in item for item in warnings),
+            1,
+        )
+        self.assertTrue(any("use 'tts_model'" in item for item in warnings))
+        self.assertEqual(sum("combines generated music" in item for item in warnings), 1)
+        self.assertEqual(sum("Background ambience" in item for item in warnings), 2)
+        self.assertTrue(any("Replay 1 contains less than 65%" in item for item in warnings))
+        self.assertTrue(any("Replay 1 reduces a multi-speaker" in item for item in warnings))
+        self.assertNotIn("Replay 2", joined)
+        self.assertNotIn("story_dna", joined)
+        self.assertNotIn("puzzle_family", joined)
+        self.assertNotIn("A" * 100, joined)
+
+        environmental_only = history_ledger.production_preflight_warnings(
+            adventure,
+            {
+                "music_cues": [{"event_id": "stage:2"}],
+                "sfx_cues": [
+                    {"event_id": "stage:2", "asset_id": "archive.rain"}
+                ],
+            },
+            FakeLibrary(),
+        )
+        self.assertFalse(
+            any("combines generated music" in item for item in environmental_only)
+        )
+        category_music = history_ledger.production_preflight_warnings(
+            adventure,
+            {
+                "music_cues": [{"event_id": "stage:1"}],
+                "sfx_cues": [
+                    {"event_id": "stage:1", "asset_id": "archive.music"}
+                ],
+            },
+            FakeLibrary(),
+        )
+        self.assertTrue(
+            any("combines generated music" in item for item in category_music)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

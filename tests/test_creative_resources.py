@@ -93,7 +93,7 @@ class CreativeResourceTests(unittest.TestCase):
             for theme_id, profile in creative_resources.THEME_PROFILES.items()
             if profile["selectable"]
         }
-        self.assertEqual(len(active_theme_ids), 20)
+        self.assertEqual(len(active_theme_ids), 19)
         self.assertEqual(
             set(creative_resources.RETIRED_THEME_IDS),
             {
@@ -102,6 +102,7 @@ class CreativeResourceTests(unittest.TestCase):
                 "league_of_gentlemen_psychoville",
                 "haunted_seaside_pier",
                 "murder_on_midnight_crossing",
+                "murdoch_mysteries",
             },
         )
         self.assertEqual(
@@ -216,7 +217,7 @@ class CreativeResourceTests(unittest.TestCase):
             "0000", "0001", "0101", "0202", "0303",
             "0404", "0505", "9999", *engine.EASTER_EGGS,
         }
-        self.assertEqual(len(all_selectable_codes), 105)
+        self.assertEqual(len(all_selectable_codes), 100)
         self.assertFalse(all_selectable_codes & system_and_easter_egg_codes)
         self.assertTrue(all(
             re.fullmatch(r"\d{4}", code)
@@ -330,6 +331,13 @@ class CreativeResourceTests(unittest.TestCase):
                     theme_code,
                     interpretation_id=interpretation_id,
                     rng=random.Random(2102),
+                    allow_retired=(
+                        theme_code
+                        in {
+                            creative_resources.THEME_PROFILES[theme_id]["dial_code"]
+                            for theme_id in creative_resources.RETIRED_THEME_IDS
+                        }
+                    ),
                 )
                 self.assertEqual(context["character_ids"][0], character_id)
         standalone = creative_resources.select_theme_context(
@@ -489,7 +497,7 @@ class CreativeResourceTests(unittest.TestCase):
         self.assertIn("Canadian English", creative_resources.CHARACTER_PROFILES["william_murdoch"]["accent"])
 
         context = creative_resources.select_theme_context(
-            "32", villain_name="James Gillies"
+            "32", villain_name="James Gillies", allow_retired=True
         )
         case = {
             "supporting_characters": ["James Gillies"],
@@ -737,7 +745,7 @@ class CreativeResourceTests(unittest.TestCase):
 
     def test_authoritative_direction_replaces_stale_history_but_keeps_compatible_voice(self):
         context = creative_resources.select_theme_context(
-            "32", interpretation_id="murdoch_early"
+            "32", interpretation_id="murdoch_early", allow_retired=True
         )
         character = creative_resources.character_profile_for_speaker(
             "William Murdoch", context
