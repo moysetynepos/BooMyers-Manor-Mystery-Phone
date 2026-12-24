@@ -1411,6 +1411,171 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         with urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read())
 
+    def test_owner_directly_starts_published_christmas_without_arming_or_answer_flow(self):
+        tutorial_id = "operator_welcome_tutorial_2026"
+        tutorial = self.store.import_packages([
+            build_fixture_package(
+                self.root / "completed-tutorial.zip",
+                adventure_id=tutorial_id,
+            )
+        ])[0]
+        self.assertTrue(engine.start_prepared_adventure(tutorial_id))
+        completed = engine.load_state()
+        completed["active"] = False
+        completed["terminal_outcome"] = "success"
+        completed["terminal_completed_at"] = datetime.now(timezone.utc).isoformat()
+        engine.save_state(completed)
+        self.assertEqual(engine.load_state()["prepared_adventure_id"], tutorial_id)
+
+        christmas_id = "christmas_eve_2026_save_santa"
+        christmas = self._import_unpublished_christmas_special(christmas_id)
+        self.store.publish_christmas_special(
+            christmas_id,
+            christmas["revision"],
+            confirm=True,
+            options={},
+            gameplay_state=engine.load_state(),
+            transport="home_assistant",
+            mobile_transport_ready=False,
+        )
+        options = {
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+            "dashboard_telephone_delivery_enabled": False,
+        }
+        server, base_url, ingress_path, journal = self._start_mobile_ingress(
+            options
+        )
+        application = server.mobile_application
+        pending = application.reserve_visual_delivery({
+            "action": "start",
+            "action_id": "e" * 32,
+            "state_version": application.state()["state_version"],
+            "destination": "home_assistant",
+            "adventure_id": FIXTURE_ID,
+            "revision": self.revision,
+            "screen_owner_id": "0" * 32,
+        })["delivery"]
+        journal.claim_visual_delivery(
+            pending["delivery_id"], pending["attempt_id"]
+        )
+        self.assertEqual(
+            journal.get(pending["delivery_id"])["status"],
+            "answer_claimed",
+        )
+
+        _, result = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/christmas/start-direct",
+            method="POST",
+            owner=True,
+            body={"adventure_id": christmas_id},
+        )
+
+        active = engine.load_state()
+        self.assertEqual(active["prepared_adventure_id"], christmas_id)
+        self.assertEqual(active["prepared_revision"], christmas["revision"])
+        self.assertTrue(active["active"])
+        self.assertEqual(active["lives_left"], 5)
+        self.assertEqual(result["state"]["active_adventure"]["status"], "active")
+        self.assertEqual(result["state"]["active_adventure"]["lives_left"], 5)
+        self.assertEqual(journal.get(pending["delivery_id"])["status"], "cancelled")
+        readiness = self.store.inspect_christmas_readiness(
+            christmas_id,
+            christmas["revision"],
+            options={},
+            gameplay_state=active,
+            transport="home_assistant",
+            mobile_transport_ready=False,
+        )
+        self.assertTrue(readiness["checks"]["published_enabled"])
+        self.assertFalse(readiness["checks"]["transport_safety_ready"])
+        self.assertFalse(readiness["armed"])
+        self.assertIsInstance(result["audio_url"], str)
+        audio_request = Request(
+            base_url + ingress_path + "/" + result["audio_url"],
+            headers={
+                "X-Ingress-Path": ingress_path,
+                "X-Remote-User-Name": "owner-account",
+            },
+        )
+        with urlopen(audio_request, timeout=10) as response:
+            with wave.open(io.BytesIO(response.read()), "rb") as audio:
+                self.assertGreater(audio.getnframes(), 0)
+        self.assertEqual(self.provider_calls, [])
+
+    def test_christmas_direct_start_is_owner_only_and_blocked_by_guest_lockdown(self):
+        christmas_id = "christmas_eve_owner_auth_test"
+        christmas = self._import_unpublished_christmas_special(christmas_id)
+        self.store.publish_christmas_special(
+            christmas_id,
+            christmas["revision"],
+            confirm=True,
+            options={},
+            gameplay_state=engine.load_state(),
+            transport="home_assistant",
+            mobile_transport_ready=False,
+        )
+        server, base_url, ingress_path, _ = self._start_mobile_ingress({
+            "audio_library_management_enabled": True,
+            "owner_ha_usernames": ["owner-account"],
+        })
+        request_body = {
+            "adventure_id": christmas_id,
+            "revision": christmas["revision"],
+        }
+        with self.assertRaises(HTTPError) as non_owner:
+            self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/christmas/start-direct",
+                method="POST",
+                body=request_body,
+            )
+        self.assertEqual(non_owner.exception.code, 403)
+        _, guest_state = self._mobile_api_request(
+            base_url,
+            ingress_path,
+            "/api/boomyers/state",
+        )
+        self.assertFalse(guest_state["owner_controls_available"])
+
+        self.assertTrue(engine.start_prepared_adventure(FIXTURE_ID))
+        with self.assertRaises(HTTPError) as active_game:
+            self._mobile_api_request(
+                base_url,
+                ingress_path,
+                "/api/boomyers/christmas/start-direct",
+                method="POST",
+                owner=True,
+                body=request_body,
+            )
+        self.assertEqual(active_game.exception.code, 409)
+        self.assertEqual(
+            json.loads(active_game.exception.read())["code"],
+            "active_adventure_conflict",
+        )
+        self.assertEqual(
+            engine.load_state()["prepared_adventure_id"], FIXTURE_ID
+        )
+
+        server.special_event_lock.activate("Private call")
+        for owner in (False, True):
+            with self.assertRaises(HTTPError) as locked:
+                self._mobile_api_request(
+                    base_url,
+                    ingress_path,
+                    "/api/boomyers/christmas/start-direct",
+                    method="POST",
+                    body=request_body,
+                    owner=owner,
+                )
+            self.assertEqual(locked.exception.code, 403)
+        self.assertEqual(
+            engine.load_state()["prepared_adventure_id"], FIXTURE_ID
+        )
+
     def test_guest_lockdown_decline_cancels_only_matching_notification(self):
         options = {
             "audio_library_management_enabled": True,

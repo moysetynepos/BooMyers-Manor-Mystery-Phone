@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.54
+
+- Let owners start an explicitly published Christmas special directly in The
+  Telephone, without the incoming-call flow.
+
 ## 0.1.53
 
 - Keep Home Assistant Christmas readiness available while its own special call

@@ -1851,6 +1851,7 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             "/api/boomyers/special-events",
             "/api/boomyers/special-events/activate",
             "/api/boomyers/special-events/deactivate",
+            "/api/boomyers/christmas/start-direct",
         }
         if special_events_path and not lock_state["active"]:
             if not self._owner_authorized:
@@ -3392,6 +3393,15 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     200,
                     application.publish_christmas_special(body),
                 )
+            if path == "/api/boomyers/christmas/start-direct":
+                body = self._json_body()
+                result = application.start_published_christmas_direct(body)
+                if isinstance(result.get("state"), dict):
+                    result["state"]["owner_controls_available"] = (
+                        self._owner_authorized
+                        and not self._guest_lock_state["active"]
+                    )
+                return self._send_json(200, result)
             if path == "/api/boomyers/christmas/rehearse":
                 body = self._json_body()
                 return self._send_json(
