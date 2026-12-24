@@ -19,7 +19,13 @@ import wave
 import zipfile
 
 if __package__:
-    from . import audio_collections, audio_library, audio_mixer, prepared_adventures
+    from . import (
+        audio_collections,
+        audio_library,
+        audio_mixer,
+        history_ledger,
+        prepared_adventures,
+    )
     from .provider_audio import (
         AudioProviderClient,
         BillingUncertainTimeoutError,
@@ -35,6 +41,7 @@ else:
     import audio_collections
     import audio_library
     import audio_mixer
+    import history_ledger
     import prepared_adventures
     from provider_audio import (
         AudioProviderClient,
@@ -1968,6 +1975,13 @@ class BatchProducer:
                 "production_script_invalid",
                 "Production instructions must be a JSON object.",
             )
+        preflight_source = copy.deepcopy(source)
+        source.pop("voice_model", None)
+        characters_for_validation = source.get("characters")
+        if isinstance(characters_for_validation, list):
+            for character in characters_for_validation:
+                if isinstance(character, dict):
+                    character.pop("voice_model", None)
         character_tts_model, operator_tts_model = self._selected_tts_models(
             production
         )
@@ -2552,6 +2566,7 @@ class BatchProducer:
                 "duck_db",
                 "essential",
                 "speech_overlap_behavior",
+                "loop",
             }:
                 raise BatchProductionError(
                     "sfx_cues_invalid",
@@ -2563,14 +2578,18 @@ class BatchProducer:
             gain = cue.get("gain_db", -10.0)
             duck_db = cue.get("duck_db", -8.0)
             essential = cue.get("essential", False)
+            loop = cue.get("loop", False)
             overlap_behavior = cue.get(
                 "speech_overlap_behavior",
                 "between_dialogue_only",
             )
-            if "essential" in cue and type(essential) is not bool:
+            if (
+                ("essential" in cue and type(essential) is not bool)
+                or ("loop" in cue and type(loop) is not bool)
+            ):
                 raise BatchProductionError(
                     "sfx_cues_invalid",
-                    "Timed sound-effect essential flags must be true or false.",
+                    "Timed sound-effect essential and loop flags must be true or false.",
                 )
             if (
                 not isinstance(event_id, str)
@@ -2632,6 +2651,7 @@ class BatchProducer:
                 "gain_db": float(gain),
                 "duck_db": float(duck_db),
                 "essential": essential,
+                "loop": loop,
                 "speech_overlap_behavior": overlap_behavior,
             })
         production["sfx_cues"] = normalized_sfx_cues
@@ -3038,6 +3058,33 @@ class BatchProducer:
         complete_cost_estimate = (
             None if tts_price_unknown else round(music_cost + estimated_tts_cost, 4)
         )
+        history_entries = []
+        history_lookup_warning = None
+        if self.store is not None and callable(
+            getattr(self.store, "history_entries_for_preflight", None)
+        ):
+            try:
+                history_entries = self.store.history_entries_for_preflight()
+            except (OSError, RuntimeError, ValueError) as error:
+                history_lookup_warning = type(error).__name__
+        variety_warnings, code_collision_warnings = (
+            history_ledger.variety_advisories(
+                source,
+                history_entries,
+                audio_script=production.get("audio_script"),
+            )
+        )
+        variety_warnings.extend(code_collision_warnings)
+        preflight_warnings = history_ledger.production_preflight_warnings(
+            preflight_source,
+            production,
+            self.library,
+        )
+        if history_lookup_warning:
+            variety_warnings.append(
+                "The local history ledger could not be checked for variety or code collisions. "
+                "Refresh History after storage is healthy and check this draft again."
+            )
         descriptor = {
             "adventure": source,
             "production": production,
@@ -3062,6 +3109,8 @@ class BatchProducer:
                 "total_usd": complete_cost_estimate,
             },
             "warnings": warnings,
+            "variety_advisories": variety_warnings,
+            "production_preflight_warnings": preflight_warnings,
         }
         plan_hash = _sha256(_canonical_json(descriptor))
         plan_path = self.plans_root / f"{plan_hash}.json"
@@ -3092,6 +3141,8 @@ class BatchProducer:
                 "total_usd": complete_cost_estimate,
             },
             "warnings": warnings,
+            "variety_advisories": variety_warnings,
+            "production_preflight_warnings": preflight_warnings,
             "special_event": source["event_kind"] == "special",
             "initial_state": False,
             "provider_calls": 0,
@@ -9016,6 +9067,7 @@ class BatchProducer:
                 "essential": cue.get("essential") is True,
                 "start_seconds": cue.get("start_seconds", 0.0),
                 "duration_seconds": cue.get("duration_seconds"),
+                "loop": cue.get("loop", False),
                 "gain_db": cue.get("gain_db", -10.0),
                 "duck_db": cue.get("duck_db", -8.0),
                 "speech_overlap_behavior": cue.get(

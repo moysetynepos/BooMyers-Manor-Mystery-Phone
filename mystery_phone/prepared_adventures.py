@@ -725,6 +725,27 @@ def _validate_case(adventure, adventure_id, revision):
             revision=revision,
             affected_file="adventure.json",
         )
+    stages = case.get("stages")
+    if isinstance(stages, list):
+        for index, stage in enumerate(stages, start=1):
+            if (
+                isinstance(stage, dict)
+                and "puzzle_family" in stage
+                and (
+                    type(stage["puzzle_family"]) is not int
+                    or not 1 <= stage["puzzle_family"] <= 11
+                )
+            ):
+                raise PreparedAdventureError(
+                    "puzzle_family_invalid",
+                    "A puzzle family must be an integer from 1 through 11.",
+                    field=f"case.stages[{index}].puzzle_family",
+                    expected="integer 1 through 11",
+                    actual="invalid puzzle family",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
     voice_directions = case.get("character_voice_directions", [])
     for index, direction in enumerate(
         voice_directions if isinstance(voice_directions, list) else [],
@@ -1009,6 +1030,75 @@ def _validate_metadata(adventure):
             revision=revision,
             affected_file="adventure.json",
         )
+    story_dna = metadata.get("story_dna")
+    if story_dna is not None:
+        allowed_story_dna = {
+            "story_format",
+            "antagonists",
+            "opening_hook",
+            "tone",
+            "victory_flavour",
+            "failure_flavour",
+            "twist",
+        }
+        if not isinstance(story_dna, dict) or set(story_dna) - allowed_story_dna:
+            raise PreparedAdventureError(
+                "story_dna_invalid",
+                "Optional story DNA must be an object containing supported descriptive fields.",
+                field="metadata.story_dna",
+                expected="freeform story DNA fields only",
+                actual="invalid object or unknown field",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        for field in (
+            "story_format",
+            "opening_hook",
+            "tone",
+            "victory_flavour",
+            "failure_flavour",
+            "twist",
+        ):
+            if field in story_dna and (
+                not isinstance(story_dna[field], str)
+                or len(story_dna[field]) > 120
+            ):
+                raise PreparedAdventureError(
+                    "story_dna_invalid",
+                    "Optional story DNA text must be at most 120 characters.",
+                    field=f"metadata.story_dna.{field}",
+                    expected="freeform string up to 120 characters",
+                    actual="invalid or overlong text",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file="adventure.json",
+                )
+        antagonists = story_dna.get("antagonists")
+        if antagonists is not None and (
+            not isinstance(antagonists, list)
+            or not 1 <= len(antagonists) <= 3
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"archetype", "delivery"}
+                or any(
+                    not isinstance(item.get(field), str)
+                    or len(item[field]) > 120
+                    for field in ("archetype", "delivery")
+                )
+                for item in antagonists
+            )
+        ):
+            raise PreparedAdventureError(
+                "story_dna_invalid",
+                "Story DNA antagonists must contain one to three descriptive archetype and delivery pairs.",
+                field="metadata.story_dna.antagonists",
+                expected="1 to 3 objects with freeform archetype and delivery strings",
+                actual="invalid antagonist list",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
     if (
         not isinstance(metadata["title"], str)
         or not metadata["title"].strip()
@@ -1711,6 +1801,7 @@ class PreparedAdventureStore:
         self.root = Path(root)
         self.registry_path = self.root / "registry.json"
         self.lock_path = self.root / ".registry.lock"
+        self.history_ledger_path = self.root.parent / "adventure_history_ledger.json"
         self.shared_asset_resolver = shared_asset_resolver
         self._thread_lock = threading.RLock()
 
@@ -1765,6 +1856,456 @@ class PreparedAdventureStore:
                     unlock()
             finally:
                 os.close(descriptor)
+
+    @staticmethod
+    def _history_module():
+        try:
+            from . import history_ledger
+        except ImportError:
+            import history_ledger
+        return history_ledger
+
+    def _read_history_ledger(self):
+        try:
+            self.history_ledger_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise PreparedAdventureError(
+                "history_ledger_unreadable",
+                "The local adventure history ledger could not be inspected.",
+                affected_file=self.history_ledger_path.name,
+                expected="inspectable local history ledger",
+                actual=type(error).__name__,
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the ledger and support report, then restore readable local storage.",
+            ) from error
+        else:
+            if _is_link_or_reparse_point(self.history_ledger_path):
+                raise PreparedAdventureError(
+                    "history_ledger_unsafe",
+                    "The local adventure history ledger is a link or reparse point.",
+                    affected_file=self.history_ledger_path.name,
+                    expected="a regular local ledger file",
+                    actual="link or reparse point",
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Preserve the ledger target and support report; restore a regular local ledger file.",
+                )
+        try:
+            content = self.history_ledger_path.read_bytes()
+        except FileNotFoundError:
+            return {"version": 1, "entries": {}, "dismissed_entries": []}
+        except OSError as error:
+            raise PreparedAdventureError(
+                "history_ledger_unreadable",
+                "The local adventure history ledger could not be read.",
+                affected_file=self.history_ledger_path.name,
+                expected="readable local history ledger",
+                actual=type(error).__name__,
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the ledger and support report, then restore readable local storage.",
+            ) from error
+        try:
+            ledger = _strict_json(content, field=self.history_ledger_path.name)
+        except PreparedAdventureError as error:
+            raise PreparedAdventureError(
+                "history_ledger_corrupt",
+                "The local adventure history ledger is corrupt; no empty ledger was substituted.",
+                affected_file=self.history_ledger_path.name,
+                expected="history ledger version 1 with validated metadata",
+                actual="invalid JSON",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the file and support report; restore the ledger from a known-good backup.",
+            ) from error
+        if (
+            not isinstance(ledger, dict)
+            or set(ledger) != {"version", "entries", "dismissed_entries"}
+            or ledger.get("version") != 1
+            or not isinstance(ledger.get("entries"), dict)
+            or not isinstance(ledger.get("dismissed_entries"), list)
+        ):
+            raise PreparedAdventureError(
+                "history_ledger_unsupported",
+                "The local adventure history ledger format is unsupported.",
+                affected_file=self.history_ledger_path.name,
+                expected="history ledger version 1",
+                actual="invalid or unsupported format",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the file and support report; upgrade from a compatible ledger version.",
+            )
+        history = self._history_module()
+        required_entry_fields = {
+            "adventure_id",
+            "revision",
+            "title",
+            "theme_id",
+            "difficulty",
+            "imported_at",
+            "played_at",
+            "removed_from_library",
+            "removed_at",
+            "voices",
+            "puzzle_mechanic_ids",
+            "puzzle_families",
+            "listening_stages",
+            "keypad_word_stages",
+            "codes_used",
+            "story_dna",
+        }
+        for adventure_id, entry in ledger["entries"].items():
+            if (
+                not isinstance(adventure_id, str)
+                or not ID_PATTERN.fullmatch(adventure_id)
+                or not isinstance(entry, dict)
+                or set(entry) != required_entry_fields
+                or entry.get("adventure_id") != adventure_id
+                or type(entry.get("revision")) is not int
+                or entry["revision"] < 1
+                or not isinstance(entry.get("title"), str)
+                or not isinstance(entry.get("theme_id"), str)
+                or type(entry.get("difficulty")) is not int
+                or not 1 <= entry["difficulty"] <= 5
+                or not isinstance(entry.get("imported_at"), str)
+                or (
+                    entry.get("played_at") is not None
+                    and not isinstance(entry["played_at"], str)
+                )
+                or type(entry.get("removed_from_library")) is not bool
+                or (
+                    entry.get("removed_at") is not None
+                    and not isinstance(entry["removed_at"], str)
+                )
+                or not isinstance(entry.get("voices"), list)
+                or any(
+                    not isinstance(voice, dict)
+                    or set(voice) != {"voice_id", "voice_effects"}
+                    or not isinstance(voice.get("voice_id"), str)
+                    or voice["voice_id"] == "Kore"
+                    or not isinstance(voice.get("voice_effects"), list)
+                    or any(
+                        effect not in VOICE_EFFECTS
+                        for effect in voice["voice_effects"]
+                    )
+                    for voice in entry["voices"]
+                )
+                or not isinstance(entry.get("puzzle_mechanic_ids"), list)
+                or any(
+                    not isinstance(value, str)
+                    for value in entry["puzzle_mechanic_ids"]
+                )
+                or not isinstance(entry.get("puzzle_families"), list)
+                or any(
+                    type(value) is not int or not 1 <= value <= 11
+                    for value in entry["puzzle_families"]
+                )
+                or not isinstance(entry.get("listening_stages"), list)
+                or not isinstance(entry.get("keypad_word_stages"), list)
+                or any(
+                    type(value) is not int or value < 1
+                    for value in (
+                        entry["listening_stages"] + entry["keypad_word_stages"]
+                    )
+                )
+                or not isinstance(entry.get("codes_used"), list)
+                or any(
+                    not isinstance(code, str)
+                    or not re.fullmatch(r"[0-9]{4}", code)
+                    for code in entry["codes_used"]
+                )
+                or (
+                    entry.get("story_dna") is not None
+                    and not isinstance(entry.get("story_dna"), dict)
+                )
+            ):
+                raise PreparedAdventureError(
+                    "history_ledger_corrupt",
+                    "The local adventure history ledger contains invalid entry metadata.",
+                    adventure_id=adventure_id if isinstance(adventure_id, str) else None,
+                    affected_file=self.history_ledger_path.name,
+                    expected="typed, spoiler-safe ordinary adventure entries",
+                    actual="invalid entry metadata",
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Preserve the ledger and support report; restore valid metadata from a backup.",
+                )
+        dismissed = set()
+        for item in ledger["dismissed_entries"]:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"adventure_id", "revision"}
+                or not isinstance(item.get("adventure_id"), str)
+                or not ID_PATTERN.fullmatch(item["adventure_id"])
+                or type(item.get("revision")) is not int
+                or item["revision"] < 1
+            ):
+                raise PreparedAdventureError(
+                    "history_ledger_corrupt",
+                    "The local adventure history ledger contains an invalid removal marker.",
+                    affected_file=self.history_ledger_path.name,
+                    expected="dismissed adventure ID and revision pairs",
+                    actual="invalid removal marker",
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Preserve the ledger and support report; restore valid metadata from a backup.",
+                )
+            identity = (item["adventure_id"], item["revision"])
+            if identity in dismissed:
+                raise PreparedAdventureError(
+                    "history_ledger_corrupt",
+                    "The local adventure history ledger contains duplicate removal markers.",
+                    affected_file=self.history_ledger_path.name,
+                    expected="unique dismissed adventure revisions",
+                    actual="duplicate removal marker",
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Preserve the ledger and support report; restore valid metadata from a backup.",
+                )
+            dismissed.add(identity)
+        return ledger
+
+    def _write_history_ledger(self, ledger):
+        content = json.dumps(
+            ledger,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _write_atomic(self.history_ledger_path, content)
+
+    def _installed_history_script(self, revision_root, manifest):
+        name = "sources/audio_script.json"
+        expected = manifest.get("files", {}).get(name)
+        if not isinstance(expected, str):
+            return None
+        try:
+            content = (revision_root / name).read_bytes()
+        except OSError as error:
+            raise PreparedAdventureError(
+                "history_source_unreadable",
+                "An installed authored audio script could not be read for history metadata.",
+                affected_file=name,
+                expected="readable validated script metadata",
+                actual=type(error).__name__,
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the package and report; restore its validated source file before retrying.",
+            ) from error
+        if not hmac.compare_digest(hashlib.sha256(content).hexdigest(), expected):
+            raise PreparedAdventureError(
+                "history_source_hash_mismatch",
+                "An installed authored audio script no longer matches its package manifest.",
+                affected_file=name,
+                expected="registered SHA-256",
+                actual="hash mismatch",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Restore the exact validated package source from backup.",
+            )
+        return _strict_json(content, field=name)
+
+    def _ensure_history_ledger_unlocked(self, registry=None):
+        history = self._history_module()
+        ledger = self._read_history_ledger()
+        missing_file = not self.history_ledger_path.exists()
+        registry = registry if registry is not None else self._read_registry()
+        dismissed = {
+            (item["adventure_id"], item["revision"])
+            for item in ledger["dismissed_entries"]
+        }
+        changed = missing_file
+        for adventure_id, record in registry["adventures"].items():
+            if (
+                not isinstance(record, dict)
+                or record.get("event_kind") != "ordinary"
+                or adventure_id in ledger["entries"]
+            ):
+                continue
+            revision = record.get("active_revision")
+            if type(revision) is not int:
+                available_revisions = [
+                    int(value)
+                    for value in record.get("revisions", {})
+                    if isinstance(value, str) and value.isdecimal()
+                ]
+                revision = max(available_revisions, default=None)
+            if type(revision) is not int:
+                continue
+            revision_info = record.get("revisions", {}).get(str(revision))
+            if not isinstance(revision_info, dict):
+                continue
+            if (adventure_id, revision) in dismissed:
+                continue
+            revision_root, manifest, adventure = self._read_installed_adventure(
+                adventure_id, revision, revision_info
+            )
+            if adventure.get("event_kind") != "ordinary":
+                continue
+            audio_script = self._installed_history_script(revision_root, manifest)
+            entry = history.entry_from_adventure(
+                adventure,
+                revision_info.get("imported_at"),
+                record.get("played_at"),
+                audio_script,
+            )
+            if entry is not None:
+                ledger["entries"][adventure_id] = entry
+                changed = True
+        if changed:
+            self._write_history_ledger(ledger)
+        return ledger
+
+    def _record_history_import_unlocked(
+        self, adventure, revision_info, registry_record, audio_script=None
+    ):
+        if not isinstance(adventure, dict) or adventure.get("event_kind") != "ordinary":
+            return "excluded"
+        history = self._history_module()
+        ledger = self._ensure_history_ledger_unlocked()
+        adventure_id = adventure.get("adventure_id")
+        revision = adventure.get("revision")
+        if not isinstance(adventure_id, str) or type(revision) is not int:
+            return "excluded"
+        existing = ledger["entries"].get(adventure_id)
+        if isinstance(existing, dict) and existing["revision"] > revision:
+            return "preserved_newer_revision"
+        dismissed = ledger["dismissed_entries"]
+        if any(
+            item["adventure_id"] == adventure_id
+            and item["revision"] >= revision
+            for item in dismissed
+        ):
+            return "dismissed"
+        ledger["dismissed_entries"] = [
+            item for item in dismissed
+            if not (
+                item["adventure_id"] == adventure_id
+                and item["revision"] < revision
+            )
+        ]
+        entry = history.entry_from_adventure(
+            adventure,
+            revision_info.get("imported_at"),
+            (
+                existing.get("played_at")
+                if isinstance(existing, dict) and existing.get("played_at")
+                else registry_record.get("played_at")
+            ),
+            audio_script,
+        )
+        if entry is None:
+            return "excluded"
+        ledger["entries"][adventure_id] = entry
+        self._write_history_ledger(ledger)
+        return "recorded"
+
+    def _record_history_import_safely(
+        self, adventure, revision_info, registry_record, audio_script=None
+    ):
+        try:
+            return self._record_history_import_unlocked(
+                adventure,
+                revision_info,
+                registry_record,
+                audio_script,
+            ), None
+        except (OSError, RuntimeError, ValueError) as error:
+            LOGGER.error(
+                "Prepared adventure imported but its history ledger update failed "
+                "adventure_id=%s revision=%s error_type=%s.",
+                adventure.get("adventure_id") if isinstance(adventure, dict) else None,
+                adventure.get("revision") if isinstance(adventure, dict) else None,
+                type(error).__name__,
+            )
+            return "unavailable", type(error).__name__
+
+    def _set_history_played_unlocked(self, adventure_id, revision, played_at):
+        registry = self._read_registry()
+        ledger = self._ensure_history_ledger_unlocked(registry)
+        entry = ledger["entries"].get(adventure_id)
+        if not isinstance(entry, dict):
+            return
+        entry["played_at"] = played_at
+        self._write_history_ledger(ledger)
+
+    def history_ledger(self):
+        history = self._history_module()
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            return [
+                history.public_entry(entry)
+                for entry in sorted(
+                    ledger["entries"].values(),
+                    key=history.entry_date,
+                    reverse=True,
+                )
+            ]
+
+    def history_entries_for_preflight(self):
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            return copy.deepcopy(list(ledger["entries"].values()))
+
+    def showrunner_brief(self):
+        history = self._history_module()
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            return history.build_showrunner_brief(
+                list(ledger["entries"].values()),
+                theme_profiles=creative_resources.THEME_PROFILES,
+            )
+
+    def remove_history_entry(self, adventure_id, revision):
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+        ):
+            raise PreparedAdventureError(
+                "invalid_history_identity",
+                "Select a valid adventure history entry.",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Refresh the history list and select a valid entry.",
+            )
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            entry = ledger["entries"].get(adventure_id)
+            if not isinstance(entry, dict) or entry.get("revision") != revision:
+                return {
+                    "adventure_id": adventure_id,
+                    "revision": revision,
+                    "status": "not_found",
+                    "dismissed_from_backfill": False,
+                }
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            installed = (
+                isinstance(record, dict)
+                and record.get("event_kind") == "ordinary"
+                and str(revision) in record.get("revisions", {})
+            )
+            del ledger["entries"][adventure_id]
+            if installed:
+                identity = {"adventure_id": adventure_id, "revision": revision}
+                if identity not in ledger["dismissed_entries"]:
+                    ledger["dismissed_entries"].append(identity)
+            self._write_history_ledger(ledger)
+            return {
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "status": "removed",
+                "dismissed_from_backfill": installed,
+            }
 
     def _read_registry(self):
         try:
@@ -2050,6 +2591,12 @@ class PreparedAdventureStore:
             error.adventure_id = adventure_id
             error.revision = revision
             raise
+        history_script = None
+        if "sources/audio_script.json" in files:
+            history_script = _strict_json(
+                files["sources/audio_script.json"],
+                field="sources/audio_script.json",
+            )
 
         if validation_status == "incomplete":
             return {
@@ -2145,7 +2692,15 @@ class PreparedAdventureStore:
                             adventure_id,
                             revision,
                         )
-                        return {
+                        history_status, history_error = (
+                            self._record_history_import_safely(
+                                adventure,
+                                old_revision,
+                                existing,
+                                history_script,
+                            )
+                        )
+                        result = {
                             "package_index": package_index,
                             "package_id": package_id,
                             "adventure_id": adventure_id,
@@ -2165,6 +2720,15 @@ class PreparedAdventureStore:
                             "retry_possible": False,
                             "next_action": "No action is required.",
                         }
+                        if adventure.get("event_kind") == "ordinary":
+                            result["history_ledger_status"] = history_status
+                            if history_error:
+                                result["history_ledger_warning"] = (
+                                    "The package remains installed, but history metadata "
+                                    "could not be recorded. Refresh History after storage "
+                                    "is healthy to run backfill."
+                                )
+                        return result
                     raise PreparedAdventureError(
                         "revision_conflict",
                         "This adventure ID and revision already contain different content.",
@@ -2275,11 +2839,19 @@ class PreparedAdventureStore:
                     "revisions": revisions,
                 }
                 self._write_registry(registry)
+                history_status, history_error = (
+                    self._record_history_import_safely(
+                        adventure,
+                        revisions[str(revision)],
+                        registry["adventures"][adventure_id],
+                        history_script,
+                    )
+                )
             except Exception:
                 if stage_root.exists():
                     shutil.rmtree(stage_root, ignore_errors=True)
                 raise
-        return {
+        result = {
             "package_index": package_index,
             "package_id": package_id,
             "adventure_id": adventure_id,
@@ -2299,6 +2871,14 @@ class PreparedAdventureStore:
                 else "An administrator must explicitly publish and separately activate this special event."
             ),
         }
+        if adventure.get("event_kind") == "ordinary":
+            result["history_ledger_status"] = history_status
+            if history_error:
+                result["history_ledger_warning"] = (
+                    "The package remains installed, but history metadata could not "
+                    "be recorded. Refresh History after storage is healthy to run backfill."
+                )
+        return result
 
     def _revision_directory(self, adventure_id, revision):
         if (
@@ -3104,58 +3684,8 @@ class PreparedAdventureStore:
         return result
 
     def public_puzzle_history(self):
-        """Return published puzzle metadata without answer or story material."""
-        registry = self._read_registry()
-        history = []
-        for item in self.public_adventures():
-            record = registry["adventures"].get(item["adventure_id"])
-            revision_info = (
-                record.get("revisions", {}).get(str(item["revision"]))
-                if isinstance(record, dict)
-                else None
-            )
-            if not isinstance(revision_info, dict):
-                raise PreparedAdventureError(
-                    "published_revision_missing",
-                    "A published adventure revision disappeared during history export.",
-                    adventure_id=item["adventure_id"],
-                    revision=item["revision"],
-                    stage="history_export",
-                    retry_possible=True,
-                    next_action="Refresh the export after the prepared library finishes updating.",
-                )
-            _, _, adventure = self._read_installed_adventure(
-                item["adventure_id"],
-                item["revision"],
-                revision_info,
-            )
-            case = adventure.get("case")
-            stages = case.get("stages") if isinstance(case, dict) else None
-            if not isinstance(stages, list):
-                raise PreparedAdventureError(
-                    "published_case_invalid",
-                    "A published adventure has no validated stage metadata.",
-                    adventure_id=item["adventure_id"],
-                    revision=item["revision"],
-                    stage="history_export",
-                    retry_possible=False,
-                    next_action="Preserve the revision and restore it from a validated package backup.",
-                )
-            history.append({
-                "adventure_id": item["adventure_id"],
-                "title": item["title"],
-                "theme_id": item["theme_id"],
-                "difficulty": item["difficulty"],
-                "played": item["played"],
-                "stages": [
-                    {
-                        "puzzle_style": stage.get("puzzle_style"),
-                        "puzzle_mechanic_id": stage.get("puzzle_mechanic_id"),
-                    }
-                    for stage in stages
-                ],
-            })
-        return history
+        """Return the permanent, ordinary-only spoiler-safe local history ledger."""
+        return self.history_ledger()
 
     def public_adventure(self, adventure_id, revision=None, *, allow_pinned=False):
         """Read one published ordinary adventure without returning its case content."""
@@ -3337,7 +3867,17 @@ class PreparedAdventureStore:
                 record["played_at"] = record.get("played_at") or _now_utc()
             else:
                 record["played_at"] = None
+            previous_registry = self.registry_path.read_bytes()
             self._write_registry(registry)
+            try:
+                self._set_history_played_unlocked(
+                    adventure_id,
+                    record.get("active_revision"),
+                    record.get("played_at"),
+                )
+            except (OSError, RuntimeError, ValueError):
+                _write_atomic(self.registry_path, previous_registry)
+                raise
         return {
             "adventure_id": adventure_id,
             "played": played,
@@ -3373,6 +3913,20 @@ class PreparedAdventureStore:
                 revisions.append(revision)
                 revisions.sort()
             self._write_registry(registry)
+            if record.get("event_kind") == "ordinary":
+                try:
+                    self._set_history_played_unlocked(
+                        adventure_id, revision, record["played_at"]
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    LOGGER.error(
+                        "Prepared adventure completed but its history ledger "
+                        "play marker could not be updated adventure_id=%s "
+                        "revision=%s error_type=%s.",
+                        adventure_id,
+                        revision,
+                        type(error).__name__,
+                    )
 
     def rollback(self, adventure_id, revision):
         with self._locked():
@@ -4475,6 +5029,7 @@ class PreparedAdventureStore:
                     retry_possible=False,
                     next_action="Refresh the library; no files were removed.",
                 )
+            record = registry["adventures"][adventure_id]
 
             state_path = self.root.parent / "case_state.json"
             try:
@@ -4590,6 +5145,21 @@ class PreparedAdventureStore:
             readiness_changed = (
                 revised_readiness["rehearsed"] != control_state["rehearsed"]
             )
+            previous_history = None
+            history_changed = False
+            if record.get("event_kind") == "ordinary":
+                ledger = self._ensure_history_ledger_unlocked(registry)
+                previous_history = self.history_ledger_path.read_bytes()
+                history_entry = ledger["entries"].get(adventure_id)
+                if isinstance(history_entry, dict):
+                    from datetime import datetime, timezone
+
+                    history_entry["removed_from_library"] = True
+                    history_entry["removed_at"] = datetime.now(
+                        timezone.utc
+                    ).isoformat(timespec="seconds")
+                    self._write_history_ledger(ledger)
+                    history_changed = True
 
             try:
                 os.replace(adventure_directory, quarantine)
@@ -4605,6 +5175,10 @@ class PreparedAdventureStore:
                             readiness_path.unlink(missing_ok=True)
                         else:
                             _write_atomic(readiness_path, previous_readiness)
+                    if history_changed and previous_history is not None:
+                        _write_atomic(
+                            self.history_ledger_path, previous_history
+                        )
                     if quarantine.exists() and not adventure_directory.exists():
                         os.replace(quarantine, adventure_directory)
                 except OSError as rollback_failure:

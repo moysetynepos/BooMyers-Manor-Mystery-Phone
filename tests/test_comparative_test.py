@@ -694,6 +694,19 @@ class ComparativeTestTests(unittest.TestCase):
         self.assertIn("Operation: Prepare a curated free/procedural or Commons audio collection", report)
         self.assertIn("Status: cancelled", report)
 
+    def test_any_theme_comparison_menu_excludes_retired_murdoch_theme(self):
+        output = io.StringIO()
+        with (
+            patch("builtins.input", side_effect=["4", "1", "1"]),
+            redirect_stdout(output),
+        ):
+            theme_code, difficulty = comparative_test._ask_theme_and_difficulty()
+
+        self.assertNotEqual(theme_code, "32")
+        self.assertEqual(difficulty, 1)
+        self.assertNotIn("Murdoch Mysteries", output.getvalue())
+        self.assertNotIn("dial code 32", output.getvalue())
+
     def test_default_results_root_uses_desktop_and_reuses_existing_documents_library(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -850,13 +863,12 @@ class ComparativeTestTests(unittest.TestCase):
         production_review = valid_review(production_case)
         for stage in production_review["stages"]:
             stage["reviewed_difficulty"] = 2
+        antagonist = copy.deepcopy(engine.THEMES["31"]["villains"][0])
         foundation = valid_foundation(
-            theme=engine.THEMES["32"]["name"],
+            theme=engine.THEMES["31"]["name"],
             difficulty=2,
         )
-        foundation["opposing_force"]["name"] = (
-            engine.THEMES["32"]["villains"][0]["name"]
-        )
+        foundation["opposing_force"]["name"] = antagonist["name"]
         puzzles = valid_puzzle_blueprint(foundation)
         script = valid_script(foundation, puzzles)
         modular_case = engine.modular_generation._build_case(
@@ -910,6 +922,11 @@ class ComparativeTestTests(unittest.TestCase):
                     comparative_test.random,
                     "SystemRandom",
                     return_value=NoShuffle(),
+                ),
+                patch.object(
+                    engine,
+                    "choose_villain",
+                    return_value=antagonist,
                 ),
                 patch.object(engine, "api_post", side_effect=responses) as text_provider,
                 redirect_stdout(output),

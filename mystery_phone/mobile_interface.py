@@ -27,7 +27,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.54"
+APPLICATION_VERSION = "0.1.55"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -384,7 +384,7 @@ class BooMyersApplication:
             r"[a-z0-9][a-z0-9_-]{1,63}@\d{1,6}", package_id
         ):
             package_id = "not identified"
-        return {
+        safe_result = {
             "package_index": result.get("package_index"),
             "package_id": package_id,
             "import_operation_status": prepared_adventures._report_value(
@@ -408,6 +408,21 @@ class BooMyersApplication:
                 result.get("next_action")
             ),
         }
+        history_status = result.get("history_ledger_status")
+        if history_status in {
+            "recorded",
+            "excluded",
+            "dismissed",
+            "preserved_newer_revision",
+            "unavailable",
+        }:
+            safe_result["history_ledger_status"] = history_status
+        history_warning = result.get("history_ledger_warning")
+        if isinstance(history_warning, str):
+            safe_result["history_ledger_warning"] = (
+                prepared_adventures._report_value(history_warning)
+            )
+        return safe_result
 
     def _themes(self, adventures):
         counts = {}
@@ -530,6 +545,37 @@ class BooMyersApplication:
 
     def puzzle_history_export(self):
         return self._store().public_puzzle_history()
+
+    def history_ledger(self):
+        return {"entries": self._store().history_ledger()}
+
+    def showrunner_brief(self):
+        return {"brief": self._store().showrunner_brief()}
+
+    def remove_history_entry(self, body):
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("adventure_id"), str)
+            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
+            or type(body.get("revision")) is not int
+            or body["revision"] < 1
+        ):
+            raise MobileInterfaceError(
+                "invalid_history_identity",
+                "Select a valid adventure history entry.",
+                next_action="Refresh the history list and select a valid entry.",
+            )
+        if body.get("confirm") is not True:
+            raise MobileInterfaceError(
+                "explicit_history_removal_confirmation_required",
+                "Confirm removal from the permanent history ledger.",
+                status=409,
+                next_action="No history entry or installed audio was changed.",
+            )
+        return self._store().remove_history_entry(
+            body["adventure_id"],
+            body["revision"],
+        )
 
     def cover(self, adventure_id, revision=None):
         return self._store().read_public_cover(adventure_id, revision)

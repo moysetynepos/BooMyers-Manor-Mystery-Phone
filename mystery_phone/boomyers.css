@@ -1044,6 +1044,14 @@ a { color: var(--brass-highlight); }
 .import-result.failure { border-color: #87504a; background: #241715; }
 .import-result h3 { margin: 0; font: 700 15px Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
 .import-result p { margin: 5px 0 0; color: var(--text-secondary); font-size: 13px; }
+.preflight-warning-group { margin-top: 12px; padding: 11px; border: 1px solid #62513b; border-radius: 12px; }
+.preflight-warning-group .section-heading { margin: 0 0 6px; }
+.warning-list { margin: 6px 0 0; padding-left: 20px; }
+.warning-list li { margin: 5px 0; overflow-wrap: anywhere; }
+.history-ledger-viewer { display: grid; gap: 10px; }
+.history-ledger-entry { display: grid; gap: 4px; padding: 12px; border: 1px solid #62513b; border-radius: 12px; background: #15110e; overflow-wrap: anywhere; }
+.history-ledger-entry p { margin: 4px 0; }
+.history-ledger-title { margin: 0; font: 700 16px Georgia, "Times New Roman", serif; }
 .processing-message { display: flex; align-items: center; gap: 9px; color: var(--warning); }
 
 .telephone-keypad {

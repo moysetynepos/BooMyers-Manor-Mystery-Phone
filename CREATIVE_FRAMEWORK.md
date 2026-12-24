@@ -16,10 +16,11 @@ The catalogue is versioned source data, not a content-library service.
 ## Canonical theme identities and legacy codes
 
 The historical Assignment 21 catalogue contains 25 theme profiles plus
-Random Surprise. Normal selection now has 20 active theme identities plus
+Random Surprise. Normal selection now has 19 active theme identities plus
 Random Surprise. Classic Pirates, Christmas Murder Mystery, The League of
-Gentlemen / Psychoville, Haunted Seaside Pier, and Murder on the Midnight
-Crossing are retired but retain their canonical identities and reserved codes.
+Gentlemen / Psychoville, Haunted Seaside Pier, Murder on the Midnight Crossing,
+and Murdoch Mysteries are retired but retain their canonical identities and
+reserved codes.
 The table preserves canonical identities and code assignments, not a guarantee
 that an adventure package is available. Each active theme keeps its five
 established difficulty choices, `TT01` through `TT05`; `TT` below is the
@@ -40,7 +41,7 @@ two-digit theme code.
 | `28` | `2801`–`2805` | Silent Hill — `silent_hill`: compatible game continuities, including separately modelled original/remake interpretations; no films |
 | `29` | `2901`–`2905` | Resident Evil — `resident_evil`: compatible video-game continuities only; no live-action characterizations |
 | `31` | `3101`–`3105` | Victorian Sherlock Holmes — `victorian_sherlock_holmes`: Jeremy Brett or Peter Cushing Victorian interpretation |
-| `32` | `3201`–`3205` | Murdoch Mysteries — `murdoch_mysteries`: compatible early, middle, or later series era |
+| `32` | Reserved | **Retired: Murdoch Mysteries** — `murdoch_mysteries`: retained for historical Sound Archive cleanup only; not selectable or randomly assigned |
 | `33` | `3301`–`3305` | Agatha Christie Whodunnit — `agatha_christie_whodunnit`: Miss Marple or standalone original mystery; no Poirot |
 | `34` | `3401`–`3405` | BooMyers Manor Cat Caper — `boomyers_manor_cat_caper`: domestic caper using available private cat profiles |
 | `35` | `3501`–`3505` | **Retired: Murder on the Midnight Crossing** — `murder_on_midnight_crossing`: overnight train, ferry, or steamship |
@@ -62,11 +63,11 @@ theme is retired or no prepared adventure is available.
 All 130 dial allocations remain reserved: 125 historical theme/difficulty
 codes across all 25 themes, including retired themes, and five Random Surprise
 choices. The allocations were checked against system/replay/Christmas commands
-and Easter-egg codes; there are no conflicts. There are 105 active launch
-codes: five difficulties for each of 20 themes plus five Random Surprise
+and Easter-egg codes; there are no conflicts. There are 100 active launch
+codes: five difficulties for each of 19 themes plus five Random Surprise
 choices.
 New theme choices are also reserved against puzzle answers. Random Surprise
-selects among the 20 active adventure themes, carries the requested difficulty
+selects among the 19 active adventure themes, carries the requested difficulty
 into the selected case, and cannot select itself.
 
 The spoken `0000` directory has been updated. The printable Switchboard

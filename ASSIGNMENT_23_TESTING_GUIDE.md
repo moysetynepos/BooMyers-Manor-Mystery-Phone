@@ -149,7 +149,7 @@ after any result:
 | Pair | Theme / dial code | Difficulty | Production maximum | Modular maximum | Pair maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 1 | Save Santa / `11` | 1 | 2 | 5 | 7 |
-| 2 | Murdoch Mysteries / `32` | 2 | 2 | 5 | 7 |
+| 2 | Victorian Sherlock Holmes / `31` | 2 | 2 | 5 | 7 |
 | 3 | Silent Hill / `28` | 3 | 2 | 5 | 7 |
 
 The initial matrix therefore plans at most 21 text requests if all three pairs

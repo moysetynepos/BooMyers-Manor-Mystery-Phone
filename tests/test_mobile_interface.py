@@ -149,15 +149,29 @@ class MobilePublicAccessTests(unittest.TestCase):
         )
         self.assertEqual(
             set(exported),
-            {"adventure_id", "title", "theme_id", "difficulty", "played", "stages"},
+            {
+                "adventure_id",
+                "revision",
+                "title",
+                "theme_id",
+                "difficulty",
+                "imported_at",
+                "played_at",
+                "removed_from_library",
+                "removed_at",
+                "voices",
+                "puzzle_mechanic_ids",
+                "puzzle_families",
+                "listening_stages",
+                "keypad_word_stages",
+                "story_dna",
+            },
         )
-        self.assertTrue(all(
-            stage == {
-                "puzzle_style": stage["puzzle_style"],
-                "puzzle_mechanic_id": "counted-details",
-            }
-            for stage in exported["stages"]
-        ))
+        self.assertEqual(
+            exported["puzzle_mechanic_ids"],
+            ["counted-details", "counted-details"],
+        )
+        self.assertNotIn("codes_used", exported)
         serialized = json.dumps(exported)
         for spoiler in ("answer", "hint", "proof", "caller_speech", "text"):
             self.assertNotIn(spoiler, serialized)
@@ -4819,7 +4833,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         }
 
         themes_by_id = {theme["id"]: theme for theme in catalog["themes"]}
-        self.assertEqual(len(themes_by_id), 20)
+        self.assertEqual(len(themes_by_id), 19)
         self.assertEqual(set(themes_by_id), selectable)
         self.assertEqual(
             themes_by_id["village_that_vanished"]["ready_count"], 1

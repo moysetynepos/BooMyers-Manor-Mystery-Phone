@@ -3470,6 +3470,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     200,
                     application.delete_adventure(body),
                 )
+            if path == "/api/prepared-adventures/history/remove":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.remove_history_entry(body),
+                )
             if path == "/api/boomyers/playback-event":
                 body = self._json_body()
                 result = application.record_playback_event(
@@ -3581,6 +3587,45 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._send_json(200, self._options())
+        if path in {
+            "/api/prepared-adventures/history-ledger",
+            "/api/prepared-adventures/showrunner-brief",
+        }:
+            application = self._mobile_application()
+            if application is None:
+                return
+            try:
+                result = (
+                    application.history_ledger()
+                    if path.endswith("/history-ledger")
+                    else application.showrunner_brief()
+                )
+            except prepared_adventures.PreparedAdventureError as error:
+                LOG.error(
+                    "History ledger request failed code=%s stage=%s.",
+                    error.code,
+                    error.stage,
+                )
+                return self._send_error(
+                    503,
+                    "The local spoiler-safe history could not be verified.",
+                    code=error.code,
+                    next_action=error.next_action,
+                    stage=error.stage,
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                LOG.error(
+                    "History ledger request failed stage=history_ledger error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The local spoiler-safe history could not be loaded.",
+                    code="history_ledger_unavailable",
+                    next_action="Preserve the ledger and support report, then retry after local storage is healthy.",
+                    stage="history_ledger",
+                )
+            return self._send_json(200, result)
         if path == "/api/prepared-adventures/history-export.json":
             application = self._mobile_application()
             if application is None:
