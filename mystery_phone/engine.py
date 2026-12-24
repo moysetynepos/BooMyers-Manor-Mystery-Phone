@@ -10752,6 +10752,74 @@ def start_prepared_adventure(
                     MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
+def start_published_christmas_adventure(
+    adventure_id,
+    revision=None,
+    *,
+    output_wav=None,
+    action_id=None,
+    store=None,
+):
+    """Start an explicitly published Christmas package through prepared gameplay."""
+    output_wav = output_wav or OUTPUT_WAV
+    if action_id is not None and (
+        not isinstance(action_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
+    ):
+        raise ValueError("A valid mobile action identity is required.")
+    with GAMEPLAY_STATE_LOCK:
+        state = load_state()
+        if action_id is not None and _mobile_action_was_committed(state, action_id):
+            return True
+        if isinstance(state, dict) and state.get("terminal_outcome") not in {
+            "success", "failure"
+        }:
+            raise prepared_adventures.PreparedAdventureError(
+                "active_adventure_conflict",
+                "Another adventure is active or paused.",
+                adventure_id=state.get("prepared_adventure_id"),
+                revision=state.get("prepared_revision"),
+                stage="christmas_direct_start",
+                next_action="Resume or deliberately end the existing adventure before starting the published Christmas special.",
+            )
+        selected_store = store or _prepared_store()
+        selection = selected_store.published_christmas_selection(
+            adventure_id, revision
+        )
+        previous_action_id = getattr(
+            MOBILE_ACTION_CONTEXT, "action_id", None
+        )
+        if action_id is not None:
+            MOBILE_ACTION_CONTEXT.action_id = action_id
+        try:
+            profile = creative_resources.THEME_PROFILES.get(
+                selection["theme_id"]
+            )
+            if not isinstance(profile, dict) or not profile.get("selectable"):
+                raise prepared_adventures.PreparedAdventureError(
+                    "selection_metadata_invalid",
+                    "The selected Christmas package does not map to a supported gameplay identity.",
+                    adventure_id=selection["adventure_id"],
+                    revision=selection["revision"],
+                    stage="gameplay_selection",
+                    next_action="Preserve the package and restore a supported theme profile before starting it.",
+                )
+            return _start_prepared_selection(
+                selection,
+                f"{profile['dial_code']}0{selection['difficulty']}",
+                output_wav,
+            )
+        finally:
+            if action_id is not None:
+                if previous_action_id is None:
+                    try:
+                        del MOBILE_ACTION_CONTEXT.action_id
+                    except AttributeError:
+                        pass
+                else:
+                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
+
+
 def start_prepared_special_adventure(
     adventure_id,
     revision,

@@ -2871,6 +2871,82 @@ class PreparedAdventureStore:
                 "is_christmas": _is_christmas_special(adventure, record),
             }
 
+    def published_christmas_selection(self, adventure_id, revision=None):
+        """Return a published Christmas package for direct owner gameplay."""
+        with self._locked():
+            registry = self._read_registry()
+            record = registry["adventures"].get(adventure_id)
+            if revision is None and isinstance(record, dict):
+                revision = record.get("active_revision")
+            record, revision_info, adventure, metadata = (
+                self._validated_special_revision(
+                    registry, adventure_id, revision
+                )
+            )
+            if not _is_christmas_special(adventure, record):
+                raise PreparedAdventureError(
+                    "christmas_direct_start_unavailable",
+                    "The selected package is not a Christmas special.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="christmas_direct_start",
+                    next_action="Select an explicitly published Christmas special from the owner controls.",
+                )
+            checks, _, _ = self._christmas_package_checks(
+                registry,
+                self._read_christmas_state(),
+                adventure_id,
+                revision,
+                None,
+                None,
+            )
+            required_checks = (
+                "package_present",
+                "integrity_valid",
+                "audio_ready",
+                "reviews_approved",
+                "published_enabled",
+            )
+            if not all(checks[name] for name in required_checks):
+                raise PreparedAdventureError(
+                    "christmas_direct_start_unavailable",
+                    "The selected Christmas special is not published and ready for direct play.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="christmas_direct_start",
+                    details={
+                        "failed_checks": [
+                            name for name in required_checks if not checks[name]
+                        ]
+                    },
+                    next_action="Keep the package unchanged and resolve its publication, integrity, audio, or review checks in Christmas Eve.",
+                )
+            try:
+                from . import creative_resources
+            except ImportError:
+                import creative_resources
+            profile = creative_resources.THEME_PROFILES.get(
+                record.get("theme_id")
+            )
+            if not isinstance(profile, dict) or profile.get("selectable") is not True:
+                raise PreparedAdventureError(
+                    "christmas_direct_start_unavailable",
+                    "The selected Christmas special has no supported gameplay profile.",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    stage="christmas_direct_start",
+                    next_action="Preserve the package and restore a supported theme profile before starting it.",
+                )
+            return {
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "title": metadata["title"],
+                "theme_id": metadata["theme_id"],
+                "theme_name": profile["display_name"],
+                "difficulty": metadata["difficulty"],
+                "case": copy.deepcopy(adventure.get("case")),
+            }
+
     def special_event_packages(self):
         """List only validated, spoiler-safe, non-Christmas special revisions."""
         with self._locked():
