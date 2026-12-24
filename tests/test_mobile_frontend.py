@@ -1175,6 +1175,29 @@ setImmediate(() => {
             r"document\.createElement\(\s*['\"]select['\"]\s*\)",
         )
 
+    def test_published_christmas_direct_launch_is_owner_gated_and_navigates_to_player(self):
+        packages = _function_source("publishedChristmasPackages")
+        starts = _function_source("renderPublishedChristmasDirectStarts")
+        direct_start = _function_source("startChristmasDirect")
+        library = _function_source("drawLibrary")
+        christmas = _function_source("renderChristmas")
+        self.assertIn("if (!ownerControlsAvailable) return []", packages)
+        self.assertIn('item.publication_status === "published"', packages)
+        self.assertIn("item.enabled === true", packages)
+        self.assertIn("renderPublishedChristmasDirectStarts()", library)
+        self.assertIn('"Start Adventure"', starts)
+        self.assertIn('"Play Now in The Telephone"', christmas)
+        self.assertIn(
+            'api("api/boomyers/christmas/start-direct"',
+            direct_start,
+        )
+        self.assertIn('currentPage = "player"', direct_start)
+        self.assertIn('window.history.pushState({ page: "player" }', direct_start)
+        self.assertIn('control.textContent = "Starting…"', direct_start)
+        self.assertIn('control.removeAttribute("aria-busy")', direct_start)
+        self.assertIn("formatErrorForDisplay(error)", direct_start)
+        self.assertNotRegex(direct_start, r"\b(?:alert|confirm|prompt)\s*\(")
+
     def test_christmas_readiness_tracks_selected_mobile_transport(self):
         choose_package = _function_source("chooseChristmasPackage")
         confirm_arm = _function_source("confirmArmChristmas")
@@ -1207,6 +1230,7 @@ function element(label = "") {
 const context = {
   app: element(),
   busy: false,
+  ownerControlsAvailable: false,
   christmasPackageChoice: null,
   christmasSoundcheck: null,
   christmasTransport: "home_assistant",
@@ -1242,6 +1266,7 @@ const context = {
       physical_telephone: { enabled: false },
     },
   },
+  publishedChristmasPackages() { return []; },
   sectionHeading(_icon, title) { return element(title); },
   card(title) { return element(title); },
   node(_tag, _className, text) { return element(text); },

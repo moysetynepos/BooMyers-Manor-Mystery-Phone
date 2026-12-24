@@ -27,7 +27,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.53"
+APPLICATION_VERSION = "0.1.55"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -4347,6 +4347,50 @@ class BooMyersApplication:
             isinstance(gameplay_state, dict)
             and gameplay_state.get("terminal_outcome") in {"success", "failure"}
         )
+
+        def is_armed_christmas_dispatch(attempt):
+            if (
+                attempt.get("purpose") != "special_ring_test"
+                or attempt.get("destination") != "home_assistant"
+                or attempt.get("special_call_mode")
+                not in {"tutorial_only", "live_special"}
+            ):
+                return False
+            candidates = [
+                (attempt.get("adventure_id"), attempt.get("revision")),
+            ]
+            chained = attempt.get("special_chained_next_adventure")
+            if isinstance(chained, dict):
+                candidates.append(
+                    (chained.get("adventure_id"), chained.get("revision"))
+                )
+            for adventure_id, revision in candidates:
+                if not isinstance(adventure_id, str) or type(revision) is not int:
+                    continue
+                try:
+                    selection = self._store().active_special_selection(
+                        adventure_id, revision
+                    )
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    prepared_adventures.PreparedAdventureError,
+                ) as error:
+                    LOGGER.warning(
+                        "Home Assistant Christmas readiness failed "
+                        "stage=pending_special_validation error_type=%s.",
+                        type(error).__name__,
+                    )
+                    return False
+                if (
+                    isinstance(selection, dict)
+                    and selection.get("theme_id")
+                    in prepared_adventures.CHRISTMAS_SPECIAL_THEME_IDS
+                ):
+                    return True
+            return False
+
         for attempt in attempts:
             if not isinstance(attempt, dict):
                 return False
@@ -4363,11 +4407,20 @@ class BooMyersApplication:
                 )
                 if finite_timestamp(value)
             ]
-            if status == "visual_pending":
-                expires_at = attempt.get("expires_at")
-                if not timestamps or not finite_timestamp(expires_at):
+            if status in {"visual_pending", "answer_claimed"}:
+                if not timestamps:
                     return False
-                if expires_at <= now:
+                if status == "visual_pending":
+                    expires_at = attempt.get("expires_at")
+                    if not finite_timestamp(expires_at):
+                        return False
+                    if expires_at <= now:
+                        continue
+                else:
+                    expires_at = attempt.get("expires_at")
+                    if not finite_timestamp(expires_at) or expires_at <= now:
+                        return False
+                if is_armed_christmas_dispatch(attempt):
                     continue
                 return False
             if (
@@ -4461,6 +4514,184 @@ class BooMyersApplication:
             "readiness": self._safe_christmas_readiness(readiness),
             "state": self.state(),
         }
+
+    def start_published_christmas_direct(self, body):
+        if (
+            not isinstance(body, dict)
+            or set(body) - {"adventure_id", "revision"}
+            or not isinstance(body.get("adventure_id"), str)
+            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
+            or (
+                body.get("revision") is not None
+                and (
+                    type(body["revision"]) is not int
+                    or body["revision"] < 1
+                )
+            )
+        ):
+            raise MobileInterfaceError(
+                "invalid_special_identity",
+                "Select a valid published Christmas special.",
+                next_action="Refresh Christmas Eve and select an explicitly published package.",
+            )
+        if self.options.get("silent_test_mode") is True:
+            raise MobileInterfaceError(
+                "silent_test_mode_active",
+                "Christmas gameplay is unavailable while Silent Test Mode is active.",
+                status=409,
+                next_action="Leave Silent Test Mode before starting a published Christmas special.",
+            )
+
+        adventure_id = body["adventure_id"]
+        revision = body.get("revision")
+        with self._silent_test_lock, self._lock:
+            try:
+                gameplay_state = self.engine.load_state()
+                if (
+                    isinstance(gameplay_state, dict)
+                    and gameplay_state.get("terminal_outcome")
+                    not in {"success", "failure"}
+                ):
+                    raise MobileInterfaceError(
+                        "active_adventure_conflict",
+                        "Another adventure is active or paused.",
+                        status=409,
+                        next_action="Resume or deliberately end the existing adventure before starting the published Christmas special.",
+                    )
+
+                store = self._store()
+                selection = store.published_christmas_selection(
+                    adventure_id, revision
+                )
+                revision = selection["revision"]
+
+                if self.delivery_journal:
+                    try:
+                        attempts = self.delivery_journal.all_attempts()
+                    except (
+                        DeliveryConflict,
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                    ) as error:
+                        raise MobileInterfaceError(
+                            "pending_delivery_check_failed",
+                            "An open visual delivery could not be checked safely.",
+                            status=503,
+                            next_action="Keep the existing game unchanged and export a support report before retrying.",
+                        ) from error
+                    for attempt in attempts:
+                        if (
+                            not isinstance(attempt, dict)
+                            or attempt.get("destination") != "home_assistant"
+                            or attempt.get("status")
+                            not in {"visual_pending", "answer_claimed"}
+                        ):
+                            continue
+                        job_id = attempt.get("job_id")
+                        attempt_id = attempt.get("attempt_id")
+                        if (
+                            not isinstance(job_id, str)
+                            or not re.fullmatch(r"\d{12}", job_id)
+                            or not isinstance(attempt_id, str)
+                            or not ACTION_ID_PATTERN.fullmatch(attempt_id)
+                        ):
+                            raise MobileInterfaceError(
+                                "pending_delivery_identity_invalid",
+                                "An open visual delivery has an invalid local identity.",
+                                status=503,
+                                next_action="Keep the existing game unchanged and export a support report.",
+                            )
+                        if attempt["status"] == "answer_claimed":
+                            released = self.delivery_journal.release_visual_delivery_claim(
+                                job_id, attempt_id
+                            )
+                            if released and released.get("status") == "expired":
+                                self._cancel_notification_expiry(
+                                    job_id, attempt_id
+                                )
+                                continue
+                            if not released or released.get("status") != "visual_pending":
+                                raise MobileInterfaceError(
+                                    "pending_delivery_cancel_failed",
+                                    "The open visual delivery could not be safely released for cancellation.",
+                                    status=409,
+                                    next_action="Refresh the player and resolve the existing delivery before starting another adventure.",
+                                )
+                        try:
+                            _, changed = (
+                                self.delivery_journal.cancel_visual_delivery(
+                                    job_id, attempt_id
+                                )
+                            )
+                        except DeliveryConflict as error:
+                            raise MobileInterfaceError(
+                                "pending_delivery_cancel_failed",
+                                "The open visual delivery could not be safely cancelled.",
+                                status=409,
+                                next_action="Refresh the player and resolve the existing delivery before starting another adventure.",
+                            ) from error
+                        if changed:
+                            self._cancel_notification_expiry(job_id, attempt_id)
+
+                action_id = uuid.uuid4().hex
+                output_path = os.path.join(
+                    self.engine.BASE_DIR, "mobile-delivery.wav"
+                )
+                started = self.engine.start_published_christmas_adventure(
+                    adventure_id,
+                    revision,
+                    output_wav=output_path,
+                    action_id=action_id,
+                    store=store,
+                )
+                if not started:
+                    raise MobileInterfaceError(
+                        "adventure_start_failed",
+                        "The published Christmas special could not start from its local recording.",
+                        status=503,
+                        next_action="Preserve the package and export a support report before retrying.",
+                    )
+                updated_state = self.engine.load_state()
+                if (
+                    not isinstance(updated_state, dict)
+                    or updated_state.get("prepared_adventure_id") != adventure_id
+                    or updated_state.get("prepared_revision") != revision
+                    or updated_state.get("active") is not True
+                ):
+                    raise MobileInterfaceError(
+                        "adventure_start_verification_failed",
+                        "The local engine did not confirm the requested Christmas adventure as active.",
+                        status=503,
+                        next_action="Do not retry automatically; refresh The Telephone and export a support report.",
+                    )
+                audio_url = self._action_audio_url(
+                    "start", updated_state, output_path
+                )
+                result = {
+                    "status": "started",
+                    "adventure_id": adventure_id,
+                    "revision": revision,
+                    "state": self.state(),
+                    "audio_url": audio_url,
+                    "message": "The published Christmas adventure is ready in The Telephone.",
+                }
+                self._record_christmas_operation()
+                return result
+            except MobileInterfaceError as error:
+                self._record_christmas_operation(error)
+                raise
+            except prepared_adventures.PreparedAdventureError as error:
+                self._record_christmas_operation(error)
+                raise
+            except (OSError, RuntimeError, ValueError) as error:
+                self._record_christmas_operation(error)
+                raise MobileInterfaceError(
+                    "christmas_direct_start_failed",
+                    "The published Christmas adventure could not be started safely.",
+                    status=503,
+                    next_action="Keep the package and existing game unchanged; export a support report before retrying.",
+                ) from error
 
     def arm_christmas(self, body):
         adventure_id, revision = self._christmas_package_identity(body)

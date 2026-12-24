@@ -2279,6 +2279,119 @@
     return catalog;
   }
 
+  function publishedChristmasPackages() {
+    if (!ownerControlsAvailable) return [];
+    return (state?.christmas_readiness?.packages || []).filter((item) => (
+      item.publication_status === "published"
+      && item.enabled === true
+      && typeof item.adventure_id === "string"
+      && Number.isInteger(item.revision)
+    ));
+  }
+
+  async function startChristmasDirect(item, control) {
+    if (busy || !item) return;
+    busy = true;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    const originalLabel = control.textContent;
+    control.textContent = "Starting…";
+    notify("Starting the published local adventure…", "processing", true);
+    let notice = null;
+    try {
+      const result = await api("api/boomyers/christmas/start-direct", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          adventure_id: item.adventure_id,
+          revision: item.revision,
+        }),
+      });
+      updateApplicationState(result.state);
+      if (result.audio_url) {
+        state.current_audio_url = result.audio_url;
+        state.current_audio_status = "recording ready";
+      }
+      setAudioSource(result.audio_url || result.state.current_audio_url);
+      selectedAdventure = state.active_adventure;
+      keypadDraft = "";
+      currentPage = "player";
+      window.history.pushState({ page: "player" }, "", "#player");
+      notice = ["The published adventure is ready in The Telephone.", "success"];
+    } catch (error) {
+      let recovered = false;
+      try {
+        await loadState();
+        const active = state?.active_adventure;
+        if (
+          active?.adventure_id === item.adventure_id
+          && active?.revision === item.revision
+          && active?.status === "active"
+        ) {
+          selectedAdventure = active;
+          setAudioSource(state.current_audio_url);
+          keypadDraft = "";
+          currentPage = "player";
+          window.history.replaceState({ page: "player" }, "", "#player");
+          recovered = true;
+          notice = [
+            "The adventure is active; the player refreshed after the launch response was interrupted.",
+            "warning",
+          ];
+        }
+      } catch (refreshError) {
+        notice = [
+          `${formatErrorForDisplay(error)} The launch state could not be refreshed: ${formatErrorForDisplay(refreshError)}`,
+          "error",
+        ];
+      }
+      if (!recovered && !notice) {
+        notice = [
+          `${formatErrorForDisplay(error)} No different adventure was started. Refresh the page before trying again.`,
+          "error",
+        ];
+      }
+    } finally {
+      busy = false;
+      if (control.isConnected) {
+        control.disabled = false;
+        control.removeAttribute("aria-busy");
+        control.textContent = originalLabel;
+      }
+      render();
+      if (notice) notify(notice[0], notice[1], true);
+    }
+  }
+
+  function renderPublishedChristmasDirectStarts() {
+    const packages = publishedChristmasPackages();
+    if (!packages.length) return null;
+    const section = node("section", "surface-card");
+    section.append(
+      node("h2", "section-heading", "Published Christmas Special"),
+      node(
+        "p",
+        "body-copy",
+        "This owner-only launch stays out of the ordinary library and Random Surprise. It opens the prepared adventure directly in The Telephone without incoming-call ringing.",
+      ),
+    );
+    for (const item of packages) {
+      const cardItem = node("div", "christmas-direct-start");
+      cardItem.append(
+        node("p", "muted-copy", `Published package revision ${item.revision}.`),
+      );
+      const start = button(
+        "Start Adventure",
+        "button button-primary button-wide",
+        () => void startChristmasDirect(item, start),
+        { disabled: busy },
+      );
+      cardItem.append(start);
+      section.append(cardItem);
+    }
+    return section;
+  }
+
   function renderLibrary() {
     const requestId = ++libraryRequestId;
     app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."));
@@ -2317,6 +2430,8 @@
       summary.append(item);
     }
     fragment.append(summary);
+    const directChristmas = renderPublishedChristmasDirectStarts();
+    if (directChristmas) fragment.append(directChristmas);
 
     const segmented = node("div", "segmented-control");
     segmented.setAttribute("role", "group");
@@ -7271,7 +7386,30 @@
         },
       ));
     }
+    const directPackage = publishedChristmasPackages().find((item) => (
+      selected
+      && item.adventure_id === selected.adventure_id
+      && item.revision === selected.revision
+    ));
+    const directCard = directPackage ? card("Direct owner launch", null) : null;
+    if (directCard) {
+      directCard.append(
+        node(
+          "p",
+          "body-copy",
+          "Open this published local adventure directly in The Telephone. This does not place an incoming call or send a mobile notification.",
+        ),
+      );
+      const playNow = button(
+        "Play Now in The Telephone",
+        "button button-primary button-wide",
+        () => void startChristmasDirect(directPackage, playNow),
+        { disabled: busy },
+      );
+      directCard.append(playNow);
+    }
     app.append(statusCard, rehearsalCard, armCard);
+    if (directCard) app.append(directCard);
   }
 
   function showSpecialCallConflict() {
