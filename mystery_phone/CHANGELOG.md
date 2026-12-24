@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.53
+
+- Keep Home Assistant Christmas readiness available while its own special call
+  awaits Answer.
+
 ## 0.1.52
 
 - Imported Christmas specials awaiting publication now appear automatically in

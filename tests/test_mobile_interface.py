@@ -1290,6 +1290,49 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 archive.writestr(name, content)
         return self.store.import_packages([package])[0]
 
+    def _arm_christmas_special_for_mobile_call(self, application, adventure_id):
+        christmas = self._import_unpublished_christmas_special(adventure_id)
+        state = engine.load_state()
+        options = application.options
+        mobile_ready = application._home_assistant_christmas_transport_ready(
+            gameplay_state=state
+        )
+        self.assertTrue(mobile_ready)
+        self.store.publish_christmas_special(
+            adventure_id,
+            christmas["revision"],
+            confirm=True,
+            options=options,
+            gameplay_state=state,
+            transport="home_assistant",
+            mobile_transport_ready=mobile_ready,
+        )
+        self.store.mark_christmas_rehearsed(
+            adventure_id, christmas["revision"]
+        )
+        readiness = self.store.arm_christmas(
+            adventure_id,
+            christmas["revision"],
+            confirm=True,
+            options=options,
+            gameplay_state=state,
+            transport="home_assistant",
+            mobile_transport_ready=mobile_ready,
+        )
+        self.assertTrue(readiness["armed"])
+        return christmas["revision"]
+
+    def _dispatch_live_special(self, application, main_id, tutorial_id=""):
+        return self._dispatch_special_call(application, {
+            "mode": "live_special",
+            "service": "notify.mobile_app_example",
+            "main_adventure_id": main_id,
+            "tutorial_adventure_id": tutorial_id,
+            "action_id": uuid.uuid4().hex,
+            "state_version": application._state_version(engine.load_state()),
+            "ingress_base": "/hassio/ingress/7a3f9c1b_boomyers/",
+        })
+
     def _dispatch_special_call(self, application, body):
         accepted = {
             "notification": "accepted",
@@ -1500,6 +1543,102 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "action_id": uuid.uuid4().hex,
                 "state_version": application._state_version(state),
             })
+
+    def test_pending_standalone_christmas_delivery_preserves_mobile_readiness_and_answers(self):
+        journal = DeliveryJournal(self.root / "pending-christmas.json")
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options={"dashboard_telephone_delivery_enabled": False},
+        )
+        christmas_id = "christmas-pending-standalone"
+        revision = self._arm_christmas_special_for_mobile_call(
+            application, christmas_id
+        )
+
+        dispatched = self._dispatch_live_special(application, christmas_id)
+        attempt = journal.get(dispatched["delivery"]["delivery_id"])
+        self.assertEqual(attempt["destination"], "home_assistant")
+        self.assertEqual(attempt["status"], "visual_pending")
+        self.assertTrue(
+            application._home_assistant_christmas_transport_ready(
+                gameplay_state=engine.load_state()
+            )
+        )
+        readiness = application.christmas_readiness(christmas_id, revision)
+        self.assertTrue(readiness["checks"]["transport_safety_ready"])
+        self.assertTrue(readiness["armed"])
+        self.assertIsNotNone(
+            application._active_special_selection(christmas_id, revision)
+        )
+        journal.claim_visual_delivery(attempt["job_id"], attempt["attempt_id"])
+        self.assertTrue(
+            application._home_assistant_christmas_transport_ready(
+                gameplay_state=engine.load_state()
+            )
+        )
+        self.assertTrue(
+            application.christmas_readiness(christmas_id, revision)["armed"]
+        )
+
+        with patch.object(application, "_clear_mobile_notification"):
+            answered = application.answer_visual_delivery({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+        self.assertEqual(answered["status"], "completed")
+        self.assertEqual(
+            engine.load_state()["prepared_adventure_id"], christmas_id
+        )
+
+    def test_pending_tutorial_chained_to_christmas_preserves_readiness_and_answers(self):
+        journal = DeliveryJournal(self.root / "pending-chained-christmas.json")
+        application = BooMyersApplication(
+            engine,
+            journal,
+            options={"dashboard_telephone_delivery_enabled": False},
+        )
+        tutorial_id = "operator-welcome-pending-chain"
+        christmas_id = "christmas-pending-chain"
+        self._activate_special(tutorial_id)
+        revision = self._arm_christmas_special_for_mobile_call(
+            application, christmas_id
+        )
+
+        dispatched = self._dispatch_live_special(
+            application, christmas_id, tutorial_id
+        )
+        attempt = journal.get(dispatched["delivery"]["delivery_id"])
+        self.assertEqual(attempt["destination"], "home_assistant")
+        self.assertEqual(attempt["status"], "visual_pending")
+        self.assertEqual(
+            attempt["special_chained_next_adventure"],
+            {"adventure_id": christmas_id, "revision": revision},
+        )
+        self.assertTrue(
+            application._home_assistant_christmas_transport_ready(
+                gameplay_state=engine.load_state()
+            )
+        )
+        readiness = application.christmas_readiness(christmas_id, revision)
+        self.assertTrue(readiness["checks"]["transport_safety_ready"])
+        self.assertTrue(readiness["armed"])
+        self.assertIsNotNone(
+            application._active_special_selection(christmas_id, revision)
+        )
+
+        with patch.object(application, "_clear_mobile_notification"):
+            answered = application.guest_answer_call({
+                "delivery_id": attempt["job_id"],
+                "attempt_id": attempt["attempt_id"],
+            })
+        self.assertEqual(answered["status"], "answered")
+        state = engine.load_state()
+        self.assertEqual(state["prepared_adventure_id"], tutorial_id)
+        self.assertEqual(
+            state["chained_next_adventure"],
+            {"adventure_id": christmas_id, "revision": revision},
+        )
 
     def test_mobile_two_package_christmas_handoff_needs_no_telephone_origination(self):
         tutorial_id = "operator-welcome-tutorial"

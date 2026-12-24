@@ -27,7 +27,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.52"
+APPLICATION_VERSION = "0.1.53"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
@@ -4301,6 +4301,50 @@ class BooMyersApplication:
             isinstance(gameplay_state, dict)
             and gameplay_state.get("terminal_outcome") in {"success", "failure"}
         )
+
+        def is_armed_christmas_dispatch(attempt):
+            if (
+                attempt.get("purpose") != "special_ring_test"
+                or attempt.get("destination") != "home_assistant"
+                or attempt.get("special_call_mode")
+                not in {"tutorial_only", "live_special"}
+            ):
+                return False
+            candidates = [
+                (attempt.get("adventure_id"), attempt.get("revision")),
+            ]
+            chained = attempt.get("special_chained_next_adventure")
+            if isinstance(chained, dict):
+                candidates.append(
+                    (chained.get("adventure_id"), chained.get("revision"))
+                )
+            for adventure_id, revision in candidates:
+                if not isinstance(adventure_id, str) or type(revision) is not int:
+                    continue
+                try:
+                    selection = self._store().active_special_selection(
+                        adventure_id, revision
+                    )
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    prepared_adventures.PreparedAdventureError,
+                ) as error:
+                    LOGGER.warning(
+                        "Home Assistant Christmas readiness failed "
+                        "stage=pending_special_validation error_type=%s.",
+                        type(error).__name__,
+                    )
+                    return False
+                if (
+                    isinstance(selection, dict)
+                    and selection.get("theme_id")
+                    in prepared_adventures.CHRISTMAS_SPECIAL_THEME_IDS
+                ):
+                    return True
+            return False
+
         for attempt in attempts:
             if not isinstance(attempt, dict):
                 return False
@@ -4317,11 +4361,20 @@ class BooMyersApplication:
                 )
                 if finite_timestamp(value)
             ]
-            if status == "visual_pending":
-                expires_at = attempt.get("expires_at")
-                if not timestamps or not finite_timestamp(expires_at):
+            if status in {"visual_pending", "answer_claimed"}:
+                if not timestamps:
                     return False
-                if expires_at <= now:
+                if status == "visual_pending":
+                    expires_at = attempt.get("expires_at")
+                    if not finite_timestamp(expires_at):
+                        return False
+                    if expires_at <= now:
+                        continue
+                else:
+                    expires_at = attempt.get("expires_at")
+                    if not finite_timestamp(expires_at) or expires_at <= now:
+                        return False
+                if is_armed_christmas_dispatch(attempt):
                     continue
                 return False
             if (
