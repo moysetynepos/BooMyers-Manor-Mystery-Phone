@@ -4669,6 +4669,179 @@ class BatchProducerTests(unittest.TestCase):
 
 
 
+    def test_authenticated_storage_visibility_dismissal_and_package_deletion(self):
+        data_root = self.root / "storage-api"
+        library = audio_library.AudioLibrary(
+            data_root / "audio_library",
+            low_space_min_bytes=0,
+            seed=False,
+        )
+        store = prepared_adventures.PreparedAdventureStore(
+            data_root / "prepared_adventures"
+        )
+        installed_source = build_fixture_package(
+            self.root / "storage-api-installed.zip",
+            adventure_id="storage-api-installed",
+        )
+        store.import_packages([installed_source])
+        playable = store.resolve_event("storage-api-installed", 1, "opening")
+        archive_file = data_root / "audio_library" / "recordings" / "preserved.wav"
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"archive content stays")
+        history = store.history_ledger_path
+        preserved = (
+            playable.read_bytes(),
+            archive_file.read_bytes(),
+            history.read_bytes(),
+        )
+
+        class EngineStub:
+            BASE_DIR = str(data_root)
+
+            @staticmethod
+            def _prepared_store(shared_asset_resolver=None):
+                return store
+
+        producer = BatchProducer(
+            library,
+            data_root,
+            store=store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
+        )
+        server = create_server(
+            ("127.0.0.1", 0),
+            library,
+            EngineStub(),
+            {"audio_library_management_enabled": True},
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=producer,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        base = f"http://127.0.0.1:{server.server_port}{ingress}"
+
+        def request(path, method="GET", body=None, authenticated=True):
+            headers = {}
+            if authenticated:
+                headers["X-Ingress-Path"] = ingress
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            request_object = urllib.request.Request(
+                base + path,
+                data=body,
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(request_object, timeout=5) as response:
+                    return response.status, response.read()
+            except urllib.error.HTTPError as error:
+                try:
+                    return error.code, error.read()
+                finally:
+                    error.close()
+
+        stale_job_id = "3" * 32
+        producer._save_job({
+            "job_id": stale_job_id,
+            "plan_hash": "f" * 64,
+            "adventure_title": "Stale Storage Test",
+            "status": "paused",
+            "items": [],
+            "in_flight": None,
+        })
+        status, body = request("api/storage/breakdown")
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        breakdown = json.loads(body)
+        self.assertEqual(len(breakdown["categories"]), 9)
+        stale_job = next(
+            item for item in breakdown["protected_jobs"]
+            if item["job_id"] == stale_job_id
+        )
+        self.assertEqual(stale_job["title"], "Stale Storage Test")
+        self.assertTrue(stale_job["can_dismiss"])
+        self.assertEqual(
+            self._post_json_status(
+                request,
+                "api/storage/dismiss-job",
+                {"kind": "story", "job_id": stale_job_id},
+                authenticated=False,
+            ),
+            403,
+        )
+        status, body = request(
+            "api/storage/dismiss-job",
+            "POST",
+            json.dumps({
+                "kind": "story",
+                "job_id": stale_job_id,
+            }).encode("utf-8"),
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        dismissed = json.loads(body)
+        self.assertEqual(dismissed["status"], "dismissed")
+        self.assertEqual(dismissed["breakdown"]["protected_jobs"], [])
+
+        unimported_source = build_fixture_package(
+            self.root / "storage-api-unimported.zip",
+            adventure_id="storage-api-unimported",
+        )
+        unimported_path = producer.packages_root / f"{'4' * 32}.zip"
+        shutil.copyfile(unimported_source, unimported_path)
+        status, body = request("api/storage/breakdown")
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        package = next(
+            item for item in json.loads(body)["unimported_packages"]
+            if item["filename"] == unimported_path.name
+        )
+        self.assertEqual(
+            self._post_json_status(
+                request,
+                "api/storage/delete-package",
+                {
+                    "filename": unimported_path.name,
+                    "expected_bytes": package["bytes"],
+                },
+                authenticated=False,
+            ),
+            403,
+        )
+        status, body = request(
+            "api/storage/delete-package",
+            "POST",
+            json.dumps({
+                "filename": unimported_path.name,
+                "expected_bytes": package["bytes"],
+            }).encode("utf-8"),
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        deleted = json.loads(body)
+        self.assertEqual(deleted["status"], "deleted")
+        self.assertFalse(unimported_path.exists())
+        self.assertEqual(deleted["breakdown"]["unimported_packages"], [])
+        self.assertEqual(
+            (
+                playable.read_bytes(),
+                archive_file.read_bytes(),
+                history.read_bytes(),
+            ),
+            preserved,
+        )
+
+    @staticmethod
+    def _post_json_status(request, path, body, *, authenticated):
+        return request(
+            path,
+            "POST",
+            json.dumps(body).encode("utf-8"),
+            authenticated=authenticated,
+        )[0]
+
     def test_authenticated_management_hooks_plan_job_progress_and_reports(self):
         server_root = self.root / "management"
         api_library = audio_library.AudioLibrary(
@@ -4771,7 +4944,7 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(status, 200)
             storage = json.loads(body)
             self.assertIn("total_bytes", storage)
-            self.assertEqual(len(storage["categories"]), 8)
+            self.assertEqual(len(storage["categories"]), 9)
             status, _ = request(
                 "api/storage/cleanup",
                 "POST",

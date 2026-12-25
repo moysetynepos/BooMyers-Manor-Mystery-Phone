@@ -992,6 +992,14 @@ a { color: var(--brass-highlight); }
 .storage-warning-urgent { border-color: #87504a; background: #241715; color: #f0c4bd; }
 .storage-stale-note { border-color: #a17a3c; color: #f1d69e; }
 .storage-category-list, .storage-action-list { display: grid; gap: 8px; }
+.storage-owner-list { display: grid; gap: 8px; }
+.storage-list-title { margin: 4px 0 0; color: var(--ivory); font: 700 16px/1.3 Georgia, "Times New Roman", serif; }
+.storage-owner-item { display: grid; gap: 5px; min-width: 0; padding: 11px; border: 1px solid #756044; border-radius: 11px; background: #20190f; }
+.storage-owner-item h4 { margin: 0; color: var(--ivory); font: 700 14px/1.35 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
+.storage-owner-item .muted-copy { margin: 0; line-height: 1.4; overflow-wrap: anywhere; }
+.storage-owner-note { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.storage-owner-date { margin: 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.storage-owner-item .button { margin-top: 3px; }
 .storage-category, .storage-cleanup-action { min-width: 0; padding: 11px; border: 1px solid #62513b; border-radius: 11px; background: #15110e; }
 .storage-category-heading { display: flex; min-width: 0; align-items: flex-start; justify-content: space-between; gap: 9px; }
 .storage-category-heading h4, .storage-cleanup-action h4 { min-width: 0; margin: 0; color: var(--ivory); font: 700 14px/1.35 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }

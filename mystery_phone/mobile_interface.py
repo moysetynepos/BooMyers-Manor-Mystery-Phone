@@ -26,7 +26,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.57"
+APPLICATION_VERSION = "0.1.58"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8

@@ -707,6 +707,18 @@ for (const source of [
         self.assertIn("Storage & Clean-Up", storage_drawer)
         self.assertIn("Refresh Storage", storage_drawer)
         self.assertIn("confirmStorageCleanup", storage_drawer)
+        self.assertIn("storageBreakdown.protected_jobs", storage_drawer)
+        self.assertIn("storageBreakdown.unimported_packages", storage_drawer)
+        self.assertIn("Dismiss Stale Job", storage_drawer)
+        self.assertIn("Delete ZIP", storage_drawer)
+        self.assertIn("confirmDismissProtectedJob", JAVASCRIPT)
+        self.assertIn("confirmDeleteUnimportedPackage", JAVASCRIPT)
+        self.assertIn('"api/storage/dismiss-job"', JAVASCRIPT)
+        self.assertIn('"api/storage/delete-package"', JAVASCRIPT)
+        self.assertIn("dialog", JAVASCRIPT)
+        self.assertNotRegex(JAVASCRIPT, r"\b(?:alert|confirm|prompt)\s*\(")
+        self.assertNotRegex(MAIN_HTML + JAVASCRIPT, r"<select\b")
+        self.assertIn(".storage-owner-item", STYLESHEET)
         self.assertIn(
             'api("api/storage/breakdown")',
             _function_source("loadStorageBreakdown"),

@@ -3465,6 +3465,8 @@
       if (
         !result
         || !Array.isArray(result.categories)
+        || !Array.isArray(result.protected_jobs)
+        || !Array.isArray(result.unimported_packages)
         || !result.cleanup_actions
         || typeof result.total_size !== "string"
       ) {
@@ -3500,31 +3502,89 @@
       confirm: "Remove Verified Files",
       destructive: true,
       onConfirm: async () => {
-        storageCleanupBusy = true;
-        renderProduction();
-        try {
-          const result = await api("api/storage/cleanup", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action,
-              expected_reclaimable_bytes: bytes,
-            }),
-          });
-          if (!result.breakdown || typeof result.bytes_reclaimed !== "number") {
-            throw new Error("The server did not verify the clean-up result.");
-          }
-          storageBreakdown = result.breakdown;
-          storageBreakdownLoaded = true;
-          storageBreakdownStale = false;
-          notify(result.summary || "Storage clean-up finished.", "success", true);
-        } catch (error) {
-          storageBreakdownStale = storageBreakdownLoaded;
-          throw error;
-        } finally {
-          storageCleanupBusy = false;
-          if (currentPage === "production") renderProduction();
-        }
+        await performStorageAction(
+          "api/storage/cleanup",
+          { action, expected_reclaimable_bytes: bytes },
+          "bytes_reclaimed",
+          "Storage clean-up finished.",
+        );
+      },
+    });
+  }
+
+  async function performStorageAction(
+    path,
+    body,
+    resultField,
+    successMessage,
+    resultType = "number",
+  ) {
+    storageCleanupBusy = true;
+    renderProduction();
+    try {
+      const result = await api(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (
+        !result.breakdown
+        || !Array.isArray(result.breakdown.categories)
+        || !Array.isArray(result.breakdown.protected_jobs)
+        || !Array.isArray(result.breakdown.unimported_packages)
+        || typeof result[resultField] !== resultType
+      ) {
+        throw new Error("The server did not verify the storage action result.");
+      }
+      storageBreakdown = result.breakdown;
+      storageBreakdownLoaded = true;
+      storageBreakdownStale = false;
+      notify(result.summary || successMessage, "success", true);
+    } catch (error) {
+      storageBreakdownStale = storageBreakdownLoaded;
+      throw error;
+    } finally {
+      storageCleanupBusy = false;
+      if (currentPage === "production") renderProduction();
+    }
+  }
+
+  function confirmDismissProtectedJob(job) {
+    confirmAction({
+      icon: "warning",
+      title: "Dismiss Stale Job",
+      message: `Dismiss “${job.title}” (${job.kind} job, ${job.status})? This cancels resume for this job so its leftover caches can be cleaned up. Installed stories, The Sound Archive, and the permanent History Ledger will remain untouched.`,
+      confirm: "Dismiss Stale Job",
+      destructive: true,
+      onConfirm: async () => {
+        await performStorageAction(
+          "api/storage/dismiss-job",
+          { kind: job.kind, job_id: job.job_id },
+          "job_id",
+          "The stale production job was dismissed.",
+          "string",
+        );
+      },
+    });
+  }
+
+  function confirmDeleteUnimportedPackage(packageInfo) {
+    confirmAction({
+      icon: "warning",
+      title: "Delete Story ZIP",
+      message: `Delete “${packageInfo.title}” (${packageInfo.size}, ${packageInfo.bytes.toLocaleString()} bytes)? Only this ZIP will be removed. Installed stories, The Sound Archive, and the permanent History Ledger will remain untouched.`,
+      confirm: "Delete ZIP",
+      destructive: true,
+      onConfirm: async () => {
+        await performStorageAction(
+          "api/storage/delete-package",
+          {
+            filename: packageInfo.filename,
+            expected_bytes: packageInfo.bytes,
+          },
+          "bytes_deleted",
+          "The unimported story ZIP was deleted.",
+        );
       },
     });
   }
@@ -3592,6 +3652,59 @@
         categories.append(row);
       }
       content.append(categories);
+      if (storageBreakdown.protected_jobs.length) {
+        const jobs = node("section", "storage-owner-list");
+        jobs.append(node("h3", "storage-list-title", "Protected Production Jobs"));
+        for (const job of storageBreakdown.protected_jobs) {
+          const row = node("article", "storage-owner-item");
+          row.append(
+            node("h4", "", job.title),
+            node("p", "muted-copy", `${job.kind} job · ${job.status}`),
+            node("p", "storage-owner-note", job.reason),
+          );
+          if (job.updated_at) {
+            row.append(node("p", "storage-owner-date", `Updated ${job.updated_at}`));
+          }
+          row.append(button(
+            "Dismiss Stale Job",
+            "button-secondary button-wide",
+            () => confirmDismissProtectedJob(job),
+            {
+              disabled: storageCleanupBusy
+                || storageBreakdownStale
+                || job.can_dismiss !== true,
+            },
+          ));
+          jobs.append(row);
+        }
+        content.append(jobs);
+      }
+      if (storageBreakdown.unimported_packages.length) {
+        const packages = node("section", "storage-owner-list");
+        packages.append(node("h3", "storage-list-title", "Unimported Story ZIPs"));
+        for (const packageInfo of storageBreakdown.unimported_packages) {
+          const row = node("article", "storage-owner-item");
+          row.append(
+            node("h4", "", packageInfo.title),
+            node(
+              "p",
+              "muted-copy",
+              packageInfo.revision
+                ? `Revision ${packageInfo.revision} · ${packageInfo.size}`
+                : `Revision unavailable · ${packageInfo.size}`,
+            ),
+            node("p", "storage-owner-note", packageInfo.status_note),
+          );
+          row.append(button(
+            "Delete ZIP",
+            "button-secondary button-wide",
+            () => confirmDeleteUnimportedPackage(packageInfo),
+            { disabled: storageCleanupBusy || storageBreakdownStale },
+          ));
+          packages.append(row);
+        }
+        content.append(packages);
+      }
       const cleanupActions = [
         ["unused_masters", "Remove Unused Master Copies"],
         ["imported_packages", "Delete Already-Imported Story ZIPs"],
