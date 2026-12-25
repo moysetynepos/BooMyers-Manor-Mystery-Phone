@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.56
+
+- Retire Special Calls and play imported legacy packages from the Adventure
+  Library through the standard Telephone flow.
+
 ## 0.1.55
 
 - Keep a spoiler-conscious history ledger, showrunner brief, and production

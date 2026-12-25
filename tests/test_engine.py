@@ -503,98 +503,10 @@ class MysteryEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stage production directions"):
             engine.validate_case_data(case, max_lives=5)
 
-    def test_christmas_generation_keeps_its_dialogue_prompt_and_validator_bounds(self):
-        case = valid_case()
-        with tempfile.TemporaryDirectory() as directory:
-            with (
-                patch.object(
-                    engine.random,
-                    "choices",
-                    return_value=[engine.THEMES["11"]["villains"][0]],
-                ),
-                patch.object(
-                    engine,
-                    "gemini_text_json",
-                    side_effect=[case, valid_review(case)],
-                ) as generator,
-                patch.object(
-                    engine, "validate_case_data", wraps=engine.validate_case_data
-                ) as validator,
-                patch.object(engine, "BASE_DIR", directory),
-                patch.object(
-                    engine, "STATE_FILE", str(Path(directory) / "case_state.json")
-                ),
-                patch.object(
-                    engine, "HISTORY_FILE", str(Path(directory) / "case_history.json")
-                ),
-                patch.dict(
-                    engine.os.environ,
-                    {"MYSTERY_GENERATION_PIPELINE": "modular_experimental"},
-                ),
-            ):
-                engine.generate_full_case(
-                    "11",
-                    1,
-                    "test-key",
-                    stage_count=5,
-                    persist_active=False,
-                    christmas=True,
-                )
-
-        prompt = generator.call_args_list[0].args[0]
-        self.assertIn("must contain 50 to 80 spoken words", prompt)
-        self.assertIn("Every stage must meet the adult Level 1", prompt)
-        self.assertIn("final puzzle may reach Level 2", prompt)
-        self.assertIn("no puzzle may exceed Level 2", prompt)
-        self.assertIn("[1 —", prompt)
-        self.assertIn("[2 —", prompt)
-        self.assertNotIn("[5 —", prompt)
-        self.assertNotIn("aim for 70 to 130 spoken words", prompt)
-        self.assertEqual(validator.call_args.kwargs["min_dialogue_words"], 50)
-        self.assertEqual(validator.call_args.kwargs["max_dialogue_words"], 80)
-        self.assertEqual(validator.call_args.kwargs["difficulty"], 1)
-        self.assertTrue(validator.call_args.kwargs["christmas"])
-        self.assertTrue(validator.call_args.kwargs["require_puzzle_metadata"])
-        review_prompt = generator.call_args_list[1].args[0]
-        self.assertIn("fair challenge appropriate to the climax", review_prompt)
-        for stage in case["stages"]:
-            self.assertNotIn(stage["answer"], review_prompt)
-            self.assertNotIn(stage["solvability_proof"], review_prompt)
-        self.assertEqual(generator.call_count, 2)
-
-    def test_christmas_opening_uses_available_residents_without_forcing_cats(self):
-        with patch.object(
-            engine,
-            "load_private_profile",
-            return_value=engine.DEFAULT_PRIVATE_PROFILE,
-        ):
-            generic_opening = engine.christmas_opening_text()
-        self.assertIn("Players, if you please", generic_opening)
-        self.assertNotIn("Resident One", generic_opening)
-        self.assertNotIn("manor cats", generic_opening)
-
-        profile = copy.deepcopy(engine.DEFAULT_PRIVATE_PROFILE)
-        profile["residents"] = [
-            {"name": "Fictional Resident One"},
-            {"name": "Fictional Resident Two"},
-        ]
-        profile["cats"] = [
-            {"name": "Fictional Cat One"},
-            {"name": "Fictional Cat Two"},
-        ]
-        with patch.object(engine, "load_private_profile", return_value=profile):
-            personalized_opening = engine.christmas_opening_text()
-        self.assertLess(
-            personalized_opening.index("Fictional Resident One"),
-            personalized_opening.index("Fictional Resident Two"),
-        )
-        self.assertNotIn("Fictional Cat One", personalized_opening)
-        self.assertNotIn("Fictional Cat Two", personalized_opening)
-
     def test_modular_generation_is_opt_in_and_restricted_to_five_stages(self):
         with patch.dict(engine.os.environ, {}, clear=True):
             self.assertEqual(
-                engine._configured_generation_path(None, christmas=False),
+                engine._configured_generation_path(None),
                 "production",
             )
             with patch.dict(
@@ -627,17 +539,6 @@ class MysteryEngineTests(unittest.TestCase):
                     engine.generate_full_case(
                         "11", 3, "test-key", stage_count=6
                     )
-
-        with self.assertRaisesRegex(
-            ValueError, "only supports production generation"
-        ):
-            engine.generate_full_case(
-                "11",
-                1,
-                "test-key",
-                christmas=True,
-                generation_path="modular_experimental",
-            )
 
     def test_complete_case_and_puzzle_review_share_gemini_38_medium_config(self):
         case = valid_case()
@@ -1153,7 +1054,7 @@ class MysteryEngineTests(unittest.TestCase):
                             case, max_lives=5, require_speaker_dialogue=True
                         )
 
-    def test_christmas_dialogue_word_count_remains_50_to_80(self):
+    def test_custom_dialogue_word_count_bounds_are_enforced(self):
         for word_count, accepted in (
             (49, False),
             (50, True),

@@ -1961,6 +1961,21 @@ class BatchProducer:
 
     def _create_plan(self, adventure, production=None):
         source = _read_source(adventure)
+        if source.get("event_kind") == "special":
+            raise BatchProductionError(
+                "special_calls_retired",
+                "Special Calls have been retired. Set event_kind to 'ordinary' for all new stories.",
+                stage="story_validation",
+                details={"field": "event_kind", "actual": "special"},
+                next_action="Change event_kind to 'ordinary' and run Check Story (Free) again.",
+            )
+        if source.get("event_kind") != "ordinary":
+            raise BatchProductionError(
+                "event_kind_invalid",
+                "New stories must use event_kind 'ordinary'.",
+                stage="story_validation",
+                details={"field": "event_kind"},
+            )
         embedded_production = source.pop("production", {})
         if not isinstance(embedded_production, dict):
             raise BatchProductionError(
@@ -2038,16 +2053,11 @@ class BatchProducer:
                 details=details,
                 next_action=error.next_action,
             ) from error
-        if source.get("event_kind") not in {"ordinary", "special"}:
-            raise BatchProductionError(
-                "event_kind_invalid",
-                "The event kind must be ordinary or special.",
-            )
         initial_state = production.get("initial_state", False)
         if initial_state is not False:
             raise BatchProductionError(
                 "initial_state_forbidden",
-                "Special production jobs must start inactive.",
+                "Production jobs must start inactive.",
             )
         required = prepared_adventures.required_playback_events(case)
         if (
@@ -2932,8 +2942,7 @@ class BatchProducer:
                 warnings.append("optional_music_asset_missing")
             theme_id = str(source["metadata"]["theme_id"]).casefold()
             seasonal_music = (
-                source["event_kind"] == "special"
-                or theme_id in CHRISTMAS_MUSIC_THEMES
+                theme_id in CHRISTMAS_MUSIC_THEMES
                 or theme_id in {"11", "12", "13"}
             )
             try:
@@ -3143,7 +3152,6 @@ class BatchProducer:
             "warnings": warnings,
             "variety_advisories": variety_warnings,
             "production_preflight_warnings": preflight_warnings,
-            "special_event": source["event_kind"] == "special",
             "initial_state": False,
             "provider_calls": 0,
             "network_free": True,
@@ -6831,22 +6839,12 @@ class BatchProducer:
                     else None
                 )
                 adventure_title = self._summary_identity(metadata.get("title"))
-                special_event = (
-                    isinstance(adventure, dict)
-                    and adventure.get("event_kind") == "special"
-                )
-                adventure_title = (
-                    "Prepared special"
-                    if special_event
-                    else adventure_title or adventure_id or package_id
-                )
                 job = {
                     "job_id": job_id,
                     "plan_hash": plan_hash,
-                    "adventure_title": adventure_title,
-                    "adventure_id": None if special_event else adventure_id,
-                    "package_id": None if special_event else package_id,
-                    "spoiler_safe": special_event,
+                    "adventure_title": adventure_title or adventure_id or package_id,
+                    "adventure_id": adventure_id,
+                    "package_id": package_id,
                     "mode": mode,
                     "status": "queued",
                     "stage": "queued",
@@ -6927,55 +6925,46 @@ class BatchProducer:
         metadata = adventure.get("metadata", {})
         if not isinstance(metadata, dict):
             metadata = {}
-        special_event = (
-            job.get("spoiler_safe") is True
-            or adventure.get("event_kind") == "special"
+        descriptor_adventure_id = (
+            self._summary_identity(descriptor.get("adventure_id"))
+            if isinstance(descriptor, dict)
+            else None
         )
-        if special_event:
-            result["adventure_title"] = "Prepared special"
-            result.pop("adventure_id", None)
-            result.pop("package_id", None)
-        else:
-            descriptor_adventure_id = (
-                self._summary_identity(descriptor.get("adventure_id"))
-                if isinstance(descriptor, dict)
-                else None
-            )
-            descriptor_package_id = (
-                self._summary_identity(descriptor.get("package_id"))
-                if isinstance(descriptor, dict)
-                else None
-            )
-            descriptor_title = (
-                self._summary_identity(descriptor.get("title"))
-                if isinstance(descriptor, dict)
-                else None
-            )
-            adventure_id = self._summary_identity(
-                result.get("adventure_id")
-            ) or self._summary_identity(
-                adventure.get("adventure_id")
-            ) or descriptor_adventure_id
-            package_id = self._summary_identity(
-                result.get("package_id")
-            ) or self._summary_identity(
-                adventure.get("package_id")
-            ) or descriptor_package_id
-            adventure_title = (
-                self._summary_identity(result.get("adventure_title"))
-                or self._summary_identity(job.get("title"))
-                or self._summary_identity(metadata.get("title"))
-                or self._summary_identity(adventure.get("title"))
-                or descriptor_title
-                or adventure_id
-                or package_id
-            )
-            if adventure_title:
-                result["adventure_title"] = adventure_title
-            if adventure_id:
-                result["adventure_id"] = adventure_id
-            if package_id:
-                result["package_id"] = package_id
+        descriptor_package_id = (
+            self._summary_identity(descriptor.get("package_id"))
+            if isinstance(descriptor, dict)
+            else None
+        )
+        descriptor_title = (
+            self._summary_identity(descriptor.get("title"))
+            if isinstance(descriptor, dict)
+            else None
+        )
+        adventure_id = self._summary_identity(
+            result.get("adventure_id")
+        ) or self._summary_identity(
+            adventure.get("adventure_id")
+        ) or descriptor_adventure_id
+        package_id = self._summary_identity(
+            result.get("package_id")
+        ) or self._summary_identity(
+            adventure.get("package_id")
+        ) or descriptor_package_id
+        adventure_title = (
+            self._summary_identity(result.get("adventure_title"))
+            or self._summary_identity(job.get("title"))
+            or self._summary_identity(metadata.get("title"))
+            or self._summary_identity(adventure.get("title"))
+            or descriptor_title
+            or adventure_id
+            or package_id
+        )
+        if adventure_title:
+            result["adventure_title"] = adventure_title
+        if adventure_id:
+            result["adventure_id"] = adventure_id
+        if package_id:
+            result["package_id"] = package_id
 
         failure_summary = _job_failure_summary(job)
         result["failure_summary"] = failure_summary
@@ -8240,10 +8229,7 @@ class BatchProducer:
                 job["stage"] = "complete"
                 job["outcome"] = "ready"
                 job["next_action"] = (
-                    "The special package remains inactive and awaits separate explicit publication."
-                    if import_result.get("publication_status")
-                    == "awaiting_explicit_publication"
-                    else "The validated package is available in the prepared library."
+                    "The validated package is available in the prepared library."
                 )
             else:
                 job["status"] = "needs_review"
@@ -8331,17 +8317,6 @@ class BatchProducer:
         return descriptor
 
     def _save_job(self, job):
-        if job.get("spoiler_safe") is True:
-            failures = job.get("failures")
-            if isinstance(failures, list):
-                for failure in failures:
-                    if (
-                        isinstance(failure, dict)
-                        and isinstance(failure.get("message"), str)
-                    ):
-                        failure["message"] = (
-                            "Failure detail omitted for spoiler safety."
-                        )
         with self._checkpoint_lock:
             job["updated_at"] = time.time()
             _atomic_write(
@@ -8596,8 +8571,6 @@ class BatchProducer:
                     job["outcome"] = "ready"
                     job["next_action"] = (
                         "The validated package is available in the prepared library."
-                        if descriptor["adventure"]["event_kind"] == "ordinary"
-                        else "The special package remains inactive and awaits separate explicit publication."
                     )
                 else:
                     job["status"] = "needs_review"
@@ -10558,22 +10531,6 @@ class BatchProducer:
         if not results:
             return {"playback_readiness": "not_ready"}
         result = results[0]
-        if result.get("validation_status") != "ready":
-            return result
-        if result.get("playback_readiness") == "ready":
-            record = store._read_registry()["adventures"].get(
-                result.get("adventure_id"), {}
-            )
-            if record.get("event_kind") == "special":
-                if (
-                    record.get("enabled") is not False
-                    or result.get("publication_status") != "awaiting_explicit_publication"
-                ):
-                    raise BatchProductionError(
-                        "special_activation_guard",
-                        "A special event did not remain inactive pending explicit publication.",
-                        stage="package_import",
-                    )
         return result
 
     @staticmethod
@@ -10613,26 +10570,8 @@ class BatchProducer:
 
     def _write_import_report(self, job, import_result):
         report_path = self.reports_root / f"import-{job['job_id']}.txt"
-        report_result = import_result
-        try:
-            descriptor = self._load_plan(job.get("plan_hash"))
-        except BatchProductionError:
-            descriptor = None
-        adventure = (
-            descriptor.get("adventure", {})
-            if isinstance(descriptor, dict)
-            else {}
-        )
-        if (
-            job.get("spoiler_safe") is True
-            or isinstance(adventure, dict)
-            and adventure.get("event_kind") == "special"
-        ):
-            report_result = dict(import_result)
-            report_result["package_id"] = "prepared special"
-            report_result.pop("adventure_id", None)
         prepared_adventures.support_report(
-            [report_result],
+            [import_result],
             report_path,
             operation="batch package import",
         )
@@ -10723,9 +10662,6 @@ class BatchProducer:
 
     def _write_report(self, job, descriptor):
         failures = job.get("failures", [])
-        special_event = (
-            descriptor.get("adventure", {}).get("event_kind") == "special"
-        )
         lines = [
             f"Outcome: {str(job.get('outcome') or job.get('status')).upper()}",
             f"Job: {job['job_id']}",
@@ -10777,7 +10713,6 @@ class BatchProducer:
                 else "none"
             ),
             "Puzzle answers and authored story text: excluded.",
-            f"Special event: {'yes; remains inactive' if descriptor['adventure']['event_kind'] == 'special' else 'no'}",
             "Initial state: false",
             "Failure codes: " + (
                 ", ".join(
@@ -10803,9 +10738,7 @@ class BatchProducer:
                         else ""
                     )
                     + (
-                        ": message omitted for spoiler safety"
-                        if special_event and isinstance(item.get("message"), str)
-                        else f": {item['message']}"
+                        f": {item['message']}"
                         if isinstance(item.get("message"), str)
                         else ""
                     )
@@ -10848,7 +10781,6 @@ class BatchProducer:
             f"Provider requests planned: {plan['request_count']}",
             "Network requests made: 0",
             "Puzzle answers and authored story text: excluded.",
-            f"Special event: {'yes; remains inactive' if plan['special_event'] else 'no'}",
             "Initial state: false",
             "Model counts: " + ", ".join(
                 f"{model} reuse={counts['reuse']} billable={counts['billable']}"

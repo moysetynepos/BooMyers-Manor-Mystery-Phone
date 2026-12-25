@@ -14,7 +14,6 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,7 +42,6 @@ QUEUE_SIZE = 20
 PORT = 8765
 AUDIO_LIBRARY_INGRESS_PORT = 8766
 DEFAULT_HANDSET_SAFETY_DELAY_SECONDS = 5
-CHRISTMAS_READY_GRACE_SECONDS = 1
 ORIGINATION_CLAIM_TIMEOUT_SECONDS = 30
 ORIGIN_CALL_TIMEOUT_SECONDS = 180
 JOB_AUDIO_RETENTION_SECONDS = 24 * 60 * 60
@@ -59,11 +57,24 @@ CALLBACK_FAILURE_EVENTS = {
 }
 LOG = logging.getLogger("boomyers_mystery_phone")
 SILENT_TEST_LOCK = threading.RLock()
+RETIRED_OPTION_KEYS = {
+    "owner_mobile_notifications_enabled",
+    "owner_mobile_incoming_calls_enabled",
+    "owner_mobile_notification_service",
+    "owner_mobile_notification_target",
+    "partner_mobile_notification_service",
+    "owner_mobile_notification_image_url",
+    "guest_lock_owner_pin",
+}
 
 
 def load_options(options_path=OPTIONS_PATH):
     with open(options_path, "r", encoding="utf-8") as options_file:
         options = json.load(options_file)
+    if not isinstance(options, dict):
+        raise RuntimeError("The add-on options must be a JSON object.")
+    for key in RETIRED_OPTION_KEYS:
+        options.pop(key, None)
     token = str(options.get("request_token", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{32,128}", token):
         raise RuntimeError("Set a 32-to-128-character random alphanumeric request token in the add-on options.")
@@ -123,8 +134,6 @@ def load_options(options_path=OPTIONS_PATH):
         ("audio_sound_effects_enabled", True),
         ("audio_library_management_enabled", True),
         ("owner_failure_notifications_enabled", False),
-        ("owner_mobile_notifications_enabled", False),
-        ("owner_mobile_incoming_calls_enabled", False),
         ("dashboard_telephone_delivery_enabled", False),
     ):
         options.setdefault(name, default)
@@ -168,38 +177,6 @@ def load_options(options_path=OPTIONS_PATH):
         )
     ):
         raise RuntimeError("Owner Home Assistant usernames must be a list of names.")
-    options.setdefault("guest_lock_owner_pin", "")
-    if options["guest_lock_owner_pin"] is None:
-        options["guest_lock_owner_pin"] = ""
-    if (
-        not isinstance(options["guest_lock_owner_pin"], str)
-        or len(options["guest_lock_owner_pin"]) > 128
-    ):
-        raise RuntimeError("The guest lock owner PIN must be text of at most 128 characters.")
-    for name in (
-        "owner_mobile_notification_service",
-        "owner_mobile_notification_target",
-        "partner_mobile_notification_service",
-    ):
-        options.setdefault(name, "")
-        if not isinstance(options[name], str):
-            raise RuntimeError(f"{name} must be a string.")
-    options.setdefault("owner_mobile_notification_image_url", "")
-    emblem_url = options["owner_mobile_notification_image_url"]
-    if not isinstance(emblem_url, str) or (
-        emblem_url
-        and (
-            not re.fullmatch(
-                r"/local/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)",
-                emblem_url,
-                re.IGNORECASE,
-            )
-            or any(part in {".", ".."} for part in emblem_url.split("/"))
-        )
-    ):
-        raise RuntimeError(
-            "The Android notification emblem must be a valid /local image path."
-        )
     options.setdefault("physical_telephone_extension", "8000")
     options.setdefault("linphone_extension", "")
     physical_extension = options["physical_telephone_extension"]
@@ -215,43 +192,6 @@ def load_options(options_path=OPTIONS_PATH):
         raise RuntimeError("Linphone extension must be blank or 3 to 5 digits.")
     if linphone_extension and linphone_extension == physical_extension:
         raise RuntimeError("Linphone must use an extension distinct from the physical telephone.")
-    mobile_service = options["owner_mobile_notification_service"].strip()
-    partner_mobile_service = options[
-        "partner_mobile_notification_service"
-    ].strip()
-    mobile_target = options["owner_mobile_notification_target"].strip()
-    if mobile_service and not re.fullmatch(
-        r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", mobile_service
-    ):
-        raise RuntimeError(
-            "Set the Companion App notification service to a notify.mobile_app_* service."
-        )
-    if mobile_target and not re.fullmatch(
-        r"[A-Za-z0-9_.@:-]{1,200}", mobile_target
-    ):
-        raise RuntimeError("The Companion App notification target is invalid.")
-    if partner_mobile_service and not re.fullmatch(
-        r"notify\.mobile_app_[A-Za-z0-9_]{1,80}",
-        partner_mobile_service,
-    ):
-        raise RuntimeError(
-            "Set the partner Companion App service to a notify.mobile_app_* service."
-        )
-    if options["owner_mobile_notifications_enabled"] and (
-        not options["owner_failure_notifications_enabled"] or not mobile_service
-    ):
-        raise RuntimeError(
-            "Enable persistent owner failure notifications and configure the "
-            "Companion App notify.mobile_app_* service before enabling mobile notifications."
-        )
-    if (
-        options["owner_mobile_incoming_calls_enabled"]
-        and not (mobile_service or partner_mobile_service)
-    ):
-        raise RuntimeError(
-            "Configure an explicitly selected owner or partner notify.mobile_app_* "
-            "service before enabling incoming-call notifications."
-        )
     for name, default, minimum, maximum in (
         ("audio_library_soft_limit_mb", 10240, 256, 102400),
         ("audio_low_space_reserve_mb", 1024, 64, 16384),
@@ -293,11 +233,58 @@ engine = None
 work_queue = queue.Queue(maxsize=QUEUE_SIZE)
 pending_job_ids = set()
 job_ids_lock = threading.Lock()
-christmas_call_lock = threading.Lock()
 DELIVERY_JOURNAL = None
 DELIVERY_COORDINATOR = None
 AUDIO_LIBRARY = None
 AUDIO_MANAGEMENT_SERVER = None
+
+
+def _cleanup_retired_special_state(engine_module):
+    """Remove obsolete special-call state without touching ordinary game state."""
+    for filename in (
+        "special_event_lock.json",
+        "christmas_readiness.json",
+        "christmas_prepared.json",
+        "christmas_status.json",
+    ):
+        path = os.path.join(engine_module.BASE_DIR, filename)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            LOG.debug("Could not remove retired state file %s (%s).", filename, type(error).__name__)
+
+    emblem_path = "/config/www/boomyers-emblem.png"
+    try:
+        os.remove(emblem_path)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        LOG.debug("Could not remove retired notification image (%s).", type(error).__name__)
+
+    try:
+        state = engine_module.load_state()
+    except (OSError, RuntimeError):
+        raise
+    if not isinstance(state, dict) or not (
+        state.get("game_mode") == "christmas"
+        or state.get("special_event_session") is True
+        or state.get("private_rehearsal") is True
+        or "chained_next_adventure" in state
+        or "chained_handoff_from" in state
+    ):
+        return
+    try:
+        os.remove(engine_module.STATE_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        LOG.error(
+            "Could not clear retired special-call game state (%s); "
+            "ordinary game state was not changed.",
+            type(error).__name__,
+        )
 
 
 def configure(options_path=OPTIONS_PATH):
@@ -322,8 +309,16 @@ def configure(options_path=OPTIONS_PATH):
             engine.DEFAULT_GEMINI_TEXT_CONFIG.request_timeout_seconds,
         )
     )
+    _cleanup_retired_special_state(engine)
+    prepared_store = engine._prepared_store()
+    if prepared_store.registry_path.exists():
+        prepared_store.migrate_legacy_specials()
+    delivery_path = os.path.join(engine.BASE_DIR, "delivery_attempts.json")
+    legacy_delivery_path = os.path.join(engine.BASE_DIR, "delivery_journal.json")
+    if not os.path.exists(delivery_path) and os.path.exists(legacy_delivery_path):
+        delivery_path = legacy_delivery_path
     DELIVERY_JOURNAL = DeliveryJournal(
-        os.path.join(engine.BASE_DIR, "delivery_attempts.json")
+        delivery_path
     )
     DELIVERY_COORDINATOR = DeliveryCoordinator(
         DELIVERY_JOURNAL,
@@ -332,11 +327,6 @@ def configure(options_path=OPTIONS_PATH):
         is_current=_attempt_is_current,
     )
     engine.reconcile_prepared_played_history()
-    readiness = engine.configure_christmas_readiness(OPTIONS)
-    LOG.info(
-        "Christmas special readiness checked armed=%s; provider-free prepared packages only.",
-        readiness.get("armed") is True,
-    )
     LOG.info(
         "Experimental story-generation configuration model=%s thinking_level=%s "
         "request_timeout_seconds=%s; normal gameplay uses prepared local adventures.",
@@ -381,7 +371,6 @@ def start_audio_services():
             max_upload_bytes=OPTIONS["audio_library_max_upload_mb"] * 1024**2,
             delivery_journal=DELIVERY_JOURNAL,
             delivery_dispatcher=dispatch_ready_webhook,
-            mobile_notification_dispatcher=dispatch_mobile_incoming_notification,
             silent_test_lock=SILENT_TEST_LOCK,
             silent_test_delivery_active=has_pending_jobs,
         )
@@ -406,59 +395,12 @@ def start_audio_services():
     return True
 
 
-def recover_interrupted_christmas_work():
-    status = engine.load_christmas_status()
-    current_status = status.get("status")
-    diagnostic = None
-    recovered_status = current_status
-    if status.get("scheduled_started") and current_status in {
-        "preparing",
-        "ringing",
-        "ready",
-    }:
-        recovered_status = "failed"
-        diagnostic = "call_interrupted_by_restart"
-    elif current_status == "preparing":
-        recovered_status = "failed"
-        diagnostic = "preparation_interrupted_by_restart"
-
-    rehearsal_status = status.get("rehearsal_status")
-    if rehearsal_status in {"queued", "ringing"}:
-        rehearsal_status = "failed"
-        diagnostic = diagnostic or "rehearsal_interrupted_by_restart"
-
-    if recovered_status != current_status or rehearsal_status != status.get(
-        "rehearsal_status"
-    ):
-        engine.set_christmas_status(
-            recovered_status,
-            diagnostic=diagnostic,
-            rehearsal_status=rehearsal_status,
-            call_attempt_active=False,
-            call_attempt_job_id="",
-            call_attempt_rehearsal=False,
-        )
-
-
 def recover_interrupted_delivery_work():
     if not DELIVERY_JOURNAL:
         return
     if DELIVERY_COORDINATOR:
         DELIVERY_COORDINATOR.cancel_all()
     for attempt in DELIVERY_JOURNAL.recover_after_restart():
-        if attempt.get("purpose") == "special_ring_test":
-            application = getattr(AUDIO_MANAGEMENT_SERVER, "mobile_application", None)
-            result = dict(attempt.get("special_notification_result") or {})
-            clear = attempt.get("special_notification_clear")
-            if isinstance(clear, dict):
-                result["notification_clear"] = clear.get("status")
-                result["notification_clear_diagnostic"] = clear.get("diagnostic")
-            if application is None or not application._record_special_ring_test_report(
-                "cancelled_after_restart", result=result
-            ):
-                LOG.error(
-                    "Interrupted special ring test report could not be saved stage=restart_recovery."
-                )
         if attempt.get("transition_id") and engine.gameplay_delivery_is_current(
             attempt
         ) and engine.gameplay_delivery_attempt_is_current(
@@ -474,8 +416,6 @@ def recover_interrupted_delivery_work():
 def send_ready_webhook(
     job_id,
     used_fallback,
-    christmas=False,
-    rehearsal=False,
     attempt_id=None,
     transition_id=None,
     operational_failure=None,
@@ -488,23 +428,20 @@ def send_ready_webhook(
     payload_data = {
         "job_id": job_id,
         "fallback": used_fallback,
-        "christmas": christmas,
-        "rehearsal": rehearsal,
     }
     failure_notice_enabled = (
         OPTIONS.get("owner_failure_notifications_enabled") is True
         and operational_failure is not None
     )
-    if not christmas and not rehearsal:
-        payload_data.update(
-            {
-                "attempt_id": attempt_id,
-                "transition_id": transition_id or "",
-                "initiation_type": initiation_type or "telephone_originated",
-                "destination": destination or "physical_telephone",
-                "destination_extension": destination_extension or "",
-            }
-        )
+    payload_data.update(
+        {
+            "attempt_id": attempt_id,
+            "transition_id": transition_id or "",
+            "initiation_type": initiation_type or "telephone_originated",
+            "destination": destination or "physical_telephone",
+            "destination_extension": destination_extension or "",
+        }
+    )
     if failure_notice_enabled:
         failure_context = _validated_operational_failure(
             operational_failure, job_id=job_id
@@ -519,19 +456,6 @@ def send_ready_webhook(
                 "diagnostic_reference": failure_context["diagnostic_reference"],
             }
         )
-        if OPTIONS.get("owner_mobile_notifications_enabled") is True:
-            mobile_service = OPTIONS.get(
-                "owner_mobile_notification_service", ""
-            ).strip()
-            mobile_target = OPTIONS.get(
-                "owner_mobile_notification_target", ""
-            ).strip()
-            if mobile_service and re.fullmatch(
-                r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", mobile_service
-            ):
-                payload_data["mobile_notification_service"] = mobile_service
-                if mobile_target:
-                    payload_data["mobile_notification_target"] = mobile_target
     payload = json.dumps(payload_data).encode("utf-8")
     request = urllib.request.Request(
         target,
@@ -556,112 +480,6 @@ def send_ready_webhook(
     else:
         LOG.error("Could not notify Home Assistant that call audio is ready.")
     return False
-
-
-def dispatch_mobile_incoming_notification(
-    attempt,
-    reference,
-    clear=False,
-):
-    if OPTIONS.get("owner_mobile_incoming_calls_enabled") is not True:
-        return False
-    target = (
-        attempt.get("notification_target")
-        if isinstance(attempt, dict)
-        else None
-    )
-    if target is None:
-        target = "owner"
-    if target not in {"owner", "partner"}:
-        LOG.info(
-            "Incoming mobile notification suppressed stage=target_selection "
-            "category=screen_only."
-        )
-        return False
-    service_key = (
-        "owner_mobile_notification_service"
-        if target == "owner"
-        else "partner_mobile_notification_service"
-    )
-    service = str(
-        OPTIONS.get(service_key, "")
-    ).strip()
-    if not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service):
-        LOG.error(
-            "Incoming mobile notification rejected stage=configuration "
-            "category=%s_device_service_unavailable.",
-            target,
-        )
-        return False
-    job_id = attempt.get("job_id") if isinstance(attempt, dict) else None
-    attempt_id = attempt.get("attempt_id") if isinstance(attempt, dict) else None
-    if (
-        not isinstance(job_id, str)
-        or not re.fullmatch(r"\d{12}", job_id)
-        or not isinstance(attempt_id, str)
-        or not re.fullmatch(r"[0-9a-f]{32}", attempt_id)
-    ):
-        LOG.error(
-            "Incoming mobile notification rejected stage=payload_validation "
-            "category=delivery_identity_invalid."
-        )
-        return False
-    payload_data = {
-        "incoming_visual_call": not clear,
-        "cancel_visual_notification": clear,
-        "callback_requested": False,
-        "mobile_notification_service": service,
-        "notification_tag": f"boomyers_delivery_{job_id}",
-    }
-    if not clear:
-        if (
-            not isinstance(reference, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", reference)
-            or attempt.get("destination") != "home_assistant"
-            or attempt.get("status") != "visual_pending"
-        ):
-            LOG.error(
-                "Incoming mobile notification rejected stage=payload_validation "
-                "category=delivery_reference_invalid."
-            )
-            return False
-        notification_path = (
-            "/hassio/ingress/boomyers_mystery_phone/"
-            f"?notification_ref={urllib.parse.quote(reference, safe='')}"
-        )
-        payload_data.update(
-            {
-                "notification_url": notification_path,
-                "silent_test": attempt.get("silent_test") is True,
-            }
-        )
-    payload = json.dumps(payload_data).encode("utf-8")
-    target = f"{HA_URL}/api/webhook/{urllib.parse.quote(WEBHOOK_ID, safe='')}"
-    request = urllib.request.Request(
-        target,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            accepted = 200 <= response.status < 300
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        LOG.error(
-            "Incoming mobile notification handoff failed job_id=%s "
-            "stage=home_assistant_webhook category=%s.",
-            job_id,
-            type(error).__name__,
-        )
-        return False
-    if not accepted:
-        LOG.error(
-            "Incoming mobile notification handoff rejected job_id=%s "
-            "stage=home_assistant_webhook status_code=%s.",
-            job_id,
-            response.status,
-        )
-    return accepted
 
 
 def _validated_operational_failure(value, job_id=None):
@@ -782,28 +600,6 @@ def _recording_type_for(code, context, used_fallback):
 
 
 def _attempt_is_current(attempt):
-    if (
-        isinstance(attempt, dict)
-        and attempt.get("purpose") == "christmas_soundcheck"
-    ):
-        if OPTIONS.get("silent_test_mode") is True:
-            return False
-        state = engine.load_state()
-        if (
-            isinstance(state, dict)
-            and state.get("terminal_outcome") not in {"success", "failure"}
-        ):
-            return False
-        try:
-            identity = engine.christmas_soundcheck_identity(
-                attempt.get("adventure_id"), attempt.get("revision")
-            )
-        except (OSError, RuntimeError, ValueError):
-            return False
-        return secrets.compare_digest(
-            identity["content_sha256"],
-            attempt.get("soundcheck_content_sha256", ""),
-        )
     if not engine.gameplay_delivery_is_current(attempt):
         return False
     transition_id = attempt.get("transition_id")
@@ -813,39 +609,11 @@ def _attempt_is_current(attempt):
 
 
 def _record_engine_delivery_status(attempt, event):
-    if (
-        isinstance(attempt, dict)
-        and attempt.get("purpose") == "christmas_soundcheck"
-    ):
-        return True
     transition_id = attempt.get("transition_id")
     if transition_id:
         return engine.record_gameplay_delivery(
             attempt["job_id"], transition_id, event
         )
-    return True
-
-
-def _record_soundcheck_delivery_outcome(attempt):
-    management_server = AUDIO_MANAGEMENT_SERVER
-    application = getattr(management_server, "mobile_application", None)
-    if application is None:
-        LOG.error(
-            "Soundcheck outcome could not be recorded job_id=%s "
-            "stage=readiness_persistence category=interface_unavailable.",
-            attempt.get("job_id", "unknown"),
-        )
-        return False
-    try:
-        application.record_christmas_soundcheck_delivery_outcome(attempt)
-    except (OSError, RuntimeError, ValueError) as error:
-        LOG.error(
-            "Soundcheck outcome could not be recorded job_id=%s "
-            "stage=readiness_persistence category=%s.",
-            attempt.get("job_id", "unknown"),
-            type(error).__name__,
-        )
-        return False
     return True
 
 
@@ -905,15 +673,11 @@ def dispatch_ready_webhook(attempt):
                 attempt["job_id"],
                 event,
             )
-        if attempt.get("purpose") == "christmas_soundcheck":
-            if not accepted:
-                _record_soundcheck_delivery_outcome(updated)
-        else:
-            engine.record_gameplay_notification(
-                attempt["job_id"],
-                "webhook_accepted" if accepted else "webhook_failed",
-                used_fallback=attempt.get("fallback", False),
-            )
+        engine.record_gameplay_notification(
+            attempt["job_id"],
+            "webhook_accepted" if accepted else "webhook_failed",
+            used_fallback=attempt.get("fallback", False),
+        )
     LOG.info(
         "Regular ready notification job_id=%s initiation_type=%s destination=%s "
         "outcome=%s caller_disconnect_observed=%s handset_state=unconfirmed",
@@ -1132,45 +896,6 @@ def ensure_regular_job_audio(audio_path, used_fallback):
     return True, True
 
 
-def prepare_rehearsal_audio(job_id, audio_path):
-    with christmas_call_lock:
-        status = engine.load_christmas_status()
-        if (
-            status.get("status") != "ready"
-            or status.get("scheduled_started")
-            or status.get("rehearsal_status") != "queued"
-            or status.get("rehearsal_job_id") != job_id
-        ):
-            return False
-
-    engine.copy_christmas_opening(audio_path)
-
-    with christmas_call_lock:
-        status = engine.load_christmas_status()
-        if (
-            status.get("status") != "ready"
-            or status.get("scheduled_started")
-            or status.get("rehearsal_status") != "queued"
-            or status.get("rehearsal_job_id") != job_id
-        ):
-            return False
-        engine.set_christmas_status(
-            "ready",
-            rehearsal_status="queued",
-            rehearsal_job_id=job_id,
-        )
-    return True
-
-
-def scheduled_call_is_queued(job_id):
-    status = engine.load_christmas_status()
-    return (
-        status.get("status") == "preparing"
-        and status.get("scheduled_started")
-        and status.get("job_id") == job_id
-    )
-
-
 def _record_audio_preparation_failure(job_id):
     try:
         recorded = DELIVERY_JOURNAL.fail_audio_preparation(job_id)
@@ -1195,64 +920,9 @@ def process_queue():
         audio_path = (
             os.path.join(engine.MEDIA_DIR, f"{job_id}.wav") if job_id else None
         )
-        if code in {
-            "CHRISTMAS_PREPARE",
-            "CHRISTMAS_PREPARE_FORCE",
-            "CHRISTMAS_REHEARSAL",
-            "SURPRISE_CHRISTMAS",
-        }:
-            LOG.warning(
-                "Legacy Christmas worker request rejected code=%s; no provider, "
-                "playback, or telephone delivery was started.",
-                code,
-            )
-            if job_id:
-                release_job_id(job_id)
-            work_queue.task_done()
-            continue
         used_fallback = False
         failure_context = None
-        christmas = code == "SURPRISE_CHRISTMAS"
-        rehearsal = code == "CHRISTMAS_REHEARSAL"
         try:
-            if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
-                engine.prepare_christmas_case(
-                    force=code == "CHRISTMAS_PREPARE_FORCE"
-                )
-                work_queue.task_done()
-                continue
-            if rehearsal:
-                if not prepare_rehearsal_audio(job_id, audio_path):
-                    LOG.info("Cancelled or stale Christmas rehearsal was not rung.")
-                    release_job_id(job_id)
-                    work_queue.task_done()
-                    continue
-                try:
-                    send_ready_webhook(
-                        job_id, False, christmas=True, rehearsal=True
-                    )
-                finally:
-                    release_job_id(job_id)
-                    work_queue.task_done()
-                continue
-            if christmas and not scheduled_call_is_queued(job_id):
-                LOG.info("Cancelled or stale Christmas call was not started.")
-                release_job_id(job_id)
-                work_queue.task_done()
-                continue
-            if christmas and not engine.christmas_schedule_authorized(
-                options=OPTIONS
-            ):
-                engine.set_christmas_status(
-                    "failed", diagnostic="scheduled_readiness_not_authorized"
-                )
-                LOG.warning(
-                    "Scheduled special failed its trigger-time readiness check; "
-                    "no playback or callback was started."
-                )
-                release_job_id(job_id)
-                work_queue.task_done()
-                continue
             cleanup_old_job_audio()
             def progress_callback(snapshot):
                 LOG.info(
@@ -1272,18 +942,7 @@ def process_queue():
                 OPTIONS.get("preparation_deadline_seconds", 1800),
                 progress_callback=progress_callback,
             ):
-                playback_ready = engine.handle_dial(code, audio_path)
-                if christmas and not playback_ready:
-                    engine.set_christmas_status(
-                        "failed", diagnostic="prepared_special_unavailable"
-                    )
-                    LOG.warning(
-                        "Scheduled special did not prepare a validated local opening; "
-                        "no callback was started."
-                    )
-                    release_job_id(job_id)
-                    work_queue.task_done()
-                    continue
+                engine.handle_dial(code, audio_path)
                 engine.emit_preparation_progress(
                     "callback_audio_ready", status="completed"
                 )
@@ -1308,35 +967,6 @@ def process_queue():
                 ),
                 job_id=job_id,
             )
-            if code in {"CHRISTMAS_PREPARE", "CHRISTMAS_PREPARE_FORCE"}:
-                LOG.error(
-                    "Christmas preparation failed (category=%s).",
-                    failure_category,
-                )
-                work_queue.task_done()
-                continue
-            if christmas:
-                LOG.error(
-                    "Could not load the prepared Christmas call (%s).",
-                    failure_category,
-                )
-                with christmas_call_lock:
-                    status = engine.load_christmas_status()
-                    if status.get("status") != "cancelled":
-                        engine.set_christmas_status(
-                            "failed", diagnostic=failure_category
-                        )
-                release_job_id(job_id)
-                work_queue.task_done()
-                continue
-            if rehearsal:
-                LOG.error(
-                    "Could not load rehearsal audio (%s).", type(err).__name__
-                )
-                engine.set_christmas_status("ready", rehearsal_status="failed")
-                release_job_id(job_id)
-                work_queue.task_done()
-                continue
             LOG.error(
                 "Could not prepare regular job_id=%s (%s); using the offline message.",
                 job_id,
@@ -1365,114 +995,97 @@ def process_queue():
                 release_job_id(job_id)
                 work_queue.task_done()
                 continue
-        if not christmas and not rehearsal:
-            audio_ready, used_fallback = ensure_regular_job_audio(
-                audio_path, used_fallback
+        audio_ready, used_fallback = ensure_regular_job_audio(
+            audio_path, used_fallback
+        )
+        if not audio_ready:
+            prior_failure = (
+                f"_after_{failure_context['failure_category']}"
+                if failure_context
+                else ""
             )
-            if not audio_ready:
-                prior_failure = (
-                    f"_after_{failure_context['failure_category']}"
-                    if failure_context
-                    else ""
-                )
-                failure_context = _operational_failure_context(
-                    "fallback_audio_preparation",
-                    f"offline_fallback_unavailable{prior_failure}",
-                    job_id=job_id,
-                )
-                _record_audio_preparation_failure(job_id)
-                _handoff_operational_failure(
-                    job_id,
-                    failure_context,
-                    callback_pending=False,
-                    used_fallback=False,
-                )
-                release_job_id(job_id)
-                work_queue.task_done()
-                continue
-            if used_fallback and failure_context is None:
-                failure_context = _operational_failure_context(
-                    "telephone_audio_validation",
-                    "prepared_audio_invalid",
-                    job_id=job_id,
-                )
+            failure_context = _operational_failure_context(
+                "fallback_audio_preparation",
+                f"offline_fallback_unavailable{prior_failure}",
+                job_id=job_id,
+            )
+            _record_audio_preparation_failure(job_id)
+            _handoff_operational_failure(
+                job_id,
+                failure_context,
+                callback_pending=False,
+                used_fallback=False,
+            )
+            release_job_id(job_id)
+            work_queue.task_done()
+            continue
+        if used_fallback and failure_context is None:
+            failure_context = _operational_failure_context(
+                "telephone_audio_validation",
+                "prepared_audio_invalid",
+                job_id=job_id,
+            )
         try:
-            if christmas:
-                time.sleep(CHRISTMAS_READY_GRACE_SECONDS)
-                with christmas_call_lock:
-                    status = engine.load_christmas_status()
-                    notify_ha = (
-                        status.get("status") == "preparing"
-                        and status.get("job_id") == job_id
+            context = engine.gameplay_delivery_context(job_id, code)
+            attempt = DELIVERY_JOURNAL.prepare_audio(
+                job_id,
+                DELIVERY_JOURNAL.get(job_id)["attempt_id"],
+                context,
+                _recording_type_for(code, context, used_fallback),
+                used_fallback,
+                operational_failure=(
+                    failure_context if used_fallback else None
+                ),
+            )
+            if attempt.get("transition_id"):
+                registered = engine.register_gameplay_delivery_attempt(
+                    job_id, attempt["transition_id"]
+                )
+                if not registered:
+                    DELIVERY_JOURNAL.cancel(
+                        job_id,
+                        attempt["attempt_id"],
+                        attempt.get("transition_id"),
                     )
-                    if notify_ha:
-                        engine.set_christmas_status("ready", job_id=job_id)
-                if notify_ha:
-                    send_ready_webhook(job_id, used_fallback, christmas=True)
-                else:
-                    LOG.info("Prepared Christmas call was cancelled or became stale.")
+                    LOG.info(
+                        "Stale regular recording retained without "
+                        "callback job_id=%s.",
+                        job_id,
+                    )
+                    continue
+            if not attempt.get("origin_channel_id"):
+                DELIVERY_JOURNAL.cancel(
+                    job_id,
+                    attempt["attempt_id"],
+                    attempt.get("transition_id"),
+                )
+                if attempt.get("transition_id"):
+                    engine.record_gameplay_delivery(
+                        job_id,
+                        attempt["transition_id"],
+                        "cancelled",
+                    )
+                LOG.warning(
+                    "Regular callback withheld job_id=%s "
+                    "reason=origin_hangup_tracking_unavailable.",
+                    job_id,
+                )
             else:
-                try:
-                    context = engine.gameplay_delivery_context(job_id, code)
-                    attempt = DELIVERY_JOURNAL.prepare_audio(
-                        job_id,
-                        DELIVERY_JOURNAL.get(job_id)["attempt_id"],
-                        context,
-                        _recording_type_for(code, context, used_fallback),
-                        used_fallback,
-                        operational_failure=(
-                            failure_context if used_fallback else None
-                        ),
-                    )
-                    if attempt.get("transition_id"):
-                        registered = engine.register_gameplay_delivery_attempt(
-                            job_id, attempt["transition_id"]
-                        )
-                        if not registered:
-                            DELIVERY_JOURNAL.cancel(
-                                job_id,
-                                attempt["attempt_id"],
-                                attempt.get("transition_id"),
-                            )
-                            LOG.info(
-                                "Stale regular recording retained without "
-                                "callback job_id=%s.",
-                                job_id,
-                            )
-                            continue
-                    if not attempt.get("origin_channel_id"):
-                        DELIVERY_JOURNAL.cancel(
-                            job_id,
-                            attempt["attempt_id"],
-                            attempt.get("transition_id"),
-                        )
-                        if attempt.get("transition_id"):
-                            engine.record_gameplay_delivery(
-                                job_id,
-                                attempt["transition_id"],
-                                "cancelled",
-                            )
-                        LOG.warning(
-                            "Regular callback withheld job_id=%s "
-                            "reason=origin_hangup_tracking_unavailable.",
-                            job_id,
-                        )
-                    else:
-                        DELIVERY_COORDINATOR.consider(job_id)
-                        LOG.info(
-                            "Regular audio prepared job_id=%s type=%s "
-                            "fallback=%s caller_hangup_pending=true",
-                            job_id,
-                            attempt["recording_type"],
-                            used_fallback,
-                        )
-                except (AttributeError, DeliveryConflict, OSError, RuntimeError, ValueError) as err:
-                    LOG.error(
-                        "Could not register prepared delivery job_id=%s "
-                        "category=%s; no callback will be sent.",
-                        job_id,
-                        type(err).__name__,
-                    )
+                DELIVERY_COORDINATOR.consider(job_id)
+                LOG.info(
+                    "Regular audio prepared job_id=%s type=%s "
+                    "fallback=%s caller_hangup_pending=true",
+                    job_id,
+                    attempt["recording_type"],
+                    used_fallback,
+                )
+        except (AttributeError, DeliveryConflict, OSError, RuntimeError, ValueError) as err:
+            LOG.error(
+                "Could not register prepared delivery job_id=%s "
+                "category=%s; no callback will be sent.",
+                job_id,
+                type(err).__name__,
+            )
         finally:
             release_job_id(job_id)
             work_queue.task_done()
@@ -1500,28 +1113,9 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response_body)
 
-    def queue_scheduled_christmas_call(self):
-        self.send_json(
-            410,
-            {
-                "error": (
-                    "Scheduled Christmas delivery is disabled in this release."
-                )
-            },
-        )
-
     def do_GET(self):
         if self.path == "/health":
             self.send_json(200, {"status": "ok"})
-            return
-        if self.path == "/christmas/status":
-            authorization = self.headers.get("Authorization", "")
-            if not hmac.compare_digest(
-                authorization, f"Bearer {REQUEST_TOKEN}"
-            ):
-                self.send_json(401, {"error": "unauthorized"})
-                return
-            self.send_json(200, engine.load_christmas_status())
             return
         self.send_json(404, {"error": "not found"})
 
@@ -1802,16 +1396,6 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                     )
             self.send_json(409, {"error": "stale gameplay delivery event"})
             return
-        if updated.get("purpose") == "christmas_soundcheck":
-            if event == "playback_completed":
-                if not _record_soundcheck_delivery_outcome(updated):
-                    self.send_json(
-                        503,
-                        {"error": "soundcheck readiness could not be saved"},
-                    )
-                    return
-            elif event in CALLBACK_FAILURE_EVENTS:
-                _record_soundcheck_delivery_outcome(updated)
         if not applied and (
             event == "origination_requested"
             and updated.get("status") != "origination_requested"
@@ -1890,124 +1474,6 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def update_christmas_status(self, body):
-        event = body.get("event")
-        with christmas_call_lock:
-            status = engine.load_christmas_status()
-            if event == "ringing":
-                if (
-                    body.get("job_id") != status.get("job_id")
-                    or status.get("status") != "ready"
-                    or status.get("call_attempt_active")
-                ):
-                    self.send_json(409, {"error": "stale Christmas call request"})
-                    return
-                engine.set_christmas_status(
-                    "ringing", job_id=status.get("job_id")
-                )
-            elif event == "timeout":
-                if (
-                    body.get("job_id") != status.get("job_id")
-                    or status.get("status") != "ringing"
-                ):
-                    self.send_json(409, {"error": "stale Christmas call request"})
-                    return
-                engine.set_christmas_status(
-                    "ready",
-                    job_id=status.get("job_id"),
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            elif event == "exhausted":
-                if (
-                    body.get("job_id") != status.get("job_id")
-                    or status.get("status") not in {"ready", "ringing"}
-                    or status.get("call_attempt_active")
-                ):
-                    self.send_json(409, {"error": "stale Christmas call request"})
-                    return
-                engine.set_christmas_status(
-                    "failed",
-                    diagnostic="no_answer_before_window_closed",
-                    job_id=status.get("job_id"),
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            elif event == "rehearsal_ringing":
-                if (
-                    body.get("job_id") != status.get("rehearsal_job_id")
-                    or status.get("rehearsal_status") not in {"queued", "ready"}
-                    or status.get("call_attempt_active")
-                    or status.get("scheduled_started")
-                ):
-                    self.send_json(409, {"error": "stale rehearsal call request"})
-                    return
-                engine.set_christmas_status(
-                    status.get("status", "ready"),
-                    rehearsal_status="ringing",
-                    rehearsal_job_id=status.get("rehearsal_job_id"),
-                )
-            elif event == "rehearsal_timeout":
-                if (
-                    body.get("job_id") != status.get("rehearsal_job_id")
-                    or status.get("rehearsal_status") != "ringing"
-                ):
-                    self.send_json(409, {"error": "stale rehearsal call request"})
-                    return
-                engine.set_christmas_status(
-                    status.get("status", "ready"),
-                    rehearsal_status="ready",
-                    rehearsal_job_id=status.get("rehearsal_job_id"),
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            elif event == "rehearsal_exhausted":
-                if (
-                    body.get("job_id") != status.get("rehearsal_job_id")
-                    or status.get("rehearsal_status")
-                    not in {"queued", "ready", "ringing"}
-                    or status.get("call_attempt_active")
-                ):
-                    self.send_json(409, {"error": "stale rehearsal call request"})
-                    return
-                engine.set_christmas_status(
-                    status.get("status", "ready"),
-                    rehearsal_status="no_answer",
-                    rehearsal_job_id=status.get("rehearsal_job_id"),
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            elif event == "cancel":
-                if status.get("status") in {"answered", "completed"}:
-                    self.send_json(409, {"error": "Christmas call already answered"})
-                    return
-                engine.set_christmas_status(
-                    "cancelled",
-                    job_id=status.get("job_id"),
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            elif event == "rehearsal_cancel":
-                if status.get("rehearsal_status") == "answered":
-                    self.send_json(409, {"error": "Christmas rehearsal already answered"})
-                    return
-                engine.set_christmas_status(
-                    status.get("status", "ready"),
-                    rehearsal_status="cancelled",
-                    call_attempt_active=False,
-                    call_attempt_job_id="",
-                    call_attempt_rehearsal=False,
-                )
-            else:
-                self.send_json(400, {"error": "invalid status event"})
-                return
-        self.send_json(200, {"status": "ok"})
-
     def do_POST(self):
         with SILENT_TEST_LOCK:
             return self._do_post_locked()
@@ -2019,12 +1485,6 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             "/delivery/validate",
             "/delivery/event",
             "/delivery/cancel",
-            "/christmas/prepare",
-            "/christmas/rehearse",
-            "/christmas/status",
-            "/christmas/claim-call",
-            "/christmas/answered",
-            "/christmas/cancel",
         }:
             self.send_json(404, {"error": "not found"})
             return
@@ -2043,53 +1503,19 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "invalid request"})
             return
 
-        if self.path in {
-            "/christmas/prepare",
-            "/christmas/rehearse",
-            "/christmas/status",
-            "/christmas/claim-call",
-            "/christmas/answered",
-            "/christmas/cancel",
-        }:
-            self.send_json(
-                410,
-                {
-                    "error": (
-                        "Legacy Christmas operations are disabled. Use the "
-                        "authenticated prepared-special workflow."
-                    )
-                },
-            )
-            return
-
         if OPTIONS.get("silent_test_mode") is True and self.path in {
             "/dial",
             "/delivery/claim",
-            "/christmas/prepare",
-            "/christmas/rehearse",
-            "/christmas/claim-call",
         }:
             self.send_json(
                 409,
                 {
                     "error": (
-                        "Telephone delivery and Christmas operations are blocked "
-                        "while Silent Test Mode is active."
+                        "Telephone delivery is blocked while Silent Test Mode is active."
                     )
                 },
             )
             return
-        if (
-            OPTIONS.get("silent_test_mode") is True
-            and self.path == "/christmas/status"
-            and body.get("event") in {"ringing", "rehearsal_ringing"}
-        ):
-            self.send_json(
-                409,
-                {"error": "Christmas call delivery is blocked in Silent Test Mode."},
-            )
-            return
-
         if self.path == "/delivery/claim":
             self.claim_ordinary_delivery(body)
             return
@@ -2113,196 +1539,9 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
             self.cancel_ordinary_delivery(body)
             return
 
-        if self.path == "/christmas/prepare":
-            with christmas_call_lock:
-                status = engine.load_christmas_status()
-                if (
-                    status.get("status") in {"answered", "completed", "cancelled"}
-                    or status.get("scheduled_started")
-                ):
-                    self.send_json(
-                        409,
-                        {"error": "The one-time Christmas preparation is no longer available"},
-                    )
-                    return
-                if status.get("rehearsal_status") in {"queued", "ringing"}:
-                    self.send_json(409, {"error": "Christmas rehearsal is in progress"})
-                    return
-                if status.get("status") == "preparing":
-                    self.send_json(409, {"error": "Christmas preparation is already in progress"})
-                    return
-                try:
-                    force = str(body.get("force", "")).lower() in {"true", "1"}
-                    code = "CHRISTMAS_PREPARE_FORCE" if force else "CHRISTMAS_PREPARE"
-                    engine.set_christmas_status("preparing")
-                    work_queue.put_nowait((None, code))
-                except queue.Full:
-                    engine.set_christmas_status(
-                        "failed", diagnostic="worker_queue_full"
-                    )
-                    self.send_json(503, {"error": "preparation queue is full"})
-                    return
-            self.send_json(202, {"status": "preparing"})
-            return
-
-        if self.path == "/christmas/rehearse":
-            with christmas_call_lock:
-                status = engine.load_christmas_status()
-                try:
-                    engine.load_christmas_prepared()
-                except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
-                    self.send_json(409, {"error": "Christmas preparation is not ready"})
-                    return
-                if (
-                    status.get("status") != "ready"
-                    or status.get("scheduled_started")
-                    or status.get("rehearsal_status") in {"queued", "ringing"}
-                ):
-                    self.send_json(409, {"error": "Christmas rehearsal is unavailable"})
-                    return
-                job_id = allocate_job_id()
-                engine.set_christmas_status(
-                    "ready", rehearsal_status="queued", rehearsal_job_id=job_id
-                )
-                try:
-                    work_queue.put_nowait((job_id, "CHRISTMAS_REHEARSAL"))
-                except queue.Full:
-                    release_job_id(job_id)
-                    engine.set_christmas_status(
-                        "ready", rehearsal_status="failed"
-                    )
-                    self.send_json(503, {"error": "telephone queue is full"})
-                    return
-            self.send_json(202, {"status": "rehearsal_queued"})
-            return
-
-        if self.path == "/christmas/status":
-            self.update_christmas_status(body)
-            return
-
-        if self.path == "/christmas/claim-call":
-            job_id = body.get("job_id")
-            if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
-                self.send_json(400, {"error": "invalid call identifier"})
-                return
-            rehearsal = str(body.get("rehearsal", "")).lower() in {"true", "1"}
-            with christmas_call_lock:
-                status = engine.load_christmas_status()
-                if rehearsal:
-                    allowed = (
-                        status.get("status") == "ready"
-                        and not status.get("scheduled_started")
-                        and status.get("rehearsal_status") == "ringing"
-                        and status.get("rehearsal_job_id") == job_id
-                        and not status.get("call_attempt_active")
-                    )
-                else:
-                    now = datetime.now(timezone.utc)
-                    allowed = (
-                        engine.christmas_schedule_authorized(
-                            now, options=OPTIONS
-                        )
-                        and status.get("status") == "ringing"
-                        and status.get("scheduled_started")
-                        and status.get("job_id") == job_id
-                        and not status.get("call_attempt_active")
-                    )
-                if not allowed:
-                    self.send_json(409, {"error": "call attempt is not authorized"})
-                    return
-                engine.set_christmas_status(
-                    status.get("status", "ready"),
-                    rehearsal_status=(
-                        status.get("rehearsal_status") if rehearsal else None
-                    ),
-                    call_attempt_active=True,
-                    call_attempt_job_id=job_id,
-                    call_attempt_rehearsal=rehearsal,
-                )
-            self.send_json(200, {"status": "claimed"})
-            return
-
-        if self.path == "/christmas/answered":
-            job_id = body.get("job_id")
-            if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
-                self.send_json(400, {"error": "invalid call identifier"})
-                return
-            rehearsal = str(body.get("rehearsal", "")).lower() in {"true", "1"}
-            with christmas_call_lock:
-                status = engine.load_christmas_status()
-                if (
-                    not status.get("call_attempt_active")
-                    or status.get("call_attempt_job_id") != job_id
-                    or status.get("call_attempt_rehearsal") != rehearsal
-                ):
-                    self.send_json(409, {"error": "stale call attempt"})
-                    return
-                if rehearsal:
-                    if status.get("rehearsal_status") != "ringing":
-                        self.send_json(409, {"error": "stale rehearsal call"})
-                        return
-                    engine.set_christmas_status(
-                        status.get("status", "ready"),
-                        rehearsal_status="answered",
-                        rehearsal_job_id=job_id,
-                        call_attempt_active=False,
-                        call_attempt_job_id="",
-                        call_attempt_rehearsal=False,
-                    )
-                else:
-                    if status.get("status") != "ringing":
-                        self.send_json(409, {"error": "stale Christmas call"})
-                        return
-                    engine.set_christmas_status(
-                        "answered",
-                        job_id=job_id,
-                        call_attempt_active=False,
-                        call_attempt_job_id="",
-                        call_attempt_rehearsal=False,
-                    )
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
-            return
-
-        if self.path == "/christmas/cancel":
-            with christmas_call_lock:
-                status = engine.load_christmas_status()
-                if str(body.get("rehearsal", "")).lower() in {"true", "1"}:
-                    if status.get("rehearsal_status") == "answered":
-                        self.send_json(409, {"error": "Christmas rehearsal already answered"})
-                        return
-                    engine.set_christmas_status(
-                        status.get("status", "ready"),
-                        rehearsal_status="cancelled",
-                        call_attempt_active=False,
-                        call_attempt_job_id="",
-                        call_attempt_rehearsal=False,
-                    )
-                    self.send_json(200, {"status": "rehearsal_cancelled"})
-                elif status.get("status") in {"answered", "completed"}:
-                    self.send_json(409, {"error": "Christmas call already answered"})
-                else:
-                    engine.set_christmas_status(
-                        "cancelled",
-                        job_id=status.get("job_id"),
-                        call_attempt_active=False,
-                        call_attempt_job_id="",
-                        call_attempt_rehearsal=False,
-                    )
-                    self.send_json(200, {"status": "cancelled"})
-            return
-
         code = body.get("code")
-        if not isinstance(code, str) or not (
-            re.fullmatch(r"\d{4}", code) or code == "SURPRISE_CHRISTMAS"
-        ):
+        if not isinstance(code, str) or not re.fullmatch(r"\d{4}", code):
             self.send_json(400, {"error": "invalid dialled code"})
-            return
-        if code == "SURPRISE_CHRISTMAS":
-            self.queue_scheduled_christmas_call()
             return
 
         origin_channel_id = body.get("origin_channel_id")
@@ -2375,10 +1614,6 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
                 DELIVERY_JOURNAL.cancel(job_id, attempt_id, None)
             except DeliveryConflict:
                 pass
-            if code == "SURPRISE_CHRISTMAS":
-                engine.set_christmas_status(
-                    "failed", diagnostic="worker_queue_full"
-                )
             self.send_json(503, {"error": "telephone queue is full"})
             return
         origin_expiry_timer = threading.Timer(
@@ -2400,7 +1635,6 @@ class MysteryPhoneHandler(BaseHTTPRequestHandler):
 def main():
     configure()
     start_audio_services()
-    recover_interrupted_christmas_work()
     recover_interrupted_delivery_work()
     engine.recover_pending_gameplay_transition()
     os.makedirs(engine.MEDIA_DIR, exist_ok=True)

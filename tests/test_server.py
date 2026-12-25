@@ -206,9 +206,9 @@ class MysteryPhoneServerTests(unittest.TestCase):
         )
         options, _ = server.load_options(str(self.options_path))
         self.assertFalse(options["owner_failure_notifications_enabled"])
-        self.assertFalse(options["owner_mobile_notifications_enabled"])
-        self.assertEqual(options["owner_mobile_notification_service"], "")
-        self.assertEqual(options["owner_mobile_notification_target"], "")
+        self.assertNotIn("owner_mobile_notifications_enabled", options)
+        self.assertNotIn("owner_mobile_notification_service", options)
+        self.assertNotIn("owner_mobile_notification_target", options)
 
         configured_options["owner_failure_notifications_enabled"] = "true"
         self.options_path.write_text(
@@ -219,6 +219,28 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "owner_failure_notifications_enabled must be enabled or disabled",
         ):
             server.load_options(str(self.options_path))
+
+    def test_0_1_55_options_ignore_retired_special_call_keys(self):
+        configured_options = json.loads(
+            self.options_path.read_text(encoding="utf-8")
+        )
+        configured_options.update({
+            "owner_mobile_notifications_enabled": "invalid legacy value",
+            "owner_mobile_incoming_calls_enabled": True,
+            "owner_mobile_notification_service": "notify.invalid",
+            "owner_mobile_notification_target": "partner",
+            "partner_mobile_notification_service": "notify.invalid",
+            "owner_mobile_notification_image_url": "file:///etc/passwd",
+            "guest_lock_owner_pin": 2468,
+        })
+        self.options_path.write_text(
+            json.dumps(configured_options), encoding="utf-8"
+        )
+
+        options, _ = server.load_options(str(self.options_path))
+
+        self.assertFalse(options["owner_failure_notifications_enabled"])
+        self.assertFalse(set(server.RETIRED_OPTION_KEYS) & options.keys())
 
     def test_silent_test_mode_is_volatile_and_starts_disabled_after_restart(self):
         configured_options = json.loads(
@@ -238,234 +260,26 @@ class MysteryPhoneServerTests(unittest.TestCase):
             )["silent_test_mode"]
         )
 
-    def test_mobile_notification_route_requires_an_owner_supplied_service(self):
-        configured_options = json.loads(
-            self.options_path.read_text(encoding="utf-8")
-        )
-        configured_options.update({
-            "owner_mobile_notifications_enabled": True,
-            "owner_failure_notifications_enabled": True,
-        })
-        self.options_path.write_text(
-            json.dumps(configured_options), encoding="utf-8"
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "configure the Companion App notify.mobile_app"
-        ):
-            server.load_options(str(self.options_path))
 
-        configured_options["owner_mobile_notification_service"] = (
-            "notify.invalid_service"
-        )
-        self.options_path.write_text(
-            json.dumps(configured_options), encoding="utf-8"
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "notify.mobile_app_\\* service"
-        ):
-            server.load_options(str(self.options_path))
 
-        configured_options["owner_mobile_notification_service"] = (
-            "notify.mobile_app_owner_phone"
-        )
-        configured_options["owner_mobile_notification_target"] = "owner_phone"
-        self.options_path.write_text(
-            json.dumps(configured_options), encoding="utf-8"
-        )
-        options, _ = server.load_options(str(self.options_path))
-        self.assertTrue(options["owner_mobile_notifications_enabled"])
-        self.assertEqual(
-            options["owner_mobile_notification_service"],
-            "notify.mobile_app_owner_phone",
-        )
-        self.assertEqual(options["owner_mobile_notification_target"], "owner_phone")
 
-    def test_partner_notification_service_is_optional_and_validated(self):
-        configured_options = json.loads(
-            self.options_path.read_text(encoding="utf-8")
-        )
-        options, _ = server.load_options(str(self.options_path))
-        self.assertEqual(options["partner_mobile_notification_service"], "")
 
-        configured_options["partner_mobile_notification_service"] = (
-            "notify.invalid_partner"
-        )
-        self.options_path.write_text(
-            json.dumps(configured_options), encoding="utf-8"
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "partner Companion App service"
-        ):
-            server.load_options(str(self.options_path))
 
-        configured_options["partner_mobile_notification_service"] = (
-            "notify.mobile_app_partner_phone"
-        )
-        self.options_path.write_text(
-            json.dumps(configured_options), encoding="utf-8"
-        )
-        options, _ = server.load_options(str(self.options_path))
-        self.assertEqual(
-            options["partner_mobile_notification_service"],
-            "notify.mobile_app_partner_phone",
-        )
 
-    def test_mobile_incoming_notification_targets_only_owner_service_with_spoiler_free_link(self):
-        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
-        server.OPTIONS["owner_mobile_notification_service"] = (
-            "notify.mobile_app_owner_phone"
-        )
-        reference = "C" * 43
-        attempt = {
-            "job_id": "123456789012",
-            "attempt_id": "a" * 32,
-            "destination": "home_assistant",
-            "status": "visual_pending",
-            "silent_test": True,
-        }
-        response = MagicMock(status=200)
-        response.__enter__.return_value.status = 200
-
-        with patch.object(
-            server.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
-            self.assertTrue(
-                server.dispatch_mobile_incoming_notification(
-                    attempt, reference
-                )
-            )
-
-        request = urlopen.call_args.args[0]
-        payload = json.loads(request.data)
-        self.assertEqual(
-            payload["mobile_notification_service"],
-            "notify.mobile_app_owner_phone",
-        )
-        self.assertEqual(payload["notification_url"].split("?", 1)[0],
-                         "/hassio/ingress/boomyers_mystery_phone/")
-        self.assertTrue(payload["notification_url"].endswith(reference))
-        self.assertTrue(payload["silent_test"])
-        self.assertFalse(payload["callback_requested"])
-        self.assertNotIn("adventure_id", payload)
-        self.assertNotIn("title", payload)
-        self.assertNotIn("story", payload)
-
-        with patch.object(
-            server.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
-            self.assertTrue(
-                server.dispatch_mobile_incoming_notification(
-                    attempt, None, clear=True
-                )
-            )
-        cleared = json.loads(urlopen.call_args.args[0].data)
-        self.assertTrue(cleared["cancel_visual_notification"])
-        self.assertNotIn("notification_url", cleared)
-        self.assertNotIn(reference, json.dumps(cleared))
-
-    def test_mobile_notification_routes_partner_only_and_suppresses_this_screen(self):
-        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
-        server.OPTIONS["owner_mobile_notification_service"] = (
-            "notify.mobile_app_owner_phone"
-        )
-        server.OPTIONS["partner_mobile_notification_service"] = (
-            "notify.mobile_app_partner_phone"
-        )
-        response = MagicMock(status=200)
-        response.__enter__.return_value.status = 200
-        attempt = {
-            "job_id": "123456789012",
-            "attempt_id": "a" * 32,
-            "destination": "home_assistant",
-            "status": "visual_pending",
-            "notification_target": "partner",
-            "silent_test": False,
-        }
-
-        with patch.object(
-            server.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
-            self.assertTrue(
-                server.dispatch_mobile_incoming_notification(
-                    attempt, "E" * 43
-                )
-            )
-        partner_payload = json.loads(urlopen.call_args.args[0].data)
-        self.assertEqual(
-            partner_payload["mobile_notification_service"],
-            "notify.mobile_app_partner_phone",
-        )
-
-        attempt["notification_target"] = "this_screen"
-        with patch.object(
-            server.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
-            self.assertFalse(
-                server.dispatch_mobile_incoming_notification(
-                    attempt, "E" * 43
-                )
-            )
-        urlopen.assert_not_called()
-
-    def test_mobile_notification_failure_log_redacts_webhook_and_reference(self):
-        server.OPTIONS["owner_mobile_incoming_calls_enabled"] = True
-        server.OPTIONS["owner_mobile_notification_service"] = (
-            "notify.mobile_app_owner_phone"
-        )
-        reference = "D" * 43
-        attempt = {
-            "job_id": "123456789012",
-            "attempt_id": "a" * 32,
-            "destination": "home_assistant",
-            "status": "visual_pending",
-            "silent_test": False,
-        }
-        with patch.object(
-            server.urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError(reference),
-        ):
-            with self.assertLogs(
-                "boomyers_mystery_phone", level="ERROR"
-            ) as captured:
-                self.assertFalse(
-                    server.dispatch_mobile_incoming_notification(
-                        attempt, reference
-                    )
-                )
-
-        diagnostic = "\n".join(captured.output)
-        self.assertNotIn(reference, diagnostic)
-        self.assertNotIn(self.webhook_id, diagnostic)
-        self.assertNotIn(self.token, diagnostic)
-
-    def test_mobile_notification_automation_only_sends_failure_alerts_for_failures(self):
-        automation = (ROOT / "mystery_phone_automation.yaml").read_text(
-            encoding="utf-8"
-        )
-        self.assertRegex(
-            automation,
-            re.compile(
-                r"- if:\s+- condition: template\s+value_template: >-\s+"
-                r"\{\{ trigger\.json\.operational_failure \| default\(false\)"
-                r"\s+and trigger\.json\.mobile_notification_service",
-                re.DOTALL,
-            ),
-        )
-
-    def test_silent_test_blocks_telephone_and_christmas_http_origination(self):
+    def test_silent_test_blocks_telephone_origination_and_retired_routes_are_gone(self):
         server.OPTIONS["silent_test_mode"] = True
 
         for path, payload, expected_status in (
             ("/dial", {"code": "0001"}, 409),
             ("/delivery/claim", {}, 409),
-            ("/christmas/prepare", {}, 410),
-            ("/christmas/rehearse", {}, 410),
-            ("/christmas/claim-call", {}, 410),
         ):
             with self.subTest(path=path):
                 response = self.post(payload, self.token, path)
                 self.assertEqual(response.status, expected_status)
+
+        for path in ("/christmas/prepare", "/christmas/claim-call"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post({}, self.token, path).status, 404)
 
         self.assertTrue(server.work_queue.empty())
         self.assertEqual(server.DELIVERY_JOURNAL.all_attempts(), [])
@@ -970,9 +784,6 @@ class MysteryPhoneServerTests(unittest.TestCase):
                 server.OPTIONS,
                 {
                     "owner_failure_notifications_enabled": False,
-                    "owner_mobile_notifications_enabled": False,
-                    "owner_mobile_notification_service": "",
-                    "owner_mobile_notification_target": "",
                 },
             ),
             patch.object(
@@ -1006,37 +817,16 @@ class MysteryPhoneServerTests(unittest.TestCase):
                     operational_failure=failure,
                 )
             )
-            server.OPTIONS.update({
-                "owner_mobile_notifications_enabled": True,
-                "owner_mobile_notification_service": (
-                    "notify.mobile_app_owner_phone"
-                ),
-                "owner_mobile_notification_target": "owner_phone",
-            })
-            self.assertTrue(
-                server.send_ready_webhook(
-                    "123456789015",
-                    False,
-                    operational_failure=failure,
-                    callback_requested=False,
-                )
-            )
 
-        self.assertEqual(len(payloads), 4)
+        self.assertEqual(len(payloads), 3)
         self.assertTrue(payloads[1]["operational_failure"])
         self.assertFalse(payloads[1]["callback_requested"])
         self.assertEqual(payloads[1]["failure_stage"], "adventure_preparation")
         self.assertEqual(payloads[1]["failure_category"], "quota_limit")
         self.assertTrue(payloads[2]["callback_requested"])
-        self.assertNotIn("mobile_notification_service", payloads[1])
-        self.assertEqual(
-            payloads[3]["mobile_notification_service"],
-            "notify.mobile_app_owner_phone",
-        )
-        self.assertEqual(payloads[3]["mobile_notification_target"], "owner_phone")
-        self.assertFalse(payloads[3]["callback_requested"])
         self.assertNotIn(self.token, json.dumps(payloads))
-        self.assertNotIn(self.token, json.dumps(payloads))
+        self.assertNotIn("mobile_notification_service", json.dumps(payloads))
+        self.assertNotIn("notify.mobile_app_", json.dumps(payloads))
         automation = (ROOT / "mystery_phone_automation.yaml").read_text(
             encoding="utf-8"
         )
@@ -1050,7 +840,6 @@ class MysteryPhoneServerTests(unittest.TestCase):
             "trigger.json.callback_requested | default(true)",
             automation,
         )
-        self.assertIn("tag: boomyers_operational_failure", automation)
 
     def test_dial_endpoint_rejects_malformed_codes_without_queueing(self):
         response = self.post({"code": "0001;drop"}, self.token)
@@ -1577,27 +1366,6 @@ class MysteryPhoneServerTests(unittest.TestCase):
         server.DELIVERY_COORDINATOR.consider.assert_not_called()
         ready_webhook.assert_not_called()
 
-    def test_restart_reports_uncertain_special_ring_without_sending_again(self):
-        job_id, attempt_id = "123456789012", "a" * 32
-        server.DELIVERY_JOURNAL.reserve_visual_delivery(
-            job_id, attempt_id, request_id="b" * 32, action="start",
-            expected_state_version="c" * 32, purpose="special_ring_test",
-            notification_service="notify.mobile_app_example",
-            notification_target="owner",
-        )
-        server.DELIVERY_JOURNAL.set_notification_reference(job_id, attempt_id, "d" * 64)
-        application = Mock()
-        application._record_special_ring_test_report.return_value = True
-        with patch.object(server, "AUDIO_MANAGEMENT_SERVER", Mock(mobile_application=application)):
-            with patch.object(server, "send_ready_webhook") as ready_webhook:
-                server.recover_interrupted_delivery_work()
-        recovered = server.DELIVERY_JOURNAL.get(job_id)
-        self.assertEqual(recovered["status"], "cancelled")
-        self.assertEqual(recovered["mobile_notification_request_status"], "uncertain")
-        application._record_special_ring_test_report.assert_called_once_with(
-            "cancelled_after_restart", result=recovered["special_notification_result"]
-        )
-        ready_webhook.assert_not_called()
 
     def test_audio_cleanup_keeps_recent_files_latest_recording_and_queued_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1622,334 +1390,22 @@ class MysteryPhoneServerTests(unittest.TestCase):
             self.assertTrue(pending_path.exists())
             self.assertTrue(latest_path.exists())
 
-    def test_legacy_christmas_preparation_is_authenticated_and_disabled(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            response = self.post({}, self.token, "/christmas/prepare")
-            self.assertEqual(response.status, 410)
-            self.assertEqual(self.post({}, path="/christmas/prepare").status, 401)
-            self.assertTrue(server.work_queue.empty())
 
-    def test_legacy_christmas_preparation_cannot_queue_generation(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            self.assertEqual(
-                self.post({}, self.token, "/christmas/prepare").status, 410
-            )
-            self.assertEqual(
-                self.post({}, self.token, "/christmas/prepare").status, 410
-            )
-            self.assertTrue(server.work_queue.empty())
 
-    def test_legacy_christmas_callbacks_are_disabled(self):
-        job_id = "123456789012"
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ready", job_id=job_id, scheduled_started=True
-            )
-            self.assertEqual(
-                self.post(
-                    {"event": "ringing", "job_id": job_id},
-                    self.token,
-                    "/christmas/status",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                self.post(
-                    {"event": "ringing", "job_id": job_id},
-                    self.token,
-                    "/christmas/status",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                self.post(
-                    {"job_id": "999999999999", "rehearsal": "0"},
-                    self.token,
-                    "/christmas/answered",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                server.engine.load_christmas_status()["status"], "ready"
-            )
-            self.assertEqual(
-                self.post(
-                    {"job_id": job_id, "rehearsal": "0"},
-                    self.token,
-                    "/christmas/answered",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                server.engine.load_christmas_status()["status"], "ready"
-            )
 
-    def test_legacy_scheduled_call_claim_is_disabled(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        job_id = "123456789012"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ringing", job_id=job_id, scheduled_started=True
-            )
-            response = self.post(
-                {"job_id": job_id, "rehearsal": "false"},
-                self.token,
-                "/christmas/claim-call",
-            )
-            self.assertEqual(response.status, 410)
-            self.assertFalse(
-                server.engine.load_christmas_status()["call_attempt_active"]
-            )
 
-    def test_legacy_rehearsal_claim_is_disabled(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        job_id = "987654321098"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ready", rehearsal_status="queued", rehearsal_job_id=job_id
-            )
-            self.assertEqual(
-                self.post(
-                    {"event": "rehearsal_ringing", "job_id": job_id},
-                    self.token,
-                    "/christmas/status",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                self.post(
-                    {"job_id": job_id, "rehearsal": "true"},
-                    self.token,
-                    "/christmas/claim-call",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                self.post(
-                    {"job_id": job_id, "rehearsal": "true"},
-                    self.token,
-                    "/christmas/claim-call",
-                ).status,
-                410,
-            )
-            self.assertEqual(
-                self.post(
-                    {"job_id": job_id, "rehearsal": "true"},
-                    self.token,
-                    "/christmas/answered",
-                ).status,
-                410,
-            )
-            status = server.engine.load_christmas_status()
-            self.assertEqual(status["status"], "ready")
-            self.assertEqual(status["rehearsal_status"], "queued")
 
-    def test_worker_does_not_requeue_a_rehearsal_cancelled_while_queued(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        job_id = "987654321098"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ready", rehearsal_status="cancelled", rehearsal_job_id=job_id
-            )
-            with patch.object(server.engine, "copy_christmas_opening") as copy_opening:
-                self.assertFalse(
-                    server.prepare_rehearsal_audio(job_id, "/tmp/rehearsal.wav")
-                )
-            copy_opening.assert_not_called()
-            self.assertEqual(
-                server.engine.load_christmas_status()["rehearsal_status"],
-                "cancelled",
-            )
 
-    def test_worker_does_not_start_a_scheduled_call_cancelled_while_queued(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        job_id = "123456789012"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "cancelled", job_id=job_id, scheduled_started=True
-            )
-            self.assertFalse(server.scheduled_call_is_queued(job_id))
 
-    def test_legacy_christmas_cancellation_is_disabled(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "answered",
-                job_id="123456789012",
-                scheduled_started=True,
-            )
-            response = self.post({}, self.token, "/christmas/cancel")
-            self.assertEqual(response.status, 410)
-            self.assertEqual(
-                server.engine.load_christmas_status()["status"], "answered"
-            )
 
-    def test_legacy_manual_cancellation_does_not_mutate_status(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ringing", job_id="123456789012"
-            )
-            response = self.post({}, self.token, "/christmas/cancel")
-            self.assertEqual(response.status, 410)
-            self.assertEqual(
-                server.engine.load_christmas_status()["status"], "ringing"
-            )
 
-    def test_restart_recovery_stops_interrupted_calls_and_rehearsals(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status(
-                "ringing",
-                job_id="123456789012",
-                scheduled_started=True,
-                rehearsal_status="ringing",
-                rehearsal_job_id="987654321098",
-            )
-            server.recover_interrupted_christmas_work()
-            status = server.engine.load_christmas_status()
 
-            self.assertEqual(status["status"], "failed")
-            self.assertEqual(status["diagnostic"], "call_interrupted_by_restart")
-            self.assertTrue(status["scheduled_started"])
-            self.assertEqual(status["rehearsal_status"], "failed")
-            self.assertEqual(
-                self.post(
-                    {"job_id": "123456789012", "rehearsal": "0"},
-                    self.token,
-                    "/christmas/answered",
-                ).status,
-                410,
-            )
 
-    def test_interrupted_advance_preparation_is_retryable_without_calling(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("preparing", attempts=1)
-            server.recover_interrupted_christmas_work()
-            status = server.engine.load_christmas_status()
-            self.assertEqual(status["status"], "failed")
-            self.assertEqual(
-                status["diagnostic"], "preparation_interrupted_by_restart"
-            )
-            self.assertFalse(status["scheduled_started"])
-            self.assertEqual(
-                self.post({}, self.token, "/christmas/prepare").status, 410
-            )
-            self.assertTrue(server.work_queue.empty())
 
-    def test_legacy_rehearsal_endpoint_is_disabled(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("ready", scheduled_started=True)
-            with patch.object(server.engine, "load_christmas_prepared", return_value={}):
-                response = self.post({}, self.token, "/christmas/rehearse")
-            self.assertEqual(response.status, 410)
-            self.assertTrue(server.work_queue.empty())
 
-    def test_legacy_christmas_worker_jobs_are_rejected_without_processing(self):
-        class StopWorker(Exception):
-            pass
 
-        class OneJobQueue:
-            def __init__(self, code):
-                self.code = code
-                self.delivered = False
 
-            def get(self):
-                if self.delivered:
-                    raise StopWorker
-                self.delivered = True
-                return "123456789012", self.code
 
-            def task_done(self):
-                return None
-
-        for code in (
-            "CHRISTMAS_PREPARE",
-            "CHRISTMAS_PREPARE_FORCE",
-            "CHRISTMAS_REHEARSAL",
-            "SURPRISE_CHRISTMAS",
-        ):
-            with self.subTest(code=code):
-                with (
-                    patch.object(server, "work_queue", OneJobQueue(code)),
-                    patch.object(server, "release_job_id") as release,
-                    patch.object(server.engine, "prepare_christmas_case") as prepare,
-                    patch.object(server.engine, "handle_dial") as handle_dial,
-                ):
-                    with self.assertRaises(StopWorker):
-                        server.process_queue()
-                release.assert_called_once_with("123456789012")
-                prepare.assert_not_called()
-                handle_dial.assert_not_called()
-
-    def test_scheduled_christmas_dial_is_disabled_inside_the_window(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("ready")
-            with patch.object(server, "datetime") as mocked_datetime:
-                mocked_datetime.now.return_value = datetime(
-                    2026, 12, 24, 20, 0, tzinfo=timezone.utc
-                )
-                with patch.object(
-                    server.engine, "load_christmas_prepared", return_value={}
-                ):
-                    response = self.post(
-                        {"code": "SURPRISE_CHRISTMAS"}, self.token
-                    )
-                self.assertEqual(response.status, 410)
-                self.assertTrue(server.work_queue.empty())
-                self.assertEqual(
-                    server.engine.load_christmas_status()["status"], "ready"
-                )
-
-    def test_scheduled_christmas_dial_is_disabled_outside_the_window(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("ready")
-            with patch.object(server, "datetime") as mocked_datetime:
-                mocked_datetime.now.return_value = datetime(
-                    2026, 12, 25, 20, 0, tzinfo=timezone.utc
-                )
-                response = self.post(
-                    {"code": "SURPRISE_CHRISTMAS"}, self.token
-                )
-            self.assertEqual(response.status, 410)
-            self.assertTrue(server.work_queue.empty())
-
-    def test_scheduled_christmas_dial_does_not_read_legacy_prepared_audio(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            server.engine.set_christmas_status("ready")
-            with patch.object(server, "datetime") as mocked_datetime:
-                mocked_datetime.now.return_value = datetime(
-                    2026, 12, 24, 20, 0, tzinfo=timezone.utc
-                )
-                with patch.object(
-                    server.engine,
-                    "load_christmas_prepared",
-                    side_effect=FileNotFoundError,
-                ):
-                    response = self.post(
-                        {"code": "SURPRISE_CHRISTMAS"}, self.token
-                    )
-            self.assertEqual(response.status, 410)
-            self.assertTrue(server.work_queue.empty())
-            self.assertEqual(
-                server.engine.load_christmas_status()["status"], "ready"
-            )
-
-    def test_private_status_endpoint_requires_the_request_token(self):
-        status_path = Path(self.temporary_directory.name) / "christmas_status.json"
-        with patch.object(server.engine, "CHRISTMAS_STATUS_FILE", str(status_path)):
-            self.assertEqual(self.get("/christmas/status").status, 401)
-            response = self.get("/christmas/status", self.token)
-            self.assertEqual(response.status, 200)
-            self.assertEqual(json.loads(response.read())["status"], "not_prepared")
 
 
 if __name__ == "__main__":

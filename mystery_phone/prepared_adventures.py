@@ -21,7 +21,6 @@ import zipfile
 
 PACKAGE_SCHEMA_VERSION = 1
 REGISTRY_VERSION = 1
-CHRISTMAS_READINESS_VERSION = 1
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 MAX_MEMBER_BYTES = MAX_UNCOMPRESSED_BYTES
@@ -66,33 +65,6 @@ _ALLOWED_MASTER_SUFFIXES = {
     ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".webm"
 }
 _LOCK_TIMEOUT_SECONDS = 30
-CHRISTMAS_CHECK_IDS = (
-    "package_present",
-    "integrity_valid",
-    "audio_ready",
-    "reviews_approved",
-    "published_enabled",
-    "transport_safety_ready",
-    "rehearsal_complete",
-)
-CHRISTMAS_SPECIAL_THEME_IDS = frozenset({
-    "save_santa",
-    "christmas_ghost_story",
-})
-CHRISTMAS_THEME_IDS = frozenset({
-    "save_santa",
-    "christmas_ghost_story",
-    "christmas_murder_mystery",
-})
-CHRISTMAS_PERSISTENT_CHECK_IDS = (
-    "package_present",
-    "integrity_valid",
-    "audio_ready",
-    "reviews_approved",
-    "published_enabled",
-    "rehearsal_complete",
-)
-CHRISTMAS_SCHEDULED_DELIVERY_ENABLED = False
 
 
 class PreparedAdventureError(ValueError):
@@ -577,24 +549,8 @@ def _validate_wav_bytes(content):
     return actual
 
 
-def _is_christmas_special(adventure, record):
-    if not isinstance(adventure, dict) or not isinstance(record, dict):
-        return False
-    metadata = adventure.get("metadata")
-    theme_id = record.get("theme_id")
-    return bool(
-        record.get("event_kind") == "special"
-        and adventure.get("event_kind") == "special"
-        and isinstance(metadata, dict)
-        and isinstance(theme_id, str)
-        and theme_id in CHRISTMAS_SPECIAL_THEME_IDS
-        and metadata.get("theme_id") == theme_id
-    )
 
 
-def _is_christmas_theme(record):
-    theme_id = record.get("theme_id") if isinstance(record, dict) else None
-    return isinstance(theme_id, str) and theme_id in CHRISTMAS_THEME_IDS
 
 
 def _read_package(source):
@@ -2351,16 +2307,55 @@ class PreparedAdventureStore:
                 retry_possible=False,
                 next_action="Do not reset the registry; preserve revisions and restore a compatible registry backup.",
             )
+        record_fields = {
+            "event_kind", "theme_id", "difficulty", "title", "description",
+            "enabled", "active_revision", "played_at", "played_revisions",
+            "revisions",
+        }
+        revision_fields = {
+            "content_sha256", "file_hashes", "validation_status",
+            "publication_status", "imported_at", "required_event_count",
+            "enabled",
+        }
+        registry = {
+            "version": registry["version"],
+            "adventures": {
+                adventure_id: (
+                    {
+                        key: value
+                        for key, value in record.items()
+                        if key in record_fields and key != "revisions"
+                    }
+                    | {
+                        "revisions": {
+                            revision: (
+                                {
+                                    key: value
+                                    for key, value in revision_info.items()
+                                    if key in revision_fields
+                                }
+                                if isinstance(revision_info, dict)
+                                else revision_info
+                            )
+                            for revision, revision_info in record.get(
+                                "revisions", {}
+                            ).items()
+                        }
+                        if isinstance(record.get("revisions"), dict)
+                        else record.get("revisions")
+                    }
+                    if isinstance(record, dict)
+                    else record
+                )
+                for adventure_id, record in registry["adventures"].items()
+            },
+        }
         for adventure_id, record in registry["adventures"].items():
             if (
                 not isinstance(adventure_id, str)
                 or not ID_PATTERN.fullmatch(adventure_id)
                 or not isinstance(record, dict)
-                or set(record) != {
-                    "event_kind", "theme_id", "difficulty", "title",
-                    "description", "enabled", "active_revision", "played_at",
-                    "played_revisions", "revisions",
-                }
+                or not record_fields.issubset(record)
                 or not isinstance(record.get("event_kind"), str)
                 or record["event_kind"] not in {"ordinary", "special"}
                 or not isinstance(record.get("theme_id"), str)
@@ -2403,11 +2398,7 @@ class PreparedAdventureStore:
                     or str(int(key)) != key
                     or int(key) < 1
                     or not isinstance(info, dict)
-                    or set(info) != {
-                        "content_sha256", "file_hashes", "validation_status",
-                        "publication_status", "imported_at",
-                        "required_event_count", "enabled",
-                    }
+                    or not revision_fields.issubset(info)
                     or not isinstance(info.get("content_sha256"), str)
                     or not SHA256_PATTERN.fullmatch(info["content_sha256"])
                     or not isinstance(info.get("file_hashes"), dict)
@@ -2462,13 +2453,69 @@ class PreparedAdventureStore:
                     retry_possible=False,
                     next_action="Preserve existing adventure revisions and restore the registry from backup.",
                 )
+        for record in registry["adventures"].values():
+            if record.get("event_kind") != "special":
+                continue
+            ready_revisions = []
+            for revision_text, revision_info in record["revisions"].items():
+                if revision_info.get("validation_status") != "ready":
+                    continue
+                if (
+                    revision_info.get("publication_status")
+                    == "awaiting_explicit_publication"
+                ):
+                    revision_info["enabled"] = False
+                    continue
+                revision_info["publication_status"] = "published"
+                revision_info["enabled"] = True
+                ready_revisions.append(int(revision_text))
+            active_revision = record.get("active_revision")
+            if active_revision not in ready_revisions:
+                active_revision = max(ready_revisions, default=None)
+            record["active_revision"] = active_revision
+            record["enabled"] = active_revision is not None
         return registry
 
     def _write_registry(self, registry):
+        registry = {
+            "version": registry["version"],
+            "adventures": {
+                adventure_id: {
+                    key: value
+                    for key, value in record.items()
+                    if key in {
+                        "event_kind", "theme_id", "difficulty", "title",
+                        "description", "enabled", "active_revision",
+                        "played_at", "played_revisions", "revisions",
+                    }
+                }
+                | {
+                    "revisions": {
+                        revision: {
+                            key: value
+                            for key, value in revision_info.items()
+                            if key in {
+                                "content_sha256", "file_hashes",
+                                "validation_status", "publication_status",
+                                "imported_at", "required_event_count", "enabled",
+                            }
+                        }
+                        for revision, revision_info in record["revisions"].items()
+                    }
+                }
+                for adventure_id, record in registry["adventures"].items()
+            },
+        }
         serialized = json.dumps(
             registry, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         _write_atomic(self.registry_path, serialized)
+
+    def migrate_legacy_specials(self):
+        """Normalize saved special metadata without changing immutable package files."""
+        with self._locked():
+            registry = self._read_registry()
+            self._write_registry(registry)
 
     def _verify_installed_files(
         self, revision_root, file_hashes, adventure_id, revision
@@ -2782,7 +2829,7 @@ class PreparedAdventureStore:
                     os.replace(stage_root, revision_root)
                 publication_status = (
                     "published"
-                    if adventure["event_kind"] == "ordinary"
+                    if readiness_status == "ready"
                     else "awaiting_explicit_publication"
                 )
                 revisions = (
@@ -2801,17 +2848,13 @@ class PreparedAdventureStore:
                     "required_event_count": len(
                         required_playback_events(adventure["case"])
                     ),
-                    "enabled": (
-                        adventure["event_kind"] == "ordinary"
-                        and readiness_status == "ready"
-                    ),
+                    "enabled": readiness_status == "ready",
                 }
                 active_revision = (
                     existing.get("active_revision") if existing else None
                 )
                 if (
-                    adventure["event_kind"] == "ordinary"
-                    and readiness_status == "ready"
+                    readiness_status == "ready"
                     and (
                         active_revision is None
                         or revision > highest_existing_revision
@@ -2824,12 +2867,8 @@ class PreparedAdventureStore:
                     "difficulty": metadata["difficulty"],
                     "title": metadata["title"],
                     "description": metadata["description"],
-                    "enabled": (
-                        adventure["event_kind"] == "ordinary"
-                        and (
-                            readiness_status == "ready"
-                            or bool(existing and existing.get("enabled"))
-                        )
+                    "enabled": readiness_status == "ready" or bool(
+                        existing and existing.get("enabled")
                     ),
                     "active_revision": active_revision,
                     "played_at": existing.get("played_at") if existing else None,
@@ -2867,8 +2906,6 @@ class PreparedAdventureStore:
                 "The production report requires a local quality review; this revision was stored inactive."
                 if readiness_status == "needs_review"
                 else "No action is required."
-                if publication_status == "published"
-                else "An administrator must explicitly publish and separately activate this special event."
             ),
         }
         if adventure.get("event_kind") == "ordinary":
@@ -3107,7 +3144,6 @@ class PreparedAdventureStore:
         difficulty=None,
         random_surprise=False,
         allow_played=False,
-        allow_special=False,
     ):
         registry = self._read_registry()
         try:
@@ -3130,12 +3166,22 @@ class PreparedAdventureStore:
                 continue
             if difficulty is not None and record.get("difficulty") != difficulty:
                 continue
-            if record.get("event_kind") != "ordinary" and not allow_special:
+            legacy_special_selection = (
+                record.get("event_kind") == "special"
+                and adventure_id is not None
+                and candidate_id == adventure_id
+            )
+            if (
+                record.get("event_kind") != "ordinary"
+                and not legacy_special_selection
+            ):
                 continue
             if random_surprise and record.get("event_kind") != "ordinary":
                 continue
             profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
-            if not isinstance(profile, dict) or not profile.get("selectable"):
+            if not isinstance(profile, dict) or (
+                not profile.get("selectable")
+            ):
                 continue
             if not record.get("enabled"):
                 continue
@@ -3166,6 +3212,7 @@ class PreparedAdventureStore:
         return {
             "adventure_id": adventure_id,
             "revision": revision,
+            "event_kind": record["event_kind"],
             "theme_id": record["theme_id"],
             "difficulty": record["difficulty"],
             "title": record["title"],
@@ -3268,7 +3315,7 @@ class PreparedAdventureStore:
         }
 
     def public_adventures(self):
-        """Return spoiler-safe metadata for ready, published ordinary adventures."""
+        """Return spoiler-safe metadata for every ready adventure revision."""
         registry = self._read_registry()
         try:
             from . import creative_resources
@@ -3279,7 +3326,7 @@ class PreparedAdventureStore:
         for adventure_id, record in sorted(registry["adventures"].items()):
             if (
                 not isinstance(record, dict)
-                or record.get("event_kind") != "ordinary"
+                or record.get("event_kind") not in {"ordinary", "special"}
                 or record.get("enabled") is not True
             ):
                 continue
@@ -3305,7 +3352,7 @@ class PreparedAdventureStore:
             metadata = adventure.get("metadata")
             if (
                 not isinstance(metadata, dict)
-                or adventure.get("event_kind") != "ordinary"
+                or adventure.get("event_kind") != record.get("event_kind")
                 or metadata.get("title") != record.get("title")
                 or metadata.get("description") != record.get("description")
                 or metadata.get("theme_id") != record.get("theme_id")
@@ -3338,364 +3385,25 @@ class PreparedAdventureStore:
             })
         return result
 
-    def _validated_special_revision(self, registry, adventure_id, revision):
-        if (
-            not isinstance(adventure_id, str)
-            or not ID_PATTERN.fullmatch(adventure_id)
-            or type(revision) is not int
-            or revision < 1
-        ):
-            raise PreparedAdventureError(
-                "invalid_special_identity",
-                "Select a valid prepared special revision.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_revision_integrity",
-                next_action="Refresh the special-event list and select a validated revision.",
-            )
-        record = registry["adventures"].get(adventure_id)
-        revision_info = (
-            record.get("revisions", {}).get(str(revision))
-            if isinstance(record, dict)
-            else None
-        )
-        if (
-            not isinstance(record, dict)
-            or record.get("event_kind") != "special"
-            or not isinstance(revision_info, dict)
-            or revision_info.get("validation_status") != "ready"
-        ):
-            raise PreparedAdventureError(
-                "special_revision_unavailable",
-                "The requested special revision is not locally validated and ready.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_revision_integrity",
-                next_action="Import and validate the exact special revision before changing its status.",
-            )
-        self._verify_installed_files(
-            self._revision_directory(adventure_id, revision),
-            revision_info["file_hashes"],
-            adventure_id,
-            revision,
-        )
-        _, _, adventure = self._read_installed_adventure(
-            adventure_id, revision, revision_info
-        )
-        metadata = adventure.get("metadata")
-        try:
-            from . import creative_resources
-        except ImportError:
-            import creative_resources
-        profile = (
-            creative_resources.THEME_PROFILES.get(record.get("theme_id"))
-            if isinstance(record.get("theme_id"), str)
-            else None
-        )
-        if (
-            not isinstance(metadata, dict)
-            or adventure.get("event_kind") != "special"
-            or adventure.get("adventure_id") != adventure_id
-            or adventure.get("revision") != revision
-            or metadata.get("theme_id") != record.get("theme_id")
-            or not isinstance(profile, dict)
-            or profile.get("selectable") is not True
-            or (
-                record.get("active_revision") == revision
-                and (
-                    metadata.get("title") != record.get("title")
-                    or metadata.get("difficulty") != record.get("difficulty")
-                )
-            )
-        ):
-            raise PreparedAdventureError(
-                "published_metadata_mismatch",
-                "The special revision does not match its registry identity.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_revision_integrity",
-                retry_possible=False,
-                next_action="Preserve the revision and restore matching validated package files from backup.",
-            )
-        return record, revision_info, adventure, metadata
 
-    def inspect_special_revision(self, adventure_id, revision):
-        """Return validated, spoiler-safe status for one explicitly imported special."""
-        with self._locked():
-            registry = self._read_registry()
-            record, revision_info, adventure, metadata = (
-                self._validated_special_revision(
-                    registry, adventure_id, revision
-                )
-            )
-            return {
-                "adventure_id": adventure_id,
-                "revision": revision,
-                "title": metadata["title"],
-                "difficulty": metadata["difficulty"],
-                "publication_status": revision_info.get(
-                    "publication_status",
-                    "awaiting_explicit_publication",
-                ),
-                "enabled": (
-                    revision_info.get("enabled") is True
-                    and record.get("enabled") is True
-                    and record.get("active_revision") == revision
-                ),
-                "active_for_dispatch": (
-                    not _is_christmas_special(adventure, record)
-                    and self.active_special_selection(
-                        adventure_id, revision
-                    ) is not None
-                ),
-                "is_christmas": _is_christmas_special(adventure, record),
-            }
 
-    def published_christmas_selection(self, adventure_id, revision=None):
-        """Return a published Christmas package for direct owner gameplay."""
-        with self._locked():
-            registry = self._read_registry()
-            record = registry["adventures"].get(adventure_id)
-            if revision is None and isinstance(record, dict):
-                revision = record.get("active_revision")
-            record, revision_info, adventure, metadata = (
-                self._validated_special_revision(
-                    registry, adventure_id, revision
-                )
-            )
-            if not _is_christmas_special(adventure, record):
-                raise PreparedAdventureError(
-                    "christmas_direct_start_unavailable",
-                    "The selected package is not a Christmas special.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="christmas_direct_start",
-                    next_action="Select an explicitly published Christmas special from the owner controls.",
-                )
-            checks, _, _ = self._christmas_package_checks(
-                registry,
-                self._read_christmas_state(),
-                adventure_id,
-                revision,
-                None,
-                None,
-            )
-            required_checks = (
-                "package_present",
-                "integrity_valid",
-                "audio_ready",
-                "reviews_approved",
-                "published_enabled",
-            )
-            if not all(checks[name] for name in required_checks):
-                raise PreparedAdventureError(
-                    "christmas_direct_start_unavailable",
-                    "The selected Christmas special is not published and ready for direct play.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="christmas_direct_start",
-                    details={
-                        "failed_checks": [
-                            name for name in required_checks if not checks[name]
-                        ]
-                    },
-                    next_action="Keep the package unchanged and resolve its publication, integrity, audio, or review checks in Christmas Eve.",
-                )
-            try:
-                from . import creative_resources
-            except ImportError:
-                import creative_resources
-            profile = creative_resources.THEME_PROFILES.get(
-                record.get("theme_id")
-            )
-            if not isinstance(profile, dict) or profile.get("selectable") is not True:
-                raise PreparedAdventureError(
-                    "christmas_direct_start_unavailable",
-                    "The selected Christmas special has no supported gameplay profile.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="christmas_direct_start",
-                    next_action="Preserve the package and restore a supported theme profile before starting it.",
-                )
-            return {
-                "adventure_id": adventure_id,
-                "revision": revision,
-                "title": metadata["title"],
-                "theme_id": metadata["theme_id"],
-                "theme_name": profile["display_name"],
-                "difficulty": metadata["difficulty"],
-                "case": copy.deepcopy(adventure.get("case")),
-            }
 
-    def special_event_packages(self):
-        """List only validated, spoiler-safe, non-Christmas special revisions."""
-        with self._locked():
-            registry = self._read_registry()
-            result = []
-            for adventure_id, record in sorted(registry["adventures"].items()):
-                if (
-                    not isinstance(record, dict)
-                    or record.get("event_kind") != "special"
-                    or _is_christmas_theme(record)
-                ):
-                    continue
-                revisions = record.get("revisions")
-                if not isinstance(revisions, dict):
-                    continue
-                for revision_text in sorted(
-                    revisions,
-                    key=lambda value: int(value) if value.isdecimal() else 0,
-                ):
-                    if not revision_text.isdecimal():
-                        continue
-                    revision = int(revision_text)
-                    revision_info = revisions[revision_text]
-                    if (
-                        not isinstance(revision_info, dict)
-                        or revision_info.get("validation_status") != "ready"
-                    ):
-                        continue
-                    checked_record, checked_revision, adventure, metadata = (
-                        self._validated_special_revision(
-                            registry, adventure_id, revision
-                        )
-                    )
-                    result.append({
-                        "adventure_id": adventure_id,
-                        "revision": revision,
-                        "title": metadata["title"],
-                        "difficulty": metadata["difficulty"],
-                        "publication_status": checked_revision.get(
-                            "publication_status",
-                            "awaiting_explicit_publication",
-                        ),
-                        "enabled": (
-                            checked_revision.get("enabled") is True
-                            and checked_record.get("enabled") is True
-                            and checked_record.get("active_revision") == revision
-                        ),
-                        "active_for_dispatch": (
-                            self.active_special_selection(
-                                adventure_id, revision
-                            )
-                            is not None
-                        ),
-                    })
-            return result
 
-    def active_special_selection(self, adventure_id, revision=None):
-        """Return an explicitly active special with its separate readiness gates."""
-        if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
-            return None
-        registry = self._read_registry()
-        record = registry["adventures"].get(adventure_id)
-        if (
-            not isinstance(record, dict)
-            or record.get("event_kind") != "special"
-            or record.get("enabled") is not True
-        ):
-            return None
-        active_revision = record.get("active_revision")
-        if revision is None:
-            revision = active_revision
-        if type(revision) is not int or revision < 1 or revision != active_revision:
-            return None
-        revision_info = record.get("revisions", {}).get(str(revision))
-        if (
-            not isinstance(revision_info, dict)
-            or revision_info.get("validation_status") != "ready"
-            or revision_info.get("publication_status") != "published"
-            or revision_info.get("enabled") is not True
-        ):
-            return None
-        _, _, adventure = self._read_installed_adventure(
-            adventure_id, revision, revision_info
-        )
-        metadata = adventure.get("metadata")
-        if (
-            not isinstance(metadata, dict)
-            or adventure.get("event_kind") != "special"
-            or adventure.get("adventure_id") != adventure_id
-            or adventure.get("revision") != revision
-            or metadata.get("title") != record.get("title")
-            or metadata.get("description") != record.get("description")
-            or metadata.get("theme_id") != record.get("theme_id")
-            or metadata.get("difficulty") != record.get("difficulty")
-        ):
-            raise PreparedAdventureError(
-                "published_metadata_mismatch",
-                "The active special revision does not match its registry identity.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_revision_integrity",
-                retry_possible=False,
-                next_action="Preserve the active revision and restore a matching validated package from backup.",
-            )
-        if _is_christmas_special(adventure, record):
-            control_state = self._read_christmas_state()
-            if (
-                control_state.get("armed_adventure_id") != adventure_id
-                or control_state.get("armed_revision") != revision
-            ):
-                return None
-            checks, _, _ = self._christmas_package_checks(
-                registry,
-                control_state,
-                adventure_id,
-                revision,
-                None,
-                None,
-            )
-            if not all(
-                checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
-            ):
-                return None
-        try:
-            from . import creative_resources
-        except ImportError:
-            import creative_resources
-        profile = creative_resources.THEME_PROFILES.get(record.get("theme_id"))
-        if not isinstance(profile, dict) or not profile.get("selectable"):
-            return None
-        return {
-            "adventure_id": adventure_id,
-            "revision": revision,
-            "title": metadata["title"],
-            "theme_id": metadata["theme_id"],
-            "theme_name": profile["display_name"],
-            "difficulty": metadata["difficulty"],
-            "case": copy.deepcopy(adventure.get("case")),
-        }
 
-    def active_special_adventures(self):
-        """List only explicitly active specials; ordinary menus remain unchanged."""
-        registry = self._read_registry()
-        result = []
-        for adventure_id, record in sorted(registry["adventures"].items()):
-            if not isinstance(record, dict) or record.get("event_kind") != "special":
-                continue
-            selection = self.active_special_selection(adventure_id)
-            if selection is None:
-                continue
-            result.append({
-                key: selection[key]
-                for key in ("adventure_id", "revision", "title", "difficulty")
-            } | {"status": "Active special"})
-        return result
 
     def public_puzzle_history(self):
         """Return the permanent, ordinary-only spoiler-safe local history ledger."""
         return self.history_ledger()
 
     def public_adventure(self, adventure_id, revision=None, *, allow_pinned=False):
-        """Read one published ordinary adventure without returning its case content."""
+        """Read one published adventure without returning its case content."""
         if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
             return None
         registry = self._read_registry()
         record = registry["adventures"].get(adventure_id)
         if (
             not isinstance(record, dict)
-            or record.get("event_kind") != "ordinary"
+            or record.get("event_kind") not in {"ordinary", "special"}
             or (
                 record.get("enabled") is not True
                 and not (allow_pinned is True and revision is not None)
@@ -3729,7 +3437,7 @@ class PreparedAdventureStore:
         metadata = adventure.get("metadata")
         if (
             not isinstance(metadata, dict)
-            or adventure.get("event_kind") != "ordinary"
+            or adventure.get("event_kind") != record.get("event_kind")
             or adventure.get("adventure_id") != adventure_id
             or adventure.get("revision") != revision
             or metadata.get("title") != record.get("title")
@@ -3763,14 +3471,14 @@ class PreparedAdventureStore:
         }
 
     def read_public_cover(self, adventure_id, revision=None):
-        """Read only validated artwork belonging to a published ordinary revision."""
+        """Read validated artwork belonging to a published adventure revision."""
         if not isinstance(adventure_id, str) or not ID_PATTERN.fullmatch(adventure_id):
             return None
         registry = self._read_registry()
         record = registry["adventures"].get(adventure_id)
         if (
             not isinstance(record, dict)
-            or record.get("event_kind") != "ordinary"
+            or record.get("event_kind") not in {"ordinary", "special"}
             or record.get("enabled") is not True
         ):
             return None
@@ -3829,12 +3537,12 @@ class PreparedAdventureStore:
             record = registry["adventures"].get(adventure_id)
             if (
                 not isinstance(record, dict)
-                or record.get("event_kind") != "ordinary"
+                or record.get("event_kind") not in {"ordinary", "special"}
                 or record.get("enabled") is not True
             ):
                 raise PreparedAdventureError(
                     "adventure_not_eligible",
-                    "Played status can only be changed for a published ordinary adventure.",
+                    "Played status can only be changed for a published adventure.",
                     adventure_id=adventure_id,
                     stage="played_history",
                     next_action="Choose a ready ordinary adventure from the library.",
@@ -3869,15 +3577,16 @@ class PreparedAdventureStore:
                 record["played_at"] = None
             previous_registry = self.registry_path.read_bytes()
             self._write_registry(registry)
-            try:
-                self._set_history_played_unlocked(
-                    adventure_id,
-                    record.get("active_revision"),
-                    record.get("played_at"),
-                )
-            except (OSError, RuntimeError, ValueError):
-                _write_atomic(self.registry_path, previous_registry)
-                raise
+            if record.get("event_kind") == "ordinary":
+                try:
+                    self._set_history_played_unlocked(
+                        adventure_id,
+                        record.get("active_revision"),
+                        record.get("played_at"),
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    _write_atomic(self.registry_path, previous_registry)
+                    raise
         return {
             "adventure_id": adventure_id,
             "played": played,
@@ -3965,1037 +3674,22 @@ class PreparedAdventureStore:
             "existing_content_preserved": True,
         }
 
-    def publish_special(self, adventure_id, revision, *, confirm=False):
-        if confirm is not True:
-            raise PreparedAdventureError(
-                "explicit_publication_required",
-                "Publishing a special event requires explicit confirmation.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_publication",
-                next_action="Use the separately authorized special-event publication workflow.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            record, target, adventure, _ = self._validated_special_revision(
-                registry, adventure_id, revision
-            )
-            christmas_special = _is_christmas_special(adventure, record)
-            if christmas_special:
-                raise PreparedAdventureError(
-                    "christmas_control_room_required",
-                    "Christmas specials can only be published through the Christmas Control Room.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_publication",
-                    next_action="Use the Christmas Control Room, complete the spoiler-free soundcheck, and follow its explicit readiness steps.",
-                )
-            target["publication_status"] = "published"
-            self._write_registry(registry)
-        return {
-            "adventure_id": adventure_id,
-            "revision": revision,
-            "publication_status": "published",
-            "enabled": (
-                target.get("enabled") is True
-                and record.get("enabled") is True
-                and record.get("active_revision") == revision
-            ),
-        }
 
-    def activate_special(self, adventure_id, revision, *, confirm=False):
-        if confirm is not True:
-            raise PreparedAdventureError(
-                "explicit_activation_required",
-                "Activating a special event requires a separate explicit confirmation.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_activation",
-                next_action="Keep the special event inactive until the dedicated readiness phase authorizes activation.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            record, target, adventure, metadata = (
-                self._validated_special_revision(
-                    registry, adventure_id, revision
-                )
-            )
-            if target.get("publication_status") != "published":
-                raise PreparedAdventureError(
-                    "special_activation_unavailable",
-                    "The requested special event is not published and ready.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_activation",
-                    next_action="Publish and validate the special event first.",
-                )
-            if _is_christmas_special(adventure, record):
-                raise PreparedAdventureError(
-                    "christmas_control_room_required",
-                    "Christmas specials can only be activated through the Christmas Control Room.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_activation",
-                    next_action="Use the Christmas Control Room, complete the spoiler-free soundcheck, and follow its explicit readiness steps.",
-                )
-            record["active_revision"] = revision
-            record["enabled"] = True
-            record["title"] = metadata["title"]
-            record["description"] = metadata["description"]
-            record["difficulty"] = metadata["difficulty"]
-            target["enabled"] = True
-            self._write_registry(registry)
-        return {"adventure_id": adventure_id, "revision": revision, "activation_status": "active"}
 
-    def deactivate_special(
-        self, adventure_id, revision, *, confirm=False, gameplay_state=None
-    ):
-        if confirm is not True:
-            raise PreparedAdventureError(
-                "explicit_deactivation_required",
-                "Deactivating a special event requires explicit confirmation.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_deactivation",
-                next_action="Confirm deactivation in the owner Control Room.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            record, target, adventure, _ = self._validated_special_revision(
-                registry, adventure_id, revision
-            )
-            if _is_christmas_special(adventure, record):
-                raise PreparedAdventureError(
-                    "christmas_control_room_required",
-                    "Christmas specials can only be deactivated through the Christmas Control Room.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_deactivation",
-                    next_action="Use the Christmas Control Room to disarm the selected revision.",
-                )
-            active_game = (
-                isinstance(gameplay_state, dict)
-                and gameplay_state.get("terminal_outcome")
-                not in {"success", "failure"}
-            )
-            chained_next = (
-                gameplay_state.get("chained_next_adventure")
-                if active_game
-                else None
-            )
-            if active_game and (
-                gameplay_state.get("prepared_adventure_id") == adventure_id
-                or isinstance(chained_next, dict)
-                and chained_next.get("adventure_id") == adventure_id
-            ):
-                raise PreparedAdventureError(
-                    "special_adventure_in_progress",
-                    "A special cannot be deactivated while its game is active or paused.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_deactivation",
-                    next_action="Finish or deliberately end the active or paused special before deactivating it.",
-                )
-            target["enabled"] = False
-            if record.get("active_revision") == revision:
-                record["enabled"] = False
-            self._write_registry(registry)
-        return {
-            "adventure_id": adventure_id,
-            "revision": revision,
-            "activation_status": "inactive",
-            "enabled": False,
-        }
 
-    def _christmas_state_path(self):
-        return self.root.parent / "christmas_readiness.json"
 
-    @staticmethod
-    def _empty_christmas_state():
-        return {
-            "version": CHRISTMAS_READINESS_VERSION,
-            "armed_adventure_id": None,
-            "armed_revision": None,
-            "rehearsed": [],
-        }
 
-    def _read_christmas_state(self):
-        path = self._christmas_state_path()
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return self._empty_christmas_state()
-        except OSError as error:
-            raise PreparedAdventureError(
-                "christmas_state_unreadable",
-                "The protected special-event readiness state could not be read.",
-                affected_file="christmas_readiness.json",
-                expected="readable local readiness state",
-                actual=type(error).__name__,
-                stage="special_readiness",
-                retry_possible=False,
-                next_action="Keep the special disarmed and restore the readiness state from a known-good backup.",
-            ) from error
-        try:
-            value = _strict_json(data, field="christmas_readiness.json")
-        except PreparedAdventureError as error:
-            raise PreparedAdventureError(
-                "christmas_state_corrupt",
-                "The protected special-event readiness state is corrupt; the special remains disarmed.",
-                affected_file="christmas_readiness.json",
-                expected="valid versioned local readiness state",
-                actual="invalid JSON",
-                stage="special_readiness",
-                retry_possible=False,
-                next_action="Keep the special disarmed and restore the readiness state from a known-good backup.",
-            ) from error
-        if (
-            not isinstance(value, dict)
-            or set(value)
-            != {
-                "version",
-                "armed_adventure_id",
-                "armed_revision",
-                "rehearsed",
-            }
-            or value.get("version") != CHRISTMAS_READINESS_VERSION
-            or (
-                value.get("armed_adventure_id") is None
-                and value.get("armed_revision") is not None
-            )
-            or (
-                value.get("armed_adventure_id") is not None
-                and (
-                    not isinstance(value.get("armed_adventure_id"), str)
-                    or not ID_PATTERN.fullmatch(value["armed_adventure_id"])
-                    or type(value.get("armed_revision")) is not int
-                    or value["armed_revision"] < 1
-                )
-            )
-            or not isinstance(value.get("rehearsed"), list)
-        ):
-            raise PreparedAdventureError(
-                "christmas_state_corrupt",
-                "The protected special-event readiness state is invalid; the special remains disarmed.",
-                affected_file="christmas_readiness.json",
-                expected="valid typed readiness fields",
-                actual="invalid readiness state",
-                stage="special_readiness",
-                retry_possible=False,
-                next_action="Keep the special disarmed and restore the readiness state from a known-good backup.",
-            )
-        seen = set()
-        for item in value["rehearsed"]:
-            if (
-                not isinstance(item, dict)
-                or set(item)
-                not in (
-                    {"adventure_id", "revision", "completed_at"},
-                    {
-                        "adventure_id",
-                        "revision",
-                        "completed_at",
-                        "content_sha256",
-                    },
-                )
-                or not isinstance(item.get("adventure_id"), str)
-                or not ID_PATTERN.fullmatch(item["adventure_id"])
-                or type(item.get("revision")) is not int
-                or item["revision"] < 1
-                or not isinstance(item.get("completed_at"), str)
-                or (
-                    "content_sha256" in item
-                    and (
-                        not isinstance(item["content_sha256"], str)
-                        or not SHA256_PATTERN.fullmatch(item["content_sha256"])
-                    )
-                )
-            ):
-                raise PreparedAdventureError(
-                    "christmas_state_corrupt",
-                    "The protected special-event rehearsal record is invalid; the special remains disarmed.",
-                    affected_file="christmas_readiness.json",
-                    expected="exact package identity and completion timestamp",
-                    actual="invalid rehearsal record",
-                    stage="special_readiness",
-                    retry_possible=False,
-                    next_action="Keep the special disarmed and restore the readiness state from a known-good backup.",
-                )
-            key = (item["adventure_id"], item["revision"])
-            if key in seen:
-                raise PreparedAdventureError(
-                    "christmas_state_corrupt",
-                    "The protected special-event rehearsal record is duplicated; the special remains disarmed.",
-                    affected_file="christmas_readiness.json",
-                    expected="one rehearsal record per package revision",
-                    actual="duplicate package identity",
-                    stage="special_readiness",
-                    retry_possible=False,
-                    next_action="Keep the special disarmed and restore the readiness state from a known-good backup.",
-                )
-            seen.add(key)
-        return value
 
-    def _write_christmas_state(self, value):
-        serialized = json.dumps(
-            value, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        _write_atomic(self._christmas_state_path(), serialized)
 
-    def _christmas_package_candidates(self, registry):
-        candidates = []
-        for adventure_id, record in registry["adventures"].items():
-            if (
-                not isinstance(record, dict)
-                or record.get("event_kind") != "special"
-                or not isinstance(record.get("revisions"), dict)
-            ):
-                continue
-            for revision_text in sorted(
-                record["revisions"], key=lambda item: int(item), reverse=True
-            ):
-                revision_root = self._revision_directory(
-                    adventure_id, int(revision_text)
-                )
-                adventure = None
-                try:
-                    adventure = _strict_json(
-                        (revision_root / "adventure.json").read_bytes(),
-                        field="adventure.json",
-                    )
-                except (OSError, PreparedAdventureError):
-                    pass
-                if _is_christmas_special(adventure, record):
-                    info = record["revisions"][revision_text]
-                    if not isinstance(info, dict):
-                        continue
-                    publication_status = info.get("publication_status")
-                    if publication_status not in {
-                        "awaiting_explicit_publication",
-                        "published",
-                    }:
-                        continue
-                    candidates.append({
-                        "adventure_id": adventure_id,
-                        "revision": int(revision_text),
-                        "publication_status": publication_status,
-                        "validation_status": info.get("validation_status"),
-                        "imported_at": info.get("imported_at"),
-                        "enabled": (
-                            record.get("enabled") is True
-                            and info.get("enabled") is True
-                        ),
-                        "active": record.get("active_revision")
-                        == int(revision_text),
-                    })
-        return candidates
 
-    def _christmas_target(
-        self,
-        candidates,
-        adventure_id=None,
-        revision=None,
-        control_state=None,
-    ):
-        def preferred(items):
-            if not items:
-                return None
 
-            control = control_state if isinstance(control_state, dict) else {}
-            armed = [
-                item
-                for item in items
-                if item["adventure_id"] == control.get("armed_adventure_id")
-                and item["revision"] == control.get("armed_revision")
-            ]
-            if armed:
-                items = armed
-            else:
-                published = [
-                    item
-                    for item in items
-                    if item["publication_status"] == "published"
-                    and item["active"]
-                ]
-                if published:
-                    items = published
-                else:
-                    ready = [
-                        item
-                        for item in items
-                        if item["validation_status"] == "ready"
-                    ]
-                    if ready:
-                        items = ready
 
-            return max(
-                items,
-                key=lambda item: (
-                    item["imported_at"]
-                    if isinstance(item["imported_at"], str)
-                    else "",
-                    item["revision"],
-                    item["adventure_id"],
-                ),
-            )
 
-        if adventure_id is not None:
-            if (
-                not isinstance(adventure_id, str)
-                or not ID_PATTERN.fullmatch(adventure_id)
-            ):
-                return None
-            matches = [
-                item for item in candidates
-                if item["adventure_id"] == adventure_id
-                and (revision is None or item["revision"] == revision)
-            ]
-            if revision is not None:
-                return matches[0] if len(matches) == 1 else None
-            return preferred(matches)
-        return preferred(candidates)
 
-    def _christmas_package_checks(
-        self,
-        registry,
-        control_state,
-        adventure_id,
-        revision,
-        options,
-        gameplay_state,
-        transport="telephone",
-        mobile_transport_ready=False,
-    ):
-        checks = {name: False for name in CHRISTMAS_CHECK_IDS}
-        event_count = 0
-        needs_review_count = 0
-        record = registry["adventures"].get(adventure_id)
-        revision_info = (
-            record.get("revisions", {}).get(str(revision))
-            if isinstance(record, dict)
-            else None
-        )
-        if (
-            not isinstance(record, dict)
-            or record.get("event_kind") != "special"
-            or not isinstance(revision_info, dict)
-        ):
-            return checks, event_count, needs_review_count
 
-        revision_root = self._revision_directory(adventure_id, revision)
-        adventure = None
-        files = {}
-        identity_is_christmas = False
-        try:
-            self._verify_installed_files(
-                revision_root,
-                revision_info["file_hashes"],
-                adventure_id,
-                revision,
-            )
-            _, _, adventure = self._read_installed_adventure(
-                adventure_id, revision, revision_info
-            )
-            for path in revision_root.rglob("*"):
-                if path.is_symlink():
-                    raise ValueError("symbolic link in installed revision")
-                if path.is_file():
-                    name = path.relative_to(revision_root).as_posix()
-                    files[name] = path.read_bytes()
-            identity_is_christmas = (
-                adventure.get("adventure_id") == adventure_id
-                and adventure.get("revision") == revision
-                and adventure.get("event_kind") == "special"
-                and _is_christmas_special(adventure, record)
-            )
-            checks["integrity_valid"] = identity_is_christmas
-        except (OSError, ValueError, PreparedAdventureError, KeyError, TypeError):
-            return checks, event_count, needs_review_count
 
-        if not identity_is_christmas:
-            return checks, event_count, needs_review_count
 
-        try:
-            current_validation, _ = self._validate(
-                files, adventure, adventure_id, revision
-            )
-            checks["package_present"] = (
-                current_validation == "ready"
-                and revision_info.get("validation_status") == "ready"
-            )
-        except (PreparedAdventureError, KeyError, TypeError, ValueError):
-            checks["package_present"] = False
 
-        reviews = adventure.get("reviews")
-        editorial = reviews.get("editorial") if isinstance(reviews, dict) else None
-        puzzle = reviews.get("puzzle") if isinstance(reviews, dict) else None
-        checks["reviews_approved"] = bool(
-            isinstance(editorial, dict)
-            and isinstance(puzzle, dict)
-            and editorial.get("status") == "approved"
-            and puzzle.get("status") == "approved"
-            and isinstance(editorial.get("reviewer_id"), str)
-            and isinstance(puzzle.get("reviewer_id"), str)
-            and editorial["reviewer_id"].strip()
-            and puzzle["reviewer_id"].strip()
-            and editorial["reviewer_id"].strip().casefold()
-            != puzzle["reviewer_id"].strip().casefold()
-        )
-
-        case = adventure.get("case")
-        events = adventure.get("playback_events")
-        required_events = required_playback_events(case) if isinstance(case, dict) else []
-        stages = case.get("stages") if isinstance(case, dict) else None
-        expected_event_count = (
-            7 + 10 * len(stages) if isinstance(stages, list) else 0
-        )
-        event_count = len(events) if isinstance(events, dict) else 0
-        event_audio_ready = (
-            isinstance(events, dict)
-            and len(required_events) == expected_event_count
-            and event_count == expected_event_count
-            and set(events) == set(required_events)
-        )
-        if event_audio_ready:
-            for event in events.values():
-                name = _safe_package_path(
-                    event.get("file") if isinstance(event, dict) else None
-                )
-                content = files.get(name) if name else None
-                actual = _validate_wav_bytes(content) if content else None
-                if actual is None or (
-                    actual["channels"] != 1
-                    or actual["sample_width_bytes"] != 2
-                    or actual["sample_rate_hz"] != 8000
-                    or actual["frames"] <= 0
-                    or actual["compression"] != "NONE"
-                ):
-                    event_audio_ready = False
-                    needs_review_count += 1
-
-        review_document = files.get("sources/production-review-report.json")
-        if review_document is not None:
-            try:
-                review_report = _strict_json(
-                    review_document,
-                    field="sources/production-review-report.json",
-                )
-            except PreparedAdventureError:
-                review_report = None
-            if (
-                not isinstance(review_report, dict)
-                or review_report.get("outcome") == "needs_review"
-                or revision_info.get("validation_status") == "needs_review"
-            ):
-                needs_review_count += 1
-        elif revision_info.get("validation_status") == "needs_review":
-            needs_review_count += 1
-        checks["audio_ready"] = (
-            event_audio_ready and needs_review_count == 0
-        )
-
-        publication_status = revision_info.get("publication_status")
-        checks["published_enabled"] = bool(
-            publication_status == "published"
-            and revision_info.get("enabled") is True
-            and record.get("enabled") is True
-            and record.get("active_revision") == revision
-        )
-
-        options = options if isinstance(options, dict) else {}
-        delay = options.get("handset_safety_delay_seconds")
-        if transport in {"telephone", "physical_telephone", "linphone"}:
-            extension = options.get(
-                "linphone_extension"
-                if transport == "linphone"
-                else "physical_telephone_extension"
-            )
-            transport_ready = bool(
-                type(delay) is int
-                and 5 <= delay <= 120
-                and isinstance(extension, str)
-                and re.fullmatch(r"\d{3,5}", extension)
-                and options.get("dashboard_telephone_delivery_enabled") is True
-            )
-        elif transport == "home_assistant":
-            transport_ready = bool(
-                mobile_transport_ready is True
-                and options.get("silent_test_mode") is not True
-                and options.get("scheduled_christmas_delivery_enabled") is not True
-                and CHRISTMAS_SCHEDULED_DELIVERY_ENABLED is False
-            )
-        else:
-            transport_ready = False
-        no_conflicting_game = (
-            gameplay_state is None
-            or (
-                isinstance(gameplay_state, dict)
-                and gameplay_state.get("terminal_outcome")
-                in {"success", "failure"}
-            )
-        )
-        checks["transport_safety_ready"] = (
-            transport_ready and no_conflicting_game
-        )
-        checks["rehearsal_complete"] = any(
-            item.get("adventure_id") == adventure_id
-            and item.get("revision") == revision
-            and item.get("content_sha256")
-            == revision_info.get("content_sha256")
-            for item in control_state.get("rehearsed", [])
-        ) and all(
-            checks[name]
-            for name in (
-                "package_present",
-                "integrity_valid",
-                "published_enabled",
-            )
-        )
-        return checks, event_count, needs_review_count
-
-    def _inspect_christmas_unlocked(
-        self,
-        registry,
-        control_state,
-        adventure_id,
-        revision,
-        options,
-        gameplay_state,
-        transport,
-        mobile_transport_ready,
-    ):
-        candidates = self._christmas_package_candidates(registry)
-        target = self._christmas_target(
-            candidates,
-            adventure_id,
-            revision,
-            control_state,
-        )
-        if target is None:
-            checks = {name: False for name in CHRISTMAS_CHECK_IDS}
-            target_id = None
-            target_revision = None
-            event_count = 0
-            needs_review_count = 0
-        else:
-            target_id = target["adventure_id"]
-            target_revision = target["revision"]
-            checks, event_count, needs_review_count = self._christmas_package_checks(
-                registry,
-                control_state,
-                target_id,
-                target_revision,
-                options,
-                gameplay_state,
-                transport,
-                mobile_transport_ready,
-            )
-        return {
-            "adventure_id": target_id,
-            "revision": target_revision,
-            "checks": checks,
-            "ready": all(checks.values()),
-            "armed": (
-                target_id is not None
-                and control_state.get("armed_adventure_id") == target_id
-                and control_state.get("armed_revision") == target_revision
-                and all(checks.values())
-            ),
-            "event_count": event_count,
-            "needs_review_count": needs_review_count,
-            "packages": [
-                {
-                    "adventure_id": item["adventure_id"],
-                    "revision": item["revision"],
-                    "publication_status": item["publication_status"],
-                    "enabled": item["enabled"],
-                    "armed": (
-                        control_state.get("armed_adventure_id")
-                        == item["adventure_id"]
-                        and control_state.get("armed_revision")
-                        == item["revision"]
-                    ),
-                }
-                for item in candidates
-            ],
-        }
-
-    def inspect_christmas_readiness(
-        self,
-        adventure_id=None,
-        revision=None,
-        *,
-        options=None,
-        gameplay_state=None,
-        transport="telephone",
-        mobile_transport_ready=False,
-    ):
-        if not self.root.is_dir():
-            return {
-                "adventure_id": None,
-                "revision": None,
-                "checks": {name: False for name in CHRISTMAS_CHECK_IDS},
-                "ready": False,
-                "armed": False,
-                "event_count": 0,
-                "needs_review_count": 0,
-                "packages": [],
-                "diagnostic_code": "prepared_adventure_store_missing",
-            }
-        with self._locked():
-            try:
-                registry = self._read_registry()
-                control_state = self._read_christmas_state()
-            except PreparedAdventureError as error:
-                try:
-                    control_state = self._read_christmas_state()
-                    if control_state.get("armed_adventure_id") is not None:
-                        control_state["armed_adventure_id"] = None
-                        control_state["armed_revision"] = None
-                        self._write_christmas_state(control_state)
-                except PreparedAdventureError:
-                    pass
-                return {
-                    "adventure_id": None,
-                    "revision": None,
-                    "checks": {name: False for name in CHRISTMAS_CHECK_IDS},
-                    "ready": False,
-                    "armed": False,
-                    "event_count": 0,
-                    "needs_review_count": 0,
-                    "packages": [],
-                    "diagnostic_code": error.code,
-                }
-
-            armed_id = control_state.get("armed_adventure_id")
-            armed_revision = control_state.get("armed_revision")
-            if armed_id is not None:
-                armed_checks, _, _ = self._christmas_package_checks(
-                    registry,
-                    control_state,
-                    armed_id,
-                    armed_revision,
-                    options,
-                    gameplay_state,
-                    transport,
-                    mobile_transport_ready,
-                )
-                if not all(
-                    armed_checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
-                ):
-                    control_state["armed_adventure_id"] = None
-                    control_state["armed_revision"] = None
-                    self._write_christmas_state(control_state)
-            return self._inspect_christmas_unlocked(
-                registry,
-                control_state,
-                adventure_id,
-                revision,
-                options,
-                gameplay_state,
-                transport,
-                mobile_transport_ready,
-            )
-
-    def publish_christmas_special(
-        self,
-        adventure_id,
-        revision,
-        *,
-        confirm=False,
-        options=None,
-        gameplay_state=None,
-        transport="telephone",
-        mobile_transport_ready=False,
-    ):
-        if confirm is not True:
-            raise PreparedAdventureError(
-                "explicit_publication_required",
-                "Publishing a special event requires explicit confirmation.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_publication",
-                next_action="Confirm publication in the protected owner interface.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            control_state = self._read_christmas_state()
-            checks, _, _ = self._christmas_package_checks(
-                registry,
-                control_state,
-                adventure_id,
-                revision,
-                options,
-                gameplay_state,
-                transport,
-                mobile_transport_ready,
-            )
-            package_checks_pass = all(
-                checks[name]
-                for name in (
-                    "package_present",
-                    "integrity_valid",
-                    "audio_ready",
-                    "reviews_approved",
-                )
-            )
-            if (
-                control_state.get("armed_adventure_id") == adventure_id
-                and control_state.get("armed_revision") == revision
-                and not package_checks_pass
-            ):
-                control_state["armed_adventure_id"] = None
-                control_state["armed_revision"] = None
-                self._write_christmas_state(control_state)
-            if not package_checks_pass:
-                raise PreparedAdventureError(
-                    "special_publication_unavailable",
-                    "The special package has not passed validation, integrity, audio, and independent-review checks.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_publication",
-                    next_action="Resolve every failed package, audio, and review check before publishing.",
-                )
-            if control_state.get("armed_adventure_id") is not None and (
-                control_state.get("armed_adventure_id") != adventure_id
-                or control_state.get("armed_revision") != revision
-                or not all(checks.values())
-            ):
-                control_state["armed_adventure_id"] = None
-                control_state["armed_revision"] = None
-                self._write_christmas_state(control_state)
-            record = registry["adventures"][adventure_id]
-            target = record["revisions"][str(revision)]
-            target["publication_status"] = "published"
-            target["enabled"] = True
-            record["active_revision"] = revision
-            record["enabled"] = True
-            self._write_registry(registry)
-        return self.inspect_christmas_readiness(
-            adventure_id,
-            revision,
-            options=options,
-            gameplay_state=gameplay_state,
-            transport=transport,
-            mobile_transport_ready=mobile_transport_ready,
-        )
-
-    def mark_christmas_rehearsed(self, adventure_id, revision):
-        with self._locked():
-            state = self._read_christmas_state()
-            registry = self._read_registry()
-            record = registry["adventures"].get(adventure_id)
-            revision_info = (
-                record.get("revisions", {}).get(str(revision))
-                if isinstance(record, dict)
-                else None
-            )
-            if not isinstance(revision_info, dict):
-                raise PreparedAdventureError(
-                    "special_rehearsal_record_unavailable",
-                    "The completed rehearsal no longer matches an enabled, validated special revision.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_rehearsal",
-                    next_action="Preserve the completed game state, restore or republish the exact revision, and rehearse it again.",
-                )
-            content_sha256 = revision_info.get("content_sha256")
-            already_rehearsed = any(
-                item["adventure_id"] == adventure_id
-                and item["revision"] == revision
-                and item.get("content_sha256") == content_sha256
-                for item in state["rehearsed"]
-            )
-            if not already_rehearsed:
-                checks, _, _ = self._christmas_package_checks(
-                    registry,
-                    state,
-                    adventure_id,
-                    revision,
-                    None,
-                    None,
-                )
-                if (
-                    not isinstance(record, dict)
-                    or record.get("active_revision") != revision
-                    or not all(
-                        checks[name]
-                        for name in (
-                            "package_present",
-                            "integrity_valid",
-                            "audio_ready",
-                            "reviews_approved",
-                            "published_enabled",
-                        )
-                    )
-                ):
-                    raise PreparedAdventureError(
-                        "special_rehearsal_record_unavailable",
-                        "The completed rehearsal no longer matches an enabled, validated special revision.",
-                        adventure_id=adventure_id,
-                        revision=revision,
-                        stage="special_rehearsal",
-                        next_action="Preserve the completed game state, restore or republish the exact revision, and rehearse it again.",
-                    )
-            if not already_rehearsed:
-                state["rehearsed"] = [
-                    item
-                    for item in state["rehearsed"]
-                    if not (
-                        item["adventure_id"] == adventure_id
-                        and item["revision"] == revision
-                    )
-                ]
-                state["rehearsed"].append({
-                    "adventure_id": adventure_id,
-                    "revision": revision,
-                    "completed_at": _now_utc(),
-                    "content_sha256": content_sha256,
-                })
-                self._write_christmas_state(state)
-
-    def christmas_soundcheck_identity(self, adventure_id, revision):
-        """Return the published special identity without opening package files."""
-        if (
-            not isinstance(adventure_id, str)
-            or not ID_PATTERN.fullmatch(adventure_id)
-            or type(revision) is not int
-            or revision < 1
-        ):
-            raise PreparedAdventureError(
-                "invalid_special_identity",
-                "Select a valid prepared special revision.",
-                adventure_id=adventure_id if isinstance(adventure_id, str) else None,
-                revision=revision if type(revision) is int else None,
-                stage="special_soundcheck",
-                retry_possible=False,
-                next_action="Refresh Christmas readiness and select an available revision.",
-            )
-        if not self.root.is_dir():
-            raise PreparedAdventureError(
-                "special_soundcheck_unavailable",
-                "The selected special package is not present in the local prepared store.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_soundcheck",
-                retry_possible=False,
-                next_action="Restore or import the exact published revision before soundchecking.",
-            )
-        with self._locked():
-            identity = self._christmas_soundcheck_identity_unlocked(
-                self._read_registry(), adventure_id, revision
-            )
-            revision_directory = self._revision_directory(
-                adventure_id, revision
-            )
-            if (
-                _is_link_or_reparse_point(revision_directory)
-                or not revision_directory.is_dir()
-            ):
-                raise PreparedAdventureError(
-                    "special_soundcheck_unavailable",
-                    "The selected special package directory is not safely available.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_soundcheck",
-                    retry_possible=False,
-                    next_action="Restore the exact published package directory before soundchecking.",
-                )
-            return identity
-
-    @staticmethod
-    def _christmas_soundcheck_identity_unlocked(
-        registry, adventure_id, revision
-    ):
-        record = registry["adventures"].get(adventure_id)
-        revision_info = (
-            record.get("revisions", {}).get(str(revision))
-            if isinstance(record, dict)
-            else None
-        )
-        content_sha256 = (
-            revision_info.get("content_sha256")
-            if isinstance(revision_info, dict)
-            else None
-        )
-        if (
-            not isinstance(record, dict)
-            or record.get("event_kind") != "special"
-            or record.get("active_revision") != revision
-            or record.get("enabled") is not True
-            or not isinstance(revision_info, dict)
-            or revision_info.get("validation_status") != "ready"
-            or revision_info.get("publication_status") != "published"
-            or revision_info.get("enabled") is not True
-            or not isinstance(content_sha256, str)
-            or not SHA256_PATTERN.fullmatch(content_sha256)
-        ):
-            raise PreparedAdventureError(
-                "special_soundcheck_unavailable",
-                "The selected special is not the currently published, enabled revision.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_soundcheck",
-                retry_possible=False,
-                next_action="Refresh readiness and publish the exact validated revision before soundchecking.",
-            )
-        return {
-            "adventure_id": adventure_id,
-            "revision": revision,
-            "content_sha256": content_sha256,
-        }
-
-    def mark_christmas_soundcheck_complete(
-        self, adventure_id, revision, expected_content_sha256
-    ):
-        """Record a completed generic soundcheck without reading special content."""
-        if (
-            not isinstance(expected_content_sha256, str)
-            or not SHA256_PATTERN.fullmatch(expected_content_sha256)
-        ):
-            raise PreparedAdventureError(
-                "special_soundcheck_identity_invalid",
-                "The soundcheck did not retain a valid revision identity.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_soundcheck",
-                retry_possible=False,
-                next_action="Refresh Christmas readiness and start one new soundcheck.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            identity = self._christmas_soundcheck_identity_unlocked(
-                registry, adventure_id, revision
-            )
-            if not hmac.compare_digest(
-                identity["content_sha256"], expected_content_sha256
-            ):
-                raise PreparedAdventureError(
-                    "special_soundcheck_revision_changed",
-                    "The selected special revision changed during soundcheck.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_soundcheck",
-                    retry_possible=False,
-                    next_action="Refresh readiness and soundcheck the currently published revision.",
-                )
-            state = self._read_christmas_state()
-            state["rehearsed"] = [
-                item
-                for item in state["rehearsed"]
-                if not (
-                    item["adventure_id"] == adventure_id
-                    and item["revision"] == revision
-                )
-            ]
-            state["rehearsed"].append({
-                "adventure_id": adventure_id,
-                "revision": revision,
-                "completed_at": _now_utc(),
-                "content_sha256": identity["content_sha256"],
-            })
-            self._write_christmas_state(state)
-        return {"status": "recorded", **identity}
 
     def delete_adventure(self, adventure_id, *, confirm=False):
         if confirm is not True:
@@ -5090,18 +3784,6 @@ class PreparedAdventureStore:
                     next_action="Finish or explicitly end the active adventure, then retry deletion.",
                 )
 
-            control_state = self._read_christmas_state()
-            if control_state.get("armed_adventure_id") == adventure_id:
-                raise PreparedAdventureError(
-                    "armed_adventure_cannot_be_deleted",
-                    "This adventure is currently armed for a special event.",
-                    adventure_id=adventure_id,
-                    revision=control_state.get("armed_revision"),
-                    stage="adventure_delete",
-                    retry_possible=False,
-                    next_action="Disarm the exact special revision before deleting it.",
-                )
-
             adventure_directory = self.root / adventure_id
             try:
                 if (
@@ -5129,22 +3811,8 @@ class PreparedAdventureStore:
                 f".delete-{adventure_id}-{os.urandom(8).hex()}"
             )
             previous_registry = self.registry_path.read_bytes()
-            readiness_path = self._christmas_state_path()
-            try:
-                previous_readiness = readiness_path.read_bytes()
-            except FileNotFoundError:
-                previous_readiness = None
             revised_registry = json.loads(previous_registry.decode("utf-8"))
             revised_registry["adventures"].pop(adventure_id)
-            revised_readiness = dict(control_state)
-            revised_readiness["rehearsed"] = [
-                item
-                for item in control_state["rehearsed"]
-                if item["adventure_id"] != adventure_id
-            ]
-            readiness_changed = (
-                revised_readiness["rehearsed"] != control_state["rehearsed"]
-            )
             previous_history = None
             history_changed = False
             if record.get("event_kind") == "ordinary":
@@ -5164,17 +3832,10 @@ class PreparedAdventureStore:
             try:
                 os.replace(adventure_directory, quarantine)
                 self._write_registry(revised_registry)
-                if readiness_changed:
-                    self._write_christmas_state(revised_readiness)
             except (OSError, RuntimeError, ValueError) as error:
                 rollback_error = None
                 try:
                     _write_atomic(self.registry_path, previous_registry)
-                    if readiness_changed:
-                        if previous_readiness is None:
-                            readiness_path.unlink(missing_ok=True)
-                        else:
-                            _write_atomic(readiness_path, previous_readiness)
                     if history_changed and previous_history is not None:
                         _write_atomic(
                             self.history_ledger_path, previous_history
@@ -5219,95 +3880,7 @@ class PreparedAdventureStore:
 
         return {"status": "deleted", "adventure_id": adventure_id}
 
-    def arm_christmas(
-        self,
-        adventure_id,
-        revision,
-        *,
-        confirm=False,
-        options=None,
-        gameplay_state=None,
-        transport="telephone",
-        mobile_transport_ready=False,
-    ):
-        if confirm is not True:
-            raise PreparedAdventureError(
-                "explicit_arming_required",
-                "Arming the special requires explicit owner confirmation.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_arming",
-                next_action="Confirm arming in the protected owner interface.",
-            )
-        with self._locked():
-            registry = self._read_registry()
-            state = self._read_christmas_state()
-            if (
-                state.get("armed_adventure_id") is not None
-                and (
-                    state.get("armed_adventure_id") != adventure_id
-                    or state.get("armed_revision") != revision
-                )
-            ):
-                raise PreparedAdventureError(
-                    "another_special_revision_armed",
-                    "A different special revision is already armed.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_arming",
-                    next_action="Explicitly disarm the currently armed revision before arming another one.",
-                )
-            checks, _, _ = self._christmas_package_checks(
-                registry,
-                state,
-                adventure_id,
-                revision,
-                options,
-                gameplay_state,
-                transport,
-                mobile_transport_ready,
-            )
-            if not all(checks.values()):
-                if (
-                    state.get("armed_adventure_id") == adventure_id
-                    and state.get("armed_revision") == revision
-                    and not all(
-                        checks[name] for name in CHRISTMAS_PERSISTENT_CHECK_IDS
-                    )
-                ):
-                    state["armed_adventure_id"] = None
-                    state["armed_revision"] = None
-                    self._write_christmas_state(state)
-                raise PreparedAdventureError(
-                    "special_readiness_incomplete",
-                    "The special is not ready to arm; every readiness check must pass.",
-                    adventure_id=adventure_id,
-                    revision=revision,
-                    stage="special_arming",
-                    next_action="Resolve every failed readiness check, complete the exact-revision rehearsal, then arm explicitly.",
-                )
-            state["armed_adventure_id"] = adventure_id
-            state["armed_revision"] = revision
-            self._write_christmas_state(state)
-        return self.inspect_christmas_readiness(
-            adventure_id,
-            revision,
-            options=options,
-            gameplay_state=gameplay_state,
-            transport=transport,
-            mobile_transport_ready=mobile_transport_ready,
-        )
 
-    def disarm_christmas(self):
-        with self._locked():
-            try:
-                state = self._read_christmas_state()
-            except PreparedAdventureError:
-                state = self._empty_christmas_state()
-            state["armed_adventure_id"] = None
-            state["armed_revision"] = None
-            self._write_christmas_state(state)
-        return {"armed": False}
 
 
 def _now_utc():

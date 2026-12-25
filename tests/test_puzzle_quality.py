@@ -347,7 +347,7 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
         )
         self.assertNotIn("stage_hint_answer_revealed", diagnostics)
 
-    def test_cross_stage_dependencies_and_christmas_difficulty_cap(self):
+    def test_cross_stage_dependencies_are_validated(self):
         stages = []
         for index, fixture in enumerate(
             [
@@ -372,42 +372,18 @@ class PuzzleQualityBenchmarkTests(unittest.TestCase):
                 {"stages": stages},
                 difficulty=1,
                 reserved_codes=engine.RESERVED_CODES,
-                christmas=True,
                 require_dependencies=True,
             ),
             [],
         )
         assessments = [passing_assessment(stage, 1) for stage in stages]
-        assessments[-1]["reviewed_difficulty"] = 2
         self.assertEqual(
             puzzle_quality.review_diagnostics(
                 {"stages": assessments},
                 {"stages": stages},
                 difficulty=1,
-                christmas=True,
             ),
             [],
-        )
-        assessments[-1]["reviewed_difficulty"] = 3
-        self.assertIn(
-            "puzzle_review_difficulty_appropriate_failed",
-            puzzle_quality.review_diagnostics(
-                {"stages": assessments},
-                {"stages": stages},
-                difficulty=1,
-                christmas=True,
-            ),
-        )
-        assessments[-1]["reviewed_difficulty"] = 2
-        assessments[-1]["climax_appropriate"] = False
-        self.assertIn(
-            "puzzle_review_christmas_climax_failed",
-            puzzle_quality.review_diagnostics(
-                {"stages": assessments},
-                {"stages": stages},
-                difficulty=1,
-                christmas=True,
-            ),
         )
 
     def test_rotary_phone_mapping_is_explicit_and_standard(self):

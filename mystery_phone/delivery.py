@@ -2,19 +2,12 @@
 
 import copy
 import hashlib
-import hmac
 import json
 import os
 import re
 import tempfile
 import threading
 import time
-
-if __package__:
-    from . import supervisor_notifications
-else:
-    import supervisor_notifications
-
 
 JOB_ID_PATTERN = re.compile(r"\d{12}")
 IDENTIFIER_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -39,7 +32,6 @@ TERMINAL_STATES = {
     "ready_webhook_failed",
     "cancelled",
     "expired",
-    "ring_test_completed",
 }
 
 ACTIVE_CALL_STATES = {
@@ -235,10 +227,6 @@ class DeliveryJournal:
         revision=None,
         gameplay_session_id=None,
         transaction_id=None,
-        purpose="gameplay",
-        soundcheck_content_sha256=None,
-        notification_target=None,
-        screen_owner_id=None,
     ):
         if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
             raise ValueError("Invalid delivery job identifier.")
@@ -252,41 +240,6 @@ class DeliveryJournal:
             raise DeliveryConflict("Scheduled delivery is disabled.")
         if destination not in PHONE_DESTINATIONS | {VISUAL_DESTINATION}:
             raise ValueError("Invalid delivery destination.")
-        if purpose not in {"gameplay", "christmas_soundcheck", "special_ring_test"}:
-            raise ValueError("Invalid delivery purpose.")
-        if purpose == "christmas_soundcheck":
-            if (
-                initiation_type != "dashboard_originated"
-                or not isinstance(adventure_id, str)
-                or not isinstance(revision, int)
-                or isinstance(revision, bool)
-                or revision < 1
-                or not isinstance(soundcheck_content_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", soundcheck_content_sha256)
-            ):
-                raise ValueError("Invalid Christmas soundcheck identity.")
-        elif soundcheck_content_sha256 is not None:
-            raise ValueError("Unexpected soundcheck revision identity.")
-        if purpose == "special_ring_test" and (
-            initiation_type != "dashboard_originated"
-            or destination != VISUAL_DESTINATION
-            or adventure_id is not None
-            or revision is not None
-            or gameplay_session_id is not None
-            or transaction_id is not None
-        ):
-            raise ValueError("Invalid special ring test identity.")
-        if notification_target is not None and notification_target not in {
-            "this_screen",
-            "owner",
-            "partner",
-        }:
-            raise ValueError("Invalid mobile notification target.")
-        if screen_owner_id is not None and (
-            not isinstance(screen_owner_id, str)
-            or not IDENTIFIER_PATTERN.fullmatch(screen_owner_id)
-        ):
-            raise ValueError("Invalid screen owner identifier.")
         if (
             destination_extension is None
             and initiation_type == "telephone_originated"
@@ -368,10 +321,6 @@ class DeliveryJournal:
                 "request_id": request_id,
                 "initiation_type": initiation_type,
                 "destination": destination,
-                "purpose": purpose,
-                "soundcheck_content_sha256": soundcheck_content_sha256,
-                "notification_target": notification_target,
-                "screen_owner_id": screen_owner_id,
                 "destination_extension": destination_extension,
                 "transition_id": None,
                 "transaction_id": transaction_id,
@@ -561,15 +510,6 @@ class DeliveryJournal:
         expected_state_version=None,
         allow_replay=False,
         silent_test=False,
-        notification_target="this_screen",
-        screen_owner_id=None,
-        purpose="gameplay",
-        notification_service=None,
-        wake_screen=False,
-        notification_ingress_base=None,
-        special_call_mode=None,
-        special_chained_next_adventure=None,
-        special_notification_image_url=None,
     ):
         if action not in {"start", "random", "resume"}:
             raise ValueError("Invalid visual delivery action.")
@@ -588,89 +528,6 @@ class DeliveryJournal:
             raise ValueError("Invalid visual delivery replay choice.")
         if type(silent_test) is not bool:
             raise ValueError("Invalid silent test delivery flag.")
-        if notification_target not in {"this_screen", "owner", "partner"}:
-            raise ValueError("Invalid mobile notification target.")
-        if screen_owner_id is not None and (
-            not isinstance(screen_owner_id, str)
-            or not IDENTIFIER_PATTERN.fullmatch(screen_owner_id)
-        ):
-            raise ValueError("Invalid screen owner identifier.")
-        if purpose == "special_ring_test":
-            if notification_ingress_base is not None:
-                try:
-                    notification_ingress_base = (
-                        supervisor_notifications.validate_ingress_base(
-                            notification_ingress_base
-                        )
-                    )
-                except ValueError as error:
-                    raise ValueError(
-                        "Invalid special ring test notification."
-                    ) from error
-            if (
-                action != "start"
-                or not isinstance(notification_service, str)
-                or not re.fullmatch(
-                    r"notify\.mobile_app_[A-Za-z0-9_]{1,80}",
-                    notification_service,
-                )
-                or type(wake_screen) is not bool
-            ):
-                raise ValueError("Invalid special ring test notification.")
-            if special_call_mode not in {
-                None, "test_ring_only", "tutorial_only", "live_special"
-            }:
-                raise ValueError("Invalid special call mode.")
-            if special_call_mode == "test_ring_only" and (
-                adventure_id is not None or revision is not None
-            ):
-                raise ValueError("A ring-only test cannot select an adventure.")
-            if special_call_mode in {"tutorial_only", "live_special"} and (
-                not isinstance(adventure_id, str)
-                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", adventure_id)
-                or type(revision) is not int
-                or revision < 1
-            ):
-                raise ValueError("A special call requires a pinned adventure revision.")
-            if special_chained_next_adventure is not None and (
-                special_call_mode != "live_special"
-                or not isinstance(special_chained_next_adventure, dict)
-                or set(special_chained_next_adventure) != {
-                    "adventure_id", "revision"
-                }
-                or not isinstance(
-                    special_chained_next_adventure.get("adventure_id"), str
-                )
-                or type(special_chained_next_adventure.get("revision")) is not int
-                or special_chained_next_adventure["revision"] < 1
-            ):
-                raise ValueError("Invalid chained special call revision.")
-            if (
-                special_call_mode in {"test_ring_only", "tutorial_only"}
-                and special_chained_next_adventure is not None
-            ):
-                raise ValueError("This special call mode cannot have a chained call.")
-            if special_notification_image_url not in (None, ""):
-                try:
-                    special_notification_image_url = (
-                        supervisor_notifications.validate_local_image_url(
-                            special_notification_image_url
-                        )
-                    )
-                except ValueError as error:
-                    raise ValueError(
-                        "Invalid special call notification image."
-                    ) from error
-        elif (
-            purpose != "gameplay"
-            or notification_service is not None
-            or wake_screen is not False
-            or notification_ingress_base is not None
-            or special_call_mode is not None
-            or special_chained_next_adventure is not None
-            or special_notification_image_url is not None
-        ):
-            raise ValueError("Invalid visual delivery purpose.")
         attempt, created = self.create(
             job_id,
             attempt_id,
@@ -678,15 +535,10 @@ class DeliveryJournal:
             initiation_type="dashboard_originated",
             destination=VISUAL_DESTINATION,
             request_id=request_id,
-            adventure_id=(
-                None if purpose == "special_ring_test" else adventure_id
-            ),
-            revision=None if purpose == "special_ring_test" else revision,
+            adventure_id=adventure_id,
+            revision=revision,
             gameplay_session_id=gameplay_session_id,
             transaction_id=transaction_id,
-            notification_target=notification_target,
-            screen_owner_id=screen_owner_id,
-            purpose=purpose,
         )
         if not created:
             return attempt, False
@@ -702,55 +554,12 @@ class DeliveryJournal:
             current["expected_state_version"] = expected_state_version
             current["allow_replay"] = allow_replay
             current["silent_test"] = silent_test
-            if purpose == "special_ring_test":
-                current["special_notification_service"] = notification_service
-                current["special_wake_screen"] = wake_screen
-                if special_call_mode in {"tutorial_only", "live_special"}:
-                    current["adventure_id"] = adventure_id
-                    current["revision"] = revision
-                if special_call_mode is not None:
-                    current["special_call_mode"] = special_call_mode
-                if special_chained_next_adventure is not None:
-                    current["special_chained_next_adventure"] = copy.deepcopy(
-                        special_chained_next_adventure
-                    )
-                if special_notification_image_url not in (None, ""):
-                    current["special_notification_image_url"] = (
-                        special_notification_image_url
-                    )
-                if notification_ingress_base is not None:
-                    current["special_ingress_base"] = notification_ingress_base
             current["status"] = "visual_pending"
             current["expires_at"] = self.clock() + expires_in
             current["acknowledgement_state"] = "awaiting_owner"
             self._append_event(current, "incoming_call")
             self._write()
             return copy.deepcopy(current), True
-
-    def complete_special_ring_test(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "special_ring_test"
-                or attempt.get("destination") != VISUAL_DESTINATION
-            ):
-                raise DeliveryConflict("The ring test is unknown or stale.")
-            if attempt.get("status") == "ring_test_completed":
-                return copy.deepcopy(attempt), False
-            if (
-                attempt.get("status") != "visual_pending"
-                or attempt.get("expires_at", 0) <= self.clock()
-            ):
-                raise DeliveryConflict("The ring test can no longer be answered.")
-            attempt["status"] = "ring_test_completed"
-            attempt["acknowledgement_state"] = "answered"
-            attempt["recovery_state"] = "not_started"
-            attempt["notification_reference_consumed"] = True
-            self._append_event(attempt, "ring_test_completed")
-            self._write()
-            return copy.deepcopy(attempt), True
 
     def bind_gameplay(
         self,
@@ -823,12 +632,6 @@ class DeliveryJournal:
                 attempt["status"] = "expired"
                 attempt["acknowledgement_state"] = "expired"
                 attempt["recovery_state"] = "not_started"
-                attempt["notification_reference_consumed"] = True
-                if (
-                    attempt.get("mobile_notification_request_status") == "dispatching"
-                    and attempt.get("purpose") != "special_ring_test"
-                ):
-                    attempt["mobile_notification_request_status"] = "expired"
                 self._append_event(attempt, "expired")
                 self._write()
                 raise DeliveryConflict("Visual delivery has expired.")
@@ -849,7 +652,6 @@ class DeliveryJournal:
                 raise DeliveryConflict("Visual delivery was not claimed for Answer.")
             attempt["status"] = "answered"
             attempt["acknowledgement_state"] = "answered"
-            attempt["notification_reference_consumed"] = True
             self._append_event(attempt, "answered")
             self._write()
             return copy.deepcopy(attempt), True
@@ -887,12 +689,6 @@ class DeliveryJournal:
             attempt["status"] = "expired"
             attempt["acknowledgement_state"] = "expired"
             attempt["recovery_state"] = "not_started"
-            attempt["notification_reference_consumed"] = True
-            if (
-                attempt.get("mobile_notification_request_status") == "dispatching"
-                and attempt.get("purpose") != "special_ring_test"
-            ):
-                attempt["mobile_notification_request_status"] = "expired"
             self._append_event(attempt, "expired")
             self._write()
             return copy.deepcopy(attempt)
@@ -911,216 +707,17 @@ class DeliveryJournal:
             attempt["status"] = "cancelled"
             attempt["acknowledgement_state"] = "declined"
             attempt["recovery_state"] = "not_started"
-            attempt["notification_reference_consumed"] = True
-            if (
-                attempt.get("mobile_notification_request_status") == "dispatching"
-                and attempt.get("purpose") != "special_ring_test"
-            ):
-                attempt["mobile_notification_request_status"] = "cancelled"
             self._append_event(attempt, "cancelled")
             self._write()
             return copy.deepcopy(attempt), True
 
-    def begin_soundcheck_playback(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "christmas_soundcheck"
-                or attempt.get("destination") != VISUAL_DESTINATION
-                or attempt.get("status") != "audio_prepared"
-            ):
-                raise DeliveryConflict("Soundcheck is not available for playback.")
-            attempt["status"] = "answered"
-            attempt["acknowledgement_state"] = "answered"
-            attempt["expires_at"] = self.clock() + 300
-            self._append_event(attempt, "answered")
-            self._write()
-            return copy.deepcopy(attempt)
 
-    def expire_soundcheck(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "christmas_soundcheck"
-                or attempt.get("status") not in {"answered", "playback_started"}
-                or attempt.get("expires_at", 0) > self.clock()
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            attempt["status"] = "expired"
-            attempt["acknowledgement_state"] = "expired"
-            attempt["recovery_state"] = "available"
-            self._append_event(attempt, "expired")
-            self._write()
-            return copy.deepcopy(attempt)
 
-    def set_notification_reference(self, job_id, attempt_id, reference_hash):
-        if not isinstance(reference_hash, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", reference_hash
-        ):
-            raise ValueError("Invalid mobile notification reference digest.")
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("destination") != VISUAL_DESTINATION
-                or attempt.get("status") != "visual_pending"
-                or attempt.get("expires_at", 0) <= self.clock()
-                or attempt.get("notification_reference_hash")
-            ):
-                raise DeliveryConflict(
-                    "Mobile notification reference cannot be issued."
-                )
-            attempt["notification_reference_hash"] = reference_hash
-            attempt["notification_reference_consumed"] = False
-            attempt["mobile_notification_request_status"] = "dispatching"
-            self._write()
-            return copy.deepcopy(attempt)
 
-    def consume_notification_reference(self, reference_hash):
-        if not isinstance(reference_hash, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", reference_hash
-        ):
-            return None, "invalid"
-        with self._lock:
-            for attempt in self._data["attempts"].values():
-                stored_hash = attempt.get("notification_reference_hash")
-                if not isinstance(stored_hash, str) or not hmac.compare_digest(
-                    stored_hash, reference_hash
-                ):
-                    continue
-                if attempt.get("notification_reference_consumed") is True:
-                    return None, "already_used"
-                attempt["notification_reference_consumed"] = True
-                if attempt.get("status") != "visual_pending":
-                    self._write()
-                    return None, "not_pending"
-                if attempt.get("expires_at", 0) <= self.clock():
-                    attempt["status"] = "expired"
-                    attempt["acknowledgement_state"] = "expired"
-                    attempt["recovery_state"] = "not_started"
-                    self._append_event(attempt, "expired")
-                    self._write()
-                    return None, "expired"
-                self._append_event(attempt, "mobile_notification_opened")
-                self._write()
-                return copy.deepcopy(attempt), "opened"
-        return None, "unknown"
 
-    def record_mobile_notification_request(self, job_id, attempt_id, accepted):
-        if type(accepted) is not bool:
-            raise ValueError("Mobile notification outcome must be boolean.")
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("destination") != VISUAL_DESTINATION
-                or attempt.get("mobile_notification_request_status")
-                != "dispatching"
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            status = "home_assistant_webhook_accepted" if accepted else "failed"
-            attempt["mobile_notification_request_status"] = status
-            self._append_event(
-                attempt,
-                (
-                    "mobile_notification_webhook_accepted"
-                    if accepted
-                    else "mobile_notification_request_failed"
-                ),
-            )
-            self._write()
-            return copy.deepcopy(attempt)
 
-    def record_special_notification_request(self, job_id, attempt_id, result):
-        if (
-            not isinstance(result, dict)
-            or result.get("notification") not in {"accepted", "rejected", "uncertain", "not_sent"}
-            or result.get("wake_screen") not in {"accepted", "rejected", "uncertain", "not_sent", "not_requested"}
-        ):
-            raise ValueError("Invalid special notification result.")
-        diagnostics = {}
-        for key in ("notification_diagnostic", "wake_screen_diagnostic"):
-            value = result.get(key)
-            if value is not None and (
-                not isinstance(value, str)
-                or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", value)
-            ):
-                raise ValueError("Invalid special notification diagnostic.")
-            diagnostics[key] = value
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "special_ring_test"
-                or attempt.get("mobile_notification_request_status") != "dispatching"
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            attempt["mobile_notification_request_status"] = {
-                "accepted": "home_assistant_service_accepted",
-                "rejected": "failed",
-                "not_sent": "failed",
-                "uncertain": "uncertain",
-            }[result["notification"]]
-            attempt["special_notification_result"] = {
-                "notification": result["notification"],
-                "wake_screen": result["wake_screen"],
-                **diagnostics,
-            }
-            self._append_event(attempt, "special_notification_request_recorded")
-            self._write()
-            return copy.deepcopy(attempt)
 
-    def claim_special_notification_clear(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "special_ring_test"
-                or attempt.get("special_notification_clear") is not None
-            ):
-                return None
-            service = attempt.get("special_notification_service")
-            if not isinstance(service, str) or not re.fullmatch(
-                r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service
-            ):
-                raise DeliveryConflict("The notification service is unavailable.")
-            attempt["special_notification_clear"] = {"status": "dispatching"}
-            self._append_event(attempt, "special_notification_clear_dispatching")
-            self._write()
-            return service
 
-    def record_special_notification_clear(self, job_id, attempt_id, status, diagnostic):
-        if status not in {"accepted", "rejected", "uncertain", "not_sent"} or (
-            diagnostic is not None
-            and (
-                not isinstance(diagnostic, str)
-                or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", diagnostic)
-            )
-        ):
-            raise ValueError("Invalid special notification clear result.")
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("purpose") != "special_ring_test"
-                or attempt.get("special_notification_clear", {}).get("status") != "dispatching"
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            attempt["special_notification_clear"] = {
-                "status": status, "diagnostic": diagnostic,
-            }
-            self._append_event(attempt, "special_notification_clear_recorded")
-            self._write()
-            return copy.deepcopy(attempt)
 
     def caller_hung_up(self, job_id, origin_channel_id):
         attempt = self.caller_hung_up_by_origin(origin_channel_id, job_id)
@@ -1180,7 +777,6 @@ class DeliveryJournal:
                 raise DeliveryConflict("Originating call expiry is stale.")
             if attempt.get("status") not in TERMINAL_STATES:
                 attempt["origin_expired"] = True
-                attempt["notification_reference_consumed"] = True
                 attempt["status"] = "expired"
                 self._append_event(attempt, "expired")
                 self._write()
@@ -1369,40 +965,44 @@ class DeliveryJournal:
                 self._data["pending_origin_hangups"].clear()
                 changed = True
             recovered = []
-            for attempt in self._data["attempts"].values():
+            retired_fields = {
+                "mobile_notification_request_status",
+                "notification_reference_hash",
+                "notification_reference_consumed",
+                "notification_target",
+                "screen_owner_id",
+                "special_call_mode",
+                "special_chained_next_adventure",
+                "special_notification_clear",
+                "special_notification_image_url",
+                "special_notification_result",
+                "special_notification_service",
+                "special_wake_screen",
+                "special_ingress_base",
+                "soundcheck_content_sha256",
+            }
+            for job_id, attempt in list(self._data["attempts"].items()):
+                if (
+                    attempt.get("purpose") in {
+                        "christmas_soundcheck", "special_ring_test"
+                    }
+                    or any(field in attempt for field in {
+                        "special_call_mode",
+                        "special_chained_next_adventure",
+                        "special_notification_service",
+                        "special_notification_result",
+                        "special_notification_clear",
+                    })
+                ):
+                    self._data["attempts"].pop(job_id, None)
+                    changed = True
+                    continue
+                for field in retired_fields | {"purpose"}:
+                    if field in attempt:
+                        attempt.pop(field, None)
+                        changed = True
                 status = attempt.get("status")
-                special_changed = False
-                if attempt.get("purpose") == "special_ring_test":
-                    if attempt.get("mobile_notification_request_status") == "dispatching":
-                        attempt["mobile_notification_request_status"] = "uncertain"
-                        attempt["special_notification_result"] = {
-                            "notification": "uncertain",
-                            "notification_diagnostic": "interrupted_by_restart",
-                            "wake_screen": (
-                                "uncertain" if attempt.get("special_wake_screen") is True
-                                else "not_requested"
-                            ),
-                            "wake_screen_diagnostic": None,
-                        }
-                        self._append_event(attempt, "special_notification_interrupted")
-                        special_changed = True
-                    clear = attempt.get("special_notification_clear")
-                    if isinstance(clear, dict) and clear.get("status") == "dispatching":
-                        attempt["special_notification_clear"] = {
-                            "status": "uncertain",
-                            "diagnostic": "interrupted_by_restart",
-                        }
-                        self._append_event(attempt, "special_notification_clear_interrupted")
-                        special_changed = True
-                    if status not in TERMINAL_STATES:
-                        attempt["notification_reference_consumed"] = True
-                        attempt["acknowledgement_state"] = "cancelled"
-                        attempt["recovery_state"] = "not_started"
-                        special_changed = True
-                    changed = changed or special_changed
                 if status in TERMINAL_STATES:
-                    if special_changed:
-                        recovered.append(copy.deepcopy(attempt))
                     continue
                 if status in ACTIVE_CALL_STATES:
                     attempt["status"] = "expired"

@@ -23,6 +23,7 @@ from mystery_phone.delivery import DeliveryJournal
 
 FIXTURE_ANSWERS = ("2846", "7319")
 ALTERNATE_FIXTURE_ID = "a25-mobile-fixture-alt"
+LEGACY_SPECIAL_ID = "a25-legacy-special-fixture"
 
 
 class AcceptanceCheckError(RuntimeError):
@@ -73,8 +74,8 @@ def _write_report(path, results, outcome, checks, failure, provider_calls):
         f"Outcome: {outcome.upper()}",
         f"Application version: {APPLICATION_VERSION}",
         "Coverage: prepared package import, spoiler-safe catalog, local audio, "
-        "mobile actions, Random Surprise, three destinations, and paused "
-        "transport handover.",
+        "Adventure Library to Telephone play/delete, mobile actions, Random "
+        "Surprise, three destinations, and paused transport handover.",
         "Provider calls: " + (
             ", ".join(provider_calls) if provider_calls else "0"
         ),
@@ -160,6 +161,11 @@ def run_acceptance(results_root=None):
                 root / "alternate-fixture.zip",
                 adventure_id=ALTERNATE_FIXTURE_ID,
             )
+            legacy_special_package = build_fixture_package(
+                root / "legacy-special-fixture.zip",
+                adventure_id=LEGACY_SPECIAL_ID,
+                event_kind="special",
+            )
             invalid_package = build_fixture_package(
                 root / "invalid-fixture.zip",
                 adventure_id="a25-invalid-fixture",
@@ -216,24 +222,28 @@ def run_acceptance(results_root=None):
                 imported = application.import_packages([
                     ("fixture.zip", valid_package.read_bytes()),
                     ("alternate-fixture.zip", alternate_package.read_bytes()),
+                    (
+                        "legacy-special-fixture.zip",
+                        legacy_special_package.read_bytes(),
+                    ),
                     ("invalid-fixture.zip", invalid_package.read_bytes()),
                 ])
                 import_results = imported["results"]
                 require(
                     imported["summary"] == {
-                        "imported": 2,
+                        "imported": 3,
                         "rejected": 1,
                         "incomplete": 0,
                     },
-                    "Two valid fixtures published; invalid fixture rejected",
-                    "2 imported, 1 rejected, 0 incomplete",
+                    "Ordinary and legacy special fixtures published; invalid fixture rejected",
+                    "3 imported, 1 rejected, 0 incomplete",
                     str(imported["summary"]),
                 )
                 store = engine._prepared_store()
                 require(
-                    len(store.public_adventures()) == 2,
+                    len(store.public_adventures()) == 3,
                     "Rejected package did not replace or remove valid content",
-                    "2 valid adventures remain",
+                    "3 valid adventures remain",
                     f"{len(store.public_adventures())} valid adventures remain",
                 )
 
@@ -260,13 +270,25 @@ def run_acceptance(results_root=None):
                 )
                 require(
                     catalog["summary"] == {
-                        "ready": 2,
-                        "unplayed": 2,
+                        "ready": 3,
+                        "unplayed": 3,
                         "played": 0,
                     },
                     "Initial library status counts are accurate",
-                    "2 ready, 2 unplayed, 0 played",
+                    "3 ready, 3 unplayed, 0 played",
                     str(catalog["summary"]),
+                )
+                require(
+                    LEGACY_SPECIAL_ID
+                    in {
+                        item["adventure_id"]
+                        for item in catalog["adventures"]
+                    },
+                    "Imported legacy special appears in Adventure Library",
+                    LEGACY_SPECIAL_ID,
+                    "visible" if LEGACY_SPECIAL_ID in {
+                        item["adventure_id"] for item in catalog["adventures"]
+                    } else "missing",
                 )
 
                 stage = "start_and_local_audio"
@@ -396,6 +418,59 @@ def run_acceptance(results_root=None):
                     "Successful ending records played status",
                     "completed and played",
                     f"{completed['status']} / {'played' if application.adventure(FIXTURE_ID)['played'] else 'unplayed'}",
+                )
+
+                stage = "legacy_special_library_to_telephone"
+                special_start = act(
+                    "start",
+                    adventure_id=LEGACY_SPECIAL_ID,
+                    allow_replay=False,
+                )
+                special_active = special_start["state"]["active_adventure"]
+                require(
+                    special_start["status"] == "completed"
+                    and special_active["status"] == "active"
+                    and special_active["adventure_id"] == LEGACY_SPECIAL_ID,
+                    "Legacy special starts through the standard Telephone action",
+                    f"{LEGACY_SPECIAL_ID} active",
+                    f"{special_active.get('adventure_id')} / {special_active['status']}",
+                )
+                act("answer", answer=FIXTURE_ANSWERS[0])
+                special_completed = act(
+                    "answer", answer=FIXTURE_ANSWERS[1]
+                )["state"]["active_adventure"]
+                require(
+                    special_completed["status"] == "completed",
+                    "Legacy special uses the standard prepared ending",
+                    "completed",
+                    special_completed["status"],
+                )
+                application.delete_adventure({
+                    "adventure_id": LEGACY_SPECIAL_ID,
+                    "confirm": True,
+                })
+                remaining_catalog = application.catalog({"status": "all"})
+                require(
+                    LEGACY_SPECIAL_ID
+                    not in {
+                        item["adventure_id"]
+                        for item in remaining_catalog["adventures"]
+                    },
+                    "Delete Adventure removes the legacy special from the library",
+                    "not listed",
+                    "not listed" if LEGACY_SPECIAL_ID not in {
+                        item["adventure_id"]
+                        for item in remaining_catalog["adventures"]
+                    } else "still listed",
+                )
+                require(
+                    all(
+                        entry["adventure_id"] != LEGACY_SPECIAL_ID
+                        for entry in store.history_ledger()
+                    ),
+                    "Legacy special remains excluded from ordinary history",
+                    "no special history entries",
+                    "no special history entries",
                 )
 
                 stage = "random_surprise_and_abandonment"

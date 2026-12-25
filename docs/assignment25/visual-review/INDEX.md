@@ -6,6 +6,10 @@ viewport. Full-page captures are taller where the screen content scrolls; the
 viewport, rather than the PNG height, is the device-size reference. Desktop
 captures use a 1440 × 900 viewport.
 
+These captures document the earlier Assignment 25 interface. The Christmas
+Eve screenshots and seven-area navigation are historical and are not part of
+the v0.1.56 interface.
+
 | File | Screen and state | Verification |
 | --- | --- | --- |
 | `01-main-dashboard-390x844.png` | Main Dashboard with local fixture data | Dashboard navigation, actual status and responsive layout |

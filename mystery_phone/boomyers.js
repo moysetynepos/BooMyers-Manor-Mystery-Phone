@@ -96,7 +96,6 @@
     ["library", "Adventure Library", "library"],
     ["sound-archive", "The Sound Archive", "waveform"],
     ["production", "The Production Office", "package"],
-    ["christmas", "Christmas Eve", "gift"],
     ["control-room", "The Control Room", "settings"],
   ];
   const filters = {
@@ -113,8 +112,6 @@
   let showrunnerBriefCacheGeneration = 0;
   let showrunnerBriefPreloadAttempted = false;
   let notificationTimeout = null;
-  let ownerControlsAvailable = false;
-  let lastRenderedPage = null;
   let selectedAdventure = null;
   let keypadDraft = "";
   let directDialDraft = "";
@@ -177,75 +174,6 @@
   let deliveryAvailability = "unknown";
   let deliveryPollTimer = null;
   let deliveryPollCount = 0;
-  let incomingNotificationError = "";
-  let specialRingService = "";
-  let specialWakeScreen = false;
-  let specialCallMode = "test_ring_only";
-  let specialDispatchPackages = null;
-  let managedSpecialEvents = null;
-  let managedSpecialEventsError = "";
-  let managedSpecialEventsLoading = false;
-  let managedSpecialEventsOpen = false;
-  let specialTutorialId = "";
-  let specialMainId = "";
-  let specialLiveLock = true;
-  let specialLiveLockTitle = "BooMyers Manor Exchange";
-  let specialLiveLockExpiry = defaultGuestLockExpiry();
-  function normalizeIngressBase(path) {
-    if (typeof path !== "string" || path.includes("..")) return null;
-    const legacy = path.match(
-      /^\/hassio\/ingress\/([A-Za-z0-9_.-]{1,120})\/?$/,
-    );
-    if (legacy && legacy[1] !== ".") return `/hassio/ingress/${legacy[1]}/`;
-    const appPanel = path.match(/^\/app\/([A-Za-z0-9_.-]{1,120})\/?$/);
-    if (appPanel && appPanel[1] !== ".") return `/app/${appPanel[1]}`;
-    const panel = path.match(/^\/([A-Za-z0-9_.-]{1,120})\/?$/);
-    if (panel && panel[1] !== ".") return `/${panel[1]}`;
-    return null;
-  }
-  function detectIngressBase() {
-    const paths = [];
-    try {
-      paths.push(window.parent.location.pathname);
-    } catch {
-      // Fall back to the path visible inside the panel frame.
-    }
-    paths.push(window.location.pathname);
-    for (const path of paths) {
-      const base = normalizeIngressBase(path);
-      if (base) return base;
-    }
-    return "";
-  }
-  let specialIngressBase = detectIngressBase();
-  let specialCallImageUrl = "";
-  let specialCallImageLoaded = false;
-  let specialPanelInfoLoaded = false;
-  let christmasPackageChoice = null;
-  let christmasTransport = "home_assistant";
-  let christmasSoundcheck = null;
-  let soundcheckAudioToken = "";
-  let ringTarget = (() => {
-    try {
-      const saved = window.localStorage.getItem("boomyers.ringTarget");
-      return ["this_screen", "owner", "partner", "telephone"].includes(saved)
-        ? saved
-        : "this_screen";
-    } catch {
-      return "this_screen";
-    }
-  })();
-  let screenOwnerId = (() => {
-    try {
-      const saved = window.sessionStorage.getItem("boomyers.screenOwnerId");
-      if (/^[0-9a-f]{32}$/.test(saved || "")) return saved;
-      const generated = createActionId();
-      window.sessionStorage.setItem("boomyers.screenOwnerId", generated);
-      return generated;
-    } catch {
-      return createActionId();
-    }
-  })();
   let ringtoneContext = null;
   let ringtoneTimer = null;
   let ringtoneOscillators = [];
@@ -1240,32 +1168,8 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
-    if (!specialRingService && state.owner_mobile_notification_service) {
-      specialRingService = state.owner_mobile_notification_service;
-    }
-    ownerControlsAvailable = state?.owner_controls_available === true;
-    state.christmas_readiness_transport = "home_assistant";
     pendingDelivery = state.current_delivery || null;
-    if (!specialCallImageLoaded) {
-      specialCallImageUrl = state.owner_mobile_notification_image_url || "";
-      specialCallImageLoaded = true;
-    }
     return state;
-  }
-
-  async function loadSpecialPanelInfo() {
-    if (specialPanelInfoLoaded) return;
-    specialPanelInfoLoaded = true;
-    try {
-      const result = await api("api/boomyers/mobile-panel-info");
-      if (result.available && result.ingress_base) {
-        specialIngressBase = result.ingress_base;
-        const input = document.getElementById("special-ingress-base");
-        if (input) input.value = specialIngressBase;
-      }
-    } catch {
-      // The address bar path remains the safe fallback in local development.
-    }
   }
 
   function destinationStatus(destination) {
@@ -1301,11 +1205,7 @@
     ].filter(Boolean);
     const grid = node("div", `destination-grid${compact ? " destination-grid-compact" : ""}`);
     for (const destination of choices) {
-      const selectedRingTarget = state?.silent_test_mode ? "this_screen" : ringTarget;
-      const matchesRingTarget = selectedRingTarget === "telephone"
-        ? destination.destination !== "home_assistant"
-        : destination.destination === "home_assistant";
-      const usable = destination.enabled === true && matchesRingTarget;
+      const usable = destination.enabled === true;
       const control = button(
         "",
         `destination-card${selected === destination.destination ? " destination-selected" : ""}`,
@@ -1531,15 +1431,9 @@
     if (
       !delivery
       || delivery.destination !== "home_assistant"
-      || delivery.notification_target !== "this_screen"
-      || delivery.screen_owner_id !== screenOwnerId
     ) {
       stopRingtone();
-      ringtoneMessage = delivery?.notification_target === "owner"
-        ? "The owner phone is selected; browser ringing is suppressed to prevent double ringing."
-        : delivery?.notification_target === "partner"
-          ? "The partner phone is selected; browser ringing is suppressed to prevent double ringing."
-          : "This screen does not own the incoming call; use the on-screen controls.";
+      ringtoneMessage = "This is not an incoming Home Assistant visual delivery.";
       return;
     }
     if (
@@ -1566,56 +1460,8 @@
       notify(ringtoneMessage, "warning", true);
       return;
     }
-    if (ringTarget !== "this_screen") {
-      ringtoneMessage = "Test Ringtone is available only when Ring on is set to This screen only.";
-      notify(ringtoneMessage, "warning", true);
-      return;
-    }
     stopRingtone(false);
     playRecordedRingtone(ringtonePlaybackGeneration, false);
-  }
-
-  function ringTargetLabel(value = ringTarget) {
-    return {
-      this_screen: "This screen only",
-      owner: "Owner phone",
-      partner: "Partner phone",
-      telephone: "Physical / SIP Telephone",
-    }[value] || "This screen only";
-  }
-
-  function chooseRingTarget(value) {
-    if (
-      value === "owner"
-      && state?.mobile_notification_targets?.owner !== true
-    ) {
-      notify("The owner phone is not configured for incoming BooMyers notifications.", "warning", true);
-      return;
-    }
-    if (
-      value === "partner"
-      && state?.mobile_notification_targets?.partner !== true
-    ) {
-      notify("The partner phone is not configured for incoming BooMyers notifications.", "warning", true);
-      return;
-    }
-    if (
-      value === "telephone"
-      && !["linphone", "physical_telephone"].some(
-        (destination) => state?.delivery_destinations?.[destination]?.enabled === true,
-      )
-    ) {
-      notify("No dashboard telephone destination is enabled; use This screen only or configure an endpoint.", "warning", true);
-      return;
-    }
-    ringTarget = value;
-    try {
-      window.localStorage.setItem("boomyers.ringTarget", value);
-      notify(`Ring preference saved on this device: ${ringTargetLabel(value)}.`, "success");
-    } catch {
-      notify("The ring preference applies to this screen but could not be saved on this device.", "warning", true);
-    }
-    render();
   }
 
   function stopRingtone(clearMessage = true) {
@@ -1737,19 +1583,7 @@
       "ready_webhook_failed",
       "cancelled",
       "expired",
-      "ring_test_completed",
     ].includes(status);
-  }
-
-  function isRingOnlyTest(delivery) {
-    return delivery?.purpose === "special_ring_test"
-      && (delivery.special_call_mode || "test_ring_only") === "test_ring_only";
-  }
-
-  function isSpecialAdventureCall(delivery) {
-    return ["tutorial_only", "live_special"].includes(
-      delivery?.special_call_mode,
-    );
   }
 
   function scheduleDeliveryPoll() {
@@ -1769,23 +1603,9 @@
             attempt_id: pendingDelivery.attempt_id,
           }),
         });
-        const previousStatus = pendingDelivery?.status;
         pendingDelivery = result.delivery;
         deliveryAvailability = result.availability || "unknown";
         if (result.state) updateApplicationState(result.state);
-        if (
-          result.soundcheck
-          && pendingDelivery?.status === "playback_completed"
-          && previousStatus !== "playback_completed"
-        ) {
-          christmasSoundcheck = {
-            ...christmasSoundcheck,
-            status: "completed",
-            message: "Generic operator audio completed; readiness is recorded for the selected revision.",
-          };
-          applyLocalSoundcheckReadiness();
-          notify(christmasSoundcheck.message, "success", true);
-        }
         render();
       } catch (error) {
         notify(`Delivery status could not be refreshed: ${error.message}`, "error", true);
@@ -1817,14 +1637,6 @@
           action_id: createActionId(),
           state_version: state.state_version,
           destination,
-          notification_target: (
-            destination === "home_assistant"
-              ? ringTarget === "owner" || ringTarget === "partner"
-                ? ringTarget
-                : "this_screen"
-              : "this_screen"
-          ),
-          screen_owner_id: screenOwnerId,
           ...extra,
         }),
       });
@@ -1921,50 +1733,13 @@
     const token = audioToken();
     if (!token) return;
     try {
-      const result = await api("api/boomyers/playback-event", {
+      await api("api/boomyers/playback-event", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token, event: eventName }),
       });
-      if (result.chained_handoff && result.audio_url) {
-        await loadState();
-        pendingDelivery = state.current_delivery || null;
-        currentPage = "player";
-        window.history.replaceState({ page: "player" }, "", "#player");
-        setAudioSource(result.audio_url);
-        playbackMessage = "The next prepared call is ready on this screen.";
-        render();
-        return;
-      }
-      if (token === soundcheckAudioToken && eventName === "completed") {
-        christmasSoundcheck = {
-          ...christmasSoundcheck,
-          status: "completed",
-          message: "Generic operator audio completed; readiness is recorded for the selected revision.",
-        };
-        applyLocalSoundcheckReadiness();
-        render();
-      } else if (
-        token === soundcheckAudioToken
-        && ["interrupted", "failed"].includes(eventName)
-      ) {
-        christmasSoundcheck = {
-          ...christmasSoundcheck,
-          status: "incomplete",
-          message: "Generic soundcheck playback did not complete; readiness was not changed. Start a new soundcheck explicitly.",
-        };
-        render();
-      }
     } catch (error) {
-      if (token === soundcheckAudioToken) {
-        christmasSoundcheck = {
-          ...christmasSoundcheck,
-          status: "failed",
-          message: `Soundcheck status could not be saved: ${error.message}`,
-        };
-        notify(`${christmasSoundcheck.message} Readiness remains unchanged.`, "error", true);
-        render();
-      }
+      notify(`Playback status could not be saved: ${error.message}`, "warning", true);
     }
   }
 
@@ -2102,12 +1877,6 @@
     const initialLoad = state === null;
     app.replaceChildren();
     const page = currentPageFromHash();
-    const enteringChristmas = (
-      page.page === "christmas"
-      && lastRenderedPage !== "christmas"
-    );
-    if (enteringChristmas) christmasTransport = "home_assistant";
-    lastRenderedPage = page.page;
     if (page.page !== "incoming") stopRingtone();
     if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
@@ -2145,22 +1914,7 @@
       && state?.current_delivery?.status === "visual_pending"
     ) {
       currentPage = "incoming";
-      lastRenderedPage = "incoming";
       window.history.replaceState({ page: "incoming" }, "", "#incoming");
-    }
-    if (enteringChristmas && christmasPackageChoice) {
-      if (!busy) {
-        await chooseChristmasPackage(christmasPackageChoice, false);
-      } else if (
-        state.christmas_readiness_transport !== "home_assistant"
-      ) {
-        state.christmas_readiness = {
-          ...state.christmas_readiness,
-          checks: {},
-          ready: false,
-        };
-        state.christmas_readiness_transport = "home_assistant";
-      }
     }
     const renderers = {
       dashboard: renderDashboard,
@@ -2170,7 +1924,6 @@
       theme: () => renderTheme(page.id),
       "sound-archive": renderSoundArchive,
       production: renderProduction,
-      christmas: renderChristmas,
       "control-room": renderControlRoom,
       archives: renderArchives,
       player: renderPlayer,
@@ -2228,13 +1981,6 @@
         disabled: !active?.can_resume,
       },
       {
-        page: "christmas",
-        title: "Christmas Eve",
-        subtitle: "Protected event status.",
-        icon: "gift",
-        status: "Not available for play",
-      },
-      {
         page: "archives",
         title: "The Archives",
         subtitle: "Sound archive and tools.",
@@ -2279,119 +2025,6 @@
     return catalog;
   }
 
-  function publishedChristmasPackages() {
-    if (!ownerControlsAvailable) return [];
-    return (state?.christmas_readiness?.packages || []).filter((item) => (
-      item.publication_status === "published"
-      && item.enabled === true
-      && typeof item.adventure_id === "string"
-      && Number.isInteger(item.revision)
-    ));
-  }
-
-  async function startChristmasDirect(item, control) {
-    if (busy || !item) return;
-    busy = true;
-    control.disabled = true;
-    control.setAttribute("aria-busy", "true");
-    const originalLabel = control.textContent;
-    control.textContent = "Starting…";
-    notify("Starting the published local adventure…", "processing", true);
-    let notice = null;
-    try {
-      const result = await api("api/boomyers/christmas/start-direct", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          adventure_id: item.adventure_id,
-          revision: item.revision,
-        }),
-      });
-      updateApplicationState(result.state);
-      if (result.audio_url) {
-        state.current_audio_url = result.audio_url;
-        state.current_audio_status = "recording ready";
-      }
-      setAudioSource(result.audio_url || result.state.current_audio_url);
-      selectedAdventure = state.active_adventure;
-      keypadDraft = "";
-      currentPage = "player";
-      window.history.pushState({ page: "player" }, "", "#player");
-      notice = ["The published adventure is ready in The Telephone.", "success"];
-    } catch (error) {
-      let recovered = false;
-      try {
-        await loadState();
-        const active = state?.active_adventure;
-        if (
-          active?.adventure_id === item.adventure_id
-          && active?.revision === item.revision
-          && active?.status === "active"
-        ) {
-          selectedAdventure = active;
-          setAudioSource(state.current_audio_url);
-          keypadDraft = "";
-          currentPage = "player";
-          window.history.replaceState({ page: "player" }, "", "#player");
-          recovered = true;
-          notice = [
-            "The adventure is active; the player refreshed after the launch response was interrupted.",
-            "warning",
-          ];
-        }
-      } catch (refreshError) {
-        notice = [
-          `${formatErrorForDisplay(error)} The launch state could not be refreshed: ${formatErrorForDisplay(refreshError)}`,
-          "error",
-        ];
-      }
-      if (!recovered && !notice) {
-        notice = [
-          `${formatErrorForDisplay(error)} No different adventure was started. Refresh the page before trying again.`,
-          "error",
-        ];
-      }
-    } finally {
-      busy = false;
-      if (control.isConnected) {
-        control.disabled = false;
-        control.removeAttribute("aria-busy");
-        control.textContent = originalLabel;
-      }
-      render();
-      if (notice) notify(notice[0], notice[1], true);
-    }
-  }
-
-  function renderPublishedChristmasDirectStarts() {
-    const packages = publishedChristmasPackages();
-    if (!packages.length) return null;
-    const section = node("section", "surface-card");
-    section.append(
-      node("h2", "section-heading", "Published Christmas Special"),
-      node(
-        "p",
-        "body-copy",
-        "This owner-only launch stays out of the ordinary library and Random Surprise. It opens the prepared adventure directly in The Telephone without incoming-call ringing.",
-      ),
-    );
-    for (const item of packages) {
-      const cardItem = node("div", "christmas-direct-start");
-      cardItem.append(
-        node("p", "muted-copy", `Published package revision ${item.revision}.`),
-      );
-      const start = button(
-        "Start Adventure",
-        "button button-primary button-wide",
-        () => void startChristmasDirect(item, start),
-        { disabled: busy },
-      );
-      cardItem.append(start);
-      section.append(cardItem);
-    }
-    return section;
-  }
-
   function renderLibrary() {
     const requestId = ++libraryRequestId;
     app.replaceChildren(sectionHeading("library", "Adventure Library", "Browse ready local adventures and choose a named story."));
@@ -2430,8 +2063,6 @@
       summary.append(item);
     }
     fragment.append(summary);
-    const directChristmas = renderPublishedChristmasDirectStarts();
-    if (directChristmas) fragment.append(directChristmas);
 
     const segmented = node("div", "segmented-control");
     segmented.setAttribute("role", "group");
@@ -3197,14 +2828,6 @@
       });
       updateApplicationState(result.state);
       pendingDelivery = result.delivery;
-      if (isRingOnlyTest(pendingDelivery)) {
-        setAudioSource(null);
-        currentPage = "incoming";
-        window.history.replaceState({ page: "incoming" }, "", "#incoming");
-        clearProcessingToast();
-        render();
-        return;
-      }
       setAudioSource(result.audio_url || result.state.current_audio_url);
       currentPage = "player";
       window.history.replaceState({ page: "player" }, "", "#player");
@@ -3250,23 +2873,6 @@
       });
       updateApplicationState(result.state);
       pendingDelivery = result.delivery;
-      if (
-        pendingDelivery?.purpose === "special_ring_test"
-        && pendingDelivery?.special_call_mode === "test_ring_only"
-      ) {
-        currentPage = "control-room";
-        window.history.replaceState({ page: "control-room" }, "", "#control-room");
-        notify("The test was declined. What to do next: Check the phone before sending another test.", "warning", true);
-        render();
-        return;
-      }
-      if (pendingDelivery?.purpose === "special_ring_test") {
-        currentPage = "control-room";
-        window.history.replaceState({ page: "control-room" }, "", "#control-room");
-        notify("The special call was declined. What to do next: Check the phone before sending another call.", "warning", true);
-        render();
-        return;
-      }
       currentPage = "delivery";
       window.history.replaceState({ page: "delivery" }, "", "#delivery");
       notify(result.message, "warning", true);
@@ -3282,62 +2888,26 @@
 
   function renderIncoming() {
     if (pendingDelivery?.status !== "visual_pending") stopRingtone();
-    if (
-      isRingOnlyTest(pendingDelivery)
-      && pendingDelivery?.status === "ring_test_completed"
-    ) {
-      app.append(sectionHeading("phone", "Ring & call screen test succeeded", "No story audio was played."));
-      const completed = node("section", "surface-card incoming-call-panel");
-      completed.append(
-        node("p", "body-copy", "The call screen was answered. What to do next: Return to the Control Room."),
-        button("Return to Control Room", "button-primary button-wide", () => goto("control-room")),
-      );
-      app.append(completed);
-      return;
-    }
-    if (incomingNotificationError) {
-      app.append(sectionHeading("phone", "Incoming Call Unavailable", "This notification cannot start an adventure."));
-      const panel = node("section", "surface-card incoming-call-panel");
-      panel.append(
-        node("p", "delivery-warning", incomingNotificationError),
-        node("p", "body-copy", "No adventure was started. Return to the library to request a new call."),
-        button("Return to Adventure Library", "button-primary button-wide", () => {
-          incomingNotificationError = "";
-          goto("library");
-        }),
-      );
-      app.append(panel);
-      return;
-    }
     const answerRecoverable = ["visual_pending", "answer_claimed"].includes(
       pendingDelivery?.status,
     );
     const resuming = pendingDelivery?.action === "resume";
-    const ringTest = isRingOnlyTest(pendingDelivery);
-    const specialAdventureCall = isSpecialAdventureCall(pendingDelivery);
-    app.append(sectionHeading("phone", "Incoming BooMyers Call", "A local Home Assistant call presentation."));
+    app.append(sectionHeading(
+      "phone",
+      resuming ? "Adventure Ready to Resume" : "Adventure Waiting",
+      "A local Home Assistant visual presentation.",
+    ));
     const panel = node("section", "surface-card incoming-call-panel");
     const phoneMark = node("span", "incoming-call-mark");
-    if (ringTest || specialAdventureCall) {
-      const emblem = node("img", "incoming-call-emblem");
-      emblem.src = "special-call-emblem.png";
-      emblem.alt = "BooMyers crest";
-      phoneMark.append(emblem);
-    } else {
-      phoneMark.append(svgIcon("phone", 40));
-    }
+    phoneMark.append(svgIcon("phone", 40));
     const callDetails = [
       phoneMark,
-      node("p", "eyebrow", ringTest ? "Ring and screen test" : specialAdventureCall ? "Special call" : resuming ? "Paused adventure" : "Prepared adventure"),
-      node("h2", "incoming-call-title", ringTest ? "A test call is waiting" : specialAdventureCall ? "A special call is waiting" : resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
+      node("p", "eyebrow", resuming ? "Paused adventure" : "Prepared adventure"),
+      node("h2", "incoming-call-title", resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
       node(
         "p",
         "body-copy",
-        ringTest
-          ? "Answer to check this screen. No story audio will play."
-          : specialAdventureCall
-          ? "Answer to begin the prepared call. Declining leaves it unstarted."
-          : resuming
+        resuming
           ? "Answer to return to your saved local adventure. Declining leaves it paused."
           : "Answer to open the existing local player. Declining does not start the adventure.",
       ),
@@ -3347,27 +2917,6 @@
         pendingDelivery?.destination,
       )),
     ];
-    if (pendingDelivery?.mobile_notification_request_status) {
-      callDetails.push(statusRow(
-        "Mobile notification request",
-        ["home_assistant_webhook_accepted", "home_assistant_service_accepted"].includes(pendingDelivery.mobile_notification_request_status)
-          ? "Home Assistant accepted the request; device receipt and opening are unconfirmed."
-          : pendingDelivery.mobile_notification_request_status === "failed"
-            ? "Home Assistant did not accept the notification request."
-            : pendingDelivery.mobile_notification_request_status === "uncertain"
-              ? "The request outcome is unknown. Check the phone before trying again."
-            : "Requesting the configured owner's device.",
-      ));
-    }
-    if (ringTest && pendingDelivery?.special_wake_screen_status
-      && pendingDelivery.special_wake_screen_status !== "not_requested") {
-      callDetails.push(statusRow(
-        "Screen wake",
-        pendingDelivery.special_wake_screen_status === "accepted"
-          ? "Home Assistant accepted the request; screen wake is not confirmed."
-          : "Screen wake was not confirmed. What to do next: Open the notification on the phone.",
-      ));
-    }
     callDetails.push(node(
         "p",
         "ringtone-status",
@@ -3553,18 +3102,13 @@
 
   function renderDelivery() {
     const destination = state?.delivery_destinations?.[pendingDelivery?.destination];
-    const soundcheck = pendingDelivery?.purpose === "christmas_soundcheck";
-    const title = soundcheck
-      ? "Spoiler-Free Operator Soundcheck"
-      : destination?.title || "Telephone delivery";
+    const title = destination?.title || "Telephone delivery";
     app.append(sectionHeading(
       "phone",
       title,
-      soundcheck
-        ? "Generic local test audio only; no Christmas package content is sent."
-        : "Delivery status and explicit recovery controls.",
+      "Delivery status and explicit recovery controls.",
     ));
-    const panel = card(soundcheck ? "Soundcheck delivery" : "Current delivery", null);
+    const panel = card("Current delivery", null);
     if (state?.delivery_simulation === true) {
       panel.append(node(
         "p",
@@ -3595,15 +3139,7 @@
     if (pendingDelivery?.failure_condition) {
       panel.append(node("p", "delivery-warning", `Failure: ${pendingDelivery.failure_condition}`));
     }
-    if (soundcheck) {
-      panel.append(node(
-        "p",
-        "muted-copy",
-        pendingDelivery?.status === "playback_completed"
-          ? "The endpoint reported completed playback. The exact selected revision is marked rehearsed; no adventure was started."
-          : "Readiness remains unchanged until the endpoint reports playback_completed. Uncertain attempts are never redialed automatically.",
-      ));
-    } else if (pendingDelivery?.status === "playback_completed") {
+    if (pendingDelivery?.status === "playback_completed") {
       panel.append(node("p", "muted-copy", "No Home Assistant call was played automatically; the shared gameplay state is preserved."));
     }
     const activeStatus = pendingDelivery?.status;
@@ -4684,13 +4220,6 @@
       panel.append(actionButton);
     }
     if (batchPlan) {
-      if (batchPlan.special_event) {
-        panel.append(node(
-          "p",
-          "availability-note",
-          "Special-event stories remain inactive until separately approved.",
-        ));
-      }
       const planDetails = node("details", "production-drawer");
       planDetails.append(
         node("summary", "", "View plan reference"),
@@ -6953,972 +6482,11 @@
     });
   }
 
-  async function chooseChristmasPackage(item, renderAfter = true) {
-    if (busy) return;
-    christmasPackageChoice = {
-      adventure_id: item.adventure_id,
-      revision: item.revision,
-    };
-    busy = true;
-    try {
-      const query = new URLSearchParams({
-        adventure_id: item.adventure_id,
-        revision: String(item.revision),
-        transport: christmasTransport,
-      });
-      const result = await api(`api/boomyers/christmas/readiness?${query}`);
-      state.christmas_readiness = result.readiness;
-      state.christmas_readiness_transport = christmasTransport;
-    } catch (error) {
-      notify(`Readiness could not be refreshed: ${error.message}`, "error", true);
-    } finally {
-      busy = false;
-      if (renderAfter) render();
-    }
-  }
-
-  function christmasPackageRequest(item, extra = {}) {
-    return {
-      adventure_id: item.adventure_id,
-      revision: item.revision,
-      ...extra,
-    };
-  }
-
   function updateApplicationState(nextState) {
-    if (typeof nextState?.owner_controls_available === "boolean") {
-      ownerControlsAvailable = nextState.owner_controls_available;
-    }
-    if (!specialRingService && nextState?.owner_mobile_notification_service) {
-      specialRingService = nextState.owner_mobile_notification_service;
-    }
-    if (
-      !specialCallImageLoaded
-      && typeof nextState?.owner_mobile_notification_image_url === "string"
-    ) {
-      specialCallImageUrl = nextState.owner_mobile_notification_image_url;
-      specialCallImageLoaded = true;
-    }
     state = nextState;
-    if (state && typeof state === "object") {
-      state.owner_controls_available = ownerControlsAvailable;
-      if (state.christmas_readiness) {
-        state.christmas_readiness_transport = "home_assistant";
-      }
-    }
-  }
-
-  function confirmPublishChristmas(item) {
-    confirmAction({
-      icon: "package",
-      title: "Publish this special package?",
-      message: "The validated special revision will become explicitly published and enabled. This does not start a game or change owner arming; scheduled delivery remains disabled in this release.",
-      confirm: "Publish Special Package",
-      onConfirm: async () => {
-        const result = await api("api/boomyers/christmas/publish", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, {
-            confirm: true,
-            transport: christmasTransport,
-          })),
-        });
-        updateApplicationState(result.state);
-        christmasPackageChoice = {
-          adventure_id: item.adventure_id,
-          revision: item.revision,
-        };
-        notify("The special package is published and enabled; it remains disarmed.", "success", true);
-        render();
-      },
-    });
-  }
-
-  function applyLocalSoundcheckReadiness() {
-    const readiness = state?.christmas_readiness;
-    if (
-      !readiness
-      || readiness.adventure_id !== christmasSoundcheck?.adventure_id
-      || readiness.revision !== christmasSoundcheck?.revision
-      || !readiness.checks
-    ) return;
-    readiness.checks.rehearsal_complete = true;
-    readiness.ready = Object.values(readiness.checks).every((check) => check === true);
-  }
-
-  async function playChristmasSoundcheckAudio() {
-    if (
-      state?.silent_test_mode
-      || !christmasSoundcheck?.audio_url
-      || !["ready", "audio_blocked"].includes(christmasSoundcheck.status)
-    ) {
-      return;
-    }
-    setAudioSource(christmasSoundcheck.audio_url);
-    soundcheckAudioToken = audioToken();
-    try {
-      await audio.play();
-      christmasSoundcheck = {
-        ...christmasSoundcheck,
-        status: "playing",
-        message: "Playing generic operator audio only; the Christmas package is not streamed.",
-      };
-      render();
-    } catch {
-      christmasSoundcheck = {
-        ...christmasSoundcheck,
-        status: "audio_blocked",
-        message: "Browser audio was blocked. Use Play Generic Soundcheck Audio to try once from this screen.",
-      };
-      render();
-    }
-  }
-
-  async function runChristmasSoundcheck(item) {
-    if (busy) return;
-    busy = true;
-    let startLocalPlayback = false;
-    try {
-      const result = await api("api/boomyers/christmas/soundcheck", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(christmasPackageRequest(item, {
-          transport: christmasTransport,
-          action_id: createActionId(),
-          state_version: state.state_version,
-        })),
-      });
-      if (christmasTransport === "home_assistant") {
-        christmasSoundcheck = {
-          adventure_id: item.adventure_id,
-          revision: item.revision,
-          transport: christmasTransport,
-          status: "ready",
-          audio_url: result.audio_url,
-          message: result.message,
-        };
-        soundcheckAudioToken = result.audio_url.split("/").pop() || "";
-        startLocalPlayback = true;
-      } else {
-        pendingDelivery = result.delivery || null;
-        christmasSoundcheck = {
-          adventure_id: item.adventure_id,
-          revision: item.revision,
-          transport: christmasTransport,
-          status: "requested",
-          message: "Telephone handoff requested. Readiness is recorded only after a playback-completed callback.",
-        };
-        deliveryPollCount = 0;
-        currentPage = "delivery";
-        window.history.pushState({ page: "delivery" }, "", "#delivery");
-        scheduleDeliveryPoll();
-      }
-      notify(
-        result.message || "The generic operator soundcheck was requested.",
-        "success",
-        true,
-      );
-    } catch (error) {
-      notify(
-        formatErrorForDisplay(error),
-        "error",
-        true,
-      );
-    } finally {
-      busy = false;
-      render();
-    }
-    if (startLocalPlayback && christmasSoundcheck?.audio_url) {
-      void playChristmasSoundcheckAudio();
-    }
-  }
-
-  function confirmArmChristmas(item) {
-    confirmAction({
-      icon: "warning",
-      title: "Arm Christmas Eve?",
-      message: "This records owner arming for the validated, rehearsed revision. Scheduled delivery is disabled in this release; no call or automatic gameplay will occur.",
-      confirm: "Arm Christmas Eve",
-      onConfirm: async () => {
-        const result = await api("api/boomyers/christmas/arm", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(christmasPackageRequest(item, {
-            confirm: true,
-            transport: christmasTransport,
-          })),
-        });
-        updateApplicationState(result.state);
-        notify("Owner arming is saved. Scheduled delivery remains disabled in this release.", "success", true);
-        render();
-      },
-    });
-  }
-
-  function confirmDisarmChristmas() {
-    confirmAction({
-      icon: "warning",
-      title: "Disarm Christmas Eve?",
-      message: "Remove the saved owner-arming state for this special. Scheduled delivery is disabled in this release.",
-      confirm: "Disarm",
-      destructive: true,
-      onConfirm: async () => {
-        const result = await api("api/boomyers/christmas/disarm", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ confirm: true }),
-        });
-        updateApplicationState(result.state);
-        notify("Christmas Eve is disarmed. Scheduled delivery remains disabled.", "success", true);
-        render();
-      },
-    });
-  }
-
-  function renderChristmas() {
-    app.append(sectionHeading(
-      "gift",
-      "Christmas Eve",
-      "Protected prepared-special publication, spoiler-free soundcheck, and owner arming. Home Assistant mobile arming does not require physical telephone origination; scheduled delivery remains disabled.",
-    ));
-    const readiness = state.christmas_readiness || {
-      checks: {},
-      packages: [],
-      ready: false,
-      armed: false,
-    };
-    const packages = Array.isArray(readiness.packages) ? readiness.packages : [];
-    const selected = packages.find((item) => (
-      item.adventure_id === christmasPackageChoice?.adventure_id
-      && item.revision === christmasPackageChoice?.revision
-    )) || packages.find((item) => (
-      item.adventure_id === readiness.adventure_id
-      && item.revision === readiness.revision
-    )) || (packages.length === 1 ? packages[0] : null);
-    if (selected && !christmasPackageChoice) {
-      christmasPackageChoice = {
-        adventure_id: selected.adventure_id,
-        revision: selected.revision,
-      };
-    }
-    const readinessMatchesSelection = Boolean(
-      selected
-      && readiness.adventure_id === selected.adventure_id
-      && readiness.revision === selected.revision
-    );
-    const checks = readinessMatchesSelection ? readiness.checks || {} : {};
-    const statusCard = card("Special-event readiness", null);
-    statusCard.append(
-      node(
-        "p",
-        "body-copy",
-        selected
-          ? `Selected package revision ${selected.revision}. Story content is never shown in readiness status.`
-          : "No Christmas special package is available to inspect.",
-      ),
-    );
-    if (packages.length > 1) {
-      const packageChoices = node("div", "christmas-package-choices");
-      for (const item of packages) {
-        const active = selected
-          && item.adventure_id === selected.adventure_id
-          && item.revision === selected.revision;
-        const choice = button(
-          `${item.adventure_id} · revision ${item.revision}`,
-          `button button-secondary christmas-package-choice${active ? " is-selected" : ""}`,
-          () => void chooseChristmasPackage(item),
-          { disabled: busy },
-        );
-        choice.setAttribute("aria-pressed", active ? "true" : "false");
-        packageChoices.append(choice);
-      }
-      statusCard.append(packageChoices);
-    }
-    const labels = {
-      package_present: "Valid special package is present",
-      integrity_valid: "Manifest hashes match every package file",
-      audio_ready: "Required local WAV recordings pass validation; no review is pending",
-      reviews_approved: "Editorial and puzzle reviews are approved by distinct reviewers",
-      published_enabled: "Special package is explicitly published and enabled",
-      transport_safety_ready: christmasTransport === "home_assistant"
-        ? "Home Assistant delivery is healthy; no active game or Silent Test Mode"
-        : "Selected telephone safety settings and destination are ready; no game is active",
-      rehearsal_complete: "Spoiler-free operator soundcheck completed for this exact revision",
-    };
-    const checksList = node("div", "christmas-readiness-list");
-    for (const [checkId, label] of Object.entries(labels)) {
-      const ready = checks[checkId] === true;
-      const check = node(
-        "div",
-        `christmas-readiness-check ${ready ? "is-ready" : "is-blocked"}`,
-      );
-      check.append(
-        svgIcon(ready ? "check" : "warning", 20),
-        node("span", "", label),
-        node("strong", "", ready ? "Ready" : "Blocked"),
-      );
-      checksList.append(check);
-    }
-    statusCard.append(checksList);
-
-    const canPublish = Boolean(
-      selected
-      && readinessMatchesSelection
-      && ["package_present", "integrity_valid", "audio_ready", "reviews_approved"]
-        .every((checkId) => checks[checkId] === true)
-      && checks.published_enabled !== true,
-    );
-    const publish = button(
-      "Publish Special Package",
-      "button button-primary",
-      () => selected && confirmPublishChristmas(selected),
-      { disabled: busy || !canPublish },
-    );
-    statusCard.append(publish);
-
-    const activeStatus = state.active_adventure?.status;
-    const noActiveGame = !["active", "paused"].includes(activeStatus);
-    const canSoundcheck = Boolean(
-      selected
-      && readinessMatchesSelection
-      && checks.published_enabled === true
-      && noActiveGame
-      && !state.current_delivery,
-    );
-    const rehearsalCard = card("Spoiler-free soundcheck", null);
-    rehearsalCard.append(
-      node("p", "body-copy", "Choose a transport. Mobile Player uses local Home Assistant playback and does not require enabling physical telephone origination. The soundcheck plays only generic local operator test audio; no Christmas package text or audio is opened or played."),
-    );
-    const transportSelector = node("div", "christmas-transport-selector");
-    const transportChoices = [
-      ["home_assistant", "Mobile Player"],
-      ["linphone", "Configured Linphone test extension"],
-      ["physical_telephone", "Physical Telephone"],
-    ];
-    for (const [transport, label] of transportChoices) {
-      const destination = state.delivery_destinations?.[transport];
-      const enabled = transport === "home_assistant"
-        ? destination?.available === true
-        : destination?.enabled === true;
-      const choice = button(
-        label,
-        `button button-secondary christmas-transport-choice${christmasTransport === transport ? " is-selected" : ""}`,
-        () => {
-          christmasTransport = transport;
-          if (selected) void chooseChristmasPackage(selected);
-          else render();
-        },
-        { disabled: !enabled || busy },
-      );
-      choice.setAttribute("aria-pressed", christmasTransport === transport ? "true" : "false");
-      transportSelector.append(choice);
-    }
-    rehearsalCard.append(transportSelector);
-    if (christmasSoundcheck) {
-      const soundcheckMatchesSelection = (
-        christmasSoundcheck.adventure_id === selected?.adventure_id
-        && christmasSoundcheck.revision === selected?.revision
-      );
-      if (soundcheckMatchesSelection) {
-        rehearsalCard.append(
-          statusRow(
-            "Soundcheck",
-            christmasSoundcheck.message || christmasSoundcheck.status,
-            christmasSoundcheck.status === "completed"
-              ? "state-positive"
-              : "state-warning",
-          ),
-        );
-        if (
-          christmasSoundcheck.transport === "home_assistant"
-          && ["ready", "audio_blocked"].includes(christmasSoundcheck.status)
-        ) {
-          rehearsalCard.append(button(
-            "Play Generic Soundcheck Audio",
-            "button-secondary button-wide",
-            () => void playChristmasSoundcheckAudio(),
-            { disabled: busy || state.silent_test_mode === true },
-          ));
-        }
-      }
-    }
-    rehearsalCard.append(button(
-      "Run Spoiler-Free Soundcheck",
-      "button button-primary",
-      () => selected && void runChristmasSoundcheck(selected),
-      { disabled: busy || !canSoundcheck || state.silent_test_mode === true },
-    ));
-
-    const armCard = card("Owner arming control", null);
-    armCard.append(
-      node(
-        "p",
-        "body-copy",
-        "Arming is saved only for this exact valid revision. Scheduled delivery is disabled in this release; arming does not place a call.",
-      ),
-    );
-    const armed = readiness.armed === true
-      || packages.some((item) => item.armed === true);
-    const anotherRevisionArmed = packages.some((item) => (
-      item.armed === true
-      && (
-        item.adventure_id !== selected?.adventure_id
-        || item.revision !== selected?.revision
-      )
-    ));
-    if (armed) {
-      armCard.append(button(
-        "Disarm",
-        "button button-danger",
-        confirmDisarmChristmas,
-        { disabled: busy },
-      ));
-    } else {
-      armCard.append(button(
-        "Arm Christmas Eve (24 Dec, 20:00)",
-        "button button-primary",
-        () => selected && confirmArmChristmas(selected),
-        {
-          disabled: busy
-            || !readinessMatchesSelection
-            || readiness.ready !== true
-            || anotherRevisionArmed,
-        },
-      ));
-    }
-    const directPackage = publishedChristmasPackages().find((item) => (
-      selected
-      && item.adventure_id === selected.adventure_id
-      && item.revision === selected.revision
-    ));
-    const directCard = directPackage ? card("Direct owner launch", null) : null;
-    if (directCard) {
-      directCard.append(
-        node(
-          "p",
-          "body-copy",
-          "Open this published local adventure directly in The Telephone. This does not place an incoming call or send a mobile notification.",
-        ),
-      );
-      const playNow = button(
-        "Play Now in The Telephone",
-        "button button-primary button-wide",
-        () => void startChristmasDirect(directPackage, playNow),
-        { disabled: busy },
-      );
-      directCard.append(playNow);
-    }
-    app.append(statusCard, rehearsalCard, armCard);
-    if (directCard) app.append(directCard);
-  }
-
-  function showSpecialCallConflict() {
-    setDialog({
-      icon: "phone",
-      title: "Another call may be in progress",
-      content: node(
-        "p", "body-copy",
-        "The saved call has not been changed. What to do next: Wait for playback to finish, or resume or deliberately end the existing call before requesting a ring test.",
-      ),
-      actions: [{ label: "Close", className: "button-primary", onClick: () => dialog.close() }],
-    });
-  }
-
-  async function discoverSpecialRingServices() {
-    if (busy) return;
-    busy = true;
-    try {
-      const result = await api("api/boomyers/mobile-notification-services");
-      if (!result.available || !result.services.length) {
-        notify(`${result.message} What to do next: ${result.next_action}`, "warning", true);
-        return;
-      }
-      chooseOne(
-        "Choose a mobile notification service",
-        result.services.map((value) => ({ value, label: value })),
-        specialRingService,
-        (value) => {
-          specialRingService = value;
-          render();
-        },
-        "phone",
-      );
-    } catch (error) {
-      notify(formatErrorForDisplay(error, "Mobile service discovery is unavailable."), "error", true);
-    } finally {
-      busy = false;
-    }
-  }
-
-  function specialPackageLabel(adventureId, optional = false) {
-    if (!adventureId && optional) return "No lead-in (optional)";
-    const item = (specialDispatchPackages || []).find(
-      (candidate) => candidate.adventure_id === adventureId,
-    );
-    return item
-      ? `${item.title} · ${item.status || "Active special"} · revision ${item.revision}`
-      : "Choose a prepared special call";
-  }
-
-  async function chooseSpecialPackage(target, optional = false) {
-    if (busy) return;
-    try {
-      const result = await api("api/boomyers/special-dispatch/adventures");
-      specialDispatchPackages = Array.isArray(result.adventures)
-        ? result.adventures
-        : [];
-      const options = specialDispatchPackages.map((item) => ({
-        value: item.adventure_id,
-        label: item.title,
-        meta: `${item.status || "Active special"} · revision ${item.revision} · difficulty ${item.difficulty}`,
-      }));
-      if (optional) {
-        options.unshift({
-          value: "",
-          label: "No lead-in",
-          meta: "Start the main call directly.",
-        });
-      }
-      if (!specialDispatchPackages.length && !optional) {
-        notify("No prepared special calls are available. What to do next: Keep special events inactive until their separate readiness phase is approved.", "warning", true);
-        return;
-      }
-      chooseOne(
-        optional ? "Choose an optional lead-in" : "Choose a prepared special call",
-        options,
-        optional && !specialTutorialId
-          ? ""
-          : target === "main" ? specialMainId : specialTutorialId,
-        (value) => {
-          if (target === "main") specialMainId = value;
-          else specialTutorialId = value;
-          render();
-        },
-        "phone",
-      );
-    } catch (error) {
-      notify(formatErrorForDisplay(error, "Special-call choices are unavailable."), "error", true);
-    }
-  }
-
-  async function refreshManagedSpecialEvents(renderAfter = true) {
-    if (managedSpecialEventsLoading) return;
-    managedSpecialEventsLoading = true;
-    managedSpecialEventsError = "";
-    if (renderAfter) render();
-    try {
-      const result = await api("api/boomyers/special-events");
-      if (!Array.isArray(result.special_events)) {
-        throw new Error("The special-event list was not valid.");
-      }
-      managedSpecialEvents = result.special_events;
-    } catch (error) {
-      managedSpecialEventsError = formatErrorForDisplay(
-        error,
-        "Validated non-Christmas special packages could not be loaded.",
-      );
-    } finally {
-      managedSpecialEventsLoading = false;
-      if (renderAfter) render();
-    }
-  }
-
-  function confirmActivateManagedSpecial(item) {
-    confirmAction({
-      icon: "package",
-      title: "Activate this special for calls?",
-      message: `${item.title} will be explicitly published and made available to owner-only special mobile dispatch. It stays out of normal menus and Random Surprise.`,
-      confirm: "Activate for Special Calls",
-      onConfirm: async () => {
-        const result = await api("api/boomyers/special-events/activate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            adventure_id: item.adventure_id,
-            revision: item.revision,
-            confirm: true,
-          }),
-        });
-        if (result.special?.active_for_dispatch !== true) {
-          throw new Error("The special was not confirmed active for dispatch.");
-        }
-        specialDispatchPackages = null;
-        await refreshManagedSpecialEvents(false);
-        notify("The special is active for owner-only special calls.", "success", true);
-        render();
-      },
-    });
-  }
-
-  function confirmDeactivateManagedSpecial(item) {
-    confirmAction({
-      icon: "warning",
-      title: "Deactivate this special?",
-      message: `${item.title} will be removed from special-call choices. An active or paused game using this special must finish before it can be deactivated.`,
-      confirm: "Deactivate",
-      destructive: true,
-      onConfirm: async () => {
-        await api("api/boomyers/special-events/deactivate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            adventure_id: item.adventure_id,
-            revision: item.revision,
-            confirm: true,
-          }),
-        });
-        specialDispatchPackages = null;
-        if (specialTutorialId === item.adventure_id) specialTutorialId = "";
-        if (specialMainId === item.adventure_id) specialMainId = "";
-        await refreshManagedSpecialEvents(false);
-        notify("The special is no longer available for special calls.", "success", true);
-        render();
-      },
-    });
-  }
-
-  function renderManagedSpecialEvents() {
-    if (!ownerControlsAvailable) return null;
-    const drawer = node("details", "production-drawer");
-    drawer.open = managedSpecialEventsOpen;
-    drawer.append(
-      node("summary", "", "Manage Non-Christmas Special Calls"),
-    );
-    drawer.addEventListener("toggle", () => {
-      if (drawer.open === managedSpecialEventsOpen) return;
-      managedSpecialEventsOpen = drawer.open;
-      if (drawer.open && managedSpecialEvents === null) {
-        void refreshManagedSpecialEvents();
-      }
-    });
-    drawer.append(
-      node(
-        "p",
-        "muted-copy",
-        "Only validated non-Christmas specials are listed. Activation never adds a special to the ordinary library, theme menus, or Random Surprise.",
-      ),
-      button(
-        managedSpecialEventsLoading ? "Refreshing Special List…" : "Refresh Special List",
-        "button-secondary button-wide",
-        () => void refreshManagedSpecialEvents(),
-        { disabled: managedSpecialEventsLoading || busy },
-      ),
-    );
-    if (managedSpecialEventsError) {
-      const error = node("p", "state-warning", managedSpecialEventsError);
-      error.setAttribute("role", "alert");
-      drawer.append(error);
-    } else if (managedSpecialEventsLoading && managedSpecialEvents === null) {
-      drawer.append(node("p", "muted-copy", "Loading validated local specials…"));
-    } else if (managedSpecialEvents === null) {
-      drawer.append(node("p", "muted-copy", "Open this section to load validated local specials."));
-    } else if (!managedSpecialEvents.length) {
-      drawer.append(node("p", "muted-copy", "No validated non-Christmas special revisions are imported."));
-    } else {
-      for (const item of managedSpecialEvents) {
-        const packageCard = card(`${item.title} · revision ${item.revision}`, null);
-        packageCard.append(
-          statusRow("Difficulty", item.difficulty || "Unavailable"),
-          statusRow(
-            "Publication",
-            item.publication_status === "published"
-              ? "Published"
-              : "Awaiting explicit publication",
-          ),
-          statusRow("Enabled", item.enabled ? "Yes" : "No"),
-          statusRow(
-            "Special-call dispatch",
-            item.active_for_dispatch ? "Active" : "Inactive",
-            item.active_for_dispatch ? "state-positive" : "state-warning",
-          ),
-          item.active_for_dispatch
-            ? button(
-              "Deactivate",
-              "button button-danger button-wide",
-              () => confirmDeactivateManagedSpecial(item),
-              { disabled: busy || managedSpecialEventsLoading },
-            )
-            : button(
-              "Activate for Special Calls",
-              "button button-primary button-wide",
-              () => confirmActivateManagedSpecial(item),
-              { disabled: busy || managedSpecialEventsLoading },
-            ),
-        );
-        drawer.append(packageCard);
-      }
-    }
-    return drawer;
-  }
-
-  async function sendSpecialRingTest() {
-    if (busy) return;
-    if (state?.active_adventure && ["active", "paused"].includes(state.active_adventure.status)) {
-      showSpecialCallConflict();
-      return;
-    }
-    if (!/^notify\.mobile_app_[A-Za-z0-9_]{1,80}$/.test(specialRingService)) {
-      notify("Choose a valid mobile service. What to do next: Find or enter a notify.mobile_app_* service.", "warning", true);
-      return;
-    }
-    if (
-      specialCallMode === "tutorial_only" && !specialTutorialId
-      || specialCallMode === "live_special" && !specialMainId
-    ) {
-      notify("Choose the special call first. What to do next: Open the picker and select an available call.", "warning", true);
-      return;
-    }
-    if (
-      specialCallMode === "live_special"
-      && specialTutorialId
-      && specialTutorialId === specialMainId
-    ) {
-      notify(
-        "Choose a different package for the lead-in tutorial and the main call. What to do next: Select a separate lead-in or choose No lead-in.",
-        "warning",
-        true,
-      );
-      return;
-    }
-    const normalizedIngressBase = normalizeIngressBase(specialIngressBase);
-    if (!normalizedIngressBase) {
-      notify("The panel path is not valid. What to do next: Enter a fixed Home Assistant panel path such as /<addon_slug>, not a temporary session link.", "warning", true);
-      return;
-    }
-    specialIngressBase = normalizedIngressBase;
-    if (specialCallImageUrl && !/^\/local\/[A-Za-z0-9._/-]{1,160}\.(?:png|jpg|jpeg|webp)$/i.test(specialCallImageUrl)) {
-      notify("The emblem path is not valid. What to do next: Use a Home Assistant /local image path ending in PNG, JPG, JPEG, or WEBP.", "warning", true);
-      return;
-    }
-    let autoUnlockAt = null;
-    if (specialCallMode === "live_special" && specialLiveLock && specialLiveLockExpiry) {
-      const unlockDate = new Date(specialLiveLockExpiry);
-      if (!Number.isFinite(unlockDate.getTime())) {
-        notify("The automatic unlock time is not valid. What to do next: Choose a valid local date and time.", "warning", true);
-        return;
-      }
-      autoUnlockAt = unlockDate.toISOString();
-    }
-    busy = true;
-    try {
-      const request = {
-        mode: specialCallMode,
-        service: specialRingService,
-        wake_screen: specialWakeScreen,
-        ingress_base: specialIngressBase,
-        image_url: specialCallImageUrl,
-        action_id: createActionId(),
-        state_version: state.state_version,
-      };
-      if (specialCallMode === "tutorial_only") {
-        request.adventure_id = specialTutorialId;
-      } else if (specialCallMode === "live_special") {
-        request.main_adventure_id = specialMainId;
-        request.tutorial_adventure_id = specialTutorialId || "";
-        request.guest_lock = specialLiveLock;
-        if (specialLiveLock) {
-          request.guest_lock_title = specialLiveLockTitle.trim()
-            || "BooMyers Manor Exchange";
-          request.auto_unlock_at = autoUnlockAt;
-        }
-      }
-      const result = await api("api/boomyers/special-dispatch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-      });
-      updateApplicationState(result.state);
-      pendingDelivery = result.delivery;
-      incomingNotificationError = "";
-      setAudioSource(null);
-      deliveryPollCount = 0;
-      currentPage = "incoming";
-      window.history.pushState({ page: "incoming" }, "", "#incoming");
-      notify("The call request was started. What to do next: Check the phone; delivery is not yet confirmed.", "info", true);
-      render();
-      scheduleDeliveryPoll();
-    } catch (error) {
-      if (["active_adventure_conflict", "stale_action"].includes(error.code)) {
-        showSpecialCallConflict();
-      } else {
-        notify(formatErrorForDisplay(error, "The test call could not be requested."), "error", true);
-      }
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  function defaultGuestLockExpiry() {
-    const midnight = new Date();
-    midnight.setHours(24, 0, 0, 0);
-    return new Date(midnight.getTime() - midnight.getTimezoneOffset() * 60_000)
-      .toISOString()
-      .slice(0, 16);
-  }
-
-  function toDateTimeLocal(value) {
-    const date = new Date(value);
-    if (!Number.isFinite(date.getTime())) return "";
-    return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
-      .toISOString()
-      .slice(0, 16);
-  }
-
-  function renderGuestLockControls() {
-    const lockCard = card("Special Call Guest Lockdown", null);
-    const titleLabel = node("label", "field-label", "Spoiler-free screen title");
-    titleLabel.htmlFor = "guest-lock-title";
-    const titleInput = node("input", "text-field");
-    titleInput.id = "guest-lock-title";
-    titleInput.type = "text";
-    titleInput.maxLength = 120;
-    titleInput.value = "BooMyers Manor Exchange";
-    const expiryLabel = node("label", "field-label", "Automatic unlock time");
-    expiryLabel.htmlFor = "guest-lock-expiry";
-    const expiryInput = node("input", "text-field");
-    expiryInput.id = "guest-lock-expiry";
-    expiryInput.type = "datetime-local";
-    expiryInput.value = defaultGuestLockExpiry();
-    const status = node("p", "body-copy", "Checking private-call settings...");
-    const usernameHelp = node("p", "muted-copy");
-    usernameHelp.hidden = true;
-    const actions = node("div", "guest-lock-actions");
-    const onButton = button(
-      "Turn Guest Lockdown On",
-      "button-primary button-wide",
-      async () => {
-        if (busy) return;
-        const title = titleInput.value.trim() || "BooMyers Manor Exchange";
-        const unlockDate = expiryInput.value
-          ? new Date(expiryInput.value)
-          : null;
-        if (unlockDate && !Number.isFinite(unlockDate.getTime())) {
-          status.textContent = "The automatic unlock time is invalid. What to do next: Choose a valid local date and time.";
-          return;
-        }
-        busy = true;
-        try {
-          const result = await api("api/boomyers/guest-lock", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              enabled: true,
-              title,
-              auto_unlock_at: unlockDate ? unlockDate.toISOString() : null,
-              active_session_only: false,
-            }),
-          });
-          ownerControlsAvailable = false;
-          managedSpecialEvents = null;
-          managedSpecialEventsOpen = false;
-          if (state) state.owner_controls_available = false;
-          notify("Guest Lockdown is on. What to do next: Preview the guest screen before sharing this panel.", "success", true);
-          status.textContent = `Guest Lockdown is on. Automatic unlock: ${result.auto_unlock_at || "not scheduled"}.`;
-          offButton.hidden = false;
-          previewButton.hidden = false;
-          onButton.hidden = true;
-          currentLockId = result.lock_id;
-        } catch (error) {
-          status.textContent = `${formatErrorForDisplay(error, "Guest Lockdown could not be changed.")} What to do next: Check the owner account and refresh this screen.`;
-        } finally {
-          busy = false;
-          render();
-        }
-      },
-    );
-    const offButton = button(
-      "Turn Guest Lockdown Off",
-      "button-secondary button-wide",
-      async () => {
-        if (busy || !currentLockId) return;
-        busy = true;
-        try {
-          await api("api/boomyers/guest-lock", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: false, lock_id: currentLockId }),
-          });
-          notify("Guest Lockdown is off. What to do next: The usual dashboard is available again.", "success", true);
-          currentLockId = "";
-          await loadState();
-        } catch (error) {
-          status.textContent = `${formatErrorForDisplay(error, "Guest Lockdown could not be turned off.")} What to do next: Refresh the Control Room and try again.`;
-        } finally {
-          busy = false;
-          render();
-        }
-      },
-    );
-    offButton.hidden = true;
-    const previewButton = button(
-      "Preview Guest Locked View",
-      "button-secondary button-wide",
-      async () => {
-        if (busy) return;
-        busy = true;
-        try {
-          await api("api/boomyers/guest-preview", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: true }),
-          });
-          window.location.reload();
-        } catch (error) {
-          status.textContent = `${formatErrorForDisplay(error, "The guest view could not be opened.")} What to do next: Turn Guest Lockdown on and check the owner account.`;
-        } finally {
-          busy = false;
-        }
-      },
-    );
-    previewButton.hidden = true;
-    actions.append(onButton, offButton, previewButton);
-    lockCard.append(
-      node("p", "body-copy", "This hides the usual sections from guest accounts. What to do next: Choose a plain, spoiler-free title and an automatic unlock time."),
-      titleLabel,
-      titleInput,
-      expiryLabel,
-      expiryInput,
-      status,
-      usernameHelp,
-      actions,
-    );
-    let currentLockId = "";
-    void api("api/boomyers/guest-lock-state").then((result) => {
-      currentLockId = result.lock_id || "";
-      if (result.active) {
-        titleInput.value = result.title;
-        expiryInput.value = result.auto_unlock_at
-          ? toDateTimeLocal(result.auto_unlock_at)
-          : "";
-        status.textContent = `Guest Lockdown is on. Automatic unlock: ${result.auto_unlock_at || "not scheduled"}.`;
-        onButton.hidden = true;
-        offButton.hidden = false;
-        previewButton.hidden = false;
-      } else {
-        status.textContent = "Guest Lockdown is off.";
-      }
-    }).catch((error) => {
-      status.textContent = formatErrorForDisplay(
-        error,
-        "Owner controls are unavailable. What to do next: Add this Home Assistant username to the owner list and reload BooMyers.",
-      );
-      const username = typeof error.currentHaUsername === "string"
-        ? error.currentHaUsername.trim()
-        : "";
-      if (username) {
-        usernameHelp.textContent = `Your Home Assistant login username: ${username}`;
-        usernameHelp.hidden = false;
-      }
-      onButton.disabled = true;
-      offButton.disabled = true;
-      previewButton.disabled = true;
-    });
-    return lockCard;
   }
 
   function renderControlRoom() {
-    void loadSpecialPanelInfo();
     app.append(sectionHeading("settings", "The Control Room", "Operational status and owner-friendly diagnostics."));
     const readiness = card("System readiness and integration compatibility", null);
     readiness.append(
@@ -7958,45 +6526,14 @@
     } else {
       readiness.append(statusRow("Current adventure", "None"));
     }
-    app.append(readiness, destinationStatusCard, renderGuestLockControls());
+    app.append(readiness, destinationStatusCard);
 
-    const notification = card("Mobile notification configuration", null);
-    notification.append(
-      themedSelector(
-        "Ring on",
-        ringTargetLabel(),
-        () => chooseOne(
-          "Choose where this device rings",
-          [
-            {
-              value: "this_screen",
-              label: "This screen only",
-              meta: "Only the browser session that starts the call rings.",
-            },
-            {
-              value: "owner",
-              label: "Owner phone",
-              meta: state.mobile_notification_targets?.owner
-                ? "Notify only the configured owner phone."
-                : "Owner incoming-call notification is not configured.",
-            },
-            {
-              value: "partner",
-              label: "Partner phone",
-              meta: state.mobile_notification_targets?.partner
-                ? "Notify only the configured partner phone."
-                : "Partner incoming-call notification is not configured.",
-            },
-            {
-              value: "telephone",
-              label: "Physical / SIP Telephone",
-              meta: "Use an explicitly selected configured telephone endpoint; mobile browsers stay silent.",
-            },
-          ],
-          ringTarget,
-          chooseRingTarget,
-          "phone",
-        ),
+    const ringtone = card("Local browser ringtone", null);
+    ringtone.append(
+      node(
+        "p",
+        "body-copy",
+        "Incoming Home Assistant visual deliveries can ring in this browser. Browser audio may require a user gesture; the on-screen answer and decline controls remain available.",
       ),
       button(
         "Test Ringtone",
@@ -8004,254 +6541,10 @@
         testRingtone,
         { disabled: state.silent_test_mode === true },
       ),
-      statusRow(
-        "Companion App incoming call",
-        state.mobile_incoming_notifications_enabled
-          ? "Enabled for explicitly selected owner or partner devices"
-          : "Not configured; no incoming notification will be sent",
-        state.mobile_incoming_notifications_enabled ? "state-positive" : "state-warning",
-      ),
-      node(
-        "p",
-        "body-copy",
-        "Notifications contain no adventure details. The device selected in Ring on is the only phone notified. Tapping opens the authenticated BooMyers ingress screen; Answer remains an explicit in-app action. Home Assistant acceptance does not confirm device receipt or opening.",
-      ),
-      node(
-        "p",
-        "muted-copy",
-        "Android creates each channel on its first notification. Configure BooMyers Telephone's sound on-device; the Silent Test channel must be set to silent. An audio file in Home Assistant is not automatically an Android notification sound.",
-      ),
     );
-    const ringtoneGuide = node("details", "production-drawer");
-    ringtoneGuide.append(
-      node("summary", "", "Android ringtone setup"),
-      node(
-        "p",
-        "body-copy",
-        "What to do next: Set Home Assistant's battery use to Unrestricted on your phone. Download the ringtone and copy it to the phone's Notifications or Ringtones folder.",
-      ),
-      node(
-        "p",
-        "body-copy",
-        "Send Test Ring Only to create the boomyers_incoming_call channel. In Home Assistant's Android notification settings, choose the twin-bell sound and vibration for that channel. Android controls notification permission and sound; delivery and background behaviour still need testing on your phone.",
-      ),
-      node(
-        "p",
-        "muted-copy",
-        "If the Home Assistant app saves the downloaded file ending in .bin, rename it to .wav (or .png for the emblem), or download it in Chrome.",
-      ),
-      node(
-        "p",
-        "muted-copy",
-        "Before testing, check that the target phone's Notification and Ring volumes are turned up and Do Not Disturb is off.",
-      ),
-    );
-    notification.append(
-      button(
-        "Download Mobile Ringtone",
-        "button-secondary button-wide",
-        () => downloadFile(
-          "api/boomyers/mobile-ringtone.wav",
-          "boomyers-mobile-ringtone.wav",
-          "Check the twin-bell recording in the Sound Archive is enabled and approved, or replace it if damaged.",
-        ),
-      ),
-      button(
-        "Download Call Emblem (PNG)",
-        "button-secondary button-wide",
-        () => downloadFile(
-          "api/boomyers/mobile-call-emblem.png",
-          "boomyers-emblem.png",
-          "Restore the BooMyers emblem image in the add-on and try again.",
-        ),
-      ),
-      node(
-        "p",
-        "muted-copy",
-        "Copy the emblem to /config/www/boomyers-emblem.png and set /local/boomyers-emblem.png to show it in Android notifications.",
-      ),
-      ringtoneGuide,
-      reportActionRow(
-        button(
-          "Download Ringtone Report",
-          "button-secondary button-wide",
-          () => downloadFile("api/boomyers/mobile-ringtone/report", "boomyers-ringtone-report.txt"),
-        ),
-        "api/boomyers/mobile-ringtone/report",
-        "Mobile Ringtone Report",
-      ),
-    );
-    app.append(notification);
+    app.append(ringtone);
 
-    const specialTest = card("Special call mobile dispatch", null);
-    const serviceLabel = node("label", "field-label", "Mobile notification service");
-    serviceLabel.htmlFor = "special-ring-service";
-    const serviceInput = node("input", "text-field");
-    serviceInput.id = "special-ring-service";
-    serviceInput.type = "text";
-    serviceInput.value = specialRingService;
-    serviceInput.placeholder = "notify.mobile_app_...";
-    serviceInput.autocomplete = "off";
-    serviceInput.addEventListener("input", () => { specialRingService = serviceInput.value.trim(); });
-    const mobileServiceActions = node("div", "mobile-service-actions");
-    mobileServiceActions.append(
-      button(
-        "Find mobile services",
-        "button-secondary",
-        discoverSpecialRingServices,
-        { disabled: busy },
-      ),
-    );
-    for (const [serviceName, label] of [
-      ["owner_mobile_notification_service", "Use Owner Phone"],
-      ["partner_mobile_notification_service", "Use Partner Phone"],
-    ]) {
-      const service = state[serviceName];
-      if (typeof service === "string" && service) {
-        mobileServiceActions.append(
-          button(label, "button-secondary button-compact", () => {
-            specialRingService = service;
-            render();
-          }, { disabled: busy }),
-        );
-      }
-    }
-    const modeNames = {
-      test_ring_only: "Test Ring & Screen Only",
-      tutorial_only: "Test Tutorial Only",
-      live_special: "Send Live Special Call",
-    };
-    const modeSelector = themedSelector(
-      "Special call mode",
-      modeNames[specialCallMode],
-      () => chooseOne(
-        "Choose a special call mode",
-        Object.entries(modeNames).map(([value, label]) => ({ value, label })),
-        specialCallMode,
-        (value) => {
-          specialCallMode = value;
-          render();
-        },
-        "phone",
-      ),
-    );
-    const specialChoiceFields = [];
-    if (specialCallMode === "tutorial_only") {
-      specialChoiceFields.push(themedSelector(
-        "Active tutorial special",
-        specialPackageLabel(specialTutorialId),
-        () => chooseSpecialPackage("tutorial"),
-      ));
-    }
-    if (specialCallMode === "live_special") {
-      specialChoiceFields.push(
-        themedSelector(
-          "Main special call",
-          specialPackageLabel(specialMainId),
-          () => chooseSpecialPackage("main"),
-        ),
-        themedSelector(
-          "Optional lead-in tutorial",
-          specialPackageLabel(specialTutorialId, true),
-          () => chooseSpecialPackage("tutorial", true),
-        ),
-      );
-      const liveLockLabel = node("label", "body-copy");
-      const liveLockInput = node("input");
-      liveLockInput.type = "checkbox";
-      liveLockInput.checked = specialLiveLock;
-      liveLockInput.addEventListener("change", () => {
-        specialLiveLock = liveLockInput.checked;
-        render();
-      });
-      liveLockLabel.append(liveLockInput, node("span", "", " Turn Guest Lockdown on for this call (recommended)"));
-      specialChoiceFields.push(liveLockLabel);
-      if (specialLiveLock) {
-        const title = node("input", "text-field");
-        title.type = "text";
-        title.maxLength = 120;
-        title.value = specialLiveLockTitle;
-        title.addEventListener("input", () => { specialLiveLockTitle = title.value; });
-        const expiry = node("input", "text-field");
-        expiry.type = "datetime-local";
-        expiry.value = specialLiveLockExpiry || defaultGuestLockExpiry();
-        expiry.addEventListener("input", () => { specialLiveLockExpiry = expiry.value; });
-        specialChoiceFields.push(
-          node("label", "field-label", "Spoiler-free guest screen title"),
-          title,
-          node("label", "field-label", "Automatic unlock time"),
-          expiry,
-        );
-      }
-    }
-    const ingressOptions = node("details", "production-drawer");
-    const ingressLabel = node("label", "field-label", "BooMyers ingress panel path");
-    ingressLabel.htmlFor = "special-ingress-base";
-    const ingressInput = node("input", "text-field");
-    ingressInput.id = "special-ingress-base";
-    ingressInput.type = "text";
-    ingressInput.value = specialIngressBase;
-    ingressInput.autocomplete = "off";
-    ingressInput.addEventListener("input", () => { specialIngressBase = ingressInput.value.trim(); });
-    const emblemLabel = node("label", "field-label", "Optional Android notification emblem URL");
-    emblemLabel.htmlFor = "special-call-image-url";
-    const emblemInput = node("input", "text-field");
-    emblemInput.id = "special-call-image-url";
-    emblemInput.type = "text";
-    emblemInput.value = specialCallImageUrl;
-    emblemInput.placeholder = "/local/boomyers-emblem.png";
-    emblemInput.autocomplete = "off";
-    emblemInput.addEventListener("input", () => { specialCallImageUrl = emblemInput.value.trim(); });
-    ingressOptions.append(
-      node("summary", "", "Mobile link settings"),
-      node("p", "muted-copy", "Use the fixed Home Assistant panel path shown in your address bar. Never enter a temporary session link."),
-      ingressLabel,
-      ingressInput,
-      node("p", "muted-copy", "Modern Home Assistant uses /<addon_slug> for the BooMyers sidebar panel."),
-      emblemLabel,
-      emblemInput,
-      node("p", "muted-copy", "Copy the emblem to /config/www/boomyers-emblem.png and enter /local/boomyers-emblem.png to show it in Android notifications."),
-    );
-    const wakeLabel = node("label", "body-copy");
-    const wakeInput = node("input");
-    wakeInput.type = "checkbox";
-    wakeInput.checked = specialWakeScreen;
-    wakeInput.addEventListener("change", () => { specialWakeScreen = wakeInput.checked; });
-    wakeLabel.append(wakeInput, node("span", "", " Also wake the screen automatically if unlocked"));
-    specialTest.append(
-      node(
-        "p",
-        "body-copy",
-        specialCallMode === "test_ring_only"
-          ? "This test plays no story audio. What to do next: Find or enter your phone's mobile service, then send a test."
-          : "Choose a prepared special call and a mobile service. What to do next: Select the main call and, if wanted, a different lead-in tutorial.",
-      ),
-      modeSelector,
-      ...specialChoiceFields,
-      serviceLabel,
-      serviceInput,
-      mobileServiceActions,
-      ingressOptions,
-      wakeLabel,
-      node("p", "muted-copy", "Screen wake is optional and may require Android permission. Its behaviour has not been verified on your device."),
-      button(modeNames[specialCallMode], "button-primary button-wide", sendSpecialRingTest, {
-        disabled: busy || state.silent_test_mode === true,
-      }),
-      reportActionRow(
-        button(
-          "Download Ring Test Report",
-          "button-secondary button-wide",
-          () => downloadFile("api/boomyers/special-ring-test/report", "boomyers-special-ring-test.txt"),
-        ),
-        "api/boomyers/special-ring-test/report",
-        "Special Call Ring Test Report",
-      ),
-    );
-    app.append(specialTest);
-    const managedSpecialEvents = renderManagedSpecialEvents();
-    if (managedSpecialEvents) app.append(managedSpecialEvents);
-
-    const silent = card("Silent Test Mode and non-spoiler test delivery", null);
+    const silent = card("Silent Test Mode", null);
     const silentMode = state.silent_test_mode === true;
     if (silentMode) {
       silent.append(
@@ -8259,12 +6552,6 @@
         statusRow("Browser ringtone", "Suppressed"),
         statusRow("Prepared audio", "Suppressed in the player"),
         statusRow("Telephone origination", "Blocked"),
-        statusRow(
-          "Owner-device notification",
-          state.mobile_incoming_notifications_enabled
-            ? "Uses the separate low-importance Silent Test channel"
-            : "Not configured; delivery remains visual in the open interface",
-        ),
       );
     } else {
       silent.append(
@@ -8272,7 +6559,7 @@
         node(
           "p",
           "body-copy",
-          "Enable this mode before testing. It blocks telephone origination and browser ringing; it does not change Android sound or notification permissions.",
+          "Enable this mode before testing. It blocks telephone origination and browser ringing; it does not send notifications or change device sound settings.",
         ),
       );
     }
@@ -8305,7 +6592,7 @@
         node(
           "p",
           "muted-copy",
-          "The test uses only the verified deterministic fixture revision. It never selects Christmas content or originates a telephone call. Notification testing targets only the configured owner service and uses the Silent Test channel. Set that channel to silent on the phone before testing. Leaving the mode cancels unanswered test calls and clears their notifications.",
+          "The test uses only the verified deterministic fixture revision. It never selects another adventure or originates a telephone call. Leaving the mode cancels unanswered test deliveries.",
         ),
       );
     }
@@ -8490,104 +6777,6 @@
     });
   }
 
-  async function openNotificationReference(reference, declineAfterOpen = false) {
-    currentPage = "incoming";
-    try {
-      const result = await api("api/boomyers/notifications/open", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reference }),
-      });
-      updateApplicationState(result.state);
-      pendingDelivery = result.delivery;
-      incomingNotificationError = "";
-      if (isRingOnlyTest(pendingDelivery)) setAudioSource(null);
-      if (declineAfterOpen && pendingDelivery?.status === "visual_pending") {
-        await declineIncomingDelivery();
-        return;
-      }
-      if (declineAfterOpen) {
-        notify(
-          "This incoming call is no longer available. No adventure was started.",
-          "warning",
-          true,
-        );
-      } else {
-        notify(
-          isRingOnlyTest(pendingDelivery)
-            ? "Test call opened. What to do next: Answer to check the screen; no story audio will play."
-            : "Incoming call opened. Answer explicitly to begin or resume the prepared adventure.",
-          "info",
-          true,
-        );
-      }
-    } catch (error) {
-      pendingDelivery = null;
-      incomingNotificationError = `${formatErrorForDisplay(error)} No adventure was started.`;
-      notify(incomingNotificationError, "warning", true);
-    }
-    render();
-  }
-
-  function findNotificationLink() {
-    const currentUrl = new URL(window.location.href);
-    if (currentUrl.searchParams.has("notification_ref")) {
-      return { frame: window, url: currentUrl };
-    }
-    try {
-      const parentWindow = window.parent;
-      const parentUrl = new URL(parentWindow.location.href);
-      if (parentUrl.searchParams.has("notification_ref")) {
-        return { frame: parentWindow, url: parentUrl };
-      }
-    } catch {
-      // The parent may be cross-origin outside Home Assistant.
-    }
-    return null;
-  }
-
-  function cleanNotificationParams(url) {
-    const cleanUrl = new URL(url.href);
-    cleanUrl.searchParams.delete("notification_ref");
-    cleanUrl.searchParams.delete("action");
-    return `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`;
-  }
-
   currentPage = currentPageFromHash().page;
-  const notificationLink = findNotificationLink();
-  const notificationReference = notificationLink?.url.searchParams.get("notification_ref");
-  const notificationAction = notificationLink?.url.searchParams.get("action");
-  if (notificationReference) {
-    if (notificationLink.frame === window) {
-      const cleanUrl = new URL(notificationLink.url.href);
-      cleanUrl.searchParams.delete("notification_ref");
-      cleanUrl.searchParams.delete("action");
-      cleanUrl.hash = "#incoming";
-      window.history.replaceState(
-        { page: "incoming" },
-        "",
-        `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`,
-      );
-    } else {
-      notificationLink.frame.history.replaceState(
-        notificationLink.frame.history.state,
-        "",
-        cleanNotificationParams(notificationLink.url),
-      );
-      const innerUrl = new URL(window.location.href);
-      innerUrl.hash = "#incoming";
-      window.history.replaceState(
-        { page: "incoming" },
-        "",
-        `${innerUrl.pathname}${innerUrl.search}${innerUrl.hash}`,
-      );
-    }
-    currentPage = "incoming";
-    void openNotificationReference(
-      notificationReference,
-      notificationAction === "decline",
-    );
-  } else {
-    render();
-  }
+  render();
 })();

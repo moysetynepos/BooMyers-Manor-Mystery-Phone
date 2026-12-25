@@ -330,7 +330,6 @@ def deterministic_quality_diagnostics(
     difficulty=None,
     reserved_codes=(),
     minimum_distinct_styles=0,
-    christmas=False,
     require_dependencies=False,
     require_reasoning_patterns=False,
     check_variety=True,
@@ -344,8 +343,6 @@ def deterministic_quality_diagnostics(
         type(difficulty) is not int or difficulty not in DIFFICULTY_STANDARDS
     ):
         diagnostics.append("case_difficulty_invalid")
-    if christmas and (difficulty != 1 or len(stages) != 5):
-        diagnostics.append("christmas_difficulty_invalid")
 
     answers = set()
     styles = []
@@ -458,7 +455,7 @@ def deterministic_quality_diagnostics(
     return list(dict.fromkeys(diagnostics))
 
 
-def review_diagnostics(review, case_data, difficulty=1, christmas=False):
+def review_diagnostics(review, case_data, difficulty=1):
     """Validate a provider-neutral answer-blind independent-review result."""
     if not isinstance(review, dict) or not isinstance(review.get("stages"), list):
         return ["puzzle_review_schema_invalid"]
@@ -516,10 +513,6 @@ def review_diagnostics(review, case_data, difficulty=1, christmas=False):
             for check in required_true
             if assessment.get(check) is not True
         ]
-        if christmas and index == len(stages) and (
-            assessment.get("climax_appropriate") is not True
-        ):
-            diagnostics.append("puzzle_review_christmas_climax_failed")
         if failed:
             diagnostics.extend(
                 f"puzzle_review_{check}_failed" for check in failed
@@ -533,14 +526,7 @@ def review_diagnostics(review, case_data, difficulty=1, christmas=False):
         if type(reviewed_difficulty) is not int or not 1 <= reviewed_difficulty <= 5:
             diagnostics.append("puzzle_review_difficulty_metadata_invalid")
         else:
-            allowed = (
-                {1, 2}
-                if christmas and index == len(stages)
-                else {1}
-                if christmas
-                else {difficulty}
-            )
-            if reviewed_difficulty not in allowed:
+            if reviewed_difficulty != difficulty:
                 diagnostics.append("puzzle_review_difficulty_appropriate_failed")
 
     return list(dict.fromkeys(diagnostics))

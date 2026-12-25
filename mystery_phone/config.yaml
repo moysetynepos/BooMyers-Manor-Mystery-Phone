@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.55"
+version: "0.1.56"
 slug: boomyers_mystery_phone
 description: Pick up the phone and solve atmospheric mysteries at BooMyers Manor
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -50,14 +50,7 @@ options:
   audio_library_max_upload_mb: 25
   audio_library_management_enabled: true
   owner_failure_notifications_enabled: false
-  owner_mobile_notifications_enabled: false
-  owner_mobile_incoming_calls_enabled: false
-  owner_mobile_notification_service: ""
-  owner_mobile_notification_target: ""
-  partner_mobile_notification_service: ""
-  owner_mobile_notification_image_url: ""
   owner_ha_usernames: []
-  guest_lock_owner_pin: ""
 schema:
   gemini_api_key: password
   elevenlabs_api_key: password?
@@ -87,12 +80,5 @@ schema:
   audio_library_max_upload_mb: int(1,25)
   audio_library_management_enabled: bool
   owner_failure_notifications_enabled: bool
-  owner_mobile_notifications_enabled: bool
-  owner_mobile_incoming_calls_enabled: bool
-  owner_mobile_notification_service: str
-  owner_mobile_notification_target: str
-  partner_mobile_notification_service: str
-  owner_mobile_notification_image_url: str
   owner_ha_usernames:
     - str
-  guest_lock_owner_pin: password?

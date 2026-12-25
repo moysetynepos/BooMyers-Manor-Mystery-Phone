@@ -17,19 +17,17 @@ import uuid
 from datetime import datetime, timezone
 
 if __package__:
-    from . import creative_resources, prepared_adventures, prepared_fixture, supervisor_notifications
+    from . import creative_resources, prepared_adventures, prepared_fixture
     from .delivery import DeliveryConflict, TERMINAL_STATES
 else:
     import creative_resources
     import prepared_adventures
     import prepared_fixture
-    import supervisor_notifications
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.55"
+APPLICATION_VERSION = "0.1.56"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
-MOBILE_NOTIFICATION_REFERENCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
 MAX_MOBILE_AUDIO_TOKENS = 32
@@ -62,18 +60,6 @@ def sfx_provider_execution_enabled(options):
     )
 
 
-def _validated_mobile_notification_service(options, option_name):
-    service = options.get(option_name, "")
-    if not isinstance(service, str):
-        return ""
-    service = service.strip()
-    return (
-        service
-        if re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
-        else ""
-    )
-
-
 SAFE_DELIVERY_EVENTS = {
     "queued",
     "caller_disconnected",
@@ -87,10 +73,6 @@ SAFE_DELIVERY_EVENTS = {
     "ready_webhook_dispatching",
     "ready_webhook_accepted",
     "ready_webhook_failed",
-    "mobile_notification_opened",
-    "mobile_notification_request_accepted",
-    "mobile_notification_request_failed",
-    "mobile_notification_webhook_accepted",
     "origination_claimed",
     "origination_requested",
     "ringing",
@@ -108,7 +90,6 @@ SAFE_DELIVERY_EVENTS = {
     "origination_failed",
     "cancelled",
     "expired",
-    "ring_test_completed",
 }
 SAFE_DELIVERY_FAILURES = {
     "audio_preparation_failed",
@@ -187,16 +168,15 @@ class BooMyersApplication:
         *,
         options=None,
         delivery_dispatcher=None,
-        mobile_notification_dispatcher=None,
         silent_test_lock=None,
         silent_test_delivery_active=None,
         shared_asset_resolver=None,
     ):
         self.engine = engine
         self.delivery_journal = delivery_journal
-        self.options = options or {}
+        self.options = options if options is not None else {}
+        self.options.setdefault("silent_test_mode", False)
         self.delivery_dispatcher = delivery_dispatcher
-        self.mobile_notification_dispatcher = mobile_notification_dispatcher
         self.shared_asset_resolver = shared_asset_resolver
         self._silent_test_lock = (
             silent_test_lock
@@ -208,10 +188,7 @@ class BooMyersApplication:
         self._lock = threading.RLock()
         self._import_lock = threading.Lock()
         self._audio_tokens = {}
-        self._guest_audio_tokens = {}
         self._playback_events = []
-        self._notification_expiry_timers = {}
-        self._special_ring_inflight = set()
         self._last_import = None
         self._last_operation_id = None
         self._last_delivery_failure = None
@@ -221,144 +198,11 @@ class BooMyersApplication:
             shared_asset_resolver=self.shared_asset_resolver
         )
 
-    def special_dispatch_adventures(self):
-        try:
-            return self._store().active_special_adventures()
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            prepared_adventures.PreparedAdventureError,
-        ) as error:
-            raise MobileInterfaceError(
-                "special_dispatch_catalogue_unavailable",
-                "Active special-call choices could not be checked safely.",
-                status=503,
-                next_action="Keep special events inactive and check the local package report.",
-            ) from error
 
-    def special_events(self):
-        try:
-            return {
-                "special_events": self._store().special_event_packages()
-            }
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            prepared_adventures.PreparedAdventureError,
-        ) as error:
-            raise MobileInterfaceError(
-                "special_events_unavailable",
-                "Validated non-Christmas special packages could not be checked safely.",
-                status=503,
-                next_action="Keep special events inactive and check the local package report.",
-            ) from error
 
-    @staticmethod
-    def _special_event_identity(body):
-        if (
-            not isinstance(body, dict)
-            or set(body) != {"adventure_id", "revision", "confirm"}
-            or not isinstance(body.get("adventure_id"), str)
-            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
-            or type(body.get("revision")) is not int
-            or body["revision"] < 1
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_identity",
-                "Select a valid prepared special revision.",
-                next_action="Refresh the special-event list and select a validated revision.",
-            )
-        if body.get("confirm") is not True:
-            raise MobileInterfaceError(
-                "explicit_special_confirmation_required",
-                "Changing a special event requires explicit owner confirmation.",
-                status=409,
-                next_action="Use the confirmation dialog in The Control Room.",
-            )
-        return body["adventure_id"], body["revision"]
 
-    def activate_special_event(self, body):
-        adventure_id, revision = self._special_event_identity(body)
-        store = self._store()
-        try:
-            status = store.inspect_special_revision(adventure_id, revision)
-            if status["is_christmas"]:
-                raise MobileInterfaceError(
-                    "christmas_control_room_required",
-                    "Christmas specials cannot be activated from the non-Christmas special controls.",
-                    status=409,
-                    next_action="Use the Christmas Control Room after the spoiler-free soundcheck and its explicit readiness steps.",
-                )
-            store.publish_special(
-                adventure_id, revision, confirm=True
-            )
-            store.activate_special(
-                adventure_id, revision, confirm=True
-            )
-            return {
-                "status": "active",
-                "special": store.inspect_special_revision(
-                    adventure_id, revision
-                ),
-                "state": self.state(),
-            }
-        except MobileInterfaceError:
-            raise
-        except prepared_adventures.PreparedAdventureError:
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            raise MobileInterfaceError(
-                "special_activation_failed",
-                "The validated special could not be activated safely.",
-                status=503,
-                next_action="Keep the special out of dispatch and check the local package report before retrying.",
-            ) from error
 
-    def deactivate_special_event(self, body):
-        adventure_id, revision = self._special_event_identity(body)
-        try:
-            with self._lock:
-                gameplay_state = self.engine.load_state()
-                result = self._store().deactivate_special(
-                    adventure_id,
-                    revision,
-                    confirm=True,
-                    gameplay_state=gameplay_state,
-                )
-            return {
-                "status": "inactive",
-                "special": result,
-                "state": self.state(),
-            }
-        except prepared_adventures.PreparedAdventureError:
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            raise MobileInterfaceError(
-                "special_deactivation_failed",
-                "The special could not be deactivated safely.",
-                status=503,
-                next_action="Preserve the current package and check the local report before retrying.",
-            ) from error
 
-    def _active_special_selection(self, adventure_id, revision=None):
-        try:
-            return self._store().active_special_selection(
-                adventure_id, revision
-            )
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            prepared_adventures.PreparedAdventureError,
-        ) as error:
-            raise MobileInterfaceError(
-                "special_revision_check_failed",
-                "The local special revision could not be checked safely.",
-                status=503,
-                next_action="Keep special events inactive and ask the owner to check the package report.",
-            ) from error
 
     @staticmethod
     def _safe_result(result):
@@ -602,18 +446,15 @@ class BooMyersApplication:
             result = self._store().delete_adventure(
                 adventure_id, confirm=True
             )
-        except prepared_adventures.PreparedAdventureError as error:
-            self._record_christmas_operation(error)
+        except prepared_adventures.PreparedAdventureError:
             raise
         except (OSError, RuntimeError, ValueError) as error:
-            self._record_christmas_operation(error)
             raise MobileInterfaceError(
                 "adventure_delete_failed",
                 "The prepared adventure could not be deleted safely.",
                 status=503,
                 next_action="Preserve the library and export a support report before retrying.",
             ) from error
-        self._record_christmas_operation()
         return result
 
     def _physical_attempt(self, state):
@@ -670,66 +511,10 @@ class BooMyersApplication:
             else None
         )
 
-    def _pending_special_call(self):
-        if not self.delivery_journal:
-            return None
-        clock = getattr(self.delivery_journal, "clock", None)
-        now = clock() if callable(clock) else time.time()
-        pending = [
-            attempt
-            for attempt in self.delivery_journal.all_attempts()
-            if attempt.get("purpose") == "special_ring_test"
-            and attempt.get("status") == "visual_pending"
-            and isinstance(attempt.get("expires_at"), (int, float))
-            and not isinstance(attempt.get("expires_at"), bool)
-            and math.isfinite(attempt["expires_at"])
-            and attempt["expires_at"] > now
-        ]
-        return max(pending, key=lambda item: item.get("created_at", 0), default=None)
 
     def _current_delivery_attempt(self, state):
-        pending_special = self._pending_special_call()
-        if pending_special is not None:
-            return pending_special
-        attempt = self._physical_attempt(state)
-        if (
-            isinstance(attempt, dict)
-            and attempt.get("purpose") == "special_ring_test"
-            and attempt.get("status") == "visual_pending"
-        ):
-            return None
-        return attempt
+        return self._physical_attempt(state)
 
-    @staticmethod
-    def _terminal_special_session_predates_lock(state, lock_activated_at):
-        if (
-            not isinstance(state, dict)
-            or state.get("special_event_session") is not True
-            or state.get("terminal_outcome") not in {"success", "failure"}
-            or lock_activated_at is None
-        ):
-            return False
-        try:
-            activated = datetime.fromisoformat(
-                lock_activated_at.replace("Z", "+00:00")
-            )
-            if activated.tzinfo is None:
-                return True
-            completed_value = (
-                state.get("terminal_completed_at")
-                or state.get("special_session_started_at")
-                or state.get("started_at")
-            )
-            completed = datetime.fromisoformat(
-                completed_value.replace("Z", "+00:00")
-            )
-            if completed.tzinfo is None:
-                return True
-            return completed.astimezone(timezone.utc) <= activated.astimezone(
-                timezone.utc
-            )
-        except (AttributeError, OverflowError, TypeError, ValueError):
-            return True
 
     def _destination_settings(self):
         telephone_enabled = (
@@ -832,12 +617,6 @@ class BooMyersApplication:
         status = attempt.get("status")
         acknowledgement = attempt.get("acknowledgement_state")
         recovery = attempt.get("recovery_state")
-        special_result = attempt.get("special_notification_result")
-        special_wake = (
-            special_result.get("wake_screen")
-            if isinstance(special_result, dict)
-            else None
-        )
         safe = {
             "delivery_id": (
                 job_id if isinstance(job_id, str) and re.fullmatch(r"\d{12}", job_id)
@@ -858,31 +637,6 @@ class BooMyersApplication:
                 }
                 else "unknown"
             ),
-            "purpose": (
-                attempt.get("purpose")
-                if attempt.get("purpose") in {
-                    "gameplay", "christmas_soundcheck", "special_ring_test"
-                }
-                else "unknown"
-            ),
-            "special_call_mode": (
-                attempt.get("special_call_mode")
-                if attempt.get("special_call_mode")
-                in {"test_ring_only", "tutorial_only", "live_special"}
-                else None
-            ),
-            "notification_target": (
-                attempt.get("notification_target")
-                if attempt.get("notification_target")
-                in {"this_screen", "owner", "partner"}
-                else None
-            ),
-            "screen_owner_id": (
-                attempt.get("screen_owner_id")
-                if isinstance(attempt.get("screen_owner_id"), str)
-                and ACTION_ID_PATTERN.fullmatch(attempt["screen_owner_id"])
-                else None
-            ),
             "destination": (
                 destination
                 if isinstance(destination, str) and destination in {
@@ -896,18 +650,6 @@ class BooMyersApplication:
                 status
                 if isinstance(status, str) and status in SAFE_DELIVERY_EVENTS
                 else "unknown"
-            ),
-            "mobile_notification_request_status": (
-                attempt.get("mobile_notification_request_status")
-                if attempt.get("mobile_notification_request_status")
-                in {
-                    "dispatching",
-                    "home_assistant_webhook_accepted",
-                    "home_assistant_service_accepted",
-                    "failed",
-                    "uncertain",
-                }
-                else None
             ),
             "action": (
                 attempt.get("source_action")
@@ -970,83 +712,8 @@ class BooMyersApplication:
             ),
             "call_may_still_ring": attempt.get("call_may_still_ring") is True,
         }
-        special_call_mode = attempt.get("special_call_mode")
-        if (
-            attempt.get("purpose") == "special_ring_test"
-            and special_call_mode in {None, "test_ring_only"}
-        ):
-            safe["special_wake_screen_status"] = (
-                special_wake
-                if special_wake in {"accepted", "rejected", "uncertain", "not_sent", "not_requested"}
-                else None
-            )
         return safe
 
-    @staticmethod
-    def _safe_christmas_readiness(readiness):
-        if not isinstance(readiness, dict):
-            readiness = {}
-        checks = readiness.get("checks")
-        safe_checks = {
-            check_id: (
-                checks.get(check_id) is True
-                if isinstance(checks, dict)
-                else False
-            )
-            for check_id in prepared_adventures.CHRISTMAS_CHECK_IDS
-        }
-        packages = []
-        for item in readiness.get("packages", []):
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("adventure_id"), str)
-                or not ADVENTURE_ID_PATTERN.fullmatch(item["adventure_id"])
-                or type(item.get("revision")) is not int
-                or item["revision"] < 1
-            ):
-                continue
-            packages.append({
-                "adventure_id": item["adventure_id"],
-                "revision": item["revision"],
-                "publication_status": (
-                    item.get("publication_status")
-                    if item.get("publication_status")
-                    in {"published", "awaiting_explicit_publication"}
-                    else "unknown"
-                ),
-                "enabled": item.get("enabled") is True,
-                "armed": item.get("armed") is True,
-            })
-        return {
-            "adventure_id": (
-                readiness.get("adventure_id")
-                if isinstance(readiness.get("adventure_id"), str)
-                and ADVENTURE_ID_PATTERN.fullmatch(readiness["adventure_id"])
-                else None
-            ),
-            "revision": (
-                readiness.get("revision")
-                if type(readiness.get("revision")) is int
-                and readiness["revision"] > 0
-                else None
-            ),
-            "checks": safe_checks,
-            "ready": all(safe_checks.values()),
-            "armed": readiness.get("armed") is True,
-            "event_count": (
-                readiness.get("event_count")
-                if type(readiness.get("event_count")) is int
-                and readiness["event_count"] >= 0
-                else 0
-            ),
-            "needs_review_count": (
-                readiness.get("needs_review_count")
-                if type(readiness.get("needs_review_count")) is int
-                and readiness["needs_review_count"] >= 0
-                else 0
-            ),
-            "packages": packages,
-        }
 
     def _state_version(self, state):
         if not isinstance(state, dict):
@@ -1167,52 +834,8 @@ class BooMyersApplication:
                 item = self._audio_tokens.get(token)
                 if not item or item["expires_at"] <= time.time():
                     self._audio_tokens.pop(token, None)
-                    if (
-                        item
-                        and item.get("purpose") == "christmas_soundcheck"
-                        and self.delivery_journal
-                    ):
-                        expired = self.delivery_journal.expire_soundcheck(
-                            item.get("delivery_id"),
-                            item.get("delivery_attempt_id"),
-                        )
-                        if expired and expired.get("status") == "expired":
-                            self.record_christmas_soundcheck_delivery_outcome(
-                                expired
-                            )
                     return None
                 path = item["path"]
-                if item.get("purpose") == "christmas_soundcheck":
-                    if not self.delivery_journal:
-                        return None
-                    attempt = self.delivery_journal.get(
-                        item.get("delivery_id")
-                    )
-                    if (
-                        not isinstance(attempt, dict)
-                        or attempt.get("attempt_id")
-                        != item.get("delivery_attempt_id")
-                        or attempt.get("transition_id")
-                        != item.get("delivery_transition_id")
-                        or attempt.get("purpose") != "christmas_soundcheck"
-                        or attempt.get("status")
-                        not in {"answered", "playback_started"}
-                    ):
-                        return None
-                    try:
-                        identity = self.engine.christmas_soundcheck_identity(
-                            item.get("adventure_id"), item.get("revision")
-                        )
-                    except prepared_adventures.PreparedAdventureError:
-                        return None
-                    if not secrets.compare_digest(
-                        identity["content_sha256"],
-                        item.get("content_sha256", ""),
-                    ):
-                        return None
-                    if not self.engine._validate_asterisk_wav(path):
-                        return None
-                    return Path(path)
                 state = self.engine.load_state()
                 if (
                     not isinstance(state, dict)
@@ -1226,304 +849,11 @@ class BooMyersApplication:
                     return None
                 return Path(path)
 
-    def guest_audio_token_allowed(self, token, *, lock_activated_at=None):
-        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
-            return False
-        with self._lock:
-            item = self._audio_tokens.get(token)
-            state = self.engine.load_state()
-            if (
-                not isinstance(item, dict)
-                or not isinstance(state, dict)
-                or state.get("special_event_session") is not True
-                or state.get("case_id") != item.get("case_id")
-                or state.get("prepared_adventure_id") != item.get("adventure_id")
-                or state.get("prepared_revision") != item.get("revision")
-                or self._terminal_special_session_predates_lock(
-                    state, lock_activated_at
-                )
-            ):
-                return False
-            return self._active_special_selection(
-                item.get("adventure_id"), item.get("revision")
-            ) is not None
 
-    def guest_call_state(self, *, lock_activated_at=None):
-        state = self.engine.load_state()
-        attempt = self._current_delivery_attempt(state)
-        if (
-            attempt is None
-            and not (
-                isinstance(state, dict)
-                and state.get("special_event_session") is True
-            )
-            and self.delivery_journal
-            and isinstance(lock_activated_at, str)
-        ):
-            try:
-                activation_time = datetime.fromisoformat(
-                    lock_activated_at.replace("Z", "+00:00")
-                ).timestamp()
-            except (OSError, OverflowError, ValueError):
-                activation_time = None
-            if activation_time is not None:
-                now = time.time()
-                attempts = self.delivery_journal.all_attempts()
-                completed_tests = []
-                for item in attempts:
-                    if (
-                        item.get("purpose") != "special_ring_test"
-                        or item.get("special_call_mode") != "test_ring_only"
-                        or item.get("status") != "ring_test_completed"
-                    ):
-                        continue
-                    completed_at = max(
-                        (
-                            event.get("at")
-                            for event in item.get("events", [])
-                            if isinstance(event, dict)
-                            and event.get("event") == "ring_test_completed"
-                            and isinstance(event.get("at"), (int, float))
-                            and not isinstance(event.get("at"), bool)
-                            and math.isfinite(event.get("at"))
-                        ),
-                        default=None,
-                    )
-                    if (
-                        completed_at is None
-                        or completed_at <= activation_time
-                        or now - completed_at > 600
-                        or completed_at > now
-                    ):
-                        continue
-                    newer_special = any(
-                        other.get("purpose") == "special_ring_test"
-                        and other.get("special_call_mode")
-                        in {"tutorial_only", "live_special"}
-                        and isinstance(other.get("created_at"), (int, float))
-                        and not isinstance(other.get("created_at"), bool)
-                        and math.isfinite(other.get("created_at"))
-                        and other["created_at"] > completed_at
-                        for other in attempts
-                    )
-                    if not newer_special:
-                        completed_tests.append((completed_at, item))
-                attempt = max(completed_tests, key=lambda pair: pair[0], default=(0, None))[1]
-        if (
-            isinstance(attempt, dict)
-            and attempt.get("purpose") == "special_ring_test"
-            and attempt.get("special_call_mode")
-            in {"test_ring_only", "tutorial_only", "live_special"}
-        ):
-            if attempt.get("status") == "visual_pending":
-                return {
-                    "status": "incoming",
-                    "delivery_id": attempt.get("job_id"),
-                    "attempt_id": attempt.get("attempt_id"),
-                    "special_call_mode": attempt.get("special_call_mode"),
-                    "state_version": self._state_version(state),
-                    "next_action": "Answer the call or keep waiting.",
-                }
-            if (
-                attempt.get("special_call_mode") == "test_ring_only"
-                and attempt.get("status") == "ring_test_completed"
-            ):
-                return {
-                    "status": "test_completed",
-                    "special_call_mode": "test_ring_only",
-                    "next_action": "The screen test finished without story audio.",
-                }
-        if self._terminal_special_session_predates_lock(
-            state, lock_activated_at
-        ):
-            return {
-                "status": "waiting",
-                "next_action": "Keep this screen open while you wait for the call.",
-            }
-        if (
-            not isinstance(state, dict)
-            or state.get("special_event_session") is not True
-            or self._active_special_selection(
-                state.get("prepared_adventure_id"),
-                state.get("prepared_revision"),
-            ) is None
-        ):
-            return {
-                "status": "waiting",
-                "next_action": "Keep this screen open while you wait for the call.",
-            }
-        status = (
-            "completion"
-            if state.get("terminal_outcome") in {"success", "failure"}
-            else "active" if state.get("active") is True
-            else "paused"
-        )
-        audio_url = self._guest_audio_url(state)
-        return {
-            "status": status,
-            "active": state.get("active") is True,
-            "stage_number": (
-                state.get("current_stage", 0) + 1
-                if type(state.get("current_stage")) is int
-                and state.get("terminal_outcome") not in {"success", "failure"}
-                else None
-            ),
-            "stage_count": (
-                state.get("stage_count")
-                if type(state.get("stage_count")) is int
-                else None
-            ),
-            "lives_left": (
-                state.get("lives_left")
-                if type(state.get("lives_left")) is int
-                else None
-            ),
-            "maximum_lives": (
-                state.get("max_lives")
-                if type(state.get("max_lives")) is int
-                else None
-            ),
-            "state_version": self._state_version(state),
-            "audio_url": audio_url,
-            "next_action": (
-                "Use the call controls on this screen."
-                if status in {"active", "paused"}
-                else "Wait for the final recording to finish."
-            ),
-        }
 
-    def _guest_audio_url(self, state):
-        transition = state.get("last_transition")
-        transition_id = (
-            transition.get("transition_id")
-            if isinstance(transition, dict)
-            else None
-        )
-        case_id = state.get("case_id")
-        if not isinstance(transition_id, str) or not isinstance(case_id, str):
-            return None
-        cache_key = (case_id, transition_id)
-        token = self._guest_audio_tokens.get(cache_key)
-        token_info = self._audio_tokens.get(token) if token else None
-        if token_info and token_info.get("expires_at", 0) > time.time():
-            return f"api/boomyers/audio/{token}"
-        result = self._action_audio_url(
-            "resume",
-            state,
-            os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav"),
-        )
-        if not result:
-            return None
-        token = result.rsplit("/", 1)[-1]
-        self._guest_audio_tokens[cache_key] = token
-        return result
 
-    def _remember_guest_audio(self, state, audio_url):
-        match = (
-            re.fullmatch(r"api/boomyers/audio/([0-9a-f]{32})", audio_url)
-            if isinstance(audio_url, str)
-            else None
-        )
-        transition = state.get("last_transition") if isinstance(state, dict) else None
-        case_id = state.get("case_id") if isinstance(state, dict) else None
-        if not match or not isinstance(transition, dict) or not isinstance(case_id, str):
-            return audio_url
-        token = match.group(1)
-        item = self._audio_tokens.get(token)
-        if (
-            isinstance(item, dict)
-            and item.get("case_id") == case_id
-            and item.get("adventure_id") == state.get("prepared_adventure_id")
-            and item.get("revision") == state.get("prepared_revision")
-        ):
-            self._guest_audio_tokens[
-                (case_id, transition.get("transition_id"))
-            ] = token
-        return audio_url
 
-    def guest_call_action(self, body):
-        if not isinstance(body, dict) or body.get("action") not in {
-            "answer", "hint", "replay", "recap", "pause", "resume"
-        }:
-            raise MobileInterfaceError(
-                "guest_call_action_invalid",
-                "That call control is not available.",
-                status=400,
-                next_action="Choose a visible call control and try again.",
-            )
-        required_fields = {"action", "action_id", "state_version"}
-        expected_fields = (
-            required_fields | {"answer"}
-            if body["action"] == "answer"
-            else required_fields
-        )
-        if set(body) != expected_fields:
-            raise MobileInterfaceError(
-                "guest_call_action_invalid",
-                "The call control request is malformed.",
-                status=400,
-                next_action="Refresh the private call screen and try again.",
-            )
-        before = self.engine.load_state()
-        if (
-            not isinstance(before, dict)
-            or before.get("special_event_session") is not True
-            or self._active_special_selection(
-                before.get("prepared_adventure_id"),
-                before.get("prepared_revision"),
-            ) is None
-        ):
-            raise MobileInterfaceError(
-                "guest_call_unavailable",
-                "There is no active private call.",
-                status=409,
-                next_action="Keep the private screen open and ask the owner for help.",
-            )
-        result = self.act(body)
-        after = self.engine.load_state()
-        audio_url = result.get("audio_url") or self._guest_audio_url(after)
-        audio_url = self._remember_guest_audio(after, audio_url)
-        return {
-            "status": result.get("status"),
-            "audio_url": audio_url,
-            "state_version": self._state_version(after),
-            "call_status": (
-                "completion"
-                if after.get("terminal_outcome") in {"success", "failure"}
-                else "active" if after.get("active") is True
-                else "paused"
-            ),
-        }
 
-    def guest_answer_call(self, body):
-        state = self.guest_call_state()
-        if (
-            not isinstance(body, dict)
-            or set(body) != {"delivery_id", "attempt_id"}
-            or state.get("status") != "incoming"
-            or body.get("delivery_id") != state.get("delivery_id")
-            or body.get("attempt_id") != state.get("attempt_id")
-        ):
-            raise MobileInterfaceError(
-                "guest_call_not_pending",
-                "This private call is no longer waiting.",
-                status=409,
-                next_action="Refresh the call screen and wait for the owner to send another call.",
-            )
-        result = self.answer_visual_delivery(body)
-        if result.get("delivery", {}).get("special_call_mode") == "test_ring_only":
-            return {
-                "status": "test_completed",
-                "message": "Ring and call screen test succeeded. No story audio was played.",
-                "audio_url": None,
-                "next_action": "The screen test finished without story audio.",
-            }
-        call = self.guest_call_state()
-        return {
-            "status": "answered",
-            "audio_url": call.get("audio_url"),
-            "next_action": "The private call is ready on this screen.",
-        }
 
     def record_playback_event(self, token, event):
         if event not in {"started", "completed", "interrupted", "failed"}:
@@ -1540,55 +870,6 @@ class BooMyersApplication:
                 next_action="Refresh the player to request the current local recording.",
             )
         item = self._audio_tokens.get(token, {})
-        if item.get("purpose") == "christmas_soundcheck":
-            if not self.delivery_journal:
-                raise MobileInterfaceError(
-                    "soundcheck_journal_unavailable",
-                    "Soundcheck playback status could not be recorded.",
-                    status=503,
-                    next_action="Keep the special disarmed and export a support report.",
-                )
-            delivery_event = {
-                "started": "playback_started",
-                "completed": "playback_completed",
-                "interrupted": "playback_interrupted",
-                "failed": "playback_failed",
-            }[event]
-            try:
-                updated, applied = self.delivery_journal.record_event(
-                    item["delivery_id"],
-                    item["delivery_attempt_id"],
-                    item["delivery_transition_id"],
-                    delivery_event,
-                )
-            except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                raise MobileInterfaceError(
-                    "soundcheck_playback_status_not_saved",
-                    "The soundcheck playback occurred, but its status could not be saved.",
-                    status=503,
-                    next_action="Readiness remains unchanged. Export a support report before another attempt.",
-                ) from error
-            if applied and event == "completed":
-                self.complete_christmas_soundcheck_delivery(updated)
-            elif applied and event in {"interrupted", "failed"}:
-                self._record_christmas_soundcheck_report(
-                    "incomplete",
-                    adventure_id=item.get("adventure_id"),
-                    revision=item.get("revision"),
-                    transport="home_assistant",
-                    attempt=updated,
-                    failure=MobileInterfaceError(
-                        "soundcheck_playback_incomplete",
-                        "The generic operator soundcheck did not complete.",
-                        status=409,
-                        next_action="Refresh readiness and explicitly start one new soundcheck.",
-                    ),
-                )
-            return {
-                "status": "recorded",
-                "soundcheck": True,
-                "acknowledges_human_listening": False,
-            }
         with self._lock:
             key = (token, event)
             if not any(item["key"] == key for item in self._playback_events):
@@ -1633,61 +914,6 @@ class BooMyersApplication:
                         status=503,
                         next_action="The prepared adventure state remains available. Export a support report.",
                     ) from error
-        terminal_state = self.engine.load_state()
-        transition = (
-            terminal_state.get("last_transition")
-            if isinstance(terminal_state, dict)
-            else None
-        )
-        event_id = transition.get("event_id") if isinstance(transition, dict) else None
-        terminal_outcome = (
-            terminal_state.get("terminal_outcome")
-            if isinstance(terminal_state, dict)
-            else None
-        )
-        terminal_ending_completed = (
-            isinstance(terminal_state, dict)
-            and item.get("case_id") == terminal_state.get("case_id")
-            and item.get("event_id") == event_id
-            and event == "completed"
-            and (
-                terminal_outcome == "success"
-                and event_id == "ending:success"
-                or terminal_outcome == "failure"
-                and isinstance(event_id, str)
-                and event_id.startswith("ending:failure")
-            )
-        )
-        if terminal_ending_completed:
-            output_path = os.path.join(
-                self.engine.BASE_DIR, "mobile-delivery.wav"
-            )
-            try:
-                handed_off = self.engine.handoff_chained_special_adventure(
-                    output_wav=output_path
-                )
-            except prepared_adventures.PreparedAdventureError as error:
-                raise MobileInterfaceError(
-                    "special_handoff_failed",
-                    "The tutorial finished, but the next special call could not start.",
-                    status=503,
-                    next_action=error.next_action,
-                ) from error
-            except (OSError, RuntimeError, ValueError) as error:
-                raise MobileInterfaceError(
-                    "special_handoff_failed",
-                    "The tutorial finished, but the next special call could not start.",
-                    status=503,
-                    next_action="Keep the saved game unchanged and ask the owner to check the local call report.",
-                ) from error
-            if handed_off:
-                state = self.engine.load_state()
-                return {
-                    "status": "recorded",
-                    "acknowledges_human_listening": False,
-                    "chained_handoff": True,
-                    "audio_url": self._guest_audio_url(state),
-                }
         return {"status": "recorded", "acknowledges_human_listening": False}
 
     def _safe_active_adventure(self, state):
@@ -1704,18 +930,6 @@ class BooMyersApplication:
         state = self.engine.load_state()
         destinations = self._destination_settings()
         fixture = self._silent_test_fixture()
-        christmas_readiness = self._safe_christmas_readiness(
-            self._store().inspect_christmas_readiness(
-                options=self.options,
-                gameplay_state=state,
-                transport="home_assistant",
-                mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready(
-                        gameplay_state=state
-                    )
-                ),
-            )
-        )
         result = {
             "application_version": APPLICATION_VERSION,
             "system_status": "local gameplay available",
@@ -1733,37 +947,8 @@ class BooMyersApplication:
             "current_audio_url": None,
             "current_audio_status": "unavailable",
             "transport": "mobile",
-            "christmas_readiness": christmas_readiness,
             "silent_test_mode": self.options.get("silent_test_mode") is True,
             "silent_test_fixture_available": fixture is not None,
-            "mobile_incoming_notifications_enabled": (
-                self.options.get("owner_mobile_incoming_calls_enabled") is True
-                and any(
-                    self._mobile_notification_available(target)
-                    for target in ("owner", "partner")
-                )
-            ),
-            "mobile_notification_targets": {
-                target: self._mobile_notification_available(target)
-                for target in ("owner", "partner")
-            },
-            "owner_mobile_notification_service": (
-                _validated_mobile_notification_service(
-                    self.options, "owner_mobile_notification_service"
-                )
-            ),
-            "partner_mobile_notification_service": (
-                _validated_mobile_notification_service(
-                    self.options, "partner_mobile_notification_service"
-                )
-            ),
-            "owner_mobile_notification_image_url": (
-                self.options.get("owner_mobile_notification_image_url", "")
-                if isinstance(
-                    self.options.get("owner_mobile_notification_image_url", ""), str
-                )
-                else ""
-            ),
             "production_office": self.production_office(),
         }
         if fixture is not None:
@@ -1818,7 +1003,6 @@ class BooMyersApplication:
             "can_pause": game_status == "active",
             "can_end": game_status in {"active", "paused"},
             "pending_action": isinstance(state.get("pending_transition"), dict),
-            "private_rehearsal": state.get("private_rehearsal") is True,
         }
         attempt = current_delivery
         if attempt:
@@ -1943,7 +1127,6 @@ class BooMyersApplication:
             "pause_resume_supported": True,
             "spoiler_free_reports": True,
             "ordinary_gameplay_provider_access": False,
-            "special_events_automatically_activated": False,
             "character_tts_model": character_model,
             "operator_tts_model": operator_model,
             "tts_request_interval_seconds": interval,
@@ -1968,456 +1151,16 @@ class BooMyersApplication:
             return None
         return fixture
 
-    def _dispatch_mobile_notification(self, attempt, reference):
-        accepted = False
-        try:
-            current = self.delivery_journal.get(attempt["job_id"])
-            if (
-                not current
-                or current.get("attempt_id") != attempt["attempt_id"]
-                or current.get("status") != "visual_pending"
-            ):
-                return
-            accepted = bool(
-                self.mobile_notification_dispatcher(
-                    current,
-                    reference,
-                )
-            )
-        except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-            LOGGER.error(
-                "Incoming mobile notification request failed job_id=%s "
-                "stage=home_assistant_handoff category=%s.",
-                attempt["job_id"],
-                type(error).__name__,
-            )
-        try:
-            self.delivery_journal.record_mobile_notification_request(
-                attempt["job_id"],
-                attempt["attempt_id"],
-                accepted,
-            )
-        except (OSError, RuntimeError, ValueError) as error:
-            LOGGER.error(
-                "Incoming mobile notification outcome could not be saved "
-                "job_id=%s category=%s.",
-                attempt["job_id"],
-                type(error).__name__,
-            )
 
-    def _record_christmas_soundcheck_report(
-        self,
-        status,
-        *,
-        adventure_id=None,
-        revision=None,
-        transport=None,
-        attempt=None,
-        failure=None,
-    ):
-        safe_status = (
-            status if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,32}", status)
-            else "unknown"
-        )
-        safe_adventure_id = (
-            adventure_id
-            if isinstance(adventure_id, str)
-            and ADVENTURE_ID_PATTERN.fullmatch(adventure_id)
-            else "unknown"
-        )
-        safe_revision = (
-            revision
-            if type(revision) is int and revision > 0
-            else "unknown"
-        )
-        safe_transport = (
-            transport
-            if transport in {
-                "home_assistant",
-                "linphone",
-                "physical_telephone",
-            }
-            else "unknown"
-        )
-        lines = [
-            "BooMyers Spoiler-Free Christmas Soundcheck Report",
-            f"Application version: {APPLICATION_VERSION}",
-            f"Status: {safe_status}",
-            f"Adventure identity: {safe_adventure_id}",
-            f"Revision: {safe_revision}",
-            f"Transport: {safe_transport}",
-            "Audio source: generic offline operator soundcheck fixture",
-            "Christmas package story text/audio accessed by this operation: no",
-        ]
-        if isinstance(attempt, dict):
-            job_id = attempt.get("job_id")
-            safe_job_id = (
-                job_id
-                if isinstance(job_id, str) and re.fullmatch(r"\d{12}", job_id)
-                else "unknown"
-            )
-            delivery_status = attempt.get("status")
-            safe_delivery_status = (
-                delivery_status
-                if isinstance(delivery_status, str)
-                and re.fullmatch(r"[a-z_]{1,40}", delivery_status)
-                else "unknown"
-            )
-            lines.append(
-                f"Delivery identity: {safe_job_id}"
-            )
-            lines.append(f"Delivery status: {safe_delivery_status}")
-            content_hash = attempt.get("soundcheck_content_sha256")
-            lines.append(
-                "Selected revision hash: "
-                + (
-                    content_hash
-                    if isinstance(content_hash, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", content_hash)
-                    else "unknown"
-                )
-            )
-        if failure is not None:
-            code = getattr(failure, "code", "local_processing_failure")
-            next_action = getattr(
-                failure,
-                "next_action",
-                "Preserve the special and review the local delivery status.",
-            )
-            stage = prepared_adventures._report_field(
-                getattr(failure, "stage", None)
-            )
-            expected = prepared_adventures._report_value(
-                getattr(failure, "expected", None)
-            )
-            actual = prepared_adventures._report_value(
-                getattr(failure, "actual", None)
-            )
-            lines.extend([
-                f"Failure category: {code if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,64}', code) else 'unknown'}",
-                f"Failure type: {type(failure).__name__}",
-                f"Processing stage: {stage}",
-                f"Expected: {expected}",
-                f"Actual: {actual}",
-                f"Next action: {next_action[:240] if isinstance(next_action, str) else 'Export a support report.'}",
-            ])
-        report_path = self.root / "christmas-soundcheck-report.txt"
-        try:
-            prepared_adventures._write_atomic(
-                report_path,
-                ("\n".join(lines) + "\n").encode("utf-8"),
-            )
-        except OSError as error:
-            LOGGER.error(
-                "Spoiler-free soundcheck report could not be saved "
-                "stage=diagnostics error_type=%s.",
-                type(error).__name__,
-            )
-            return False
-        return True
 
-    def _schedule_mobile_notification(self, attempt):
-        target = attempt.get("notification_target", "owner")
-        if (
-            target not in {"owner", "partner"}
-            or not self._mobile_notification_available(target)
-            or self.options.get("owner_mobile_incoming_calls_enabled") is not True
-            or not callable(self.mobile_notification_dispatcher)
-        ):
-            return
-        reference = secrets.token_urlsafe(32)
-        reference_hash = hashlib.sha256(reference.encode("ascii")).hexdigest()
-        try:
-            self.delivery_journal.set_notification_reference(
-                attempt["job_id"],
-                attempt["attempt_id"],
-                reference_hash,
-            )
-        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-            LOGGER.error(
-                "Incoming mobile notification reference could not be saved "
-                "job_id=%s category=%s.",
-                attempt["job_id"],
-                type(error).__name__,
-            )
-            return
-        if not self._schedule_notification_expiry(attempt):
-            try:
-                self.delivery_journal.record_mobile_notification_request(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    False,
-                )
-            except (OSError, RuntimeError, ValueError):
-                LOGGER.error(
-                    "Incoming mobile notification failure outcome could not be "
-                    "saved job_id=%s.",
-                    attempt["job_id"],
-                )
-            return
-        worker = threading.Thread(
-            target=self._dispatch_mobile_notification,
-            args=(attempt, reference),
-            name="boomyers-mobile-notification",
-            daemon=True,
-        )
-        try:
-            worker.start()
-        except RuntimeError as error:
-            LOGGER.error(
-                "Incoming mobile notification worker could not start "
-                "job_id=%s category=%s.",
-                attempt["job_id"],
-                type(error).__name__,
-            )
-            try:
-                self.delivery_journal.record_mobile_notification_request(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    False,
-                )
-            except (OSError, RuntimeError, ValueError):
-                LOGGER.error(
-                    "Incoming mobile notification failure outcome could not be "
-                    "saved job_id=%s.",
-                    attempt["job_id"],
-                )
 
-    def _mobile_notification_available(self, target):
-        option_name = (
-            "owner_mobile_notification_service"
-            if target == "owner"
-            else "partner_mobile_notification_service"
-            if target == "partner"
-            else None
-        )
-        if option_name is None:
-            return False
-        return (
-            self.options.get("owner_mobile_incoming_calls_enabled") is True
-            and bool(
-                _validated_mobile_notification_service(self.options, option_name)
-            )
-        )
 
-    def _schedule_notification_expiry(self, attempt):
-        delay = max(
-            0,
-            attempt.get("expires_at", 0) - self.delivery_journal.clock(),
-        )
-        timer = threading.Timer(
-            delay,
-            self._expire_mobile_notification,
-            args=(attempt["job_id"], attempt["attempt_id"]),
-        )
-        timer.daemon = True
-        key = (attempt["job_id"], attempt["attempt_id"])
-        with self._lock:
-            previous = self._notification_expiry_timers.pop(key, None)
-            if previous:
-                previous.cancel()
-            self._notification_expiry_timers[key] = timer
-        try:
-            timer.start()
-        except RuntimeError as error:
-            with self._lock:
-                self._notification_expiry_timers.pop(key, None)
-            LOGGER.error(
-                "Incoming mobile notification expiry could not be scheduled "
-                "job_id=%s category=%s.",
-                attempt["job_id"],
-                type(error).__name__,
-            )
-            return False
-        return True
 
-    def _cancel_notification_expiry(self, job_id, attempt_id):
-        with self._lock:
-            timer = self._notification_expiry_timers.pop(
-                (job_id, attempt_id), None
-            )
-        if timer:
-            timer.cancel()
 
-    def _expire_mobile_notification(self, job_id, attempt_id):
-        with self._silent_test_lock:
-            return self._expire_mobile_notification_locked(job_id, attempt_id)
 
-    def _expire_mobile_notification_locked(self, job_id, attempt_id):
-        try:
-            attempt = self.delivery_journal.expire_visual_delivery(
-                job_id, attempt_id
-            )
-        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-            LOGGER.error(
-                "Incoming mobile notification expiry failed job_id=%s "
-                "category=%s.",
-                job_id,
-                type(error).__name__,
-            )
-            return
-        finally:
-            self._cancel_notification_expiry(job_id, attempt_id)
-        if attempt and attempt.get("status") == "expired":
-            self._clear_mobile_notification(attempt)
 
-    def open_incoming_notification(self, body):
-        with self._silent_test_lock:
-            return self._open_incoming_notification(body)
 
-    def guest_decline_call(self, body):
-        with self._silent_test_lock:
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"reference"}
-                or not isinstance(body["reference"], str)
-                or not MOBILE_NOTIFICATION_REFERENCE_PATTERN.fullmatch(
-                    body["reference"]
-                )
-                or not self.delivery_journal
-            ):
-                raise MobileInterfaceError(
-                    "invalid_guest_decline",
-                    "This incoming call is no longer available.",
-                    status=400,
-                    next_action="Keep this screen open and wait for the next call.",
-                )
 
-            reference_hash = hashlib.sha256(
-                body["reference"].encode("ascii")
-            ).hexdigest()
-            matches = [
-                attempt
-                for attempt in self.delivery_journal.all_attempts()
-                if isinstance(
-                    attempt.get("notification_reference_hash"), str
-                )
-                and re.fullmatch(
-                    r"[0-9a-f]{64}",
-                    attempt["notification_reference_hash"],
-                )
-                and hmac.compare_digest(
-                    attempt["notification_reference_hash"], reference_hash
-                )
-            ]
-            if (
-                len(matches) != 1
-                or matches[0].get("purpose") != "special_ring_test"
-                or matches[0].get("destination") != "home_assistant"
-                or matches[0].get("notification_reference_consumed") is True
-                or matches[0].get("status") != "visual_pending"
-            ):
-                raise MobileInterfaceError(
-                    "stale_guest_decline",
-                    "This incoming call is no longer available.",
-                    status=409,
-                    next_action="Keep this screen open and wait for the next call.",
-                )
-
-            attempt = matches[0]
-            expires_at = attempt.get("expires_at")
-            if (
-                isinstance(expires_at, bool)
-                or not isinstance(expires_at, (int, float))
-                or not math.isfinite(expires_at)
-            ):
-                raise MobileInterfaceError(
-                    "stale_guest_decline",
-                    "This incoming call is no longer available.",
-                    status=409,
-                    next_action="Keep this screen open and wait for the next call.",
-                )
-            if expires_at <= self.delivery_journal.clock():
-                self._expire_mobile_notification_locked(
-                    attempt["job_id"], attempt["attempt_id"]
-                )
-                raise MobileInterfaceError(
-                    "stale_guest_decline",
-                    "This incoming call is no longer available.",
-                    status=409,
-                    next_action="Keep this screen open and wait for the next call.",
-                )
-
-            result = self.decline_visual_delivery({
-                "delivery_id": attempt["job_id"],
-                "attempt_id": attempt["attempt_id"],
-            })
-            if result.get("status") != "cancelled" or result.get("changed") is not True:
-                raise MobileInterfaceError(
-                    "stale_guest_decline",
-                    "This incoming call is no longer available.",
-                    status=409,
-                    next_action="Keep this screen open and wait for the next call.",
-                )
-            return {
-                "status": "declined",
-                "message": "The incoming call was declined.",
-                "next_action": "Keep this screen open while you wait for the next call.",
-            }
-
-    def _open_incoming_notification(self, body):
-        reference = body.get("reference") if isinstance(body, dict) else None
-        if (
-            not isinstance(reference, str)
-            or not MOBILE_NOTIFICATION_REFERENCE_PATTERN.fullmatch(reference)
-            or not self.delivery_journal
-        ):
-            raise MobileInterfaceError(
-                "invalid_notification_reference",
-                "This incoming-call notification reference is invalid.",
-                status=400,
-                next_action="Return to BooMyers and request a new incoming call.",
-            )
-        attempt, outcome = self.delivery_journal.consume_notification_reference(
-            hashlib.sha256(reference.encode("ascii")).hexdigest()
-        )
-        if attempt is None:
-            messages = {
-                "expired": "This incoming call expired. No adventure was started.",
-                "already_used": "This incoming call was already opened. No adventure was started.",
-                "not_pending": "This incoming call was cancelled or already accepted. No adventure was started.",
-            }
-            raise MobileInterfaceError(
-                "stale_notification_reference",
-                messages.get(
-                    outcome,
-                    "This incoming-call notification is no longer available. No adventure was started.",
-                ),
-                status=410,
-                next_action="Return to the adventure library and request a new call.",
-            )
-        if attempt.get("silent_test") is True and (
-            self.options.get("silent_test_mode") is not True
-            or self._silent_test_fixture() is None
-            or attempt.get("adventure_id") != SILENT_TEST_ADVENTURE_ID
-            or attempt.get("revision") != 1
-        ):
-            try:
-                cancelled, _ = self.delivery_journal.cancel_visual_delivery(
-                    attempt["job_id"], attempt["attempt_id"]
-                )
-                self._cancel_notification_expiry(
-                    attempt["job_id"], attempt["attempt_id"]
-                )
-                self._clear_mobile_notification(cancelled)
-            except (DeliveryConflict, OSError, RuntimeError, ValueError):
-                LOGGER.error(
-                    "Stale silent test delivery could not be cancelled "
-                    "job_id=%s.",
-                    attempt["job_id"],
-                )
-            raise MobileInterfaceError(
-                "silent_test_delivery_stale",
-                "This silent test call is no longer valid. No adventure was started.",
-                status=410,
-                next_action="Re-enable Silent Test Mode and request a new fixture call.",
-            )
-        self._clear_mobile_notification(attempt)
-        return {
-            "status": "incoming",
-            "delivery": self._safe_delivery(attempt),
-            "state": self.state(),
-        }
 
     def set_silent_test_mode(self, body):
         with self._silent_test_lock:
@@ -2444,13 +1187,6 @@ class BooMyersApplication:
         if current == body["enabled"]:
             return {"status": "unchanged", "state": self.state()}
         if body["enabled"]:
-            if self._special_ring_inflight:
-                raise MobileInterfaceError(
-                    "special_notification_in_flight",
-                    "An audible notification is still being processed.",
-                    status=409,
-                    next_action="Wait for the notification request to finish before enabling Silent Test Mode.",
-                )
             if self._silent_test_fixture() is None:
                 raise MobileInterfaceError(
                     "silent_test_fixture_unavailable",
@@ -2487,22 +1223,6 @@ class BooMyersApplication:
                     status=409,
                     next_action="Keep the existing adventure unchanged and enable test mode only after it is complete or abandoned.",
                 )
-            christmas_loader = getattr(
-                self.engine, "load_christmas_status", None
-            )
-            if callable(christmas_loader):
-                christmas_state = christmas_loader()
-                if (
-                    christmas_state.get("call_attempt_active") is True
-                    or christmas_state.get("status") == "ringing"
-                    or christmas_state.get("rehearsal_status") == "ringing"
-                ):
-                    raise MobileInterfaceError(
-                        "christmas_delivery_in_progress",
-                        "Silent Test Mode cannot start while a Christmas telephone delivery is active.",
-                        status=409,
-                        next_action="Leave the existing event unchanged and wait until its telephone delivery is no longer active.",
-                    )
             attempts = (
                 self.delivery_journal.all_attempts()
                 if self.delivery_journal
@@ -2561,208 +1281,13 @@ class BooMyersApplication:
                         status=503,
                         next_action="Keep Silent Test Mode enabled and cancel the pending incoming call before leaving the mode.",
                     ) from error
-                self._clear_mobile_notification(attempt)
         self.options["silent_test_mode"] = body["enabled"]
         return {"status": "updated", "state": self.state()}
 
-    def _clear_mobile_notification(self, attempt):
-        if attempt.get("purpose") == "special_ring_test":
-            with self._silent_test_lock:
-                job_id = attempt.get("job_id")
-                attempt_id = attempt.get("attempt_id")
-                if job_id in self._special_ring_inflight:
-                    return
-                result = attempt.get("special_notification_result")
-                if isinstance(result, dict) and result.get("notification") in {"not_sent", "rejected"}:
-                    return
-                try:
-                    service = self.delivery_journal.claim_special_notification_clear(
-                        job_id, attempt_id
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    LOGGER.error(
-                        "Special notification clear could not be saved stage=clear error_type=%s.",
-                        type(error).__name__,
-                    )
-                    return
-                if service is None:
-                    return
-                self._special_ring_inflight.add(job_id)
-                worker = threading.Thread(
-                    target=self._finish_special_notification_clear,
-                    args=(job_id, attempt_id, service),
-                    name="boomyers-special-ring-clear",
-                    daemon=True,
-                )
-                try:
-                    worker.start()
-                except RuntimeError as error:
-                    self._special_ring_inflight.discard(job_id)
-                    self.delivery_journal.record_special_notification_clear(
-                        job_id, attempt_id, "not_sent", type(error).__name__
-                    )
-                    LOGGER.error(
-                        "Special notification clear could not start stage=clear error_type=%s.",
-                        type(error).__name__,
-                    )
-            return
-        if (
-            self.options.get("owner_mobile_incoming_calls_enabled") is not True
-            or not callable(self.mobile_notification_dispatcher)
-        ):
-            return
-        worker = threading.Thread(
-            target=self.mobile_notification_dispatcher,
-            args=(attempt, None, True),
-            name="boomyers-mobile-notification-clear",
-            daemon=True,
-        )
-        try:
-            worker.start()
-        except RuntimeError as error:
-            LOGGER.error(
-                "Incoming mobile notification could not be cleared "
-                "job_id=%s category=%s.",
-                attempt.get("job_id", "unknown"),
-                type(error).__name__,
-            )
 
-    def _finish_special_notification_clear(self, job_id, attempt_id, service):
-        try:
-            try:
-                status, diagnostic = supervisor_notifications.clear_special_notification(service)
-            except (OSError, RuntimeError, ValueError) as error:
-                status, diagnostic = "uncertain", type(error).__name__
-            with self._silent_test_lock:
-                try:
-                    updated = self.delivery_journal.record_special_notification_clear(
-                        job_id, attempt_id, status, diagnostic
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    LOGGER.error(
-                        "Special notification clear result could not be saved stage=clear error_type=%s.",
-                        type(error).__name__,
-                    )
-                    updated = None
-                report_result = dict(
-                    updated.get("special_notification_result", {})
-                    if isinstance(updated, dict)
-                    else {}
-                )
-                report_result.update({
-                    "notification_clear": status,
-                    "notification_clear_diagnostic": diagnostic,
-                })
-                final_status = (
-                    updated.get("status", "notification_requested")
-                    if isinstance(updated, dict)
-                    else "notification_clear_unrecorded"
-                )
-                self._record_special_ring_test_report(
-                    final_status, result=report_result,
-                )
-        finally:
-            with self._silent_test_lock:
-                self._special_ring_inflight.discard(job_id)
 
-    def _send_special_ring_notification(
-        self, job_id, attempt_id, service, reference, ingress_base, wake_screen,
-        image_url=None,
-    ):
-        try:
-            with self._silent_test_lock:
-                current = self.delivery_journal.get(job_id)
-                should_send = (
-                    current
-                    and current.get("attempt_id") == attempt_id
-                    and current.get("status") == "visual_pending"
-                    and self.options.get("silent_test_mode") is not True
-                )
-            if should_send:
-                try:
-                    result = supervisor_notifications.send_special_notification(
-                        service,
-                        reference,
-                        ingress_base=ingress_base,
-                        wake_screen=wake_screen,
-                        image_url=image_url,
-                    )
-                except (OSError, RuntimeError, ValueError) as error:
-                    result = {
-                        "notification": "uncertain",
-                        "notification_diagnostic": type(error).__name__,
-                        "wake_screen": "not_sent",
-                        "wake_screen_diagnostic": None,
-                    }
-            else:
-                result = {
-                    "notification": "not_sent",
-                    "notification_diagnostic": "cancelled_before_dispatch",
-                    "wake_screen": "not_sent",
-                    "wake_screen_diagnostic": None,
-                }
-            clear_service = None
-            with self._silent_test_lock:
-                try:
-                    current = self.delivery_journal.record_special_notification_request(
-                        job_id, attempt_id, result
-                    )
-                    if (
-                        current
-                        and result["notification"] in {"accepted", "uncertain"}
-                        and (
-                            current.get("status") in TERMINAL_STATES
-                            or current.get("notification_reference_consumed") is True
-                        )
-                    ):
-                        clear_service = self.delivery_journal.claim_special_notification_clear(
-                            job_id, attempt_id
-                        )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    LOGGER.error(
-                        "Special notification outcome could not be saved stage=dispatch error_type=%s.",
-                        type(error).__name__,
-                    )
-                self._record_special_ring_test_report(
-                    (
-                        current.get("status")
-                        if isinstance(current, dict)
-                        and current.get("status") in TERMINAL_STATES
-                        else "notification_requested"
-                    ),
-                    result=result,
-                    mode=(
-                        current.get("special_call_mode", "test_ring_only")
-                        if isinstance(current, dict)
-                        else "test_ring_only"
-                    ),
-                )
-            if clear_service:
-                self._finish_special_notification_clear(job_id, attempt_id, clear_service)
-        finally:
-            with self._silent_test_lock:
-                self._special_ring_inflight.discard(job_id)
 
     def _check_transport(self, state, allow_delivery_job_id=None):
-        if self.delivery_journal:
-            soundcheck = next(
-                (
-                    attempt
-                    for attempt in self.delivery_journal.all_attempts()
-                    if attempt.get("purpose") == "christmas_soundcheck"
-                    and attempt.get("status") not in TERMINAL_STATES
-                    and attempt.get("job_id") != allow_delivery_job_id
-                ),
-                None,
-            )
-            if soundcheck:
-                raise MobileInterfaceError(
-                    "soundcheck_in_flight",
-                    "A special-event soundcheck is still in progress.",
-                    status=409,
-                    next_action="Wait for the soundcheck to finish before starting or switching an adventure.",
-                    details={"delivery": self._safe_delivery(soundcheck)},
-                )
         attempt = self._physical_attempt(state)
         if (
             attempt
@@ -3152,13 +1677,6 @@ class BooMyersApplication:
             updated_state = self.engine.load_state()
             safe_state = self.state()
             audio_url = self._action_audio_url(action, updated_state, output_path)
-            if (
-                isinstance(updated_state, dict)
-                and updated_state.get("private_rehearsal") is True
-                and updated_state.get("terminal_outcome") in {"success", "failure"}
-                and updated_state.get("terminal_reason") != "abandoned"
-            ):
-                self._record_christmas_operation()
             return {
                 "status": "completed",
                 "duplicate": False,
@@ -3232,443 +1750,8 @@ class BooMyersApplication:
             )
         return selection
 
-    def _record_special_ring_test_report(
-        self, status, *, result=None, failure=None, mode="test_ring_only"
-    ):
-        ring_only = mode == "test_ring_only"
-        lines = [
-            (
-                "BooMyers Special Call Ring Test Report"
-                if ring_only
-                else "BooMyers Special Call Dispatch Report"
-            ),
-            f"Application version: {APPLICATION_VERSION}",
-            f"Status: {status}",
-            (
-                "Story audio played by the ring test: no"
-                if ring_only
-                else f"Dispatch mode: {mode}"
-            ),
-            "Home Assistant acceptance confirms neither device receipt nor playback.",
-        ]
-        if isinstance(result, dict):
-            for name in (
-                "notification", "notification_diagnostic",
-                "wake_screen", "wake_screen_diagnostic",
-                "notification_clear", "notification_clear_diagnostic",
-            ):
-                value = result.get(name)
-                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", value):
-                    lines.append(f"{name}: {value}")
-        if failure is not None:
-            code = getattr(failure, "code", "local_processing_failure")
-            lines.append(
-                "Failure category: "
-                + (code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code) else "unknown")
-            )
-        lines.append(
-            "What to do next: Check the phone and Home Assistant before requesting another call."
-        )
-        try:
-            prepared_adventures._write_atomic(
-                self.root / "test-results" / "special-mobile-dispatch" / "latest.txt",
-                ("\n".join(lines) + "\n").encode("utf-8"),
-            )
-        except OSError as error:
-            LOGGER.error(
-                "Special ring test report could not be saved stage=diagnostics error_type=%s.",
-                type(error).__name__,
-            )
-            return False
-        return True
 
-    def dispatch_special_ring_test(self, body):
-        with self._silent_test_lock:
-            try:
-                result = self._dispatch_special_ring_test(body)
-            except MobileInterfaceError as error:
-                if (
-                    isinstance(body, dict)
-                    and body.get("mode") == "test_ring_only"
-                    and not self._record_special_ring_test_report(
-                        "failed", failure=error, mode=body.get("mode")
-                    )
-                ):
-                    error.next_action += " The automatic ring-test report could not be saved."
-                raise
-        try:
-            result["state"] = self.state()
-        except (OSError, RuntimeError, ValueError) as error:
-            raise MobileInterfaceError(
-                "special_ring_state_unavailable",
-                "The call request was saved, but the screen could not be refreshed.",
-                status=503,
-                next_action="Check the phone before any new request; the notification may have arrived.",
-            ) from error
-        return result
 
-    def _dispatch_special_ring_test(self, body):
-        if not isinstance(body, dict) or not self.delivery_journal:
-            raise MobileInterfaceError(
-                "special_ring_test_unavailable",
-                "The ring test is not available.",
-                status=503,
-                next_action="Keep the current call unchanged and check the delivery service.",
-            )
-        if set(body) - {
-            "mode", "service", "wake_screen", "action_id", "state_version",
-            "ingress_base", "image_url", "adventure_id",
-            "tutorial_adventure_id", "main_adventure_id",
-        }:
-            raise MobileInterfaceError(
-                "invalid_special_dispatch",
-                "The call request contains unsupported choices.",
-            )
-        special_mode = body.get("mode")
-        if special_mode not in {"test_ring_only", "tutorial_only", "live_special"}:
-            raise MobileInterfaceError(
-                "special_dispatch_mode_unavailable",
-                "Choose one of the available special-call modes.",
-                next_action="Refresh the Control Room and choose a call mode.",
-            )
-        adventure_id = None
-        revision = None
-        chained_next = None
-        if special_mode == "test_ring_only" and any(
-            body.get(key) not in (None, "")
-            for key in (
-                "adventure_id", "tutorial_adventure_id", "main_adventure_id"
-            )
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_dispatch",
-                "The ring-only test cannot include a story choice.",
-                next_action="Remove the special-call selection and send a ring-only test.",
-            )
-        if special_mode == "tutorial_only" and any(
-            key in body for key in ("tutorial_adventure_id", "main_adventure_id")
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_dispatch",
-                "The tutorial-only call contains an unsupported choice.",
-                next_action="Choose one tutorial from the tutorial picker.",
-            )
-        if special_mode == "live_special" and "adventure_id" in body:
-            raise MobileInterfaceError(
-                "invalid_special_dispatch",
-                "The live call contains an unsupported choice.",
-                next_action="Choose a main call and, if wanted, a lead-in tutorial.",
-            )
-        if special_mode == "tutorial_only":
-            adventure_id = body.get("adventure_id")
-            selection = self._active_special_selection(adventure_id)
-            if selection is None:
-                raise MobileInterfaceError(
-                    "special_tutorial_unavailable",
-                    "That tutorial is not an explicitly active, ready special.",
-                    status=409,
-                    next_action="Keep special events inactive until their separate readiness phase is approved.",
-                )
-            revision = selection["revision"]
-        elif special_mode == "live_special":
-            main_id = body.get("main_adventure_id")
-            tutorial_id = body.get("tutorial_adventure_id")
-            if tutorial_id and tutorial_id == main_id:
-                raise MobileInterfaceError(
-                    "invalid_special_dispatch",
-                    "Choose a different package for the lead-in tutorial and the main call.",
-                    status=400,
-                    next_action="Select a separate lead-in or choose No lead-in.",
-                )
-            main_selection = self._active_special_selection(main_id)
-            if main_selection is None:
-                raise MobileInterfaceError(
-                    "special_main_unavailable",
-                    "That main call is not an explicitly active, ready special.",
-                    status=409,
-                    next_action="Keep special events inactive until their separate readiness phase is approved.",
-                )
-            if tutorial_id:
-                tutorial_selection = self._active_special_selection(
-                    tutorial_id
-                )
-                if tutorial_selection is None:
-                    raise MobileInterfaceError(
-                        "special_tutorial_unavailable",
-                        "That lead-in is not an explicitly active, ready special.",
-                        status=409,
-                        next_action="Choose an active, ready lead-in or leave it blank.",
-                    )
-                adventure_id = tutorial_id
-                revision = tutorial_selection["revision"]
-                chained_next = {
-                    "adventure_id": main_id,
-                    "revision": main_selection["revision"],
-                }
-            else:
-                adventure_id = main_id
-                revision = main_selection["revision"]
-        action_id = self._delivery_action_id(body)
-        service = body.get("service")
-        wake_screen = body.get("wake_screen", False)
-        ingress_base = body.get("ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE)
-        image_url = body.get(
-            "image_url", self.options.get("owner_mobile_notification_image_url", "")
-        )
-        if (
-            not isinstance(service, str)
-            or not re.fullmatch(r"notify\.mobile_app_[A-Za-z0-9_]{1,80}", service)
-            or type(wake_screen) is not bool
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_notification",
-                "Choose a valid mobile notification service.",
-                next_action="Select or enter a notify.mobile_app_* service and try again.",
-            )
-        try:
-            ingress_base = supervisor_notifications.validate_ingress_base(
-                ingress_base
-            )
-        except ValueError as error:
-            raise MobileInterfaceError(
-                "invalid_special_ingress",
-                "The Home Assistant panel path is invalid.",
-                next_action="Use the configured BooMyers ingress panel path.",
-            ) from error
-        try:
-            supervisor_notifications.validate_local_image_url(image_url)
-        except ValueError as error:
-            raise MobileInterfaceError(
-                "invalid_special_emblem",
-                "The Android notification emblem path is invalid.",
-                next_action="Use a /local/ image path ending in PNG, JPG, JPEG, or WEBP.",
-            ) from error
-        if self.options.get("silent_test_mode") is True:
-            raise MobileInterfaceError(
-                "silent_test_ring_blocked",
-                "The audible ring test is unavailable in Silent Test Mode.",
-                status=409,
-                next_action="Leave Silent Test Mode before testing an audible notification.",
-            )
-        with self._lock, self.engine.GAMEPLAY_STATE_LOCK:
-            existing = next(
-                (item for item in self.delivery_journal.all_attempts() if item.get("request_id") == action_id),
-                None,
-            )
-            if existing is not None:
-                if (
-                    existing.get("purpose") != "special_ring_test"
-                    or existing.get("special_notification_service") != service
-                    or existing.get("special_wake_screen") is not wake_screen
-                    or existing.get(
-                        "special_ingress_base", supervisor_notifications.DEFAULT_INGRESS_BASE
-                    ) != ingress_base
-                    or existing.get("special_call_mode") != special_mode
-                    or (
-                        existing.get("special_notification_image_url") or ""
-                    ) != (image_url or "")
-                    or special_mode in {"tutorial_only", "live_special"}
-                    and (
-                        existing.get("adventure_id") != adventure_id
-                        or existing.get("revision") != revision
-                        or existing.get("special_chained_next_adventure")
-                        != chained_next
-                    )
-                ):
-                    raise MobileInterfaceError(
-                        "special_dispatch_identity_conflict",
-                        "This call request identity has already been used.",
-                        status=409,
-                        next_action="Refresh the screen before making a new choice.",
-                    )
-                return {
-                    "status": "duplicate",
-                    "delivery": self._safe_delivery(existing),
-                    "notification": existing.get("special_notification_result"),
-                }
-            if self._special_ring_inflight:
-                raise MobileInterfaceError(
-                    "special_notification_in_flight",
-                    "Another mobile notification is still being processed.",
-                    status=409,
-                    next_action="Wait for it to finish before requesting another call.",
-                )
-            for pending in self.delivery_journal.all_attempts():
-                if (
-                    pending.get("purpose") == "special_ring_test"
-                    and pending.get("status") == "visual_pending"
-                    and pending.get("expires_at", 0) <= self.delivery_journal.clock()
-                ):
-                    self._expire_mobile_notification(
-                        pending["job_id"], pending["attempt_id"]
-                    )
-            if self._special_ring_inflight:
-                raise MobileInterfaceError(
-                    "special_notification_in_flight",
-                    "An earlier mobile notification is being cleared.",
-                    status=409,
-                    next_action="Wait for it to finish before requesting another call.",
-                )
-            state = self.engine.load_state()
-            self._require_state_version(state, body.get("state_version"))
-            if isinstance(state, dict) and state.get("terminal_outcome") not in {"success", "failure"}:
-                raise MobileInterfaceError(
-                    "active_adventure_conflict",
-                    "Another call is active or paused.",
-                    status=409,
-                    next_action="Resume or deliberately end the existing call before testing another.",
-                )
-            current_delivery = self._physical_attempt(state)
-            terminal_delivery_is_stale = False
-            if (
-                isinstance(state, dict)
-                and state.get("terminal_outcome") in {"success", "failure"}
-                and isinstance(current_delivery, dict)
-                and current_delivery.get("status")
-                in {"answered", "playback_started"}
-            ):
-                timestamps = [
-                    value
-                    for value in (
-                        current_delivery.get("updated_at"),
-                        current_delivery.get("created_at"),
-                    )
-                    if isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                    and math.isfinite(value)
-                ]
-                clock = getattr(self.delivery_journal, "clock", None)
-                now = clock() if callable(clock) else time.time()
-                terminal_delivery_is_stale = bool(
-                    timestamps and now - max(timestamps) > 600
-                )
-            if (
-                current_delivery
-                and not terminal_delivery_is_stale
-                and current_delivery.get("destination") == "home_assistant"
-                and current_delivery.get("status") in {"answered", "playback_started"}
-            ):
-                raise MobileInterfaceError(
-                    "active_adventure_conflict",
-                    "Another call is still playing or being answered.",
-                    status=409,
-                    next_action="Wait for the current call to finish before testing another.",
-                )
-            self._check_transport(state)
-            attempt = None
-            for _ in range(5):
-                job_id = f"{secrets.randbelow(10**12):012d}"
-                attempt_id = uuid.uuid4().hex
-                try:
-                    candidate, created = self.delivery_journal.reserve_visual_delivery(
-                        job_id,
-                        attempt_id,
-                        request_id=action_id,
-                        action="start",
-                        adventure_id=adventure_id,
-                        revision=revision,
-                        expected_state_version=body["state_version"],
-                        notification_target="owner",
-                        expires_in=600,
-                        purpose="special_ring_test",
-                        notification_service=service,
-                        wake_screen=wake_screen,
-                        notification_ingress_base=ingress_base,
-                        special_call_mode=special_mode,
-                        special_chained_next_adventure=chained_next,
-                        special_notification_image_url=image_url,
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    raise MobileInterfaceError(
-                        "special_ring_reservation_failed",
-                        "The ring test could not be saved safely.",
-                        status=503,
-                        next_action="Keep the current call unchanged and check the delivery report.",
-                    ) from error
-                if created:
-                    attempt = candidate
-                    break
-            if attempt is None:
-                raise MobileInterfaceError(
-                    "special_ring_identity_unavailable",
-                    "The ring test could not be given a safe identity.",
-                    status=503,
-                    next_action="No call was sent. Refresh and try again.",
-                )
-            if not self._record_special_ring_test_report(
-                "preparing", mode=special_mode
-            ):
-                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
-                raise MobileInterfaceError(
-                    "special_dispatch_report_unavailable",
-                    "The local call report could not be saved.",
-                    status=503,
-                    next_action="Restore writable storage before requesting a call.",
-                )
-            reference = secrets.token_urlsafe(32)
-            try:
-                self.delivery_journal.set_notification_reference(
-                    job_id, attempt_id, hashlib.sha256(reference.encode("ascii")).hexdigest()
-                )
-            except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                try:
-                    self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as cleanup_error:
-                    LOGGER.error(
-                        "Unsent ring test could not be cancelled stage=reservation_cleanup error_type=%s.",
-                        type(cleanup_error).__name__,
-                    )
-                    raise MobileInterfaceError(
-                        "special_ring_reservation_cleanup_failed",
-                        "The unsent ring test could not be cleared safely.",
-                        status=503,
-                        next_action="No notification was sent. Check delivery status and storage before another test.",
-                    ) from cleanup_error
-                raise MobileInterfaceError(
-                    "special_ring_reference_failed",
-                    "The incoming call link could not be saved safely.",
-                    status=503,
-                    next_action="No call was sent. Check the delivery report before trying again.",
-                ) from error
-            if not self._schedule_notification_expiry(attempt):
-                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
-                raise MobileInterfaceError(
-                    "special_ring_expiry_unavailable",
-                    "The incoming call could not be given a safe expiry.",
-                    status=503,
-                    next_action="No notification was sent. Check the delivery service.",
-                )
-            self._special_ring_inflight.add(job_id)
-            worker = threading.Thread(
-                target=self._send_special_ring_notification,
-                args=(
-                    job_id, attempt_id, service, reference, ingress_base,
-                    wake_screen, image_url,
-                ),
-                name="boomyers-special-ring",
-                daemon=True,
-            )
-            try:
-                worker.start()
-            except RuntimeError as error:
-                self._special_ring_inflight.discard(job_id)
-                self._cancel_notification_expiry(job_id, attempt_id)
-                self.delivery_journal.cancel_visual_delivery(job_id, attempt_id)
-                raise MobileInterfaceError(
-                    "special_ring_worker_unavailable",
-                    "The notification request could not be started.",
-                    status=503,
-                    next_action="No notification was sent. Check the delivery service.",
-                ) from error
-            attempt = self.delivery_journal.get(job_id)
-            return {
-                "status": "incoming",
-                "delivery": self._safe_delivery(attempt),
-                "notification": {
-                    "notification": "dispatching",
-                    "next_action": "Wait for Home Assistant to respond, then check the phone.",
-                },
-            }
 
     def reserve_visual_delivery(self, body):
         with self._silent_test_lock:
@@ -3689,41 +1772,7 @@ class BooMyersApplication:
                 "unsupported_delivery_action",
                 "Choose a prepared adventure or resume the paused adventure.",
             )
-        notification_target = body.get("notification_target", "this_screen")
-        screen_owner_id = body.get("screen_owner_id")
-        if notification_target not in {"this_screen", "owner", "partner"}:
-            raise MobileInterfaceError(
-                "invalid_notification_target",
-                "Choose a supported device for incoming-call notifications.",
-            )
-        if notification_target == "this_screen" and (
-            not isinstance(screen_owner_id, str)
-            or not ACTION_ID_PATTERN.fullmatch(screen_owner_id)
-        ):
-            raise MobileInterfaceError(
-                "screen_owner_required",
-                "This screen could not safely claim ownership of the incoming call.",
-                status=409,
-                next_action="Refresh the interface and start the delivery once.",
-            )
-        if notification_target in {"owner", "partner"} and (
-            self.options.get("owner_mobile_incoming_calls_enabled") is not True
-            or not self._mobile_notification_available(notification_target)
-        ):
-            raise MobileInterfaceError(
-                "notification_target_unavailable",
-                "The selected Companion App notification target is not configured.",
-                status=409,
-                next_action="Choose This screen only or configure the selected phone in Home Assistant.",
-            )
         silent_test = self.options.get("silent_test_mode") is True
-        if silent_test and notification_target == "partner":
-            raise MobileInterfaceError(
-                "silent_test_partner_notification_blocked",
-                "Silent Test Mode does not send test-call notifications to the partner device.",
-                status=409,
-                next_action="Choose This screen only or the configured owner test channel.",
-            )
         if silent_test and action == "random":
             raise MobileInterfaceError(
                 "silent_test_fixture_required",
@@ -3859,14 +1908,7 @@ class BooMyersApplication:
                         expected_state_version=body["state_version"],
                         allow_replay=allow_replay,
                         silent_test=silent_test,
-                        notification_target=notification_target,
-                        screen_owner_id=screen_owner_id,
-                        expires_in=(
-                            600
-                            if notification_target in {"owner", "partner"}
-                            and callable(self.mobile_notification_dispatcher)
-                            else 90
-                        ),
+                        expires_in=90,
                     )
                 except (OSError, RuntimeError, ValueError) as error:
                     raise MobileInterfaceError(
@@ -3876,7 +1918,6 @@ class BooMyersApplication:
                         next_action="The adventure state is unchanged. Export a support report before retrying.",
                     ) from error
                 if created:
-                    self._schedule_mobile_notification(attempt)
                     return {
                         "status": "incoming",
                         "delivery": self._safe_delivery(attempt),
@@ -3925,50 +1966,7 @@ class BooMyersApplication:
                     status=409,
                     next_action="Return to the library and select the adventure again.",
                 )
-            special_call_mode = attempt.get("special_call_mode")
-            if (
-                attempt.get("purpose") == "special_ring_test"
-                and special_call_mode in {None, "test_ring_only"}
-            ):
-                if attempt.get("status") != "ring_test_completed":
-                    self._require_state_version(
-                        self.engine.load_state(), attempt.get("expected_state_version")
-                    )
-                try:
-                    completed, created = self.delivery_journal.complete_special_ring_test(
-                        job_id, attempt_id
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    raise MobileInterfaceError(
-                        "ring_test_no_longer_available",
-                        "The ring test can no longer be answered.",
-                        status=409,
-                        next_action="Check the phone before requesting another test.",
-                    ) from error
-                self._cancel_notification_expiry(job_id, attempt_id)
-                self._clear_mobile_notification(completed)
-                warning = None
-                report_status = (
-                    "ring_test_completed"
-                    if special_call_mode == "test_ring_only"
-                    else "call_answered"
-                )
-                if not self._record_special_ring_test_report(
-                    report_status,
-                    mode=special_call_mode or "test_ring_only",
-                ):
-                    warning = "The ring-test report could not be saved. Check storage before another test."
-                return {
-                    "status": "completed" if created else "duplicate",
-                    "message": "Ring and call screen test succeeded. No story audio was played.",
-                    "delivery": self._safe_delivery(completed),
-                    "state": self.state(),
-                    "audio_url": None,
-                    "diagnostic_warning": warning,
-                }
             if attempt.get("status") == "answered":
-                self._cancel_notification_expiry(job_id, attempt_id)
-                self._clear_mobile_notification(attempt)
                 state = self.engine.load_state()
                 audio_url = self._action_audio_url(
                     "resume", state, os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
@@ -4012,14 +2010,9 @@ class BooMyersApplication:
                 }
                 engine_action = "resume"
             else:
-                if special_call_mode in {"tutorial_only", "live_special"}:
-                    current = self._active_special_selection(
-                        attempt.get("adventure_id"), attempt.get("revision")
-                    )
-                else:
-                    current = self._store().public_adventure(
-                        attempt.get("adventure_id")
-                    )
+                current = self._store().public_adventure(
+                    attempt.get("adventure_id")
+                )
                 if current is None or current.get("revision") != attempt.get("revision"):
                     raise MobileInterfaceError(
                         "pinned_revision_unavailable",
@@ -4036,28 +2029,7 @@ class BooMyersApplication:
                 }
                 engine_action = "start"
             try:
-                if special_call_mode in {"tutorial_only", "live_special"}:
-                    started = self.engine.start_prepared_special_adventure(
-                        attempt["adventure_id"],
-                        attempt["revision"],
-                        output_wav=os.path.join(
-                            self.engine.BASE_DIR, "mobile-delivery.wav"
-                        ),
-                        action_id=attempt["request_id"],
-                        chained_next_adventure=attempt.get(
-                            "special_chained_next_adventure"
-                        ),
-                    )
-                    if not started:
-                        raise MobileInterfaceError(
-                            "special_call_start_failed",
-                            "The prepared special call could not start.",
-                            status=503,
-                            next_action="Preserve the current delivery and ask the owner to check the local package report.",
-                        )
-                    result = {"status": "completed"}
-                else:
-                    result = self.act(action_body, allow_delivery_job_id=job_id)
+                result = self.act(action_body, allow_delivery_job_id=job_id)
             except prepared_adventures.PreparedAdventureError as error:
                 self.delivery_journal.release_visual_delivery_claim(
                     job_id, attempt_id
@@ -4107,8 +2079,6 @@ class BooMyersApplication:
                     status=503,
                     next_action="The saved adventure remains recoverable. Export a support report before retrying.",
                 ) from error
-            self._clear_mobile_notification(claimed)
-            self._cancel_notification_expiry(job_id, attempt_id)
             current_state = self.engine.load_state()
             output_path = os.path.join(
                 self.engine.BASE_DIR, "mobile-delivery.wav"
@@ -4116,17 +2086,6 @@ class BooMyersApplication:
             audio_url = self._action_audio_url(
                 engine_action, current_state, output_path
             )
-            audio_url = self._remember_guest_audio(current_state, audio_url)
-            if (
-                special_call_mode in {"tutorial_only", "live_special"}
-                and not audio_url
-            ):
-                raise MobileInterfaceError(
-                    "special_call_audio_unavailable",
-                    "The special call started, but its opening recording is not ready to play.",
-                    status=503,
-                    next_action="Keep the prepared session saved and ask the owner to check its local audio report.",
-                )
             state_response = self.state()
             if audio_url:
                 state_response["current_audio_url"] = audio_url
@@ -4176,13 +2135,6 @@ class BooMyersApplication:
                 status=409,
                 next_action="Refresh the page; any active adventure remains saved.",
             ) from error
-        if changed:
-            self._cancel_notification_expiry(job_id, attempt_id)
-            self._clear_mobile_notification(attempt)
-            if attempt.get("purpose") == "special_ring_test":
-                self._record_special_ring_test_report(
-                    "cancelled", result=attempt.get("special_notification_result")
-                )
         return {
             "status": attempt["status"],
             "changed": changed,
@@ -4268,978 +2220,27 @@ class BooMyersApplication:
             if temporary and temporary.exists():
                 temporary.unlink()
 
-    def _christmas_package_identity(self, body):
-        if (
-            not isinstance(body, dict)
-            or not isinstance(body.get("adventure_id"), str)
-            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
-            or type(body.get("revision")) is not int
-            or body["revision"] < 1
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_identity",
-                "Select a valid prepared special revision.",
-                next_action="Refresh Christmas readiness and select an available package revision.",
-            )
-        return body["adventure_id"], body["revision"]
 
-    @staticmethod
-    def _christmas_transport(body=None, default="home_assistant"):
-        transport = body.get("transport", default) if isinstance(body, dict) else default
-        if transport not in {
-            "home_assistant",
-            "linphone",
-            "physical_telephone",
-            "telephone",
-        }:
-            raise MobileInterfaceError(
-                "invalid_christmas_transport",
-                "Choose a supported Christmas readiness transport.",
-                next_action="Select the Home Assistant player, configured Linphone extension, or physical telephone.",
-            )
-        return transport
 
-    def _home_assistant_christmas_transport_ready(self, gameplay_state=None):
-        if (
-            self.delivery_journal is None
-            or self.options.get("silent_test_mode") is True
-            or self.options.get("scheduled_christmas_delivery_enabled") is True
-            or prepared_adventures.CHRISTMAS_SCHEDULED_DELIVERY_ENABLED is not False
-        ):
-            return False
-        visual_destination = self._destination_settings().get(
-            "home_assistant"
-        )
-        if (
-            not isinstance(visual_destination, dict)
-            or visual_destination.get("available") is not True
-            or visual_destination.get("enabled") is not True
-        ):
-            return False
-        try:
-            attempts = self.delivery_journal.all_attempts()
-        except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-            LOGGER.warning(
-                "Home Assistant Christmas readiness failed "
-                "stage=delivery_journal error_type=%s.",
-                type(error).__name__,
-            )
-            return False
-        if not isinstance(attempts, list):
-            return False
-        clock = getattr(self.delivery_journal, "clock", None)
-        try:
-            now = clock() if callable(clock) else time.time()
-        except (OSError, OverflowError, RuntimeError, TypeError, ValueError):
-            return False
 
-        def finite_timestamp(value):
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                return False
-            try:
-                return math.isfinite(value)
-            except (OverflowError, TypeError, ValueError):
-                return False
 
-        if not finite_timestamp(now):
-            return False
-        finished_game = gameplay_state is None or (
-            isinstance(gameplay_state, dict)
-            and gameplay_state.get("terminal_outcome") in {"success", "failure"}
-        )
 
-        def is_armed_christmas_dispatch(attempt):
-            if (
-                attempt.get("purpose") != "special_ring_test"
-                or attempt.get("destination") != "home_assistant"
-                or attempt.get("special_call_mode")
-                not in {"tutorial_only", "live_special"}
-            ):
-                return False
-            candidates = [
-                (attempt.get("adventure_id"), attempt.get("revision")),
-            ]
-            chained = attempt.get("special_chained_next_adventure")
-            if isinstance(chained, dict):
-                candidates.append(
-                    (chained.get("adventure_id"), chained.get("revision"))
-                )
-            for adventure_id, revision in candidates:
-                if not isinstance(adventure_id, str) or type(revision) is not int:
-                    continue
-                try:
-                    selection = self._store().active_special_selection(
-                        adventure_id, revision
-                    )
-                except (
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    prepared_adventures.PreparedAdventureError,
-                ) as error:
-                    LOGGER.warning(
-                        "Home Assistant Christmas readiness failed "
-                        "stage=pending_special_validation error_type=%s.",
-                        type(error).__name__,
-                    )
-                    return False
-                if (
-                    isinstance(selection, dict)
-                    and selection.get("theme_id")
-                    in prepared_adventures.CHRISTMAS_SPECIAL_THEME_IDS
-                ):
-                    return True
-            return False
 
-        for attempt in attempts:
-            if not isinstance(attempt, dict):
-                return False
-            status = attempt.get("status")
-            if not isinstance(status, str):
-                return False
-            if status in TERMINAL_STATES:
-                continue
-            timestamps = [
-                value
-                for value in (
-                    attempt.get("updated_at"),
-                    attempt.get("created_at"),
-                )
-                if finite_timestamp(value)
-            ]
-            if status in {"visual_pending", "answer_claimed"}:
-                if not timestamps:
-                    return False
-                if status == "visual_pending":
-                    expires_at = attempt.get("expires_at")
-                    if not finite_timestamp(expires_at):
-                        return False
-                    if expires_at <= now:
-                        continue
-                else:
-                    expires_at = attempt.get("expires_at")
-                    if not finite_timestamp(expires_at) or expires_at <= now:
-                        return False
-                if is_armed_christmas_dispatch(attempt):
-                    continue
-                return False
-            if (
-                attempt.get("destination") == "home_assistant"
-                and status in {"answered", "playback_started"}
-                and attempt.get("purpose") != "christmas_soundcheck"
-                and finished_game
-                and timestamps
-                and now - max(timestamps) > 600
-            ):
-                continue
-            if not timestamps:
-                return False
-            return False
-        return True
 
-    def _record_christmas_operation(self, failure=None):
-        try:
-            self.record_report(failure=failure)
-        except (OSError, RuntimeError, ValueError) as error:
-            LOGGER.error(
-                "Christmas owner-operation report could not be saved "
-                "error_type=%s; readiness and gameplay state were preserved.",
-                type(error).__name__,
-            )
 
-    def christmas_readiness(
-        self, adventure_id=None, revision=None, transport="home_assistant"
-    ):
-        transport = self._christmas_transport(
-            {"transport": transport}
-        )
-        gameplay_state = self.engine.load_state()
-        readiness = self._store().inspect_christmas_readiness(
-            adventure_id,
-            revision,
-            options=self.options,
-            gameplay_state=gameplay_state,
-            transport=transport,
-            mobile_transport_ready=(
-                self._home_assistant_christmas_transport_ready(
-                    gameplay_state=gameplay_state
-                )
-                if transport == "home_assistant"
-                else False
-            ),
-        )
-        return self._safe_christmas_readiness(readiness)
 
-    def publish_christmas_special(self, body):
-        adventure_id, revision = self._christmas_package_identity(body)
-        transport = self._christmas_transport(body)
-        if not isinstance(body, dict) or body.get("confirm") is not True:
-            raise MobileInterfaceError(
-                "explicit_publication_required",
-                "Confirm publication of the validated special package.",
-                status=409,
-                next_action="Use the themed confirmation dialog to publish explicitly.",
-            )
-        try:
-            gameplay_state = self.engine.load_state()
-            readiness = self._store().publish_christmas_special(
-                adventure_id,
-                revision,
-                confirm=True,
-                options=self.options,
-                gameplay_state=gameplay_state,
-                transport=transport,
-                mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready(
-                        gameplay_state=gameplay_state
-                    )
-                    if transport == "home_assistant"
-                    else False
-                ),
-            )
-        except prepared_adventures.PreparedAdventureError as error:
-            self._record_christmas_operation(error)
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            self._record_christmas_operation(error)
-            raise MobileInterfaceError(
-                "special_publication_failed",
-                "The special package could not be published safely.",
-                status=503,
-                next_action="Keep it disarmed, export a support report, and retry after resolving local storage or validation errors.",
-            ) from error
-        self._record_christmas_operation()
-        return {
-            "status": "published",
-            "readiness": self._safe_christmas_readiness(readiness),
-            "state": self.state(),
-        }
 
-    def start_published_christmas_direct(self, body):
-        if (
-            not isinstance(body, dict)
-            or set(body) - {"adventure_id", "revision"}
-            or not isinstance(body.get("adventure_id"), str)
-            or not ADVENTURE_ID_PATTERN.fullmatch(body["adventure_id"])
-            or (
-                body.get("revision") is not None
-                and (
-                    type(body["revision"]) is not int
-                    or body["revision"] < 1
-                )
-            )
-        ):
-            raise MobileInterfaceError(
-                "invalid_special_identity",
-                "Select a valid published Christmas special.",
-                next_action="Refresh Christmas Eve and select an explicitly published package.",
-            )
-        if self.options.get("silent_test_mode") is True:
-            raise MobileInterfaceError(
-                "silent_test_mode_active",
-                "Christmas gameplay is unavailable while Silent Test Mode is active.",
-                status=409,
-                next_action="Leave Silent Test Mode before starting a published Christmas special.",
-            )
 
-        adventure_id = body["adventure_id"]
-        revision = body.get("revision")
-        with self._silent_test_lock, self._lock:
-            try:
-                gameplay_state = self.engine.load_state()
-                if (
-                    isinstance(gameplay_state, dict)
-                    and gameplay_state.get("terminal_outcome")
-                    not in {"success", "failure"}
-                ):
-                    raise MobileInterfaceError(
-                        "active_adventure_conflict",
-                        "Another adventure is active or paused.",
-                        status=409,
-                        next_action="Resume or deliberately end the existing adventure before starting the published Christmas special.",
-                    )
 
-                store = self._store()
-                selection = store.published_christmas_selection(
-                    adventure_id, revision
-                )
-                revision = selection["revision"]
 
-                if self.delivery_journal:
-                    try:
-                        attempts = self.delivery_journal.all_attempts()
-                    except (
-                        DeliveryConflict,
-                        OSError,
-                        RuntimeError,
-                        ValueError,
-                    ) as error:
-                        raise MobileInterfaceError(
-                            "pending_delivery_check_failed",
-                            "An open visual delivery could not be checked safely.",
-                            status=503,
-                            next_action="Keep the existing game unchanged and export a support report before retrying.",
-                        ) from error
-                    for attempt in attempts:
-                        if (
-                            not isinstance(attempt, dict)
-                            or attempt.get("destination") != "home_assistant"
-                            or attempt.get("status")
-                            not in {"visual_pending", "answer_claimed"}
-                        ):
-                            continue
-                        job_id = attempt.get("job_id")
-                        attempt_id = attempt.get("attempt_id")
-                        if (
-                            not isinstance(job_id, str)
-                            or not re.fullmatch(r"\d{12}", job_id)
-                            or not isinstance(attempt_id, str)
-                            or not ACTION_ID_PATTERN.fullmatch(attempt_id)
-                        ):
-                            raise MobileInterfaceError(
-                                "pending_delivery_identity_invalid",
-                                "An open visual delivery has an invalid local identity.",
-                                status=503,
-                                next_action="Keep the existing game unchanged and export a support report.",
-                            )
-                        if attempt["status"] == "answer_claimed":
-                            released = self.delivery_journal.release_visual_delivery_claim(
-                                job_id, attempt_id
-                            )
-                            if released and released.get("status") == "expired":
-                                self._cancel_notification_expiry(
-                                    job_id, attempt_id
-                                )
-                                continue
-                            if not released or released.get("status") != "visual_pending":
-                                raise MobileInterfaceError(
-                                    "pending_delivery_cancel_failed",
-                                    "The open visual delivery could not be safely released for cancellation.",
-                                    status=409,
-                                    next_action="Refresh the player and resolve the existing delivery before starting another adventure.",
-                                )
-                        try:
-                            _, changed = (
-                                self.delivery_journal.cancel_visual_delivery(
-                                    job_id, attempt_id
-                                )
-                            )
-                        except DeliveryConflict as error:
-                            raise MobileInterfaceError(
-                                "pending_delivery_cancel_failed",
-                                "The open visual delivery could not be safely cancelled.",
-                                status=409,
-                                next_action="Refresh the player and resolve the existing delivery before starting another adventure.",
-                            ) from error
-                        if changed:
-                            self._cancel_notification_expiry(job_id, attempt_id)
 
-                action_id = uuid.uuid4().hex
-                output_path = os.path.join(
-                    self.engine.BASE_DIR, "mobile-delivery.wav"
-                )
-                started = self.engine.start_published_christmas_adventure(
-                    adventure_id,
-                    revision,
-                    output_wav=output_path,
-                    action_id=action_id,
-                    store=store,
-                )
-                if not started:
-                    raise MobileInterfaceError(
-                        "adventure_start_failed",
-                        "The published Christmas special could not start from its local recording.",
-                        status=503,
-                        next_action="Preserve the package and export a support report before retrying.",
-                    )
-                updated_state = self.engine.load_state()
-                if (
-                    not isinstance(updated_state, dict)
-                    or updated_state.get("prepared_adventure_id") != adventure_id
-                    or updated_state.get("prepared_revision") != revision
-                    or updated_state.get("active") is not True
-                ):
-                    raise MobileInterfaceError(
-                        "adventure_start_verification_failed",
-                        "The local engine did not confirm the requested Christmas adventure as active.",
-                        status=503,
-                        next_action="Do not retry automatically; refresh The Telephone and export a support report.",
-                    )
-                audio_url = self._action_audio_url(
-                    "start", updated_state, output_path
-                )
-                result = {
-                    "status": "started",
-                    "adventure_id": adventure_id,
-                    "revision": revision,
-                    "state": self.state(),
-                    "audio_url": audio_url,
-                    "message": "The published Christmas adventure is ready in The Telephone.",
-                }
-                self._record_christmas_operation()
-                return result
-            except MobileInterfaceError as error:
-                self._record_christmas_operation(error)
-                raise
-            except prepared_adventures.PreparedAdventureError as error:
-                self._record_christmas_operation(error)
-                raise
-            except (OSError, RuntimeError, ValueError) as error:
-                self._record_christmas_operation(error)
-                raise MobileInterfaceError(
-                    "christmas_direct_start_failed",
-                    "The published Christmas adventure could not be started safely.",
-                    status=503,
-                    next_action="Keep the package and existing game unchanged; export a support report before retrying.",
-                ) from error
 
-    def arm_christmas(self, body):
-        adventure_id, revision = self._christmas_package_identity(body)
-        transport = self._christmas_transport(body)
-        if not isinstance(body, dict) or body.get("confirm") is not True:
-            raise MobileInterfaceError(
-                "explicit_arming_required",
-                "Confirm arming the Christmas Eve special.",
-                status=409,
-                next_action="Use the themed confirmation dialog to arm explicitly.",
-            )
-        try:
-            gameplay_state = self.engine.load_state()
-            readiness = self._store().arm_christmas(
-                adventure_id,
-                revision,
-                confirm=True,
-                options=self.options,
-                gameplay_state=gameplay_state,
-                transport=transport,
-                mobile_transport_ready=(
-                    self._home_assistant_christmas_transport_ready(
-                        gameplay_state=gameplay_state
-                    )
-                    if transport == "home_assistant"
-                    else False
-                ),
-            )
-        except prepared_adventures.PreparedAdventureError as error:
-            self._record_christmas_operation(error)
-            raise
-        except (OSError, RuntimeError, ValueError) as error:
-            self._record_christmas_operation(error)
-            raise MobileInterfaceError(
-                "special_arming_failed",
-                "The special could not be armed safely.",
-                status=503,
-                next_action="Keep it disarmed, export a support report, and retry after resolving the local readiness-state error.",
-            ) from error
-        self._record_christmas_operation()
-        return {
-            "status": "armed",
-            "readiness": self._safe_christmas_readiness(readiness),
-            "state": self.state(),
-        }
-
-    def disarm_christmas(self, body):
-        if not isinstance(body, dict) or body.get("confirm") is not True:
-            raise MobileInterfaceError(
-                "explicit_disarm_required",
-                "Confirm disarming the Christmas Eve special.",
-                status=409,
-                next_action="Use the themed confirmation dialog to disarm explicitly.",
-            )
-        try:
-            result = self._store().disarm_christmas()
-        except (OSError, RuntimeError, ValueError) as error:
-            self._record_christmas_operation(error)
-            raise MobileInterfaceError(
-                "special_disarm_failed",
-                "The disarm state could not be saved.",
-                status=503,
-                next_action="Do not assume the special is disarmed. Keep scheduled delivery disabled and export a support report.",
-            ) from error
-        self._record_christmas_operation()
-        return {"status": "disarmed", "readiness": result, "state": self.state()}
-
-    def start_private_christmas_rehearsal(self, body):
-        adventure_id, revision = self._christmas_package_identity(body)
-        if not isinstance(body, dict):
-            raise MobileInterfaceError(
-                "invalid_rehearsal_request",
-                "The rehearsal request is invalid.",
-            )
-        transport = body.get("transport")
-        if transport not in {"home_assistant", "linphone", "physical_telephone"}:
-            raise MobileInterfaceError(
-                "invalid_rehearsal_transport",
-                "Choose one configured rehearsal transport.",
-                next_action="Select the Home Assistant player, configured Linphone extension, or enabled physical telephone.",
-            )
-        action_id = body.get("action_id")
-        if not isinstance(action_id, str) or not ACTION_ID_PATTERN.fullmatch(action_id):
-            raise MobileInterfaceError(
-                "invalid_action_id",
-                "The rehearsal action identity is invalid.",
-                next_action="Refresh the interface and start the rehearsal once.",
-            )
-        if self.options.get("silent_test_mode") is True:
-            raise MobileInterfaceError(
-                "silent_test_mode_active",
-                "Special-event rehearsal is unavailable while Silent Test Mode is active.",
-                status=409,
-                next_action="Leave Silent Test Mode before starting a private rehearsal.",
-            )
-        if transport != "home_assistant":
-            try:
-                result = self._initiate_telephone_delivery(
-                    {
-                        **body,
-                        "action": "start",
-                        "destination": transport,
-                    },
-                    private_rehearsal=True,
-                )
-            except (
-                MobileInterfaceError,
-                prepared_adventures.PreparedAdventureError,
-            ) as error:
-                self._record_christmas_operation(error)
-                raise
-            self._record_christmas_operation()
-            return result
-
-        with self._silent_test_lock, self._lock:
-            state = self.engine.load_state()
-            self._require_state_version(state, body.get("state_version"))
-            self._check_transport(state)
-            output_path = os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
-            try:
-                self.engine.start_private_christmas_rehearsal(
-                    adventure_id,
-                    revision,
-                    output_wav=output_path,
-                    action_id=action_id,
-                )
-            except prepared_adventures.PreparedAdventureError as error:
-                self._record_christmas_operation(error)
-                raise
-            except (OSError, RuntimeError, ValueError) as error:
-                self._record_christmas_operation(error)
-                raise MobileInterfaceError(
-                    "private_rehearsal_failed",
-                    "The local private rehearsal could not be started safely.",
-                    status=503,
-                    next_action="No provider fallback was attempted. Preserve the package and export a support report.",
-                ) from error
-            updated_state = self.engine.load_state()
-            audio_url = self._action_audio_url("start", updated_state, output_path)
-            self._record_christmas_operation()
-            return {
-                "status": "started",
-                "state": self.state(),
-                "audio_url": audio_url,
-                "message": "Private rehearsal started from the pinned local package.",
-            }
-
-    def start_christmas_soundcheck(self, body):
-        context = body if isinstance(body, dict) else {}
-        adventure_id = context.get("adventure_id")
-        revision = context.get("revision")
-        transport = context.get("transport")
-        try:
-            return self._start_christmas_soundcheck(body)
-        except (
-            MobileInterfaceError,
-            prepared_adventures.PreparedAdventureError,
-            OSError,
-            RuntimeError,
-            ValueError,
-        ) as error:
-            self._record_christmas_soundcheck_report(
-                (
-                    "uncertain"
-                    if getattr(error, "code", None)
-                    == "soundcheck_dispatch_uncertain"
-                    else "failed"
-                ),
-                adventure_id=adventure_id,
-                revision=revision,
-                transport=transport,
-                failure=error,
-            )
-            raise
-
-    def _start_christmas_soundcheck(self, body):
-        adventure_id, revision = self._christmas_package_identity(body)
-        transport = body.get("transport")
-        if transport not in {"home_assistant", "linphone", "physical_telephone"}:
-            raise MobileInterfaceError(
-                "invalid_soundcheck_transport",
-                "Choose one configured soundcheck transport.",
-            )
-        action_id = body.get("action_id")
-        if not isinstance(action_id, str) or not ACTION_ID_PATTERN.fullmatch(action_id):
-            raise MobileInterfaceError(
-                "invalid_action_id",
-                "The soundcheck action identity is invalid.",
-                next_action="Refresh the interface and start the soundcheck once.",
-            )
-        if self.options.get("silent_test_mode") is True:
-            raise MobileInterfaceError(
-                "silent_test_mode_active",
-                "The soundcheck is unavailable while Silent Test Mode is active.",
-                status=409,
-                next_action="Leave Silent Test Mode before testing a special-event transport.",
-            )
-        if not self.delivery_journal:
-            raise MobileInterfaceError(
-                "soundcheck_delivery_unavailable",
-                "The protected delivery journal is unavailable.",
-                status=503,
-                next_action="Keep the special disarmed and restore delivery storage before soundchecking.",
-            )
-
-        with self._silent_test_lock, self._lock:
-            state = self.engine.load_state()
-            self._require_state_version(state, body.get("state_version"))
-            if (
-                isinstance(state, dict)
-                and state.get("terminal_outcome") not in {"success", "failure"}
-            ):
-                raise MobileInterfaceError(
-                    "active_adventure_conflict",
-                    "Soundcheck requires no active or paused adventure.",
-                    status=409,
-                    next_action="Finish or explicitly end the current adventure before soundchecking.",
-                )
-            for attempt in self.delivery_journal.all_attempts():
-                if attempt.get("status") not in TERMINAL_STATES:
-                    raise MobileInterfaceError(
-                        "delivery_in_flight",
-                        "Soundcheck cannot start while another delivery is in progress.",
-                        status=409,
-                        next_action="Wait for or safely resolve the current delivery before soundchecking.",
-                        details={"delivery": self._safe_delivery(attempt)},
-                    )
-
-            identity = self.engine.christmas_soundcheck_identity(
-                adventure_id, revision
-            )
-
-            destination_settings = self._destination_settings()[transport]
-            if transport != "home_assistant" and (
-                not destination_settings["enabled"]
-                or self.delivery_dispatcher is None
-            ):
-                error = MobileInterfaceError(
-                    "soundcheck_transport_unavailable",
-                    "The selected telephone endpoint is not enabled for dashboard delivery.",
-                    status=409,
-                    next_action="Use the Home Assistant player or complete the endpoint preflight.",
-                    details={"destination": destination_settings},
-                )
-                raise error
-
-            existing = next(
-                (
-                    attempt
-                    for attempt in self.delivery_journal.all_attempts()
-                    if attempt.get("request_id") == action_id
-                ),
-                None,
-            )
-            if existing is not None:
-                raise MobileInterfaceError(
-                    "duplicate_soundcheck_action",
-                    "This soundcheck action was already submitted and will not be replayed.",
-                    status=409,
-                    next_action="Refresh Christmas readiness and begin a new soundcheck explicitly.",
-                    details={"delivery": self._safe_delivery(existing)},
-                )
-
-            job_id = None
-            attempt_id = None
-            transition_id = None
-            created = None
-            for _ in range(5):
-                job_id = f"{secrets.randbelow(10**12):012d}"
-                attempt_id = uuid.uuid4().hex
-                transition_id = uuid.uuid4().hex
-                try:
-                    created, is_created = self.delivery_journal.create(
-                        job_id,
-                        attempt_id,
-                        initiation_type="dashboard_originated",
-                        destination=transport,
-                        destination_extension=(
-                            self.options.get(
-                                "physical_telephone_extension", "8000"
-                            )
-                            if transport == "physical_telephone"
-                            else self.options.get("linphone_extension", "")
-                            if transport == "linphone"
-                            else None
-                        ),
-                        request_id=action_id,
-                        adventure_id=adventure_id,
-                        revision=revision,
-                        transaction_id=transition_id,
-                        purpose="christmas_soundcheck",
-                        soundcheck_content_sha256=identity["content_sha256"],
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    raise MobileInterfaceError(
-                        "soundcheck_reservation_failed",
-                        "The soundcheck could not be saved in the protected delivery journal.",
-                        status=503,
-                        next_action="No sound was sent. Export a support report before starting one new attempt.",
-                    ) from error
-                if is_created:
-                    break
-            else:
-                raise MobileInterfaceError(
-                    "soundcheck_id_collision",
-                    "A unique soundcheck identity could not be allocated.",
-                    status=503,
-                    next_action="No sound was sent. Refresh and retry once.",
-                )
-
-            audio_path = None
-            handoff_started = False
-            try:
-                audio = prepared_fixture.operator_soundcheck_wav(8000)
-                if transport == "home_assistant":
-                    audio_path = os.path.join(
-                        self.engine.BASE_DIR,
-                        f"christmas-soundcheck-{action_id}.wav",
-                    )
-                    prepared_adventures._write_atomic(
-                        Path(audio_path), audio
-                    )
-                    if not self.engine._validate_asterisk_wav(audio_path):
-                        raise OSError("Generated soundcheck WAV failed validation.")
-                else:
-                    audio_path = self._install_soundcheck_audio(job_id, audio)
-                prepared = self.delivery_journal.prepare_audio(
-                    job_id,
-                    attempt_id,
-                    {
-                        "transition_id": transition_id,
-                        "action": "soundcheck",
-                        "case_id": None,
-                    },
-                    "technical_notification",
-                    False,
-                )
-                if transport == "home_assistant":
-                    self.delivery_journal.begin_soundcheck_playback(
-                        job_id, attempt_id
-                    )
-                    audio_url = self._register_soundcheck_audio(
-                        audio_path,
-                        job_id,
-                        attempt_id,
-                        transition_id,
-                        identity,
-                    )
-                    result = {
-                        "status": "started",
-                        "transport": transport,
-                        "soundcheck_id": job_id,
-                        "audio_url": f"api/boomyers/audio/{audio_url}",
-                        "message": "A generic local operator soundcheck is ready in this Home Assistant player.",
-                    }
-                else:
-                    ready = self.delivery_journal.begin_webhook_dispatch(
-                        job_id, attempt_id
-                    )
-                    handoff_started = True
-                    try:
-                        self.delivery_dispatcher(ready)
-                    except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-                        raise MobileInterfaceError(
-                            "soundcheck_dispatch_uncertain",
-                            "The soundcheck was saved, but telephone handoff acceptance is uncertain.",
-                            status=503,
-                            next_action="Do not redial automatically. Check the delivery status and export a support report.",
-                        ) from error
-                    result = {
-                        "status": "requested",
-                        "transport": transport,
-                        "soundcheck_id": job_id,
-                        "delivery": self._safe_delivery(
-                            self.delivery_journal.get(job_id) or prepared
-                        ),
-                        "message": "A generic local operator soundcheck was requested; endpoint reachability is not confirmed.",
-                    }
-            except MobileInterfaceError as error:
-                if not handoff_started:
-                    self.delivery_journal.fail_audio_preparation(job_id)
-                raise
-            except (
-                DeliveryConflict,
-                OSError,
-                RuntimeError,
-                ValueError,
-                prepared_adventures.PreparedAdventureError,
-            ) as error:
-                self.delivery_journal.fail_audio_preparation(job_id)
-                raise MobileInterfaceError(
-                    "soundcheck_preparation_failed",
-                    "The generic operator soundcheck could not be prepared safely.",
-                    status=503,
-                    next_action="The Christmas package was not read or played. Export a support report before trying again.",
-                ) from error
-            self._record_christmas_soundcheck_report(
-                result["status"],
-                adventure_id=adventure_id,
-                revision=revision,
-                transport=transport,
-                attempt=self.delivery_journal.get(job_id),
-            )
-            return result
-
-    def _install_soundcheck_audio(self, job_id, content):
-        media_directory = Path(self.engine.MEDIA_DIR)
-        media_directory.mkdir(parents=True, exist_ok=True)
-        target = media_directory / f"{job_id}.wav"
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=media_directory,
-                prefix=f".{job_id}-",
-                suffix=".tmp",
-                delete=False,
-            ) as output:
-                temporary = Path(output.name)
-                output.write(content)
-                output.flush()
-                os.fsync(output.fileno())
-            if not self.engine._validate_asterisk_wav(os.fspath(temporary)):
-                raise OSError("Generated telephone soundcheck WAV failed validation.")
-            os.replace(temporary, target)
-            temporary = None
-            if not self.engine._validate_asterisk_wav(os.fspath(target)):
-                raise OSError("Installed telephone soundcheck WAV failed validation.")
-            return os.fspath(target)
-        finally:
-            if temporary and temporary.exists():
-                temporary.unlink()
-
-    def _register_soundcheck_audio(
-        self, path, job_id, attempt_id, transition_id, identity
-    ):
-        if not self.engine._validate_asterisk_wav(path):
-            raise OSError("Soundcheck audio failed validation before playback.")
-        token = uuid.uuid4().hex
-        now = time.time()
-        self._audio_tokens = {
-            key: value
-            for key, value in self._audio_tokens.items()
-            if value["expires_at"] > now
-        }
-        self._audio_tokens[token] = {
-            "path": os.path.abspath(path),
-            "purpose": "christmas_soundcheck",
-            "adventure_id": identity["adventure_id"],
-            "revision": identity["revision"],
-            "content_sha256": identity["content_sha256"],
-            "delivery_id": job_id,
-            "delivery_attempt_id": attempt_id,
-            "delivery_transition_id": transition_id,
-            "expires_at": now + 300,
-        }
-        while len(self._audio_tokens) > MAX_MOBILE_AUDIO_TOKENS:
-            oldest = min(
-                self._audio_tokens,
-                key=lambda key: self._audio_tokens[key]["expires_at"],
-            )
-            self._audio_tokens.pop(oldest, None)
-        return token
-
-    def complete_christmas_soundcheck_delivery(self, attempt):
-        if (
-            not isinstance(attempt, dict)
-            or attempt.get("purpose") != "christmas_soundcheck"
-            or attempt.get("status") != "playback_completed"
-        ):
-            error = MobileInterfaceError(
-                "soundcheck_completion_unverified",
-                "The soundcheck playback completion could not be verified.",
-                status=409,
-                next_action="Keep Christmas readiness disarmed and review the delivery report.",
-            )
-            self._record_christmas_soundcheck_report(
-                "failed",
-                adventure_id=attempt.get("adventure_id") if isinstance(attempt, dict) else None,
-                revision=attempt.get("revision") if isinstance(attempt, dict) else None,
-                transport=attempt.get("destination") if isinstance(attempt, dict) else None,
-                attempt=attempt,
-                failure=error,
-            )
-            raise error
-        try:
-            result = self.engine.mark_christmas_soundcheck_complete(
-                attempt.get("adventure_id"),
-                attempt.get("revision"),
-                attempt.get("soundcheck_content_sha256"),
-            )
-        except (prepared_adventures.PreparedAdventureError, OSError, RuntimeError, ValueError) as error:
-            self._record_christmas_soundcheck_report(
-                "failed",
-                adventure_id=attempt.get("adventure_id"),
-                revision=attempt.get("revision"),
-                transport=attempt.get("destination"),
-                attempt=attempt,
-                failure=error,
-            )
-            raise MobileInterfaceError(
-                "soundcheck_readiness_not_saved",
-                "Soundcheck completed, but readiness could not be saved for the selected revision.",
-                status=503,
-                next_action="The delivery remains recorded. Refresh readiness, verify the revision, and soundcheck again.",
-            ) from error
-        self._record_christmas_soundcheck_report(
-            "completed",
-            adventure_id=attempt.get("adventure_id"),
-            revision=attempt.get("revision"),
-            transport=attempt.get("destination"),
-            attempt=attempt,
-        )
-        return result
-
-    def record_christmas_soundcheck_delivery_outcome(self, attempt):
-        if (
-            isinstance(attempt, dict)
-            and attempt.get("status") == "playback_completed"
-        ):
-            return self.complete_christmas_soundcheck_delivery(attempt)
-        status = (
-            attempt.get("status", "unknown")
-            if isinstance(attempt, dict)
-            else "unknown"
-        )
-        self._record_christmas_soundcheck_report(
-            status,
-            adventure_id=attempt.get("adventure_id") if isinstance(attempt, dict) else None,
-            revision=attempt.get("revision") if isinstance(attempt, dict) else None,
-            transport=attempt.get("destination") if isinstance(attempt, dict) else None,
-            attempt=attempt,
-            failure=MobileInterfaceError(
-                "soundcheck_delivery_incomplete",
-                "The generic operator soundcheck did not complete.",
-                status=409,
-                next_action=(
-                    f"Review delivery status {status}, then refresh readiness and "
-                    "explicitly start a new soundcheck if appropriate."
-                ),
-            ),
-        )
-        return {"status": status}
 
     def initiate_telephone_delivery(self, body):
         with self._silent_test_lock:
             return self._initiate_telephone_delivery(body)
 
-    def _initiate_telephone_delivery(self, body, *, private_rehearsal=False):
+    def _initiate_telephone_delivery(self, body):
         if not isinstance(body, dict) or not self.delivery_journal:
             raise MobileInterfaceError(
                 "delivery_unavailable",
@@ -5328,22 +2329,7 @@ class BooMyersApplication:
                             status=409,
                             next_action="The adventure remains paused and recoverable in the existing player.",
                         ) from error
-            if private_rehearsal:
-                self._require_state_version(
-                    before_state, body.get("state_version")
-                )
-                self._check_transport(before_state)
-                self.engine.start_private_christmas_rehearsal(
-                    body.get("adventure_id"),
-                    body.get("revision"),
-                    output_wav=os.path.join(
-                        self.engine.BASE_DIR, "mobile-delivery.wav"
-                    ),
-                    action_id=action_id,
-                )
-                result = {"status": "started"}
-            else:
-                result = self.act(action_body)
+            result = self.act(action_body)
             state = self.engine.load_state()
             if not isinstance(state, dict) or state.get("game_mode") != "prepared":
                 raise MobileInterfaceError(
@@ -5459,29 +2445,6 @@ class BooMyersApplication:
                 "This telephone delivery is no longer current.",
                 status=409,
             )
-        if attempt.get("purpose") == "christmas_soundcheck":
-            try:
-                updated, changed = self.delivery_journal.cancel_dashboard(
-                    job_id, attempt_id, attempt.get("transition_id")
-                )
-            except DeliveryConflict as error:
-                raise MobileInterfaceError(
-                    "soundcheck_cannot_be_cancelled",
-                    "The soundcheck has advanced beyond its safe cancellation point.",
-                    status=409,
-                    next_action="Wait for the endpoint callback to reach a terminal status; do not redial.",
-                ) from error
-            self.record_christmas_soundcheck_delivery_outcome(updated)
-            return {
-                "status": updated["status"],
-                "changed": changed,
-                "delivery": self._safe_delivery(updated),
-                "message": (
-                    "Soundcheck was cancelled before playback."
-                    if not updated.get("call_may_still_ring")
-                    else "Soundcheck playback was cancelled, but an already-originated call may still ring."
-                ),
-            }
         try:
             updated, changed = self.delivery_journal.cancel_dashboard(
                 job_id, attempt_id, attempt.get("transition_id")
@@ -5536,29 +2499,9 @@ class BooMyersApplication:
                 "This delivery is no longer available.",
                 status=404,
             )
-        if attempt.get("purpose") == "christmas_soundcheck":
-            previous_status = attempt.get("status")
-            attempt = self.delivery_journal.expire_soundcheck(
-                job_id, attempt_id
-            ) or attempt
-            if (
-                attempt.get("status") == "expired"
-                and previous_status != "expired"
-            ):
-                self.record_christmas_soundcheck_delivery_outcome(attempt)
-        elif attempt.get("purpose") == "special_ring_test":
-            with self._silent_test_lock:
-                previous_status = attempt.get("status")
-                attempt = self.delivery_journal.expire_visual_delivery(
-                    job_id, attempt_id
-                ) or attempt
-                if attempt.get("status") == "expired" and previous_status != "expired":
-                    self._cancel_notification_expiry(job_id, attempt_id)
-                    self._clear_mobile_notification(attempt)
-        else:
-            attempt = self.delivery_journal.expire_visual_delivery(
-                job_id, attempt_id
-            ) or attempt
+        attempt = self.delivery_journal.expire_visual_delivery(
+            job_id, attempt_id
+        ) or attempt
         safe = self._safe_delivery(attempt)
         safe["events"] = [
             {
@@ -5575,14 +2518,6 @@ class BooMyersApplication:
             if attempt.get("status") in SAFE_DELIVERY_FAILURES
             else None
         )
-        if attempt.get("purpose") == "christmas_soundcheck":
-            return {
-                "delivery": safe,
-                "availability": self._destination_settings().get(
-                    attempt.get("destination"), {}
-                ).get("availability", "unknown"),
-                "soundcheck": True,
-            }
         return {
             "delivery": safe,
             "availability": self._destination_settings().get(
@@ -5878,17 +2813,6 @@ class BooMyersApplication:
             f"Local playback readiness: {state_info.get('local_playback', 'unknown')}",
             f"Transport state: {state_info.get('transport', 'unknown')}",
         ]
-        christmas_readiness = state_info.get("christmas_readiness", {})
-        christmas_checks = christmas_readiness.get("checks", {})
-        lines.append("Christmas Eve readiness booleans:")
-        for check_id in prepared_adventures.CHRISTMAS_CHECK_IDS:
-            lines.append(
-                f"  {check_id}: "
-                f"{christmas_checks.get(check_id) is True if isinstance(christmas_checks, dict) else False}"
-            )
-        lines.append(
-            f"  armed: {christmas_readiness.get('armed') is True}"
-        )
         for destination_name, destination in state_info[
             "delivery_destinations"
         ].items():
@@ -6059,8 +2983,7 @@ class BooMyersApplication:
             "Playback events are transport acknowledgements, not proof of human listening."
         )
         lines.append(
-            "Answers, future scenes, hidden story data, credentials, private profile data, "
-            "and protected special-event content are excluded."
+            "Answers, future scenes, hidden story data, credentials, and private profile data are excluded."
         )
         lines.append("")
         return "\n".join(lines)
