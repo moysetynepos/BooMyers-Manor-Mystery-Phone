@@ -293,6 +293,163 @@ class StorageManagementTests(unittest.TestCase):
         for path, content in preserved.items():
             self.assertEqual(path.read_bytes(), content)
 
+    def test_legacy_registry_upgrade_prunes_masters_and_keeps_source_reimport_idempotent(self):
+        package = self._package(
+            "legacy-registry-source.zip",
+            "storage-legacy-registry",
+        )
+        self.store.import_packages([package])
+        playable, _master = self._add_installed_master(
+            "storage-legacy-registry"
+        )
+        archive_file = self.root / "audio_library" / "recordings" / "legacy.wav"
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"sound archive")
+        history = self.root / "adventure_history_ledger.json"
+        self.assertTrue(history.is_file())
+        preserved = {
+            playable: playable.read_bytes(),
+            archive_file: archive_file.read_bytes(),
+            history: history.read_bytes(),
+        }
+
+        registry = json.loads(self.store.registry_path.read_text("utf-8"))
+        revision_info = registry["adventures"]["storage-legacy-registry"][
+            "revisions"
+        ]["1"]
+        legacy_revision_fields = {
+            "content_sha256",
+            "file_hashes",
+            "validation_status",
+            "publication_status",
+            "imported_at",
+            "required_event_count",
+            "enabled",
+        }
+        registry["adventures"]["storage-legacy-registry"]["revisions"]["1"] = {
+            key: value
+            for key, value in revision_info.items()
+            if key in legacy_revision_fields
+        }
+        self.assertEqual(
+            set(
+                registry["adventures"]["storage-legacy-registry"]["revisions"][
+                    "1"
+                ]
+            ),
+            legacy_revision_fields,
+        )
+        self.store.registry_path.write_text(
+            json.dumps(registry, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        old_manifest_bytes = (
+            self.store.root
+            / "storage-legacy-registry"
+            / "revisions"
+            / "1"
+            / "manifest.json"
+        ).read_bytes()
+
+        self.assertIsInstance(self.store.public_adventures(), list)
+        self.assertTrue(
+            self.store.resolve_event(
+                "storage-legacy-registry",
+                1,
+                "opening",
+            ).is_file()
+        )
+
+        before = self.manager.breakdown()
+        expected = before["cleanup_actions"]["unused_masters"][
+            "reclaimable_bytes"
+        ]
+        self.assertGreater(expected, 0)
+        self.assertEqual(
+            before["cleanup_actions"]["unused_masters"]["reclaimable_bytes"],
+            _master.stat().st_size,
+        )
+
+        result = self.manager.cleanup("unused_masters", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["bytes_reclaimed"], expected)
+        revision_root = (
+            self.store.root
+            / "storage-legacy-registry"
+            / "revisions"
+            / "1"
+        )
+        self.assertFalse((revision_root / "masters").exists())
+        self.assertEqual(
+            json.loads((revision_root / "adventure.json").read_text("utf-8"))[
+                "original_masters"
+            ],
+            [],
+        )
+        updated_manifest = json.loads(
+            (revision_root / "manifest.json").read_text("utf-8")
+        )
+        self.assertNotIn("masters/original.wav", updated_manifest["files"])
+        upgraded_revision_info = self.store._read_registry()["adventures"][
+            "storage-legacy-registry"
+        ]["revisions"]["1"]
+        self.assertEqual(
+            upgraded_revision_info["source_manifest_sha256"],
+            hashlib.sha256(old_manifest_bytes).hexdigest(),
+        )
+        self.assertEqual(
+            upgraded_revision_info["installed_manifest_sha256"],
+            hashlib.sha256(
+                (revision_root / "manifest.json").read_bytes()
+            ).hexdigest(),
+        )
+        self.store._verify_installed_files(
+            revision_root,
+            upgraded_revision_info["file_hashes"],
+            "storage-legacy-registry",
+            1,
+        )
+        self.assertEqual(
+            self.store.resolve_event(
+                "storage-legacy-registry",
+                1,
+                "opening",
+            ).read_bytes(),
+            preserved[playable],
+        )
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        reimported = self.store.import_packages([package])[0]
+        self.assertEqual(
+            reimported["import_operation_status"],
+            "already_available",
+        )
+
+    def test_preparation_progress_reports_do_not_block_job_snapshots(self):
+        report_path = self.producer.jobs_root / "123456789012.json"
+        report_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "job_id": "123456789012",
+                "status": "in_progress",
+                "stage": "queued",
+                "elapsed_seconds": 0.0,
+                "deadline_seconds": 1800,
+                "updated_at": "2026-12-25T00:00:00+00:00",
+            }),
+            encoding="utf-8",
+        )
+
+        report = self.manager.breakdown()
+
+        self.assertIn("cleanup_actions", report)
+        report_path.write_text('{"schema_version": 1}', encoding="utf-8")
+        with self.assertRaises(storage_management.StorageManagementError) as error:
+            self.manager.breakdown()
+        self.assertEqual(error.exception.code, "job_metadata_unavailable")
+
     def test_imported_zip_cleanup_keeps_unimported_and_paused_job_packages(self):
         package = self._package("source-imported.zip", "storage-package")
         self.store.import_packages([package])

@@ -2315,12 +2315,16 @@ class PreparedAdventureStore:
             "enabled", "active_revision", "played_at", "played_revisions",
             "revisions",
         }
-        revision_fields = {
+        required_revision_fields = {
             "content_sha256", "file_hashes", "validation_status",
             "publication_status", "imported_at", "required_event_count",
-            "enabled", "source_manifest_sha256",
+            "enabled",
+        }
+        optional_revision_fields = {
+            "source_manifest_sha256",
             "installed_manifest_sha256",
         }
+        revision_fields = required_revision_fields | optional_revision_fields
         registry = {
             "version": registry["version"],
             "adventures": {
@@ -2402,7 +2406,7 @@ class PreparedAdventureStore:
                     or str(int(key)) != key
                     or int(key) < 1
                     or not isinstance(info, dict)
-                    or not revision_fields.issubset(info)
+                    or not required_revision_fields.issubset(info)
                     or not isinstance(info.get("content_sha256"), str)
                     or not SHA256_PATTERN.fullmatch(info["content_sha256"])
                     or any(
@@ -2876,6 +2880,10 @@ class PreparedAdventureStore:
                         revision_info["file_hashes"] = new_file_hashes
                         revision_info["installed_manifest_sha256"] = (
                             new_file_hashes["manifest.json"]
+                        )
+                        revision_info.setdefault(
+                            "source_manifest_sha256",
+                            hashlib.sha256(old_manifest_bytes).hexdigest(),
                         )
                         metadata_updated = True
                         self._write_registry(registry)

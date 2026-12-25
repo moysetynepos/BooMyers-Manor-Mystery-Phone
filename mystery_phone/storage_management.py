@@ -114,12 +114,21 @@ class StorageManager:
                             if identity in seen:
                                 continue
                             seen.add(identity)
-                            if (
-                                not JOB_ID_PATTERN.fullmatch(path.stem)
-                                or path.is_symlink()
-                            ):
+                            if path.is_symlink():
                                 raise ValueError("unsafe production job metadata path")
                             job = _strict_json(path.read_text(encoding="utf-8"))
+                            if not JOB_ID_PATTERN.fullmatch(path.stem):
+                                if (
+                                    kind == "story"
+                                    and path.parent.name == "preparation-progress"
+                                    and self._is_preparation_progress_snapshot(
+                                        path, job
+                                    )
+                                ):
+                                    continue
+                                raise ValueError(
+                                    "unsafe production job metadata path"
+                                )
                             job_id = (
                                 job.get("job_id", job.get("audition_id"))
                                 if isinstance(job, dict)
@@ -195,6 +204,28 @@ class StorageManager:
                 ),
             ) from error
         return records
+
+    @staticmethod
+    def _is_preparation_progress_snapshot(path, snapshot):
+        if not isinstance(snapshot, dict):
+            return False
+        job_id = snapshot.get("job_id")
+        if (
+            type(snapshot.get("schema_version")) is not int
+            or snapshot["schema_version"] != 1
+            or not isinstance(job_id, str)
+            or not job_id
+            or re.sub(r"[^A-Za-z0-9._-]", "_", job_id)[:100] != path.stem
+            or not isinstance(snapshot.get("status"), str)
+            or not snapshot["status"]
+            or not isinstance(snapshot.get("stage"), str)
+            or not snapshot["stage"]
+            or type(snapshot.get("deadline_seconds")) is not int
+            or type(snapshot.get("elapsed_seconds")) not in {int, float}
+            or not isinstance(snapshot.get("updated_at"), str)
+        ):
+            return False
+        return True
 
     def _walk_files(self):
         try:
