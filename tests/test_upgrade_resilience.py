@@ -57,6 +57,8 @@ class UpgradeResilienceTests(unittest.TestCase):
             )
             for path in retired_delivery_files:
                 path.write_text("{}", encoding="utf-8")
+            emblem_path = root / "boomyers-emblem.png"
+            emblem_path.write_bytes(b"retired emblem")
 
             store = SimpleNamespace(registry_path=root / "missing-registry.json")
             engine_stub = SimpleNamespace(
@@ -83,6 +85,7 @@ class UpgradeResilienceTests(unittest.TestCase):
                     ),
                     patch.object(server, "engine", None),
                     patch.object(server, "OPTIONS", {}),
+                    patch.object(server, "RETIRED_SPECIAL_EMBLEM_PATH", emblem_path),
                 ):
                     server.configure(str(options_path))
                     self.assertFalse({
@@ -95,8 +98,13 @@ class UpgradeResilienceTests(unittest.TestCase):
                         "dashboard_telephone_delivery_enabled",
                         "guest_lock_owner_pin",
                     } & server.OPTIONS.keys())
-                    for name, expected in original_state.items():
-                        self.assertEqual((data_root / name).read_bytes(), expected)
+                    self.assertEqual(
+                        (data_root / "case_state.json").read_bytes(),
+                        original_state["case_state.json"],
+                    )
+                    for name in set(state_files) - {"case_state.json"}:
+                        self.assertFalse((data_root / name).exists())
+                    self.assertFalse(emblem_path.exists())
                     for path in retired_delivery_files:
                         self.assertFalse(path.exists())
             finally:

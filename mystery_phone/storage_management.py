@@ -1248,7 +1248,7 @@ class StorageManager:
                 continue
             try:
                 plan = _strict_json(plan_path.read_text(encoding="utf-8"))
-                if not isinstance(plan, dict) or plan.get("plan_hash") != plan_hash:
+                if not batch_producer._plan_descriptor_matches_hash(plan, plan_hash):
                     continue
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
                 LOGGER.warning(

@@ -13,6 +13,7 @@ import threading
 
 OPTIONS_PATH = "/data/options.json"
 AUDIO_LIBRARY_INGRESS_PORT = 8766
+RETIRED_SPECIAL_EMBLEM_PATH = Path("/config/www/boomyers-emblem.png")
 LOG = logging.getLogger("boomyers_mystery_phone")
 SILENT_TEST_LOCK = threading.RLock()
 RETIRED_OPTION_KEYS = {
@@ -185,7 +186,37 @@ def configure(options_path=OPTIONS_PATH):
 
 
 def _cleanup_retired_special_state(engine_module):
-    """Remove only a persisted legacy special-call game, never ordinary play."""
+    """Remove obsolete special-call artifacts without deleting library games."""
+    base_dir_value = getattr(engine_module, "BASE_DIR", None)
+    base_dir = None
+    if (
+        isinstance(base_dir_value, (str, os.PathLike))
+        and str(base_dir_value)
+    ):
+        base_dir = Path(base_dir_value)
+        if base_dir.is_absolute():
+            for name in (
+                "special_event_lock.json",
+                "christmas_readiness.json",
+                "christmas_prepared.json",
+                "christmas_status.json",
+            ):
+                try:
+                    (base_dir / name).unlink(missing_ok=True)
+                except OSError as error:
+                    LOG.warning(
+                        "Retired special artifact %s could not be removed (%s).",
+                        name,
+                        type(error).__name__,
+                    )
+    try:
+        RETIRED_SPECIAL_EMBLEM_PATH.unlink(missing_ok=True)
+    except OSError as error:
+        LOG.warning(
+            "Retired special emblem could not be removed (%s).",
+            type(error).__name__,
+        )
+
     try:
         state = engine_module.load_state()
     except (OSError, RuntimeError, ValueError) as error:
@@ -197,45 +228,28 @@ def _cleanup_retired_special_state(engine_module):
         return
     if not isinstance(state, dict):
         return
-    case = state.get("case")
-    is_retired_special = (
-        state.get("event_kind") == "special"
-        or state.get("game_mode") == "special_call"
-        or (
-            isinstance(case, dict)
-            and case.get("event_kind") == "special"
-        )
+    is_obsolete_special_session = (
+        state.get("game_mode") == "christmas"
+        or state.get("special_event_session") is True
+        or state.get("private_rehearsal") is True
+        or "chained_next_adventure" in state
+        or "chained_handoff_from" in state
     )
-    if (
-        not is_retired_special
-        and state.get("game_mode") == "prepared"
-        and isinstance(state.get("prepared_adventure_id"), str)
-    ):
-        store_factory = getattr(engine_module, "_prepared_store", None)
-        try:
-            store = store_factory() if callable(store_factory) else None
-            lookup = getattr(store, "public_adventure", None)
-            if callable(lookup):
-                adventure = lookup(
-                    state["prepared_adventure_id"],
-                    state.get("prepared_revision"),
-                    allow_pinned=True,
-                )
-                is_retired_special = (
-                    isinstance(adventure, dict)
-                    and adventure.get("event_kind") == "special"
-                )
-        except (OSError, RuntimeError, TypeError, ValueError) as error:
-            LOG.warning(
-                "Retired special-state cleanup skipped because the pinned "
-                "adventure could not be verified (%s).",
-                type(error).__name__,
-            )
-            return
-    if not is_retired_special:
+    if not is_obsolete_special_session:
         return
-    state_path = Path(getattr(engine_module, "STATE_FILE", ""))
-    base_dir = Path(getattr(engine_module, "BASE_DIR", ""))
+    state_path_value = getattr(engine_module, "STATE_FILE", None)
+    if (
+        base_dir is None
+        or not base_dir.is_absolute()
+        or not isinstance(state_path_value, (str, os.PathLike))
+        or not str(state_path_value)
+    ):
+        LOG.warning(
+            "Retired special-state cleanup skipped because the saved-state "
+            "path is outside the add-on data directory."
+        )
+        return
+    state_path = Path(state_path_value)
     if not state_path.is_absolute() or state_path.parent != base_dir:
         LOG.warning(
             "Retired special-state cleanup skipped because the saved-state "

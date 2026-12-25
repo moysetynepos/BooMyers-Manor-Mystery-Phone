@@ -1610,6 +1610,40 @@ class StorageManagementTests(unittest.TestCase):
         self.assertFalse(plan_path.exists())
         self.assertFalse((producer.jobs_root / f"{job_id}.json").exists())
 
+    def test_cancelled_cleanup_reclaims_legacy_plan_without_embedded_hash(self):
+        library, producer, plan, plan_path = self._create_real_plan_producer()
+        descriptor = json.loads(plan_path.read_text(encoding="utf-8"))
+        legacy_plan = {
+            key: value
+            for key, value in descriptor.items()
+            if key != "plan_hash"
+        }
+        plan_path.write_bytes(batch_producer._canonical_json(legacy_plan))
+        job_id = "6" * 32
+        producer._save_job({
+            "job_id": job_id,
+            "status": "cancelled",
+            "dismissed_by_owner": True,
+            "plan_hash": plan["plan_hash"],
+            "items": {},
+        })
+        manager = storage_management.StorageManager(
+            self.root,
+            self.store,
+            producer,
+            library=library,
+        )
+
+        expected = manager.breakdown()["cleanup_actions"]["cancelled_jobs"][
+            "reclaimable_bytes"
+        ]
+        self.assertGreater(expected, plan_path.stat().st_size)
+        result = manager.cleanup("cancelled_jobs", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(plan_path.exists())
+        self.assertFalse((producer.jobs_root / f"{job_id}.json").exists())
+
     def test_cancelled_cleanup_preserves_real_plan_referenced_by_surviving_job(self):
         library, producer, plan, plan_path = self._create_real_plan_producer()
         cancelled_id = "8" * 32

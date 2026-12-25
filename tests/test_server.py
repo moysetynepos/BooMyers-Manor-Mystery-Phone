@@ -109,43 +109,59 @@ class AddonOptionsTests(unittest.TestCase):
         configure.assert_called_once_with()
         self.assertEqual(error.exception.code, 1)
 
-    def test_retired_special_cleanup_removes_only_special_saved_game(self):
+    def test_retired_special_cleanup_preserves_library_special_and_removes_obsolete_state(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             base_dir = Path(temporary_directory)
             state_path = base_dir / "case_state.json"
-            state_path.write_text(
-                json.dumps({
-                    "game_mode": "prepared",
-                    "prepared_adventure_id": "retired-special",
-                    "prepared_revision": 2,
-                }),
-                encoding="utf-8",
-            )
             history_path = base_dir / "case_history.json"
             history_path.write_text("[]", encoding="utf-8")
+            retired_sidecars = [
+                base_dir / name
+                for name in (
+                    "special_event_lock.json",
+                    "christmas_readiness.json",
+                    "christmas_prepared.json",
+                    "christmas_status.json",
+                )
+            ]
+            for path in retired_sidecars:
+                path.write_text("{}", encoding="utf-8")
+            emblem_path = base_dir / "boomyers-emblem.png"
+            emblem_path.write_bytes(b"retired emblem")
             engine_stub = type("EngineStub", (), {
                 "BASE_DIR": str(base_dir),
                 "STATE_FILE": str(state_path),
-                "_prepared_store": staticmethod(lambda: type(
-                    "StoreStub",
-                    (),
-                    {
-                        "public_adventure": staticmethod(
-                            lambda *_args, **_kwargs: {
-                                "event_kind": "special",
-                            }
-                        ),
-                    },
-                )()),
                 "load_state": staticmethod(
                     lambda: json.loads(state_path.read_text(encoding="utf-8"))
                 ),
             })()
 
-            server._cleanup_retired_special_state(engine_stub)
+            with patch.object(server, "RETIRED_SPECIAL_EMBLEM_PATH", emblem_path):
+                state_path.write_text(
+                    json.dumps({
+                        "game_mode": "christmas",
+                        "special_event_session": True,
+                    }),
+                    encoding="utf-8",
+                )
+                server._cleanup_retired_special_state(engine_stub)
 
             self.assertFalse(state_path.exists())
+            self.assertTrue(all(not path.exists() for path in retired_sidecars))
+            self.assertFalse(emblem_path.exists())
             self.assertEqual(history_path.read_text(encoding="utf-8"), "[]")
+
+            library_state = {
+                "game_mode": "prepared",
+                "event_kind": "special",
+                "prepared_adventure_id": "legacy-library-special",
+                "prepared_revision": 2,
+                "active": False,
+            }
+            state_path.write_text(json.dumps(library_state), encoding="utf-8")
+            with patch.object(server, "RETIRED_SPECIAL_EMBLEM_PATH", emblem_path):
+                server._cleanup_retired_special_state(engine_stub)
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), library_state)
 
 
 if __name__ == "__main__":

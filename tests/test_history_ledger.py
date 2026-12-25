@@ -240,6 +240,11 @@ class HistoryLedgerHelperTests(unittest.TestCase):
             )
 
             ledger = store._read_history_ledger()
+            ledger["entries"]["legacy-feedback"]["player_note"] = " \r\n\t "
+            store._write_history_ledger(ledger)
+            self.assertIsNone(store.history_ledger()[0]["player_note"])
+
+            ledger = store._read_history_ledger()
             ledger["entries"]["legacy-feedback"]["player_note"] = "Invalid\x02note"
             store._write_history_ledger(ledger)
             with self.assertRaises(prepared_adventures.PreparedAdventureError) as error:

@@ -2016,7 +2016,7 @@ class PreparedAdventureStore:
                 isinstance(original_note, str)
                 and not _has_forbidden_history_control(original_note)
             ):
-                normalized_note = _normalize_history_player_note(original_note)
+                normalized_note = _normalize_history_player_note(original_note) or None
                 if normalized_note != original_note:
                     entry["player_note"] = normalized_note
                     self._history_ledger_requires_upgrade = True
