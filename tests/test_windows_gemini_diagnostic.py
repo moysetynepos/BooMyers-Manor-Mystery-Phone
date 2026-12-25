@@ -4791,7 +4791,7 @@ class WindowsGeminiDiagnosticTests(unittest.TestCase):
                 imported_modules.add(node.module)
 
         self.assertFalse(any(name.startswith("mystery_phone") for name in imported_modules))
-        for home_assistant_path in ("/config/", "/media/asterisk", "/data/"):
+        for home_assistant_path in ("/config/", "/data/"):
             self.assertNotIn(home_assistant_path, source)
 
     def test_main_reads_key_with_hidden_prompt_without_printing_or_saving_it(self):

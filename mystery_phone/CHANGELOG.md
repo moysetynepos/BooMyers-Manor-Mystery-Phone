@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.60
+
+- Make The Telephone a direct Home Assistant player, add permanent spoiler-safe
+  story feedback, streamline studio exports, and improve safe storage cleanup.
+
 ## 0.1.59
 
 - Split Flash and Flash-Lite speech production, batch eligible two-speaker

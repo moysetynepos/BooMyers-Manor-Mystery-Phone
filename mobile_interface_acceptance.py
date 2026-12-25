@@ -18,7 +18,6 @@ from mystery_phone.mobile_interface import (
     MobileInterfaceError,
 )
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
-from mystery_phone.delivery import DeliveryJournal
 
 
 FIXTURE_ANSWERS = ("2846", "7319")
@@ -75,7 +74,7 @@ def _write_report(path, results, outcome, checks, failure, provider_calls):
         f"Application version: {APPLICATION_VERSION}",
         "Coverage: prepared package import, spoiler-safe catalog, local audio, "
         "Adventure Library to Telephone play/delete, mobile actions, Random "
-        "Surprise, three destinations, and paused transport handover.",
+        "Surprise, and direct Home Assistant player resume.",
         "Provider calls: " + (
             ", ".join(provider_calls) if provider_calls else "0"
         ),
@@ -95,8 +94,7 @@ def _write_report(path, results, outcome, checks, failure, provider_calls):
     lines.extend([
         "",
         "This offline run does not verify Home Assistant Supervisor ingress, "
-        "Android Companion App playback, Windows owner acceptance, deployment, "
-        "or physical telephone delivery.",
+        "Android Companion App playback, Windows owner acceptance, or deployment.",
         "Fixture answers, story text, credentials, private profile data, and "
         "protected special-event content are excluded.",
         "",
@@ -317,7 +315,7 @@ def run_acceptance(results_root=None):
                 audio_path = application.audio_for_token(audio_token)
                 require(
                     audio_path is not None
-                    and engine._validate_asterisk_wav(os.fspath(audio_path)),
+                    and engine._validate_wav(os.fspath(audio_path)),
                     "Prepared local recording is valid and available",
                     "valid local WAV for the pinned session",
                     "valid" if audio_path else "unavailable",
@@ -490,28 +488,14 @@ def run_acceptance(results_root=None):
                     abandoned["state"]["active_adventure"]["status"],
                 )
 
-                stage = "assignment_25b_destination_handover"
-                delivery_root = root / "assignment-25b-delivery"
+                stage = "home_assistant_direct_playback"
+                delivery_root = root / "home-assistant-player"
                 (delivery_root / "media").mkdir(parents=True, exist_ok=True)
                 delivery_store = prepared_adventures.PreparedAdventureStore(
                     delivery_root / "prepared_adventures"
                 )
                 delivery_store.import_packages([valid_package])
-                delivery_journal = DeliveryJournal(
-                    delivery_root / "delivery_attempts.json"
-                )
-                dispatched = []
-
-                def simulated_dispatch(attempt):
-                    dispatched.append(attempt)
-                    delivery_journal.record_event(
-                        attempt["job_id"],
-                        attempt["attempt_id"],
-                        attempt["transition_id"],
-                        "ready_webhook_accepted",
-                    )
-
-                with ExitStack() as delivery_stack:
+                with ExitStack() as player_stack:
                     for name, value in {
                         "BASE_DIR": str(delivery_root),
                         "STATE_FILE": str(delivery_root / "case_state.json"),
@@ -520,42 +504,19 @@ def run_acceptance(results_root=None):
                         "OUTPUT_WAV": str(delivery_root / "media" / "delivery.wav"),
                         "FALLBACK_TXT": str(delivery_root / "last_fallback.txt"),
                     }.items():
-                        delivery_stack.enter_context(
+                        player_stack.enter_context(
                             patch.object(engine, name, value)
                         )
-                    delivery_stack.enter_context(
+                    player_stack.enter_context(
                         patch.object(
                             engine,
                             "_prepared_store",
                             return_value=delivery_store,
                         )
                     )
-                    delivery_application = BooMyersApplication(
-                        engine,
-                        delivery_journal,
-                        options={
-                            "dashboard_telephone_delivery_enabled": True,
-                            "physical_telephone_extension": "8000",
-                            "linphone_extension": "8002",
-                        },
-                        delivery_dispatcher=simulated_dispatch,
-                    )
-                    destinations = delivery_application.state()[
-                        "delivery_destinations"
-                    ]
-                    require(
-                        destinations["home_assistant"]["availability"] == "available"
-                        and destinations["linphone"]["availability"] == "unknown"
-                        and destinations["physical_telephone"]["availability"] == "unknown",
-                        "Local Home Assistant play remains independent of unknown SIP endpoints",
-                        "local available; both telephone endpoints unknown",
-                        str({
-                            name: item["availability"]
-                            for name, item in destinations.items()
-                        }),
-                    )
-                    before_start = delivery_application.state()
-                    local_start = delivery_application.act({
+                    player = BooMyersApplication(engine, options={})
+                    before_start = player.state()
+                    started = player.act({
                         "action": "start",
                         "action_id": uuid.uuid4().hex,
                         "state_version": before_start["state_version"],
@@ -564,29 +525,36 @@ def run_acceptance(results_root=None):
                         "allow_replay": False,
                     })
                     require(
-                        local_start["status"] == "completed"
-                        and local_start["audio_url"].startswith(
+                        started["status"] == "completed"
+                        and started["audio_url"].startswith(
                             "api/boomyers/audio/"
                         )
-                        and delivery_journal.all_attempts() == []
-                        and dispatched == [],
-                        "Home Assistant gameplay starts directly with prepared audio and no delivery handoff",
-                        "active fixture; ready local audio; no delivery attempt",
+                        and not {
+                            "delivery_destinations",
+                            "physical_telephone",
+                            "current_delivery",
+                        } & started["state"].keys(),
+                        "Home Assistant gameplay starts directly with prepared audio and no destination handoff",
+                        "active fixture; ready local audio; no destination payload",
                         str({
-                            "status": local_start["status"],
-                            "audio_ready": bool(local_start["audio_url"]),
-                            "delivery_attempts": len(
-                                delivery_journal.all_attempts()
+                            "status": started["status"],
+                            "audio_ready": bool(started["audio_url"]),
+                            "destination_payload": any(
+                                key in started["state"]
+                                for key in (
+                                    "delivery_destinations",
+                                    "physical_telephone",
+                                    "current_delivery",
+                                )
                             ),
-                            "dispatches": len(dispatched),
                         }),
                     )
-                    hinted = delivery_application.act({
+                    hinted = player.act({
                         "action": "hint",
                         "action_id": uuid.uuid4().hex,
-                        "state_version": local_start["state"]["state_version"],
+                        "state_version": started["state"]["state_version"],
                     })
-                    paused = delivery_application.act({
+                    paused = player.act({
                         "action": "pause",
                         "action_id": uuid.uuid4().hex,
                         "state_version": hinted["state"]["state_version"],
@@ -602,43 +570,29 @@ def run_acceptance(results_root=None):
                             "lives_left",
                         )
                     }
-                    handoff = delivery_application.initiate_telephone_delivery({
+                    resumed = player.act({
                         "action": "resume",
                         "action_id": uuid.uuid4().hex,
                         "state_version": paused["state"]["state_version"],
-                        "destination": "linphone",
                     })
                     after_handoff = engine.load_state()
                     actual = {
                         key: after_handoff.get(key)
                         for key in preserved
                     }
-                    attempts = delivery_journal.all_attempts()
-                    require(
-                        handoff["delivery"]["destination"] == "linphone"
-                        and dispatched[-1]["destination_extension"] == "8002"
-                        and dispatched[-1]["origin_channel_id"] is None,
-                        "Linphone uses its independent allowlisted endpoint without a Linksys origin channel",
-                        "Linphone extension 8002; no fabricated origin channel",
-                        str({
-                            "destination": handoff["delivery"]["destination"],
-                            "extension": dispatched[-1]["destination_extension"],
-                            "origin_channel": dispatched[-1]["origin_channel_id"],
-                        }),
-                    )
                     require(
                         actual == preserved
                         and after_handoff.get("active") is True
-                        and len(attempts) == 1
-                        and attempts[0]["destination"] == "linphone",
-                        "Paused transport handover preserves gameplay state and creates only the selected Linphone delivery",
+                        and resumed["audio_url"].startswith("api/boomyers/audio/")
+                        and "current_delivery" not in resumed["state"],
+                        "Resume preserves pinned gameplay state and continues directly in The Telephone",
                         str(preserved),
-                        str(actual),
+                        str({"state": actual, "status": resumed["status"]}),
                     )
 
                 require(
                     not provider_calls,
-                    "No external provider or network boundary was reached during gameplay or delivery",
+                    "No external provider or network boundary was reached during gameplay",
                     "0 calls",
                     str(provider_calls),
                 )

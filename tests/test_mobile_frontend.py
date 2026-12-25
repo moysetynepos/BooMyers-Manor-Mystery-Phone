@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from mystery_phone import creative_resources
+
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVASCRIPT = (ROOT / "mystery_phone" / "boomyers.js").read_text(
@@ -60,12 +62,12 @@ class MobileFrontendTests(unittest.TestCase):
         self.assertNotIn('["christmas", "Christmas Eve", "gift"]', JAVASCRIPT)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for startup tests.")
-    def test_legacy_visual_pending_state_never_intercepts_telephone_navigation(self):
+    def test_player_navigation_is_direct_and_has_no_delivery_page(self):
         render = _function_source("render")
         source = r"""
 const vm = require("node:vm");
 const assert = require("node:assert/strict");
-async function check(initialHash, status, expectedPage, expectedHash) {
+async function check(initialHash, expectedPage, expectedHash) {
   const calls = [];
   const window = {
     location: { hash: initialHash },
@@ -82,23 +84,19 @@ async function check(initialHash, status, expectedPage, expectedHash) {
     state: null,
     currentPage: "dashboard",
     lastRenderedPage: null,
-    pendingDelivery: null,
     busy: false,
     currentPageFromHash() {
       return { page: window.location.hash.slice(1) || "dashboard" };
     },
-    stopDeliveryPolling() {},
     showErrorPage(error) { throw error; },
   };
   context.loadState = async () => {
-    context.state = { current_delivery: status ? { status } : null };
-    context.pendingDelivery = context.state.current_delivery;
+    context.state = {};
   };
   for (const name of [
-    "renderAdventureDetail", "renderDashboard", "renderTelephone",
-    "renderDirectDialKeypad", "renderLibrary", "renderTheme", "renderSoundArchive",
+    "renderAdventureDetail", "renderDashboard", "renderLibrary", "renderTheme", "renderSoundArchive",
     "renderProduction", "renderControlRoom", "renderArchives",
-    "renderPlayer", "renderAnswerKeypad", "renderDelivery",
+    "renderPlayer", "renderAnswerKeypad",
   ]) {
     context[name] = () => calls.push(name);
   }
@@ -107,14 +105,16 @@ async function check(initialHash, status, expectedPage, expectedHash) {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(context.currentPage, expectedPage);
   assert.equal(window.location.hash, expectedHash);
-  assert.deepEqual(calls, [expectedPage === "incoming" ? "renderIncoming" : `render${expectedPage[0].toUpperCase()}${expectedPage.slice(1)}`]);
+  const expectedRenderer = expectedPage === "telephone" || expectedPage === "player"
+    ? "renderPlayer"
+    : `render${expectedPage[0].toUpperCase()}${expectedPage.slice(1)}`;
+  assert.deepEqual(calls, [expectedRenderer]);
 }
 (async () => {
-  await check("", "visual_pending", "dashboard", "");
-  await check("#dashboard", "visual_pending", "dashboard", "#dashboard");
-  await check("#telephone", "visual_pending", "telephone", "#telephone");
-  await check("#player", "visual_pending", "player", "#player");
-  await check("", null, "dashboard", "");
+  await check("", "dashboard", "");
+  await check("#dashboard", "dashboard", "#dashboard");
+  await check("#telephone", "telephone", "#telephone");
+  await check("#player", "player", "#player");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -132,6 +132,188 @@ async function check(initialHash, status, expectedPage, expectedHash) {
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("delivery: renderDelivery", JAVASCRIPT)
+        self.assertNotIn('"dial-keypad"', JAVASCRIPT)
+
+    def test_dashboard_is_play_first_and_theme_emblems_cover_selectable_themes(self):
+        dashboard = _function_source("renderDashboard")
+        ordered_content = (
+            "Continue Paused Story",
+            "Adventure Library",
+            "Random Surprise",
+            'app.append(playTonight)',
+            "Studio & Tools",
+            'app.append(studioTools)',
+        )
+        positions = [dashboard.index(item) for item in ordered_content]
+        self.assertEqual(positions, sorted(positions))
+
+        emblem_block = re.search(
+            r"const THEME_EMBLEMS = Object\.freeze\(\{(.*?)\n  \}\);",
+            JAVASCRIPT,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(emblem_block)
+        entries = dict(re.findall(
+            r"^\s*([a-z0-9_]+): ('<svg[^']+</svg>'),?$",
+            emblem_block.group(1),
+            re.MULTILINE,
+        ))
+        selectable_themes = {
+            theme_id
+            for theme_id, profile in creative_resources.THEME_PROFILES.items()
+            if profile.get("selectable") is True
+        }
+        self.assertEqual(len(selectable_themes), 19)
+        self.assertEqual(set(entries), selectable_themes)
+        self.assertEqual(len(set(entries.values())), 19)
+        self.assertTrue(all("aria-hidden=\"true\"" in svg for svg in entries.values()))
+        self.assertTrue(all("http" not in svg.lower() and "url(" not in svg for svg in entries.values()))
+        self.assertRegex(
+            JAVASCRIPT,
+            r"const FALLBACK_THEME_EMBLEM = '<svg[^']*aria-hidden=\"true\"[^']*</svg>'",
+        )
+        self.assertIn(
+            "THEME_EMBLEMS[themeId] || FALLBACK_THEME_EMBLEM",
+            _function_source("themeEmblem"),
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for playback tests.")
+    def test_rewind_seeks_back_clamps_and_preserves_playback_state(self):
+        rewind_audio = _function_source("rewindAudio")
+        source = r"""
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const rewindAudio = __REWIND__;
+for (const test of [
+  { currentTime: 37, paused: false, expected: 22, loaded: true },
+  { currentTime: 9, paused: true, expected: 0, loaded: true },
+  { currentTime: 0, paused: false, expected: 0, loaded: true },
+  { currentTime: 27, paused: true, expected: 27, loaded: false },
+]) {
+  const audio = {
+    currentTime: test.currentTime,
+    paused: test.paused,
+    dataset: { clipLoaded: String(test.loaded) },
+  };
+  assert.equal(rewindAudio(audio), test.loaded);
+  assert.equal(audio.currentTime, test.expected);
+  assert.equal(audio.paused, test.paused);
+}
+"""
+        source = source.replace("__REWIND__", rewind_audio)
+        with tempfile.TemporaryDirectory(prefix="boomyers-rewind-test-") as directory:
+            script_path = Path(directory) / "rewind-test.js"
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        render_player = _function_source("renderPlayer")
+        self.assertIn('setAttribute("aria-label", "Rewind 15 seconds")', render_player)
+        self.assertIn(
+            '{ disabled: audio.dataset.clipLoaded !== "true" || silentAudio || playerLocked }',
+            render_player,
+        )
+        self.assertIn("if (!rewindAudio(audio)) return;", render_player)
+        self.assertIn("updatePlaybackPosition();", render_player)
+
+    def test_studio_pack_bar_is_first_and_uses_android_safe_download_and_copy(self):
+        production = _function_source("renderProduction")
+        self.assertLess(
+            production.index('app.append(studioPack)'),
+            production.index("renderBatchProduction()"),
+        )
+        self.assertIn('"Download Studio Pack"', production)
+        self.assertIn('"Copy Studio Pack"', production)
+        self.assertIn('"View / Copy Studio Pack"', production)
+        self.assertIn(
+            'downloadFile("api/production/studio-pack", "boomyers-studio-pack.json")',
+            production,
+        )
+        download = _function_source("downloadFile")
+        self.assertIn("fetch(path, {", download)
+        self.assertIn('credentials: "same-origin"', download)
+        self.assertIn("await response.blob()", download)
+        self.assertIn("URL.createObjectURL(blob)", download)
+        self.assertIn(
+            "window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)",
+            download,
+        )
+        self.assertIn("preloadStudioPack()", production)
+        self.assertIn("copyTextSynchronously(studioPackCache.studio_pack_text)", production)
+        self.assertIn(
+            'document.execCommand("copy") === true',
+            _function_source("copyTextSynchronously"),
+        )
+        self.assertIn(
+            '"Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"',
+            _function_source("renderBatchProduction"),
+        )
+
+    def test_history_feedback_is_optional_spoiler_free_and_editable_after_deletion(self):
+        player = _function_source("renderPlayer")
+        ordinary_ending = player.split("if (\n      adventure.status === \"completed\"", 1)[1]
+        self.assertIn('adventure.event_kind === "ordinary"', ordinary_ending)
+        self.assertIn("adventure.adventure_id !== state.silent_test_fixture?.adventure_id", ordinary_ending)
+        self.assertIn("state.silent_test_mode !== true", ordinary_ending)
+        self.assertIn("player.append(createFeedbackControls(adventure))", ordinary_ending)
+
+        feedback = _function_source("createFeedbackControls")
+        self.assertIn('"How was this mystery?"', feedback)
+        self.assertIn("for (let value = 1; value <= 5; value += 1)", feedback)
+        self.assertIn("rating = rating === value ? null : value", feedback)
+        self.assertIn("noteInput.maxLength = 240", feedback)
+        self.assertIn('"Save Feedback"', feedback)
+        self.assertIn("api/prepared-adventures/history/feedback", feedback)
+        self.assertIn("Feedback saved in the permanent History Ledger.", feedback)
+        self.assertIn("noteInput.value.trim() || null", feedback)
+        self.assertIn("noteInput.value !== originalDisplayNote", feedback)
+        self.assertIn("originalDisplayNote = note", feedback)
+
+        history = _function_source("viewHistoryLedger")
+        self.assertIn("Player rating:", history)
+        self.assertIn("Player note:", history)
+        self.assertIn('"Rate / Note"', history)
+        self.assertIn("openHistoryFeedbackDialog(entry)", history)
+        dialog = _function_source("openHistoryFeedbackDialog")
+        self.assertIn("createFeedbackControls(entry, entry", dialog)
+        self.assertIn("setDialog({", dialog)
+        self.assertNotRegex(JAVASCRIPT, r"<\s*select\b")
+        self.assertNotRegex(
+            JAVASCRIPT,
+            r"\b(?:window\.)?(?:alert|confirm|prompt)\s*\(",
+        )
+
+    def test_recent_job_picker_filters_dismissed_jobs_and_refreshes_after_cleanup(self):
+        self.assertIn(
+            'const VISIBLE_RECENT_JOB_STATUSES = new Set([',
+            JAVASCRIPT,
+        )
+        status_list = JAVASCRIPT.split(
+            "const VISIBLE_RECENT_JOB_STATUSES = new Set([",
+            1,
+        )[1].split("]);", 1)[0]
+        self.assertNotIn('"cancelled"', status_list)
+        self.assertNotIn('"dismissed"', status_list)
+        remember = _function_source("rememberBatchJob")
+        self.assertIn("job.dismissed_by_owner === true", remember)
+        self.assertIn("VISIBLE_RECENT_JOB_STATUSES.has(job.status)", remember)
+        latest = _function_source("loadLatestBatchJob")
+        self.assertIn("job.dismissed_by_owner !== true", latest)
+        self.assertIn("VISIBLE_RECENT_JOB_STATUSES.has(job.status)", latest)
+        storage_action = _function_source("performStorageAction")
+        self.assertIn('body?.action === "cancelled_jobs"', storage_action)
+        self.assertIn("await loadLatestBatchJob()", storage_action)
+        storage_confirm = _function_source("confirmStorageCleanup")
+        self.assertIn('["cancelled_jobs", "Clear Cancelled Story Job Records"]', JAVASCRIPT)
+        self.assertIn("confirmAction({", storage_confirm)
+        self.assertIn("expected_reclaimable_bytes: bytes", storage_confirm)
+        self.assertIn("exact", storage_confirm.lower())
 
 
 
@@ -608,28 +790,19 @@ for (const source of [
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_direct_dial_screen_renders_themed_keypad_and_uses_local_action(self):
-        render = _function_source("renderDirectDialKeypad")
-        submit = _function_source("submitDirectDialCode")
+    def test_answer_keypad_is_available_in_the_telephone_player(self):
+        player = _function_source("renderPlayer")
+        keypad = _function_source("renderAnswerKeypad")
+        self.assertIn('"ENTER ANSWER"', player)
+        self.assertIn('() => goto("keypad")', player)
+        self.assertIn("Use the telephone-style keypad", keypad)
+        self.assertIn('button("Submit Answer"', keypad)
         self.assertIn(
             'for (const key of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"])',
-            render,
+            keypad,
         )
-        self.assertIn('directDialDraft || "----"', render)
-        self.assertIn('"aria-live", "polite"', render)
-        self.assertIn('button("Backspace"', render)
-        self.assertIn('button("Clear"', render)
-        self.assertIn('"Dial Code"', render)
-        self.assertIn('"dial-keypad": renderDirectDialKeypad', JAVASCRIPT)
-        self.assertIn('if (["active", "paused"].includes(active?.status))', render)
-        self.assertIn('"Return to Mobile Player"', render)
-        self.assertNotIn('state?.transport === "physical_in_flight"', render)
-        self.assertIn('api("api/boomyers/test-dial"', submit)
-        self.assertIn('currentPage = "player"', submit)
-        self.assertNotIn("api/boomyers/deliveries", submit)
-        self.assertIn(".telephone-keypad", STYLESHEET)
-        self.assertIn(".telephone-grid .keypad-key", STYLESHEET)
-        self.assertIn("border-radius: 18px", STYLESHEET)
+        self.assertNotIn("api/boomyers/test-dial", JAVASCRIPT)
+        self.assertNotIn("api/boomyers/deliveries", JAVASCRIPT)
         self.assertNotRegex(
             JAVASCRIPT,
             r"<\s*select\b|document\.createElement\(\s*['\"]select['\"]\s*\)",
@@ -645,8 +818,8 @@ for (const source of [
         self.assertIn('"Mix (recommended)"', JAVASCRIPT)
         self.assertIn('"New recordings only"', JAVASCRIPT)
         self.assertIn('tts_model: "gemini-3.8-flash-tts"', JAVASCRIPT)
-        self.assertNotIn(
-            "Flash-Lite",
+        self.assertIn(
+            "Voice quality: 3.8 Flash (supports per-role Flash-Lite split)",
             _function_source("renderReusableVoicePhraseCard"),
         )
         self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
@@ -686,7 +859,10 @@ for (const source of [
             "The operating-system file picker is used only to select files.",
         ):
             self.assertNotIn(retired, JAVASCRIPT)
-        self.assertIn('"Voice quality: 3.8 Flash"', story)
+        self.assertIn(
+            '"Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"',
+            story,
+        )
         self.assertIn('"3.8 Flash-Lite"', story)
         self.assertIn("speech_model_breakdown", story)
         self.assertIn(
@@ -719,7 +895,10 @@ for (const source of [
             "freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.",
             _function_source("importSavedPackage"),
         )
-        self.assertIn('"Voice quality: 3.8 Flash"', phrases)
+        self.assertIn(
+            '"Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"',
+            phrases,
+        )
         self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn("batch.phrases", _function_source("createVoicePhrasePlan"))
@@ -1999,128 +2178,17 @@ assert.deepEqual(updates, ["phrases", "sfx"]);
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
-    def test_direct_dial_and_telephone_render_with_mock_dom_in_node(self):
-        source = r"""
-const vm = require("node:vm");
-const assert = require("node:assert/strict");
-class Element {
-  constructor(tag, className = "", text = "") {
-    this.tagName = tag;
-    this.className = className;
-    this.textContent = text;
-    this.children = [];
-    this.attributes = {};
-    this.dataset = {};
-    this.isConnected = true;
-  }
-  append(...items) { this.children.push(...items); }
-  prepend(item) { this.children.unshift(item); }
-  replaceChildren(...items) { this.children = items; }
-  setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener(name, callback) { this.listeners ||= {}; this.listeners[name] = callback; }
-}
-const icons = new Set(["keypad", "chevronLeft", "delete", "close", "phone"]);
-function walk(element) {
-  return [element, ...element.children.flatMap((child) => walk(child))];
-}
-function makeContext(state) {
-  const app = new Element("main");
-  const context = {
-    app,
-    state,
-    directDialDraft: "",
-    directDialActionId: "",
-    directDialRecoveryRequired: false,
-    busy: false,
-    document: {
-      createElement: (tag) => new Element(tag),
-      getElementById: (id) => walk(app).find((element) => element.id === id) || null,
-    },
-    node: (tag, className = "", text = "") => new Element(tag, className, text),
-    sectionHeading: (icon, title, subtitle) => {
-      if (!icons.has(icon)) throw new Error(`Unknown icon: ${icon}`);
-      return new Element("header", "page-title-card", `${title} ${subtitle}`);
-    },
-    button: (label, className, action, options = {}) => {
-      const element = new Element("button", `button ${className}`, label);
-      element.disabled = Boolean(options.disabled);
-      element.id = options.id || "";
-      element.action = action;
-      return element;
-    },
-    prependIcon: (element, icon) => {
-      if (!element) throw new Error("Cannot prepend an icon to a missing element");
-      if (!icons.has(icon)) throw new Error(`Unknown icon: ${icon}`);
-      element.prepend(new Element("svg", `icon-${icon}`));
-    },
-    submitDirectDialCode: () => {},
-    goto: () => {},
-    card: (title) => new Element("section", "surface-card", title),
-    statusRow: (label, value) => new Element("div", "status-row", `${label} ${value}`),
-    playerStatusLabel: (value) => value,
-    destinationStatus: () => "Available",
-  };
-  vm.createContext(context);
-  return { app, context };
-}
-const labelTelephoneKeys = __LABEL_KEYS__;
-const renderKeypad = __RENDER_KEYPAD__;
-const renderTelephone = __RENDER_TELEPHONE__;
-for (const state of [{}, { active_adventure: { status: "completed" } }]) {
-  const { app, context } = makeContext(state);
-  vm.runInContext(`${labelTelephoneKeys}\n${renderKeypad}\n${renderTelephone}\nrenderDirectDialKeypad();`, context, { timeout: 1000 });
-  const elements = walk(app);
-  const keypadIndex = elements.findIndex((item) => item.className.includes("telephone-keypad"));
-  assert.notEqual(keypadIndex, -1, "the keypad panel must mount");
-  assert.equal(app.children[0].className, "page-title-card");
-  assert.ok(elements[keypadIndex].children.some((item) => item.className.includes("answer-display")));
-  const keys = elements
-    .filter((item) => item.className.includes("keypad-key"))
-    .map((item) => item.textContent);
-  assert.deepEqual(keys, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]);
-  for (const label of ["Backspace", "Clear", "Dial Code"]) {
-    assert.ok(elements.some((item) => item.textContent === label), `${label} must render`);
-  }
-}
-for (const status of [null, "active", "paused"]) {
-  const state = {
-    active_adventure: status
-      ? { status, title: "Test", lives_left: 5, maximum_lives: 5 }
-      : null,
-    transport: "physical_in_flight",
-    delivery_simulation: false,
-    delivery_destinations: {},
-  };
-  const { app, context } = makeContext(state);
-  vm.runInContext(`${renderTelephone}\nrenderTelephone();`, context, { timeout: 1000 });
-  assert.ok(
-    walk(app).some((item) => item.textContent === "Open Direct Dial Keypad"),
-    `The Telephone must keep the keypad button visible in ${status || "idle"} state`,
-  );
-}
-"""
-        source = source.replace(
-            "__RENDER_KEYPAD__",
-            json.dumps(_function_source("renderDirectDialKeypad")),
-        ).replace(
-            "__LABEL_KEYS__",
-            json.dumps(_function_source("appendTelephoneLetters")),
-        ).replace(
-            "__RENDER_TELEPHONE__",
-            json.dumps(_function_source("renderTelephone")),
-        )
-        with tempfile.TemporaryDirectory(prefix="boomyers-node-test-") as directory:
-            script_path = Path(directory) / "frontend-render-test.js"
-            script_path.write_text(source, encoding="utf-8")
-            result = subprocess.run(
-                ["node", str(script_path)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_answer_keypad_remains_in_the_telephone_player(self):
+        player = _function_source("renderPlayer")
+        keypad = _function_source("renderAnswerKeypad")
+        self.assertIn('app.append(sectionHeading("phone", "The Telephone"', player)
+        self.assertIn('"ENTER ANSWER"', player)
+        self.assertIn('() => goto("keypad")', player)
+        self.assertIn('app.append(sectionHeading("keypad", "Enter Answer"', keypad)
+        self.assertIn('button("Submit Answer"', keypad)
+        self.assertNotIn("physical telephone", JAVASCRIPT.lower())
+        self.assertNotIn("api/boomyers/test-dial", JAVASCRIPT)
+        self.assertNotIn("api/boomyers/deliveries", JAVASCRIPT)
 
     def test_paid_lyria_foley_generator_is_removed_from_the_frontend(self):
         for retired_symbol in (
@@ -3101,9 +3169,10 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
         self.assertNotIn("Local browser ringtone", JAVASCRIPT)
         self.assertNotIn("Test Ringtone", JAVASCRIPT)
         self.assertNotIn("renderIncoming", JAVASCRIPT)
-        self.assertIn('destination.destination === "home_assistant"', JAVASCRIPT)
-        self.assertIn('void performAction(action, extra, { closeDialog: true })', JAVASCRIPT)
-        self.assertIn('void performAction("resume")', JAVASCRIPT)
+        self.assertNotIn("requestDelivery", JAVASCRIPT)
+        self.assertNotIn("openDestinationDialog", JAVASCRIPT)
+        self.assertIn('void performAction("random", selection, { closeDialog: true })', JAVASCRIPT)
+        self.assertIn('performAction("resume")', JAVASCRIPT)
         self.assertIn("Open The Telephone", JAVASCRIPT)
         perform_action = _function_source("performAction")
         self.assertIn(
@@ -3111,11 +3180,12 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
             perform_action,
         )
         self.assertIn('action === "resume"', perform_action)
-        self.assertIn('currentPage = "player"', perform_action)
+        self.assertIn('currentPage = "telephone"', perform_action)
         self.assertIn(
             "setAudioSource(result.audio_url || result.state.current_audio_url)",
             perform_action,
         )
+        self.assertNotIn("destination", _function_source("beginAdventure"))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for DOM execution.")
     def test_answer_keypad_letters_render_with_accessible_labels_in_node(self):
@@ -3358,16 +3428,11 @@ vm.runInContext(`${releaseFunction}\n${requestFunction}\n${mediaFunction}`, cont
         self.assertNotRegex(JAVASCRIPT, r"\bnew Audio\s*\(")
 
     def test_gameplay_success_toasts_are_suppressed_without_hiding_failures(self):
-        for name in (
-            "performAction",
-            "requestDelivery",
-            "submitDirectDialCode",
-        ):
-            with self.subTest(action=name):
-                source = _function_source(name)
-                self.assertNotRegex(source, r'notify\([^;]*["\']success["\']')
-                self.assertIn("clearProcessingToast()", source)
-        perform_action = _function_source("performAction")
+        source = _function_source("performAction")
+        self.assertNotRegex(source, r'notify\([^;]*["\']success["\']')
+        self.assertIn("clearProcessingToast()", source)
+        self.assertIn("notify(reason, \"error\", true)", source)
+        perform_action = source
         for action in (
             "start",
             "random",

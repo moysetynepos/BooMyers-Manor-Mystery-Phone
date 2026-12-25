@@ -69,10 +69,10 @@ class ReleaseAssetTests(unittest.TestCase):
         notes = (ROOT / "mystery_phone" / "CHANGELOG.md").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(config, r'(?m)^version: "0\.1\.59"$')
-        self.assertEqual(APPLICATION_VERSION, "0.1.59")
+        self.assertRegex(config, r'(?m)^version: "0\.1\.60"$')
+        self.assertEqual(APPLICATION_VERSION, "0.1.60")
         for version in (
-            "0.1.59", "0.1.58", "0.1.57", "0.1.56", "0.1.55", "0.1.54", "0.1.53", "0.1.52",
+            "0.1.60", "0.1.59", "0.1.58", "0.1.57", "0.1.56", "0.1.55", "0.1.54", "0.1.53", "0.1.52",
             "0.1.51",
             "0.1.50", "0.1.49", "0.1.48", "0.1.47"
         ):
@@ -84,15 +84,19 @@ class ReleaseAssetTests(unittest.TestCase):
                 self.assertIsNotNone(section)
                 self.assertRegex(section.group(0), r"(?m)^- ")
 
-    def test_mobile_release_keeps_telephone_origination_disabled(self):
+    def test_mobile_release_removes_retired_telephone_delivery_options(self):
         config = (ROOT / "mystery_phone" / "config.yaml").read_text(
             encoding="utf-8"
         )
         self.assertRegex(config, r"(?m)^panel_admin: true$")
-        self.assertRegex(
-            config,
-            r"(?m)^\s+dashboard_telephone_delivery_enabled: false$",
-        )
+        for retired_option in (
+            "dashboard_telephone_delivery_enabled",
+            "physical_telephone_extension",
+            "linphone_extension",
+            "sip_destination",
+        ):
+            with self.subTest(option=retired_option):
+                self.assertNotIn(retired_option, config)
 
     def test_addon_description_and_optional_elevenlabs_key_are_configured(self):
         config = (ROOT / "mystery_phone" / "config.yaml").read_text(

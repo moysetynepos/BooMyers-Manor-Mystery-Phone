@@ -1,5 +1,5 @@
 name: BooMyers Mystery Phone
-version: "0.1.59"
+version: "0.1.60"
 slug: boomyers_mystery_phone
 description: Pick up the phone and solve atmospheric mysteries at BooMyers Manor
 url: https://github.com/moysetynepos/BooMyers-Manor-Mystery-Phone
@@ -15,12 +15,6 @@ homeassistant_api: true
 init: false
 startup: services
 boot: auto
-map:
-  - media:rw
-ports:
-  8765/tcp: 8765
-ports_description:
-  8765/tcp: Local dial request endpoint for the Asterisk add-on
 options:
   gemini_api_key: ""
   elevenlabs_api_key: ""
@@ -28,13 +22,6 @@ options:
   generation_pipeline: production
   experimental_generation_enabled: false
   preparation_deadline_seconds: 1800
-  request_token: ""
-  home_assistant_url: http://homeassistant:8123
-  webhook_id: ""
-  handset_safety_delay_seconds: 5
-  dashboard_telephone_delivery_enabled: false
-  physical_telephone_extension: "8000"
-  linphone_extension: ""
   audio_production_enabled: true
   batch_audio_execution_enabled: false
   character_tts_model: gemini-3.8-flash-tts
@@ -58,13 +45,6 @@ schema:
   generation_pipeline: str
   experimental_generation_enabled: bool
   preparation_deadline_seconds: int(900,3600)
-  request_token: password
-  home_assistant_url: str
-  webhook_id: password
-  handset_safety_delay_seconds: int(5,120)
-  dashboard_telephone_delivery_enabled: bool
-  physical_telephone_extension: str
-  linphone_extension: str
   audio_production_enabled: bool
   batch_audio_execution_enabled: bool
   character_tts_model: list(gemini-3.8-flash-tts|gemini-3.8-flash-lite-tts)

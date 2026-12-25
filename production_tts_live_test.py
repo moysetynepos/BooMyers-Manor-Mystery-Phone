@@ -183,7 +183,7 @@ def run_confirmed_live_test(
             engine.build_final_call_wav(
                 [(pcm, False)], output_wav=str(output_path)
             )
-            if not engine._validate_asterisk_wav(str(output_path)):
+            if not engine._validate_wav(str(output_path)):
                 raise RuntimeError("Generated WAV failed format validation")
     except Exception as error:
         if metrics["error"] is None:
@@ -218,7 +218,6 @@ def run_confirmed_live_test(
         "automatic_retries": False,
         "model_fallback": False,
         "home_assistant_requests": 0,
-        "asterisk_requests": 0,
         "error": metrics["error"],
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
     }
@@ -232,7 +231,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
             "Generate one short owner-confirmed TTS sample using the production "
-            "primary model. No story, Home Assistant, or Asterisk requests."
+            "primary model. No story or Home Assistant requests."
         )
     )
     parser.add_argument(

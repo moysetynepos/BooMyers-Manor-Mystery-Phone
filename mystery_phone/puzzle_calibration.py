@@ -121,7 +121,7 @@ POSITIVE_REFERENCES = (
         ],
         "9463",
         "The clues point to WIND. Using the supplied telephone mapping, W maps to 9, I to 4, N to 6, and D to 3, giving 9463.",
-        "The player infers a familiar four-letter word from several compatible clues, then applies the disclosed physical telephone keypad mapping. This is an accessible two-step recognition and conversion puzzle, not a candidate/register match.",
+        "The player infers a familiar four-letter word from several compatible clues, then applies the disclosed in-app telephone keypad mapping. This is an accessible two-step recognition and conversion puzzle, not a candidate/register match.",
         [
             "Think of a four-letter thing you can feel but cannot see.",
             "The sail and kite clues point to the same natural force; convert its letters using the instruction card.",
@@ -928,7 +928,7 @@ CONTRASTING_FAILURES = (
     {
         "id": "undisclosed-keypad-convention",
         "dialogue": "Convert the name to digits using the usual keypad letters.",
-        "reason": "The player must be told the physical telephone's applicable letter mapping.",
+        "reason": "The player must be told the in-app telephone keypad's letter mapping.",
     },
     {
         "id": "ambiguous-homophone",

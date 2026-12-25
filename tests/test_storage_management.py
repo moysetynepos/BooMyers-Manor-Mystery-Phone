@@ -1425,6 +1425,141 @@ class StorageManagementTests(unittest.TestCase):
         self.assertEqual(protected.exception.status, 409)
         self.assertTrue(protected_package.is_file())
 
+    def test_cleanup_cancelled_jobs_removes_only_safe_job_files(self):
+        shared_plan = {
+            "speech_cache": {},
+            "music_cache_by_cue": {},
+            "reusable": {},
+            "tts_models": {},
+            "script": {"source": "shared"},
+            "music": [],
+        }
+        orphan_plan = {
+            "speech_cache": {},
+            "music_cache_by_cue": {},
+            "reusable": {},
+            "tts_models": {},
+            "script": {"source": "orphan"},
+            "music": [],
+        }
+        cancelled_id = "1" * 32
+        dismissed_id = "2" * 32
+        paused_id = "3" * 32
+        completed_id = "4" * 32
+        self._save_story_plan(
+            cancelled_id,
+            "cancelled",
+            shared_plan,
+        )
+        self._save_story_plan(
+            dismissed_id,
+            "failed",
+            orphan_plan,
+            dismissed_by_owner=True,
+        )
+        self._save_story_plan(paused_id, "paused", shared_plan)
+        self._save_story_plan(completed_id, "completed")
+
+        reports_root = self.producer.batch_root / "reports"
+        reports_root.mkdir(parents=True)
+        reports = {
+            reports_root / f"report-{job_id}.json": job_id.encode("ascii")
+            for job_id in (cancelled_id, dismissed_id, paused_id, completed_id)
+        }
+        for path, content in reports.items():
+            path.write_bytes(content)
+
+        source = self._package("cancelled-cleanup-installed.zip", "kept-story")
+        self.store.import_packages([source])
+        playable = self.store.resolve_event("kept-story", 1, "opening")
+        archive_file = self.root / "audio_library" / "kept.wav"
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"Sound Archive remains")
+        active_game = self.root / "case_state.json"
+        active_game.write_bytes(b"active gameplay remains")
+        history = self.store.history_ledger_path
+        protected_files = {
+            path: path.read_bytes()
+            for path in (playable, archive_file, active_game, history)
+        }
+        cancelled_jobs = {
+            self.producer.jobs_root / f"{job_id}.json"
+            for job_id in (cancelled_id, dismissed_id)
+        }
+        protected_jobs = {
+            self.producer.jobs_root / f"{job_id}.json"
+            for job_id in (paused_id, completed_id)
+        }
+        shared_plan_path = self.producer.plans_root / (
+            batch_producer._sha256(batch_producer._canonical_json(shared_plan))
+            + ".json"
+        )
+        orphan_plan_path = self.producer.plans_root / (
+            batch_producer._sha256(batch_producer._canonical_json(orphan_plan))
+            + ".json"
+        )
+
+        preview = self.manager.breakdown()
+        expected = preview["cleanup_actions"]["cancelled_jobs"][
+            "reclaimable_bytes"
+        ]
+        self.assertGreater(expected, 0)
+
+        result = self.manager.cleanup("cancelled_jobs", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["bytes_reclaimed"], expected)
+        self.assertTrue(all(not path.exists() for path in cancelled_jobs))
+        self.assertTrue(all(path.exists() for path in protected_jobs))
+        self.assertFalse(orphan_plan_path.exists())
+        self.assertTrue(shared_plan_path.exists())
+        for job_id in (cancelled_id, dismissed_id):
+            self.assertFalse((reports_root / f"report-{job_id}.json").exists())
+        for job_id in (paused_id, completed_id):
+            self.assertTrue((reports_root / f"report-{job_id}.json").exists())
+        for path, content in protected_files.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_cleanup_cancelled_jobs_refuses_live_worker_and_changed_size(self):
+        job_id = "5" * 32
+        job = self._save_story_plan(
+            job_id,
+            "cancelled",
+            dismissed_by_owner=True,
+        )
+        report_path = self.producer.batch_root / "reports" / f"{job_id}-report.json"
+        report_path.parent.mkdir(parents=True)
+        report_path.write_bytes(b"original report")
+        job_path = self.producer.jobs_root / f"{job_id}.json"
+        plan_path = self.producer.plans_root / f"{job['plan_hash']}.json"
+
+        class _LiveWorker:
+            @staticmethod
+            def is_alive():
+                return True
+
+        self.producer._worker = _LiveWorker()
+        with self.assertRaises(storage_management.StorageManagementError) as running:
+            self.manager.cleanup("cancelled_jobs", 0)
+        self.assertEqual(running.exception.status, 409)
+        self.assertTrue(job_path.exists())
+        self.assertTrue(report_path.exists())
+        self.assertTrue(plan_path.exists())
+
+        self.producer._worker = None
+        expected = self.manager.breakdown()["cleanup_actions"]["cancelled_jobs"][
+            "reclaimable_bytes"
+        ]
+        self.assertGreater(expected, 0)
+        report_path.write_bytes(b"changed report size")
+        with self.assertRaises(storage_management.StorageManagementError) as changed:
+            self.manager.cleanup("cancelled_jobs", expected)
+        self.assertEqual(changed.exception.status, 409)
+        self.assertEqual(changed.exception.code, "storage_changed")
+        self.assertTrue(job_path.exists())
+        self.assertTrue(report_path.exists())
+        self.assertTrue(plan_path.exists())
+
     @staticmethod
     def _save_job_in(root, producer, job_id, status):
         path = producer.jobs_root / f"{job_id}.json"

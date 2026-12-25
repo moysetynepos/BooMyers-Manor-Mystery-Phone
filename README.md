@@ -10,7 +10,7 @@ installation assumptions are in
 ## Assignment 25 implementation
 
 - `mystery_phone/`: Home Assistant add-on, existing transactional game engine,
-  local prepared-adventure registry, and Asterisk/telephone delivery.
+  local prepared-adventure registry, and authenticated Home Assistant player.
 - `mystery_phone/boomyers.html`, `boomyers.css`, and `boomyers.js`: responsive
   authenticated ingress interface for mobile gameplay and six dashboard
   areas.
@@ -26,7 +26,8 @@ installation assumptions are in
   gameplay through the shared engine.
 - `mobile_interface_preview.py` and
   `Run-Assignment25-MobilePreview.bat`: isolated loopback-only browser preview
-  with temporary data and external HTTP blocked.
+  of the Home Assistant-only player, visibly marked as a simulation, with
+  temporary data and external HTTP, providers, and telephone calls disabled.
 - `tests/`: offline Python `unittest` suite.
 
 The package contract is described in
@@ -70,10 +71,10 @@ py -3 -m compileall -q .
 
 CI runs the offline suite on Linux only. CI, fixture playback, local
 browser review, and repository tests are not proof of creative quality, human
-listening, Windows owner acceptance, Home Assistant Supervisor ingress, Android
-Companion App playback, or physical telephone acceptance. Assignment 24 owner
-acceptance does not extend to Assignment 25. No owner installation or
-configuration is changed by these checks.
+listening, Windows owner acceptance, Home Assistant Supervisor ingress, or
+Android Companion App playback. Assignment 24 owner acceptance does not extend
+to Assignment 25. No owner installation or configuration is changed by these
+checks.
 
 ## Historical references
 

@@ -7779,6 +7779,11 @@ class BatchProducer:
             return []
         jobs = []
         for _updated, job_id, job in self._recent_job_records():
+            if (
+                job.get("status") == "cancelled"
+                or job.get("dismissed_by_owner") is True
+            ):
+                continue
             summary = self.describe_job(job_id, job)
             if summary is not None:
                 jobs.append(summary)

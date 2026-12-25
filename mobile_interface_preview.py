@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Run an isolated loopback-only browser preview of the Assignment 25 UI."""
+"""Run an isolated loopback-only preview of the Home Assistant-only player."""
 
-import argparse
 import os
 from pathlib import Path
 import tempfile
@@ -14,7 +13,6 @@ from unittest.mock import patch
 from mystery_phone import (
     audio_library,
     audio_management,
-    delivery,
     engine,
     prepared_adventures,
 )
@@ -47,7 +45,7 @@ def _configure_isolated_data(root):
         "STATE_FILE": data / "case_state.json",
         "HISTORY_FILE": data / "case_history.json",
         "MEDIA_DIR": media,
-        "OUTPUT_WAV": media / "mobile-delivery.wav",
+        "OUTPUT_WAV": media / "player-transition.wav",
         "FALLBACK_TXT": data / "last_fallback.txt",
         "DEMO_AUDIO": assets / "demo_message.wav",
         "UNAVAILABLE_AUDIO": assets / "unavailable_message.wav",
@@ -58,26 +56,6 @@ def _configure_isolated_data(root):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--physical-state",
-        choices=("unknown", "available", "unavailable"),
-        default="unknown",
-        help="Simulated physical telephone endpoint state; no device is queried.",
-    )
-    parser.add_argument(
-        "--linphone-state",
-        choices=("unknown", "available", "unavailable"),
-        default="unknown",
-        help="Simulated Linphone endpoint state; no SIP registration is attempted.",
-    )
-    parser.add_argument(
-        "--delivery-outcome",
-        choices=("accepted", "origination_failed", "unanswered"),
-        default="accepted",
-        help="Simulated telephone delivery outcome; no call is attempted.",
-    )
-    arguments = parser.parse_args()
     for name in (
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -89,34 +67,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="boomyers-a25-preview-") as directory:
         data = _configure_isolated_data(Path(directory))
         library = audio_library.AudioLibrary(data / "audio_library", seed=False)
-        journal = delivery.DeliveryJournal(data / "delivery_attempts.json")
-
-        def simulate_delivery(attempt):
-            journal.record_event(
-                attempt["job_id"],
-                attempt["attempt_id"],
-                attempt["transition_id"],
-                "ready_webhook_accepted",
-            )
-            if arguments.delivery_outcome != "accepted":
-                journal.claim_origination(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    attempt["transition_id"],
-                )
-                journal.record_event(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    attempt["transition_id"],
-                    "origination_requested",
-                )
-                journal.record_event(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    attempt["transition_id"],
-                    arguments.delivery_outcome,
-                )
-
         server = audio_management.AudioLibraryManagementServer(
             ("127.0.0.1", 0),
             LocalPreviewHandler,
@@ -132,18 +82,8 @@ def main():
                 "audio_sound_effects_enabled": False,
                 "owner_failure_notifications_enabled": False,
                 "owner_mobile_notifications_enabled": False,
-                "dashboard_telephone_delivery_enabled": True,
-                "physical_telephone_extension": "8000",
-                "linphone_extension": "8002",
-                "delivery_simulation_enabled": True,
-                "delivery_simulated_availability": {
-                    "physical_telephone": arguments.physical_state,
-                    "linphone": arguments.linphone_state,
-                },
             },
             trusted_proxy_ip="127.0.0.1",
-            delivery_journal=journal,
-            delivery_dispatcher=simulate_delivery,
         )
         thread = threading.Thread(
             target=server.serve_forever,
@@ -159,18 +99,12 @@ def main():
         )
         network_guard.start()
         thread.start()
-        print("BooMyers Assignment 25B local preview")
+        print("BooMyers Home Assistant-only player preview (SIMULATION)")
         print(f"Open: {url}")
-        print("Bound to 127.0.0.1 only; external HTTP and provider credentials are disabled.")
         print(
-            "Telephone destinations are simulations only; no SIP registration "
-            "or telephone call occurs."
+            "Bound to 127.0.0.1 only; external HTTP, providers, and telephone "
+            "calls are disabled."
         )
-        print(
-            "Simulated states: physical telephone="
-            f"{arguments.physical_state}, Linphone={arguments.linphone_state}."
-        )
-        print(f"Simulated delivery outcome: {arguments.delivery_outcome}.")
         print("Data is temporary and removed when this process stops.")
         print("Press Ctrl+C in this window to close the preview safely.")
         webbrowser.open(url)

@@ -87,6 +87,162 @@ def _story(
 
 
 class HistoryLedgerHelperTests(unittest.TestCase):
+    def test_completion_rollup_counts_repeat_completions_and_legacy_played_entry(self):
+        summary = history_ledger.history_summary([
+            {
+                "adventure_id": "repeat-completions",
+                "revision": 1,
+                "completed_count": 3,
+                "played_at": "2026-11-30T00:00:00+00:00",
+                "puzzle_families": [],
+            },
+            {
+                "adventure_id": "legacy-completion",
+                "revision": 1,
+                "played_at": "2026-11-29T00:00:00+00:00",
+                "puzzle_families": [],
+            },
+        ])
+
+        self.assertEqual(summary["story_scale"]["total_completions"], 4)
+
+    def test_brief_uses_positive_least_used_puzzle_family_rollup(self):
+        entry = history_ledger.entry_from_adventure(
+            _story("least-used-family", families=(1,)),
+            "2026-11-30T00:00:00+00:00",
+        )
+        summary = history_ledger.history_summary([entry])
+        expected = ", ".join(
+            str(family)
+            for family in summary["puzzle_coverage"]["least_used_families"]
+        )
+
+        brief = history_ledger.build_showrunner_brief(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+
+        self.assertIn(f"- Least-used puzzle families: {expected}", brief)
+        self.assertEqual(expected, "1")
+
+    def test_saved_feedback_is_persisted_redacted_and_in_showrunner_brief(self):
+        entry = history_ledger.entry_from_adventure(
+            _story("rated-story"),
+            "2026-11-30T00:00:00+00:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = prepared_adventures.PreparedAdventureStore(directory)
+            store._write_history_ledger({
+                "version": 1,
+                "entries": {entry["adventure_id"]: entry},
+                "dismissed_entries": [],
+            })
+
+            saved = store.save_history_feedback(
+                "rated-story",
+                1,
+                5,
+                "  Loved the clue 1234!  ",
+            )
+
+            self.assertEqual(saved["rating"], 5)
+            self.assertEqual(saved["player_note"], "Loved the clue [answer withheld]!")
+            self.assertEqual(
+                store.history_ledger()[0]["player_note"],
+                "Loved the clue [answer withheld]!",
+            )
+            preserved = store.save_history_feedback(
+                "rated-story",
+                1,
+                4,
+                None,
+                preserve_player_note=True,
+            )
+            self.assertEqual(preserved["rating"], 4)
+            self.assertEqual(
+                preserved["player_note"],
+                "Loved the clue [answer withheld]!",
+            )
+            brief = store.showrunner_brief()
+
+        self.assertIn("rating=4", brief)
+        self.assertIn("Loved the clue [answer withheld]!", brief)
+        self.assertNotIn("1234", brief)
+
+    def test_feedback_rejects_unknown_entries_and_invalid_rating_or_note(self):
+        entry = history_ledger.entry_from_adventure(
+            _story("feedback-validation"),
+            "2026-11-30T00:00:00+00:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = prepared_adventures.PreparedAdventureStore(directory)
+            store._write_history_ledger({
+                "version": 1,
+                "entries": {entry["adventure_id"]: entry},
+                "dismissed_entries": [],
+            })
+
+            for rating, note in ((True, None), (6, None), (None, "x" * 241)):
+                with self.subTest(rating=rating, note_length=len(note or "")):
+                    with self.assertRaises(
+                        prepared_adventures.PreparedAdventureError
+                    ):
+                        store.save_history_feedback(
+                            "feedback-validation",
+                            1,
+                            rating,
+                            note,
+                        )
+            with self.assertRaises(prepared_adventures.PreparedAdventureError):
+                store.save_history_feedback("missing-story", 1, 4, None)
+
+            cleared = store.save_history_feedback(
+                "feedback-validation",
+                1,
+                None,
+                "   ",
+            )
+
+        self.assertIsNone(cleared["rating"])
+        self.assertIsNone(cleared["player_note"])
+
+    def test_feedback_rejects_special_entries_and_corrupt_ledger(self):
+        special_story = _story("special-feedback-entry")
+        special_story["event_kind"] = "special"
+        special_entry = history_ledger.entry_from_adventure(
+            special_story,
+            "2026-11-30T00:00:00+00:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = prepared_adventures.PreparedAdventureStore(directory)
+            store._write_history_ledger({
+                "version": 1,
+                "entries": {special_story["adventure_id"]: special_entry},
+                "dismissed_entries": [],
+            })
+
+            with self.assertRaises(prepared_adventures.PreparedAdventureError):
+                store.save_history_feedback(
+                    special_story["adventure_id"],
+                    1,
+                    4,
+                    "A special story note",
+                )
+
+            store.history_ledger_path.write_text("{", encoding="utf-8")
+            with self.assertRaises(prepared_adventures.PreparedAdventureError):
+                store.save_history_feedback(
+                    special_story["adventure_id"],
+                    1,
+                    4,
+                    "Corrupt data must remain untouched",
+                )
+            self.assertEqual(
+                store.history_ledger_path.read_text(encoding="utf-8"),
+                "{",
+            )
+
     def test_history_metadata_normalizes_null_and_float_for_ledger_round_trip(self):
         story = _story("normalized-history-metadata")
         story["metadata"]["length_category"] = None

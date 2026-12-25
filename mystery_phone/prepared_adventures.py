@@ -2166,6 +2166,21 @@ class PreparedAdventureStore:
                     entry.get("last_played_at") is not None
                     and not isinstance(entry["last_played_at"], str)
                 )
+                or (
+                    entry.get("rating") is not None
+                    and (
+                        type(entry["rating"]) is not int
+                        or not 1 <= entry["rating"] <= 5
+                    )
+                )
+                or (
+                    entry.get("player_note") is not None
+                    and (
+                        not isinstance(entry["player_note"], str)
+                        or entry["player_note"] != entry["player_note"].strip()
+                        or len(entry["player_note"]) > 240
+                    )
+                )
                 or entry.get("last_outcome") not in (None, "success", "failure")
                 or any(
                     entry.get(field) is not None
@@ -2627,6 +2642,84 @@ class PreparedAdventureStore:
                     reverse=True,
                 )
             ]
+
+    def save_history_feedback(
+        self,
+        adventure_id,
+        revision,
+        rating,
+        player_note,
+        *,
+        preserve_player_note=False,
+    ):
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+            or (
+                rating is not None
+                and (type(rating) is not int or not 1 <= rating <= 5)
+            )
+            or (
+                not preserve_player_note
+                and player_note is not None
+                and not isinstance(player_note, str)
+            )
+            or type(preserve_player_note) is not bool
+            or (preserve_player_note and player_note is not None)
+        ):
+            raise PreparedAdventureError(
+                "invalid_history_feedback",
+                "Feedback must identify a story and include a rating from 1 to 5 or a short note.",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Refresh the story history and enter a valid rating or note.",
+            )
+        note = (
+            None
+            if preserve_player_note
+            else player_note.strip()
+            if player_note is not None
+            else None
+        )
+        if note == "":
+            note = None
+        if note is not None and len(note) > 240:
+            raise PreparedAdventureError(
+                "invalid_history_feedback",
+                "The player note must be 240 characters or fewer.",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Shorten the note and save it again.",
+            )
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            entry = ledger["entries"].get(adventure_id)
+            if not isinstance(entry, dict) or entry.get("revision") != revision:
+                raise PreparedAdventureError(
+                    "history_entry_not_found",
+                    "That story is no longer present in the permanent history ledger.",
+                    adventure_id=adventure_id,
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Refresh View / Copy History and choose an existing ordinary story.",
+                )
+            if entry.get("event_kind", "ordinary") != "ordinary":
+                raise PreparedAdventureError(
+                    "special_history_feedback_forbidden",
+                    "Feedback is available only for ordinary adventures.",
+                    adventure_id=adventure_id,
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Choose an ordinary adventure from the permanent history ledger.",
+                )
+            if preserve_player_note:
+                note = entry.get("player_note")
+            entry["rating"] = rating
+            entry["player_note"] = note
+            self._write_history_ledger(ledger)
+            return self._history_module().public_entry(entry)
 
     def history_entries_for_preflight(self):
         with self._locked():
@@ -4379,6 +4472,7 @@ class PreparedAdventureStore:
         return {
             "adventure_id": adventure_id,
             "revision": revision,
+            "event_kind": record["event_kind"],
             "title": metadata["title"],
             "description": metadata["description"],
             "theme_id": metadata["theme_id"],
