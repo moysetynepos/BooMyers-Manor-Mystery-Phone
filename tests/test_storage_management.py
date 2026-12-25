@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 import wave
+import zipfile
 from pathlib import Path
 
 from mystery_phone import (
@@ -197,17 +198,19 @@ class StorageManagementTests(unittest.TestCase):
         )
 
     def _save_story_plan(self, job_id, status, plan=None, **fields):
-        plan = plan or {
+        plan = dict(plan or {
             "speech_cache": {},
             "music_cache_by_cue": {},
             "reusable": {},
             "tts_models": {},
             "script": {},
             "music": [],
-        }
+        })
         content = batch_producer._canonical_json(plan)
         plan_hash = batch_producer._sha256(content)
-        (self.producer.plans_root / f"{plan_hash}.json").write_bytes(content)
+        (self.producer.plans_root / f"{plan_hash}.json").write_bytes(
+            batch_producer._canonical_json({**plan, "plan_hash": plan_hash})
+        )
         job = {
             "job_id": job_id,
             "status": status,
@@ -1559,6 +1562,104 @@ class StorageManagementTests(unittest.TestCase):
         self.assertTrue(job_path.exists())
         self.assertTrue(report_path.exists())
         self.assertTrue(plan_path.exists())
+
+    def _create_real_plan_producer(self):
+        library = audio_library.AudioLibrary(
+            self.root / "audio_library",
+            seed=False,
+            low_space_min_bytes=0,
+        )
+        producer = batch_producer.BatchProducer(
+            library,
+            self.root,
+            store=self.store,
+        )
+        package = self._package("cancelled-real-plan", "cancelled-real-plan")
+        with zipfile.ZipFile(package) as source:
+            adventure = json.loads(source.read("adventure.json"))
+        plan = producer.create_plan(adventure)
+        plan_path = producer.plans_root / f"{plan['plan_hash']}.json"
+        descriptor = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(descriptor.get("plan_hash"), plan["plan_hash"])
+        return library, producer, plan, plan_path
+
+    def test_cancelled_cleanup_reclaims_real_unreferenced_plan_descriptor(self):
+        library, producer, plan, plan_path = self._create_real_plan_producer()
+        job_id = "9" * 32
+        producer._save_job({
+            "job_id": job_id,
+            "status": "cancelled",
+            "dismissed_by_owner": True,
+            "plan_hash": plan["plan_hash"],
+            "items": {},
+        })
+        manager = storage_management.StorageManager(
+            self.root,
+            self.store,
+            producer,
+            library=library,
+        )
+
+        expected = manager.breakdown()["cleanup_actions"]["cancelled_jobs"][
+            "reclaimable_bytes"
+        ]
+        self.assertGreater(expected, plan_path.stat().st_size)
+        result = manager.cleanup("cancelled_jobs", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(plan_path.exists())
+        self.assertFalse((producer.jobs_root / f"{job_id}.json").exists())
+
+    def test_cancelled_cleanup_preserves_real_plan_referenced_by_surviving_job(self):
+        library, producer, plan, plan_path = self._create_real_plan_producer()
+        cancelled_id = "8" * 32
+        surviving_id = "7" * 32
+        producer._save_job({
+            "job_id": cancelled_id,
+            "status": "cancelled",
+            "dismissed_by_owner": True,
+            "plan_hash": plan["plan_hash"],
+            "items": {},
+        })
+        producer._save_job({
+            "job_id": surviving_id,
+            "status": "paused",
+            "plan_hash": plan["plan_hash"],
+            "items": {},
+        })
+        manager = storage_management.StorageManager(
+            self.root,
+            self.store,
+            producer,
+            library=library,
+        )
+
+        expected = manager.breakdown()["cleanup_actions"]["cancelled_jobs"][
+            "reclaimable_bytes"
+        ]
+        manager.cleanup("cancelled_jobs", expected)
+
+        self.assertTrue(plan_path.exists())
+        self.assertFalse((producer.jobs_root / f"{cancelled_id}.json").exists())
+        self.assertTrue((producer.jobs_root / f"{surviving_id}.json").exists())
+
+    def test_local_gameplay_audio_is_protected_from_all_cleanup_actions(self):
+        media_root = self.root / "media"
+        media_root.mkdir()
+        playback = media_root / "last_call.wav"
+        playback.write_bytes(self._wav_bytes())
+
+        report = self.manager.breakdown()
+        core_state = self._category(report, "core_state")
+        self.assertEqual(core_state["protection"], "Protected")
+        self.assertGreaterEqual(core_state["bytes"], playback.stat().st_size)
+
+        for action in storage_management.ACTION_IDS:
+            with self.subTest(action=action):
+                report = self.manager.breakdown()
+                expected = report["cleanup_actions"][action]["reclaimable_bytes"]
+                self.manager.cleanup(action, expected)
+                self.assertTrue(playback.is_file())
 
     @staticmethod
     def _save_job_in(root, producer, job_id, status):

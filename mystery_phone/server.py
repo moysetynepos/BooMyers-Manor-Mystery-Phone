@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import sys
 import threading
@@ -168,6 +169,8 @@ def configure(options_path=OPTIONS_PATH):
     OPTIONS["_silent_test_lock"] = SILENT_TEST_LOCK
     sys.path.insert(0, os.path.dirname(__file__))
     engine = importlib.import_module("engine")
+    _cleanup_retired_special_state(engine)
+    _remove_retired_delivery_journals(engine)
     engine.configure_gemini_request_timeout(
         OPTIONS.get(
             "gemini_request_timeout_seconds",
@@ -179,6 +182,89 @@ def configure(options_path=OPTIONS_PATH):
         prepared_store.migrate_legacy_specials()
     engine.reconcile_prepared_played_history()
     return OPTIONS
+
+
+def _cleanup_retired_special_state(engine_module):
+    """Remove only a persisted legacy special-call game, never ordinary play."""
+    try:
+        state = engine_module.load_state()
+    except (OSError, RuntimeError, ValueError) as error:
+        LOG.warning(
+            "Retired special-state cleanup skipped because saved game state "
+            "could not be read (%s).",
+            type(error).__name__,
+        )
+        return
+    if not isinstance(state, dict):
+        return
+    case = state.get("case")
+    is_retired_special = (
+        state.get("event_kind") == "special"
+        or state.get("game_mode") == "special_call"
+        or (
+            isinstance(case, dict)
+            and case.get("event_kind") == "special"
+        )
+    )
+    if (
+        not is_retired_special
+        and state.get("game_mode") == "prepared"
+        and isinstance(state.get("prepared_adventure_id"), str)
+    ):
+        store_factory = getattr(engine_module, "_prepared_store", None)
+        try:
+            store = store_factory() if callable(store_factory) else None
+            lookup = getattr(store, "public_adventure", None)
+            if callable(lookup):
+                adventure = lookup(
+                    state["prepared_adventure_id"],
+                    state.get("prepared_revision"),
+                    allow_pinned=True,
+                )
+                is_retired_special = (
+                    isinstance(adventure, dict)
+                    and adventure.get("event_kind") == "special"
+                )
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            LOG.warning(
+                "Retired special-state cleanup skipped because the pinned "
+                "adventure could not be verified (%s).",
+                type(error).__name__,
+            )
+            return
+    if not is_retired_special:
+        return
+    state_path = Path(getattr(engine_module, "STATE_FILE", ""))
+    base_dir = Path(getattr(engine_module, "BASE_DIR", ""))
+    if not state_path.is_absolute() or state_path.parent != base_dir:
+        LOG.warning(
+            "Retired special-state cleanup skipped because the saved-state "
+            "path is outside the add-on data directory."
+        )
+        return
+    try:
+        state_path.unlink(missing_ok=True)
+    except OSError as error:
+        LOG.warning(
+            "Retired special game state could not be removed (%s).",
+            type(error).__name__,
+        )
+
+
+def _remove_retired_delivery_journals(engine_module):
+    base_dir = getattr(engine_module, "BASE_DIR", None)
+    if not isinstance(base_dir, (str, os.PathLike)):
+        return
+    root = Path(base_dir)
+    for name in ("delivery_attempts.json", "delivery_journal.json"):
+        try:
+            (root / name).unlink(missing_ok=True)
+        except OSError as error:
+            LOG.warning(
+                "Retired delivery journal %s could not be removed (%s).",
+                name,
+                type(error).__name__,
+            )
 
 
 def start_audio_services():
@@ -238,16 +324,17 @@ def start_audio_services():
 
 def main():
     configure()
-    start_audio_services()
+    if not start_audio_services():
+        LOG.error(
+            "Audio services failed to start; exiting so Home Assistant Supervisor can restart the add-on."
+        )
+        raise SystemExit(1)
     engine.recover_pending_gameplay_transition()
     os.makedirs(engine.MEDIA_DIR, exist_ok=True)
     threading.Event().wait()
 
 
 if __name__ == "__main__":
-    import logging
-    import sys
-
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

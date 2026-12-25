@@ -1791,13 +1791,30 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             rating_only["entry"]["player_note"],
             "Answer [answer withheld] was an obvious clue",
         )
+        status, normalized_note = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "rating": 5,
+                "player_note": f"Answer {answer}\r\n clue\tfor later",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            normalized_note["entry"]["player_note"],
+            "Answer [answer withheld] clue for later",
+        )
 
         for invalid in (
             {"rating": True, "player_note": None},
             {"rating": 6, "player_note": None},
             {"rating": None, "player_note": "x" * 241},
             {"rating": None, "player_note": 1},
-            {"rating": 4, "player_note": None, "adventure_id": "unknown-story"},
+            {"rating": None, "player_note": "Unsafe\x01note"},
             {"rating": 4, "player_note": None, "revision": True},
         ):
             body = {
@@ -1816,6 +1833,33 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                     body,
                 )
                 self.assertNotEqual(error_status, 200)
+
+        status, missing_entry = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": "unknown-story",
+                "revision": self.revision,
+                "rating": 4,
+                "player_note": None,
+            },
+        )
+        self.assertEqual(status, 404, missing_entry)
+        status, missing_revision = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision + 1,
+                "rating": 4,
+                "player_note": None,
+            },
+        )
+        self.assertEqual(status, 404, missing_revision)
 
         _, brief_response = request(
             base_url,
@@ -1863,6 +1907,15 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         }
         assets = [
             valid_asset,
+            {
+                **valid_asset,
+                "id": "no-duration-recording",
+                "theme_scope": ["gothic_haunted_mansion"],
+                "role": "character",
+                "phrase_slot": "farewell",
+                "voice_id": "Orus",
+                "technical_metadata": {"validation_status": "valid"},
+            },
             {
                 **valid_asset,
                 "id": "disabled-recording",
@@ -1914,24 +1967,59 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertIsInstance(pack["history_summary"], dict)
         self.assertEqual(
             pack["enabled_sound_archive"],
-            [{
-                "asset_id": "enabled-recording",
-                "revision": 2,
-                "title": "A quiet door knock",
-                "category": "foley",
-                "duration_seconds": 1.25,
-                "validation_status": "valid",
-                "theme_scope": ["psychoville"],
-                "role": "narrator",
-                "phrase_slot": "opening",
-                "character_id": "mara",
-                "voice_id": "Orus",
-            }],
+            [
+                {
+                    "asset_id": "enabled-recording",
+                    "revision": 2,
+                    "title": "A quiet door knock",
+                    "category": "foley",
+                    "duration_seconds": 1.25,
+                    "validation_status": "valid",
+                    "theme_scope": ["psychoville"],
+                    "role": "narrator",
+                    "phrase_slot": "opening",
+                    "character_id": "mara",
+                    "voice_id": "Orus",
+                },
+                {
+                    "asset_id": "no-duration-recording",
+                    "revision": 2,
+                    "title": "A quiet door knock",
+                    "category": "foley",
+                    "duration_seconds": None,
+                    "validation_status": "valid",
+                    "theme_scope": ["gothic_haunted_mansion"],
+                    "role": "character",
+                    "phrase_slot": "farewell",
+                    "character_id": "mara",
+                    "voice_id": "Orus",
+                },
+            ],
         )
         self.assertIn(pack["showrunner_brief"], pack["studio_pack_text"])
         self.assertIn("A quiet door knock", pack["studio_pack_text"])
+        self.assertIn("theme_scope=['psychoville']", pack["studio_pack_text"])
+        self.assertIn("role=narrator", pack["studio_pack_text"])
+        self.assertIn("phrase_slot=opening", pack["studio_pack_text"])
+        self.assertIn("voice_id", json.dumps(pack["enabled_sound_archive"]))
+        self.assertIn("duration unavailable", pack["studio_pack_text"])
+        self.assertNotIn("Nones", pack["studio_pack_text"])
         self.assertNotIn("disabled-recording", json.dumps(pack))
         self.assertNotIn("invalid-recording", json.dumps(pack))
         self.assertNotIn("unavailable-recording", json.dumps(pack))
         self.assertNotIn("binary_data", json.dumps(pack))
         self.assertIsNotNone(server.mobile_application)
+
+    def test_studio_pack_returns_503_when_mobile_application_is_unavailable(self):
+        server, base_url, ingress_path = self._start_mobile_ingress()
+        server.mobile_application = None
+
+        status, response = self._request_mobile_ingress(
+            base_url,
+            ingress_path,
+            "GET",
+            "/api/production/studio-pack",
+        )
+
+        self.assertEqual(status, 503)
+        self.assertEqual(response["code"], "studio_pack_unavailable")

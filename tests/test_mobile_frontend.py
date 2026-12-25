@@ -56,6 +56,88 @@ def _archive_function_source(name):
 
 
 class MobileFrontendTests(unittest.TestCase):
+    def test_stylesheet_braces_are_balanced(self):
+        css = re.sub(
+            r"/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+            "",
+            STYLESHEET,
+            flags=re.DOTALL,
+        )
+        depth = 0
+        for character in css:
+            if character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+                self.assertGreaterEqual(depth, 0, "CSS closes a rule before it opens.")
+        self.assertEqual(depth, 0, "CSS has an unclosed rule.")
+        self.assertIn("@media (max-width: 559px)", STYLESHEET)
+        self.assertIn(
+            ".studio-pack-actions { grid-template-columns: 1fr; }",
+            STYLESHEET,
+        )
+        self.assertIn(
+            ".studio-pack-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));",
+            STYLESHEET,
+        )
+
+    def test_player_page_guards_treat_telephone_as_player(self):
+        helper = _function_source("isPlayerPage")
+        self.assertIn('page === "player"', helper)
+        self.assertIn('page === "telephone"', helper)
+        self.assertIn("isPlayerPage(currentPage)", _function_source("goto"))
+        self.assertIn("isPlayerPage()", _function_source("refreshFromServer"))
+        self.assertIn("isPlayerPage()) keypadDraft", _function_source("renderAnswerKeypad"))
+        source = r"""
+const assert = require("node:assert/strict");
+__HELPER__
+assert.equal(isPlayerPage("player"), true);
+assert.equal(isPlayerPage("telephone"), true);
+assert.equal(isPlayerPage("keypad"), false);
+assert.equal(isPlayerPage("dashboard"), false);
+"""
+        result = subprocess.run(
+            ["node", "-e", source.replace("__HELPER__", helper)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_feedback_panel_is_limited_to_ordinary_terminal_endings(self):
+        source = _function_source("shouldShowHistoryFeedback")
+        self.assertIn("shouldShowHistoryFeedback(adventure, state)", _function_source("renderPlayer"))
+        self.assertIn("player.append(createFeedbackControls(adventure))", _function_source("renderPlayer"))
+        self.assertIn("panel.remove()", _function_source("createFeedbackControls"))
+        self.assertIn("if (!saved)", _function_source("createFeedbackControls"))
+        script = r"""
+const assert = require("node:assert/strict");
+__HELPER__
+const ordinary = { event_kind: "ordinary", adventure_id: "story" };
+const state = { silent_test_mode: false, silent_test_fixture: null };
+for (const status of ["completed", "failed"]) {
+  assert.equal(shouldShowHistoryFeedback({ ...ordinary, status }, state), true);
+}
+for (const status of ["abandoned", "active", "paused"]) {
+  assert.equal(shouldShowHistoryFeedback({ ...ordinary, status }, state), false);
+}
+assert.equal(shouldShowHistoryFeedback({ ...ordinary, status: "completed", event_kind: "special" }, state), false);
+assert.equal(shouldShowHistoryFeedback({ ...ordinary, status: "completed" }, { ...state, silent_test_mode: true }), false);
+assert.equal(shouldShowHistoryFeedback({ ...ordinary, status: "completed" }, {
+  ...state,
+  silent_test_fixture: { adventure_id: "story" },
+}), false);
+"""
+        result = subprocess.run(
+            ["node", "-e", script.replace("__HELPER__", source)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_special_call_query_launch_handling_is_absent(self):
         self.assertNotIn("notification_ref", JAVASCRIPT)
         self.assertNotIn("window.parent", JAVASCRIPT)
@@ -254,14 +336,24 @@ for (const test of [
             '"Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"',
             _function_source("renderBatchProduction"),
         )
+        phrase_card = _function_source("renderReusableVoicePhraseCard")
+        self.assertIn('"Voice quality: 3.8 Flash"', phrase_card)
+        self.assertNotIn("supports per-role Flash-Lite split", phrase_card)
+        studio_loader = _function_source("loadStudioPack")
+        self.assertIn("const generation = studioPackCacheGeneration", studio_loader)
+        self.assertIn("generation === studioPackCacheGeneration", studio_loader)
+        invalidation = _function_source("invalidateShowrunnerBriefCache")
+        self.assertIn("historyFeedbackCache.clear()", invalidation)
+        self.assertIn("clearStudioPackCache()", invalidation)
 
     def test_history_feedback_is_optional_spoiler_free_and_editable_after_deletion(self):
         player = _function_source("renderPlayer")
-        ordinary_ending = player.split("if (\n      adventure.status === \"completed\"", 1)[1]
-        self.assertIn('adventure.event_kind === "ordinary"', ordinary_ending)
-        self.assertIn("adventure.adventure_id !== state.silent_test_fixture?.adventure_id", ordinary_ending)
-        self.assertIn("state.silent_test_mode !== true", ordinary_ending)
-        self.assertIn("player.append(createFeedbackControls(adventure))", ordinary_ending)
+        self.assertIn("shouldShowHistoryFeedback(adventure, state)", player)
+        feedback_gate = _function_source("shouldShowHistoryFeedback")
+        self.assertIn('["completed", "failed"].includes(adventure?.status)', feedback_gate)
+        self.assertIn('adventure?.event_kind === "ordinary"', feedback_gate)
+        self.assertIn("adventure.adventure_id !== currentState?.silent_test_fixture?.adventure_id", feedback_gate)
+        self.assertIn("currentState?.silent_test_mode !== true", feedback_gate)
 
         feedback = _function_source("createFeedbackControls")
         self.assertIn('"How was this mystery?"', feedback)
@@ -306,6 +398,8 @@ for (const test of [
         latest = _function_source("loadLatestBatchJob")
         self.assertIn("job.dismissed_by_owner !== true", latest)
         self.assertIn("VISIBLE_RECENT_JOB_STATUSES.has(job.status)", latest)
+        self.assertIn('batchJob.status === "cancelled"', latest)
+        self.assertIn("batchRecentJobs.some((job) => job.job_id === batchJob.job_id)", latest)
         storage_action = _function_source("performStorageAction")
         self.assertIn('body?.action === "cancelled_jobs"', storage_action)
         self.assertIn("await loadLatestBatchJob()", storage_action)
@@ -819,7 +913,7 @@ for (const source of [
         self.assertIn('"New recordings only"', JAVASCRIPT)
         self.assertIn('tts_model: "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn(
-            "Voice quality: 3.8 Flash (supports per-role Flash-Lite split)",
+            "Voice quality: 3.8 Flash",
             _function_source("renderReusableVoicePhraseCard"),
         )
         self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
@@ -896,7 +990,7 @@ for (const source of [
             _function_source("importSavedPackage"),
         )
         self.assertIn(
-            '"Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"',
+            '"Voice quality: 3.8 Flash"',
             phrases,
         )
         self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
@@ -2384,7 +2478,7 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
         )
         self.assertIn('api("api/batch-production/latest")', load_latest)
         self.assertIn("batchRecentJobs = Array.isArray(response.recent_jobs)", load_latest)
-        self.assertIn("rememberBatchJob(response.job)", load_latest)
+        self.assertIn("rememberBatchJob(latest)", load_latest)
         self.assertIn("batchRecentJobs.length > 1", render_batch)
         self.assertIn('themedSelector(\n          "Recent story job"', render_batch)
         self.assertIn('chooseOne(\n            "Recent story job"', render_batch)

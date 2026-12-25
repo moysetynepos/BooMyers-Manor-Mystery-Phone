@@ -471,11 +471,7 @@ class StorageManager:
         if not stat.S_ISREG(plan_info.st_mode):
             raise ValueError("story plan is not a regular file")
         plan = _strict_json(plan_path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(plan, dict)
-            or batch_producer._sha256(batch_producer._canonical_json(plan))
-            != plan_hash
-        ):
+        if not batch_producer._plan_descriptor_matches_hash(plan, plan_hash):
             raise ValueError("story plan could not be validated")
 
         job_items = job.get("items", {})
@@ -1228,8 +1224,6 @@ class StorageManager:
             record["job"].get("plan_hash")
             for record in records
             if record["job_id"] not in cancelled_ids
-            and record["job"].get("status") != "cancelled"
-            and record["job"].get("dismissed_by_owner") is not True
         }
         expected_plans_root = self.root / "batch_production" / "plans"
         plans_root = Path(
@@ -1240,6 +1234,7 @@ class StorageManager:
                 "storage_root_unsafe",
                 "The story-job plans are outside their protected BooMyers storage directory.",
             )
+        plans_root = expected_plans_root
         for record in cancelled:
             plan_hash = record["job"].get("plan_hash")
             if (
@@ -1253,12 +1248,7 @@ class StorageManager:
                 continue
             try:
                 plan = _strict_json(plan_path.read_text(encoding="utf-8"))
-                if (
-                    not isinstance(plan, dict)
-                    or batch_producer._sha256(
-                        batch_producer._canonical_json(plan)
-                    ) != plan_hash
-                ):
+                if not isinstance(plan, dict) or plan.get("plan_hash") != plan_hash:
                     continue
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
                 LOGGER.warning(
@@ -1412,6 +1402,8 @@ class StorageManager:
                     category = "installed_audio"
                 else:
                     category = "core_state"
+            elif parts[0] == "media":
+                category = "core_state"
             elif parts[0] == "audio_library":
                 category = "sound_archive"
             elif parts[0] in {
@@ -1493,7 +1485,7 @@ class StorageManager:
             ("job_history", "Job History, Plans & Reports", "Protected",
              "Production records, plans, and reports are retained and are not included in clean-up totals."),
             ("core_state", "History Ledger & Core App State", "Protected",
-             "Includes the permanent History Ledger and protected application state."),
+             "Includes the permanent History Ledger, protected application state, and local gameplay audio."),
         ]
         candidate_sizes = {
             "unused_masters": reclaimable_masters,

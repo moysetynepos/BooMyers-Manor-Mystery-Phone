@@ -147,6 +147,7 @@
   let showrunnerBriefPreloadAttempted = false;
   const historyFeedbackCache = new Map();
   let studioPackCache = null;
+  let studioPackCacheGeneration = 0;
   let studioPackRequest = null;
   let notificationTimeout = null;
   let selectedAdventure = null;
@@ -240,6 +241,7 @@
       for (const [key, value] of Object.entries(attributes)) {
         shape.setAttribute(key, value);
       }
+
       svg.append(shape);
     }
     return svg;
@@ -1017,7 +1019,7 @@
     const entry = result.entries?.find(
       (item) => item.adventure_id === adventureId && item.revision === revision,
     );
-    if (!entry) throw new Error("This story is no longer in the permanent History Ledger.");
+    if (!entry) return null;
     historyFeedbackCache.set(key, entry);
     return entry;
   }
@@ -1105,6 +1107,10 @@
     if (!existing) {
       void loadHistoryFeedback(adventure.adventure_id, adventure.revision)
         .then((saved) => {
+          if (!saved) {
+            panel.remove();
+            return;
+          }
           if (!touched) {
             rating = saved.rating;
             note = saved.player_note || "";
@@ -1114,6 +1120,7 @@
           }
         })
         .catch((error) => {
+          if (!panel.isConnected) return;
           notify(
             formatErrorForDisplay(error, "Saved feedback could not be loaded."),
             "warning",
@@ -1185,6 +1192,7 @@
   async function loadStudioPack() {
     if (studioPackCache !== null) return studioPackCache;
     if (studioPackRequest) return studioPackRequest;
+    const generation = studioPackCacheGeneration;
     const request = (async () => {
       const pack = await api("api/production/studio-pack");
       if (
@@ -1196,7 +1204,9 @@
       ) {
         throw new Error("The spoiler-free Studio Pack response was incomplete.");
       }
-      studioPackCache = pack;
+      if (generation === studioPackCacheGeneration) {
+        studioPackCache = pack;
+      }
       return pack;
     })();
     studioPackRequest = request;
@@ -1246,11 +1256,11 @@
 
   function invalidateShowrunnerBriefCache() {
     showrunnerBriefCacheGeneration += 1;
+    historyFeedbackCache.clear();
     showrunnerBriefCache = null;
     showrunnerBriefRequest = null;
     showrunnerBriefPreloadAttempted = false;
-    studioPackCache = null;
-    studioPackRequest = null;
+    clearStudioPackCache();
     if (currentPage === "production") {
       preloadShowrunnerBrief();
       preloadStudioPack();
@@ -1390,10 +1400,13 @@
   }
 
   function goto(page, options = {}) {
-    if (currentPage === "player" && page !== "player" && page !== "keypad") {
+    if (isPlayerPage(currentPage) && !isPlayerPage(page) && page !== "keypad") {
       pauseForNavigation();
     }
-    if (page !== "player" && page !== "keypad") releaseStoryWakeLock();
+    if (page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
+    if (!isPlayerPage(page) && page !== "keypad") releaseStoryWakeLock();
     currentPage = page;
     if (page !== "adventure") selectedAdventure = options.adventure || selectedAdventure;
     const hash = page === "adventure" && selectedAdventure
@@ -1403,6 +1416,16 @@
       : `#${page}`;
     if (window.location.hash !== hash) window.history.pushState({ page }, "", hash);
     render();
+  }
+
+  function isPlayerPage(page = currentPage) {
+    return page === "player" || page === "telephone";
+  }
+
+  function clearStudioPackCache() {
+    studioPackCacheGeneration += 1;
+    studioPackCache = null;
+    studioPackRequest = null;
   }
 
   function currentPageFromHash() {
@@ -2935,12 +2958,7 @@
     end.dataset.gameAction = "end";
     actions.append(hint, replay, replayHint, pauseResume, end);
     player.append(actions);
-    if (
-      adventure.status === "completed"
-      && adventure.event_kind === "ordinary"
-      && adventure.adventure_id !== state.silent_test_fixture?.adventure_id
-      && state.silent_test_mode !== true
-    ) {
+    if (shouldShowHistoryFeedback(adventure, state)) {
       player.append(createFeedbackControls(adventure));
     }
 
@@ -2958,6 +2976,15 @@
       failed: "Adventure ended after all lives were used",
       abandoned: "Adventure deliberately abandoned",
     })[status] || "Adventure state";
+  }
+
+  function shouldShowHistoryFeedback(adventure, currentState) {
+    return (
+      ["completed", "failed"].includes(adventure?.status)
+      && adventure?.event_kind === "ordinary"
+      && adventure.adventure_id !== currentState?.silent_test_fixture?.adventure_id
+      && currentState?.silent_test_mode !== true
+    );
   }
 
   function appendTelephoneLetters(control, key, ariaLabel) {
@@ -3048,7 +3075,7 @@
       if (!/^\d{4}$/.test(keypadDraft) || busy) return;
       const answerValue = keypadDraft;
       performAction("answer", { answer: answerValue }).catch(() => {
-        if (currentPage === "player") keypadDraft = answerValue;
+        if (isPlayerPage()) keypadDraft = answerValue;
       });
       prependIcon(submit, "check", 20);
     }, { disabled: !/^\d{4}$/.test(keypadDraft) || busy || submissionLocked });
@@ -4262,7 +4289,7 @@
       node(
         "p",
         "muted-copy voice-quality-note",
-        "Voice quality: 3.8 Flash (supports per-role Flash-Lite split)",
+        "Voice quality: 3.8 Flash",
       ),
     );
     const phrasePicker = jsonFilePicker(
@@ -6196,7 +6223,41 @@
             && job.dismissed_by_owner !== true,
         ).filter((job) => VISIBLE_RECENT_JOB_STATUSES.has(job.status))
         : [];
-      if (!batchJob && response.job) rememberBatchJob(response.job);
+      const activeStatuses = new Set([
+        "queued",
+        "running",
+        "pause_requested",
+        "paused",
+        "billing_uncertain",
+        "in_progress",
+      ]);
+      if (
+        batchJob
+        && (
+          batchJob.status === "cancelled"
+          || batchJob.dismissed_by_owner === true
+          || (
+            !activeStatuses.has(batchJob.status)
+            && !batchRecentJobs.some((job) => job.job_id === batchJob.job_id)
+          )
+        )
+      ) {
+        batchJob = null;
+      }
+      const latest = response.job;
+      if (
+        !batchJob
+        && latest
+        && latest.dismissed_by_owner !== true
+        && latest.status !== "cancelled"
+        && VISIBLE_RECENT_JOB_STATUSES.has(latest.status)
+        && (
+          activeStatuses.has(latest.status)
+          || batchRecentJobs.some((job) => job.job_id === latest.job_id)
+        )
+      ) {
+        rememberBatchJob(latest);
+      }
     } catch (error) {
       batchRestoreError = formatErrorForDisplay(
         error,
@@ -6509,6 +6570,9 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
+    if (target.page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
     if (target.page === "adventure") {
       currentPage = "adventure";
       render();
@@ -6519,6 +6583,9 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
+    if (target.page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
     currentPage = target.page;
     render();
   });
@@ -6546,7 +6613,7 @@
       ) {
         const scrollY = window.scrollY;
         randomCatalog = null;
-        if (currentPage === "player") {
+        if (isPlayerPage()) {
           notify("The adventure changed in another open session. Server state is current.", "warning", true);
         }
         render();

@@ -51,14 +51,25 @@ class UpgradeResilienceTests(unittest.TestCase):
                 path = data_root / name
                 original_state[name] = json.dumps(content).encode("utf-8")
                 path.write_bytes(original_state[name])
+            retired_delivery_files = (
+                data_root / "delivery_attempts.json",
+                data_root / "delivery_journal.json",
+            )
+            for path in retired_delivery_files:
+                path.write_text("{}", encoding="utf-8")
 
             store = SimpleNamespace(registry_path=root / "missing-registry.json")
             engine_stub = SimpleNamespace(
+                BASE_DIR=str(data_root),
+                STATE_FILE=str(data_root / "case_state.json"),
                 DEFAULT_GEMINI_TEXT_CONFIG=SimpleNamespace(
                     request_timeout_seconds=180,
                 ),
                 configure_gemini_request_timeout=lambda _timeout: None,
                 _prepared_store=lambda: store,
+                load_state=lambda: json.loads(
+                    (data_root / "case_state.json").read_text(encoding="utf-8")
+                ),
                 reconcile_prepared_played_history=lambda: None,
             )
             old_path = list(server.sys.path)
@@ -86,6 +97,8 @@ class UpgradeResilienceTests(unittest.TestCase):
                     } & server.OPTIONS.keys())
                     for name, expected in original_state.items():
                         self.assertEqual((data_root / name).read_bytes(), expected)
+                    for path in retired_delivery_files:
+                        self.assertFalse(path.exists())
             finally:
                 server.sys.path[:] = old_path
 

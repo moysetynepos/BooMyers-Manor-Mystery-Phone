@@ -183,7 +183,13 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 "dismissed_entries": [],
             })
 
-            for rating, note in ((True, None), (6, None), (None, "x" * 241)):
+            for rating, note in (
+                (True, None),
+                (6, None),
+                (None, "x" * 241),
+                (None, "Unsafe\x01note"),
+                (None, "Unsafe\x7fnote"),
+            ):
                 with self.subTest(rating=rating, note_length=len(note or "")):
                     with self.assertRaises(
                         prepared_adventures.PreparedAdventureError
@@ -203,9 +209,42 @@ class HistoryLedgerHelperTests(unittest.TestCase):
                 None,
                 "   ",
             )
+            normalized = store.save_history_feedback(
+                "feedback-validation",
+                1,
+                5,
+                "A useful\r\n\t note",
+            )
 
         self.assertIsNone(cleared["rating"])
         self.assertIsNone(cleared["player_note"])
+        self.assertEqual(normalized["player_note"], "A useful note")
+
+    def test_history_read_normalizes_legacy_feedback_and_rejects_other_controls(self):
+        entry = history_ledger.entry_from_adventure(
+            _story("legacy-feedback"),
+            "2026-11-30T00:00:00+00:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = prepared_adventures.PreparedAdventureStore(directory)
+            entry["player_note"] = "A legacy\r\n note\tkept"
+            store._write_history_ledger({
+                "version": 1,
+                "entries": {entry["adventure_id"]: entry},
+                "dismissed_entries": [],
+            })
+
+            self.assertEqual(
+                store.history_ledger()[0]["player_note"],
+                "A legacy note kept",
+            )
+
+            ledger = store._read_history_ledger()
+            ledger["entries"]["legacy-feedback"]["player_note"] = "Invalid\x02note"
+            store._write_history_ledger(ledger)
+            with self.assertRaises(prepared_adventures.PreparedAdventureError) as error:
+                store.history_ledger()
+        self.assertEqual(error.exception.code, "history_ledger_corrupt")
 
     def test_feedback_rejects_special_entries_and_corrupt_ledger(self):
         special_story = _story("special-feedback-entry")

@@ -387,13 +387,27 @@ class BooMyersApplication:
                 "The player note must be 240 characters or fewer.",
                 next_action="Shorten the note and save it again.",
             )
-        entry = self._store().save_history_feedback(
-            body["adventure_id"],
-            body["revision"],
-            body["rating"],
-            note,
-            preserve_player_note=not note_present,
-        )
+        try:
+            entry = self._store().save_history_feedback(
+                body["adventure_id"],
+                body["revision"],
+                body["rating"],
+                note,
+                preserve_player_note=not note_present,
+            )
+        except prepared_adventures.PreparedAdventureError as error:
+            status = {
+                "history_entry_not_found": 404,
+                "invalid_history_feedback": 400,
+                "special_history_feedback_forbidden": 409,
+                "history_ledger_corrupt": 503,
+            }.get(error.code, 503)
+            raise MobileInterfaceError(
+                error.code,
+                str(error),
+                status=status,
+                next_action=error.next_action,
+            ) from error
         return {"status": "saved", "entry": entry}
 
     def remove_history_entry(self, body):

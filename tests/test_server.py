@@ -98,6 +98,55 @@ class AddonOptionsTests(unittest.TestCase):
         self.assertFalse(options["silent_test_mode"])
         self.assertEqual(media_directory, "/data/media")
 
+    def test_main_exits_nonzero_when_audio_services_fail_to_start(self):
+        with (
+            patch.object(server, "configure") as configure,
+            patch.object(server, "start_audio_services", return_value=False),
+        ):
+            with self.assertRaises(SystemExit) as error:
+                server.main()
+
+        configure.assert_called_once_with()
+        self.assertEqual(error.exception.code, 1)
+
+    def test_retired_special_cleanup_removes_only_special_saved_game(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            base_dir = Path(temporary_directory)
+            state_path = base_dir / "case_state.json"
+            state_path.write_text(
+                json.dumps({
+                    "game_mode": "prepared",
+                    "prepared_adventure_id": "retired-special",
+                    "prepared_revision": 2,
+                }),
+                encoding="utf-8",
+            )
+            history_path = base_dir / "case_history.json"
+            history_path.write_text("[]", encoding="utf-8")
+            engine_stub = type("EngineStub", (), {
+                "BASE_DIR": str(base_dir),
+                "STATE_FILE": str(state_path),
+                "_prepared_store": staticmethod(lambda: type(
+                    "StoreStub",
+                    (),
+                    {
+                        "public_adventure": staticmethod(
+                            lambda *_args, **_kwargs: {
+                                "event_kind": "special",
+                            }
+                        ),
+                    },
+                )()),
+                "load_state": staticmethod(
+                    lambda: json.loads(state_path.read_text(encoding="utf-8"))
+                ),
+            })()
+
+            server._cleanup_retired_special_state(engine_stub)
+
+            self.assertFalse(state_path.exists())
+            self.assertEqual(history_path.read_text(encoding="utf-8"), "[]")
+
 
 if __name__ == "__main__":
     unittest.main()

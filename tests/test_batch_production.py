@@ -1457,7 +1457,15 @@ class BatchProducerTests(unittest.TestCase):
         descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
         for counts in descriptor["model_counts"].values():
             counts["billable"] = 0
-        no_billable_plan_hash = _sha256(_canonical_json(descriptor))
+        descriptor_without_hash = {
+            key: value
+            for key, value in descriptor.items()
+            if key != "plan_hash"
+        }
+        no_billable_plan_hash = _sha256(
+            _canonical_json(descriptor_without_hash)
+        )
+        descriptor["plan_hash"] = no_billable_plan_hash
         (self.producer.plans_root / f"{no_billable_plan_hash}.json").write_bytes(
             _canonical_json(descriptor)
         )

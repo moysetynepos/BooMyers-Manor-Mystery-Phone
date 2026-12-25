@@ -2052,11 +2052,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         ).encode("utf-8")
 
     def _studio_pack(self):
-        application = self._mobile_application()
+        application = self.server.mobile_application
         if application is None:
             return None
-        showrunner_brief = application.showrunner_brief()["brief"]
-        history_summary = application.history_ledger()["summary"]
+        brief_data = application.showrunner_brief()
+        showrunner_brief = brief_data["brief"]
+        history_summary = brief_data["summary"]
         enabled_sound_archive = []
         for asset in self.server.library.list_assets(include_disabled=True):
             if asset.get("enabled") is not True:
@@ -2091,14 +2092,27 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     recording[field] = asset[field]
             enabled_sound_archive.append(recording)
         enabled_sound_archive.sort(key=lambda item: item["asset_id"])
-        archive_lines = [
-            (
-                f"- {item['title']} [{item['asset_id']}@{item['revision']}], "
-                f"{item['category']}, {item['duration_seconds']}s, "
-                f"{item['validation_status']}"
+        archive_lines = []
+        for item in enabled_sound_archive:
+            duration = item.get("duration_seconds")
+            duration_label = (
+                f"{duration:g}s"
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                else "duration unavailable"
             )
-            for item in enabled_sound_archive
-        ]
+            details = [
+                item["category"],
+                duration_label,
+                item["validation_status"],
+                f"theme_scope={item.get('theme_scope', 'unspecified')}",
+            ]
+            for field in ("role", "phrase_slot"):
+                if item.get(field) not in (None, ""):
+                    details.append(f"{field}={item[field]}")
+            archive_lines.append(
+                f"- {item['title']} [{item['asset_id']}@{item['revision']}], "
+                + ", ".join(details)
+            )
         studio_pack_text = (
             "SHOWRUNNER BRIEF\n"
             f"{showrunner_brief}\n\n"
@@ -2721,10 +2735,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
         path = self._path()
-        if self._serve_boomyers_get(path) is not False:
-            return
-        if path == "/api/options":
-            return self._send_json(200, self._options())
         if path == "/api/production/studio-pack":
             try:
                 pack = self._studio_pack()
@@ -2742,7 +2752,16 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     stage="studio_pack",
                     next_action="Keep existing files unchanged and retry after local storage is healthy.",
                 )
+            return self._send_error(
+                503,
+                "The Studio Pack is unavailable.",
+                code="studio_pack_unavailable",
+                stage="studio_pack",
+            )
+        if self._serve_boomyers_get(path) is not False:
             return
+        if path == "/api/options":
+            return self._send_json(200, self._options())
         if path == "/api/storage/breakdown":
             manager = self.server.storage_manager
             if manager is None:
