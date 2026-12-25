@@ -1,5 +1,10 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.58
+
+- Show protected production jobs and leftover story ZIPs with safe per-item
+  dismissal and deletion, and reclaim unrelated finished caches.
+
 ## 0.1.57
 
 - Speed up production job loading, remove unused master copies from imported

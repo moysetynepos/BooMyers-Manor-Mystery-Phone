@@ -11,6 +11,7 @@ from pathlib import Path
 from mystery_phone import (
     audio_library,
     audio_mixer,
+    batch_producer,
     prepared_adventures,
     storage_management,
 )
@@ -30,19 +31,22 @@ class _Producer:
         self.phrase_jobs_root = self.batch_root / "phrase-jobs"
         self.sfx_jobs_root = self.batch_root / "sfx-jobs"
         self.auditions_root = self.batch_root / "auditions"
+        self.plans_root = self.batch_root / "plans"
         self.cache_root = self.batch_root / "cache"
         self.speech_cache_root = self.batch_root / "speech_cache"
         self.music_cache_root = self.batch_root / "music_cache"
+        self.packages_root = self.batch_root / "packages"
         for directory in (
             self.jobs_root,
             *self._legacy_jobs_roots,
             self.phrase_jobs_root,
             self.sfx_jobs_root,
             self.auditions_root,
+            self.plans_root,
             self.cache_root,
             self.speech_cache_root,
             self.music_cache_root,
-            self.batch_root / "packages",
+            self.packages_root,
         ):
             directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -50,8 +54,19 @@ class _Producer:
         self._phrase_batch_lock = threading.RLock()
         self._sfx_batch_lock = threading.RLock()
         self._audition_lock = threading.RLock()
+        self._worker = None
+        self._phrase_batch_worker = None
+        self._sfx_batch_worker = None
+        self._audition_worker = None
         self.invalidated_jobs = 0
         self.invalidated_audio = 0
+
+    def _save_job(self, job):
+        (self.jobs_root / f"{job['job_id']}.json").write_text(
+            json.dumps(job),
+            encoding="utf-8",
+        )
+        self._invalidate_job_list_cache()
 
     def _invalidate_job_list_cache(self):
         self.invalidated_jobs += 1
@@ -66,6 +81,13 @@ class _Producer:
     def _save_sfx_batch_job(self, job):
         (self.sfx_jobs_root / f"{job['job_id']}.json").write_text(
             json.dumps(job),
+            encoding="utf-8",
+        )
+        self._invalidate_job_list_cache()
+
+    def _save_operator_audition(self, state):
+        (self.auditions_root / f"{state['audition_id']}.json").write_text(
+            json.dumps(state),
             encoding="utf-8",
         )
         self._invalidate_job_list_cache()
@@ -95,12 +117,13 @@ class StorageManagementTests(unittest.TestCase):
             library=object(),
         )
 
-    def _package(self, name, adventure_id):
+    def _package(self, name, adventure_id, *, event_kind="ordinary"):
         path = self.root.parent / f"{self.root.name}-{name}"
         self.addCleanup(path.unlink, missing_ok=True)
         return build_fixture_package(
             path,
             adventure_id=adventure_id,
+            event_kind=event_kind,
         )
 
     def _add_installed_master(self, adventure_id, content=b"legacy master bytes"):
@@ -172,6 +195,28 @@ class StorageManagementTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+
+    def _save_story_plan(self, job_id, status, plan=None, **fields):
+        plan = plan or {
+            "speech_cache": {},
+            "music_cache_by_cue": {},
+            "reusable": {},
+            "tts_models": {},
+            "script": {},
+            "music": [],
+        }
+        content = batch_producer._canonical_json(plan)
+        plan_hash = batch_producer._sha256(content)
+        (self.producer.plans_root / f"{plan_hash}.json").write_bytes(content)
+        job = {
+            "job_id": job_id,
+            "status": status,
+            "items": {},
+            "plan_hash": plan_hash,
+            **fields,
+        }
+        self.producer._save_job(job)
+        return job
 
     @staticmethod
     def _wav_bytes():
@@ -683,6 +728,419 @@ class StorageManagementTests(unittest.TestCase):
             ),
             archived,
         )
+
+    def test_protected_phrase_and_sfx_jobs_do_not_lock_story_cache_roots(self):
+        for kind, job_id in (("phrase", "5" * 32), ("sfx", "6" * 32)):
+            self._save_job(job_id, "paused", kind=kind)
+        caches = []
+        for root, name, content in (
+            (self.producer.cache_root, "completed.audio", b"mix"),
+            (self.producer.speech_cache_root, "completed.master.wav", b"speech"),
+            (self.producer.music_cache_root, "completed.wav", b"music"),
+        ):
+            path = root / name
+            path.write_bytes(content)
+            caches.append((path, len(content)))
+        retained_report = self.producer.batch_root / "reports" / "retained.txt"
+        retained_report.parent.mkdir()
+        retained_report.write_bytes(b"history report")
+
+        report = self.manager.breakdown()
+        expected = sum(size for _path, size in caches)
+        self.assertEqual(
+            report["cleanup_actions"]["finished_caches"]["reclaimable_bytes"],
+            expected,
+        )
+        self.assertEqual(
+            self._category(report, "finished_artifacts")["bytes"],
+            expected,
+        )
+        self.assertGreater(self._category(report, "job_history")["bytes"], 0)
+
+        result = self.manager.cleanup("finished_caches", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(all(not path.exists() for path, _size in caches))
+        self.assertTrue(
+            (self.producer.phrase_jobs_root / f"{'5' * 32}.json").is_file()
+        )
+        self.assertTrue(
+            (self.producer.sfx_jobs_root / f"{'6' * 32}.json").is_file()
+        )
+
+    def test_protected_story_job_only_locks_its_referenced_resume_caches(self):
+        speech_key = "1" * 64
+        music_key = "2" * 64
+        cache_key = "3" * 64
+        content_digest = "4" * 64
+        speech_digest = "5" * 64
+        music_digest = "6" * 64
+        music_reference = {
+            "key_sha256": music_key,
+            "content_sha256": music_digest,
+        }
+        plan = {
+            "speech_cache": {
+                "correct:1\0turn": {
+                    "key_sha256": speech_key,
+                    "master_sha256": speech_digest,
+                    "telephone_sha256": "7" * 64,
+                },
+            },
+            "music_cache_by_cue": {"0": music_reference},
+            "reusable": {},
+            "tts_models": {},
+            "script": {},
+            "music": [{"music_cache": music_reference}],
+        }
+        self._save_story_plan(
+            "a" * 32,
+            "paused",
+            plan,
+            items={
+                cache_key: {
+                    "status": "completed",
+                    "content_sha256": content_digest,
+                },
+            },
+            adventure_title="A Safe Story Title",
+        )
+        protected_files = [
+            self.producer.speech_cache_root / f"{speech_key}.json",
+            self.producer.speech_cache_root / f"{speech_key}.master.wav",
+            self.producer.speech_cache_root / f"{speech_key}.telephone.wav",
+            self.producer.music_cache_root / f"{music_key}.json",
+            self.producer.music_cache_root / f"{music_key}.wav",
+            self.producer.cache_root / f"{cache_key}.json",
+            self.producer.cache_root / f"{content_digest}.audio",
+        ]
+        for path in protected_files:
+            path.write_bytes(b"protected")
+        (self.producer.cache_root / f"{cache_key}.json").write_bytes(
+            batch_producer._canonical_json({
+                "content_sha256": content_digest,
+                "filename": f"{content_digest}.audio",
+            })
+        )
+        unrelated_files = []
+        for root, name, content in (
+            (self.producer.cache_root, "old-finished.audio", b"old mix"),
+            (self.producer.speech_cache_root, "old-finished.wav", b"old speech"),
+            (self.producer.music_cache_root, "old-finished.wav", b"old music"),
+        ):
+            path = root / name
+            path.write_bytes(content)
+            unrelated_files.append((path, len(content)))
+
+        report = self.manager.breakdown()
+        expected = sum(size for _path, size in unrelated_files)
+        self.assertEqual(
+            report["cleanup_actions"]["finished_caches"]["reclaimable_bytes"],
+            expected,
+        )
+        self.assertEqual(
+            self._category(report, "finished_artifacts")["bytes"],
+            expected,
+        )
+        self.assertEqual(
+            report["protected_jobs"][0]["title"],
+            "A Safe Story Title",
+        )
+        self.assertTrue(report["protected_jobs"][0]["can_dismiss"])
+
+        result = self.manager.cleanup("finished_caches", expected)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(all(path.is_file() for path in protected_files))
+        self.assertTrue(all(not path.exists() for path, _size in unrelated_files))
+
+    def test_unreadable_protected_story_plan_fails_closed_over_all_cache_roots(self):
+        self._save_job("b" * 32, "paused")
+        cache_files = []
+        for root, name in (
+            (self.producer.cache_root, "resume.audio"),
+            (self.producer.speech_cache_root, "resume.master.wav"),
+            (self.producer.music_cache_root, "resume.wav"),
+        ):
+            path = root / name
+            path.write_bytes(b"must stay")
+            cache_files.append(path)
+
+        report = self.manager.breakdown()
+
+        self.assertEqual(
+            report["cleanup_actions"]["finished_caches"]["reclaimable_bytes"],
+            0,
+        )
+        self.assertEqual(
+            self._category(report, "active_jobs")["bytes"],
+            sum(path.stat().st_size for path in cache_files)
+            + (self.producer.jobs_root / f"{'b' * 32}.json").stat().st_size,
+        )
+        self.assertTrue(all(path.exists() for path in cache_files))
+
+    def test_dismiss_stale_uncertain_story_unlocks_caches_without_touching_core_data(self):
+        package = self._package("dismiss-installed.zip", "dismiss-installed")
+        self.store.import_packages([package])
+        playable = self.store.resolve_event("dismiss-installed", 1, "opening")
+        archive_file = self.root / "audio_library" / "recordings" / "kept.wav"
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"permanent sound archive")
+        history = self.store.history_ledger_path
+        preserved = {
+            playable: playable.read_bytes(),
+            archive_file: archive_file.read_bytes(),
+            history: history.read_bytes(),
+        }
+        speech_key = "8" * 64
+        plan = {
+            "speech_cache": {
+                "correct:1\0turn": {
+                    "key_sha256": speech_key,
+                    "master_sha256": "9" * 64,
+                    "telephone_sha256": "a" * 64,
+                },
+            },
+            "music_cache_by_cue": {},
+            "reusable": {},
+            "tts_models": {},
+            "script": {},
+            "music": [],
+        }
+        job_id = "c" * 32
+        self._save_story_plan(
+            job_id,
+            "billing_uncertain",
+            plan,
+            in_flight={"item_key_sha256": "d" * 64},
+            items={
+                "e" * 64: {"status": "billing_uncertain"},
+                "f" * 64: {"status": "audio_ready_for_recovery"},
+                "0" * 64: {"status": "in_progress"},
+            },
+        )
+        protected_cache = self.producer.speech_cache_root / f"{speech_key}.master.wav"
+        protected_cache.write_bytes(b"saved speech cache")
+
+        before = self.manager.breakdown()
+        self.assertEqual(
+            before["protected_jobs"][0]["reason"],
+            "Contains an uncertain provider item",
+        )
+        self.assertTrue(before["protected_jobs"][0]["can_dismiss"])
+
+        result = self.manager.dismiss_job("story", job_id)
+
+        dismissed = json.loads(
+            (self.producer.jobs_root / f"{job_id}.json").read_text("utf-8")
+        )
+        self.assertEqual(dismissed["status"], "cancelled")
+        self.assertIsNone(dismissed["in_flight"])
+        self.assertTrue(dismissed["dismissed_by_owner"])
+        self.assertTrue(all(
+            item["status"] == "cancelled" and item["dismissed_by_owner"]
+            for item in dismissed["items"].values()
+        ))
+        self.assertEqual(result["breakdown"]["protected_jobs"], [])
+        expected = result["breakdown"]["cleanup_actions"]["finished_caches"][
+            "reclaimable_bytes"
+        ]
+        self.assertEqual(expected, protected_cache.stat().st_size)
+
+        cleanup = self.manager.cleanup("finished_caches", expected)
+
+        self.assertEqual(cleanup["status"], "completed")
+        self.assertFalse(protected_cache.exists())
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_dismiss_refuses_a_job_with_a_live_worker(self):
+        job_id = "7" * 32
+        self._save_job(job_id, "paused", kind="phrase")
+        stop_worker = threading.Event()
+
+        def wait_for_stop(_job_id):
+            stop_worker.wait(5)
+
+        worker = threading.Thread(target=wait_for_stop, args=(job_id,))
+        self.producer._phrase_batch_worker = worker
+        worker.start()
+        self.addCleanup(stop_worker.set)
+        self.addCleanup(worker.join, 5)
+
+        report = self.manager.breakdown()
+        protected = next(
+            item for item in report["protected_jobs"]
+            if item["job_id"] == job_id
+        )
+        self.assertFalse(protected["can_dismiss"])
+        with self.assertRaises(storage_management.StorageManagementError) as error:
+            self.manager.dismiss_job("phrase", job_id)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(error.exception.code, "job_currently_running")
+        stop_worker.set()
+        worker.join(timeout=2)
+
+    def test_dismissed_record_stays_protected_while_its_worker_is_live(self):
+        job_id = "8" * 32
+        self.producer._save_phrase_batch_job({
+            "job_id": job_id,
+            "status": "cancelled",
+            "items": [],
+            "dismissed_by_owner": True,
+        })
+        stop_worker = threading.Event()
+
+        def wait_for_stop(_job_id):
+            stop_worker.wait(5)
+
+        worker = threading.Thread(target=wait_for_stop, args=(job_id,))
+        self.producer._phrase_batch_worker = worker
+        worker.start()
+        self.addCleanup(stop_worker.set)
+        self.addCleanup(worker.join, 5)
+
+        protected = next(
+            item for item in self.manager.breakdown()["protected_jobs"]
+            if item["job_id"] == job_id
+        )
+
+        self.assertEqual(protected["reason"], "Currently running")
+        self.assertFalse(protected["can_dismiss"])
+
+    def test_protected_operator_audition_can_be_listed_and_dismissed(self):
+        audition_id = "9" * 32
+        self.producer._save_operator_audition({
+            "audition_id": audition_id,
+            "status": "billing_uncertain",
+            "items": [{"status": "in_progress"}],
+            "in_flight": {"item_index": 0},
+        })
+
+        report = self.manager.breakdown()
+        audition = next(
+            item for item in report["protected_jobs"]
+            if item["kind"] == "audition"
+        )
+        self.assertEqual(audition["title"], "Operator voice audition")
+        self.assertEqual(
+            audition["reason"],
+            "Contains an uncertain provider item",
+        )
+        self.assertTrue(audition["can_dismiss"])
+
+        result = self.manager.dismiss_job("audition", audition_id)
+
+        saved = json.loads(
+            (self.producer.auditions_root / f"{audition_id}.json").read_text("utf-8")
+        )
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertTrue(saved["items"][0]["dismissed_by_owner"])
+        self.assertEqual(result["breakdown"]["protected_jobs"], [])
+
+    def test_unimported_package_listing_uses_history_and_special_metadata(self):
+        removed_source = self._package("removed-source.zip", "removed-story")
+        self.store.import_packages([removed_source])
+        self.store.delete_adventure("removed-story", confirm=True)
+        removed_zip = self.producer.packages_root / f"{'a' * 32}.zip"
+        shutil.copyfile(removed_source, removed_zip)
+        special_source = self._package(
+            "legacy-special.zip",
+            "legacy-special-story",
+            event_kind="special",
+        )
+        special_zip = self.producer.packages_root / f"{'b' * 32}.zip"
+        shutil.copyfile(special_source, special_zip)
+        unreadable_zip = self.producer.packages_root / f"{'c' * 32}.zip"
+        unreadable_zip.write_bytes(b"not a zip archive")
+
+        report = self.manager.breakdown()
+        packages = {
+            item["filename"]: item for item in report["unimported_packages"]
+        }
+
+        self.assertEqual(len(packages), 3)
+        self.assertEqual(
+            packages[removed_zip.name]["status_note"],
+            "Previously imported and removed from Adventure Library (kept in History Ledger)",
+        )
+        self.assertEqual(
+            packages[special_zip.name]["status_note"],
+            "Legacy special package (not currently in Adventure Library)",
+        )
+        self.assertEqual(
+            packages[unreadable_zip.name]["title"],
+            "Unreadable story ZIP",
+        )
+        self.assertEqual(
+            packages[unreadable_zip.name]["status_note"],
+            "Unreadable or incomplete ZIP archive",
+        )
+        self.assertEqual(
+            packages[removed_zip.name]["title"],
+            prepared_adventures._read_package(removed_source)[2]["metadata"]["title"],
+        )
+
+    def test_delete_unimported_zip_checks_identity_size_and_preserves_core_data(self):
+        installed_source = self._package("still-installed.zip", "zip-still-installed")
+        self.store.import_packages([installed_source])
+        playable = self.store.resolve_event("zip-still-installed", 1, "opening")
+        archive_file = self.root / "audio_library" / "kept.wav"
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"archive remains")
+        history = self.store.history_ledger_path
+        preserved = {
+            playable: playable.read_bytes(),
+            archive_file: archive_file.read_bytes(),
+            history: history.read_bytes(),
+        }
+        unimported_source = self._package("unimported-source.zip", "not-installed")
+        package_path = self.producer.packages_root / f"{'d' * 32}.zip"
+        shutil.copyfile(unimported_source, package_path)
+        expected = package_path.stat().st_size
+
+        with self.assertRaises(storage_management.StorageManagementError) as mismatch:
+            self.manager.delete_package(package_path.name, expected + 1)
+        self.assertEqual(mismatch.exception.status, 409)
+        with self.assertRaises(storage_management.StorageManagementError) as traversal:
+            self.manager.delete_package("../escape.zip", expected)
+        self.assertEqual(traversal.exception.status, 400)
+        self.assertTrue(package_path.is_file())
+
+        result = self.manager.delete_package(package_path.name, expected)
+
+        self.assertEqual(result["status"], "deleted")
+        self.assertEqual(result["bytes_deleted"], expected)
+        self.assertFalse(package_path.exists())
+        self.assertEqual(result["breakdown"]["unimported_packages"], [])
+        self.assertGreater(self.producer.invalidated_jobs, 0)
+        for path, content in preserved.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_delete_rejects_symlink_and_protected_job_package(self):
+        target = self.root / "external.zip"
+        target.write_bytes(b"external package")
+        symlink = self.producer.packages_root / f"{'e' * 32}.zip"
+        symlink.symlink_to(target)
+        with self.assertRaises(storage_management.StorageManagementError):
+            self.manager.delete_package(symlink.name, target.stat().st_size)
+        self.assertTrue(target.is_file())
+        symlink.unlink()
+
+        job_id = "f" * 32
+        protected_package = self.producer.packages_root / f"{job_id}.zip"
+        shutil.copyfile(
+            self._package("protected-package.zip", "protected-package"),
+            protected_package,
+        )
+        self._save_job(job_id, "paused")
+        with self.assertRaises(storage_management.StorageManagementError) as protected:
+            self.manager.delete_package(
+                protected_package.name,
+                protected_package.stat().st_size,
+            )
+        self.assertEqual(protected.exception.status, 409)
+        self.assertTrue(protected_package.is_file())
 
     @staticmethod
     def _save_job_in(root, producer, job_id, status):

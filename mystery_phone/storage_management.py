@@ -11,6 +11,7 @@ import shutil
 import stat
 import threading
 import zipfile
+from datetime import datetime, timezone
 
 try:
     from . import audio_mixer, batch_producer, prepared_adventures
@@ -39,6 +40,10 @@ TERMINAL_STATUSES = {
 }
 FINISHED_CACHE_ROOTS = {"cache", "speech_cache", "music_cache"}
 JOB_ID_PATTERN = re.compile(r"[a-f0-9]{32}\Z")
+SHA256_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+PACKAGE_FILENAME_PATTERN = re.compile(
+    r"(?=.{5,254}\Z)[^/\\\x00-\x1f\x7f]+\.zip\Z"
+)
 ACTION_IDS = {"unused_masters", "imported_packages", "finished_caches"}
 
 
@@ -163,22 +168,35 @@ class StorageManager:
                                 else None
                             )
                             protected = (
-                                status not in TERMINAL_STATUSES
-                                or status in ACTIVE_STATUSES
-                                or job.get("in_flight") is not None
-                                or has_uncertain_item
-                                or (
-                                    isinstance(failure, dict)
-                                    and failure.get("billing_uncertain") is True
+                                not (
+                                    status == "cancelled"
+                                    and job.get("dismissed_by_owner") is True
+                                )
+                                and (
+                                    status not in TERMINAL_STATUSES
+                                    or status in ACTIVE_STATUSES
+                                    or job.get("in_flight") is not None
+                                    or has_uncertain_item
+                                    or (
+                                        isinstance(failure, dict)
+                                        and failure.get("billing_uncertain") is True
+                                    )
                                 )
                             )
-                            records.append({
+                            record = {
                                 "kind": kind,
                                 "job_id": job_id,
                                 "job": job,
                                 "path": path,
                                 "protected": protected,
-                            })
+                            }
+                            if (
+                                status == "cancelled"
+                                and job.get("dismissed_by_owner") is True
+                                and self._worker_activity(record) is not False
+                            ):
+                                record["protected"] = True
+                            records.append(record)
                 for kind, directory in (
                     ("phrase", self.producer.phrase_jobs_root),
                     ("sfx", self.producer.sfx_jobs_root),
@@ -299,9 +317,482 @@ class StorageManager:
     def _is_protected_job(record):
         return record["protected"]
 
-    def _archive_identity(self, path):
+    def _worker_activity(self, record):
+        worker_name = {
+            "story": "_worker",
+            "phrase": "_phrase_batch_worker",
+            "sfx": "_sfx_batch_worker",
+            "audition": "_audition_worker",
+        }[record["kind"]]
+        worker = getattr(self.producer, worker_name, None)
+        if worker is None:
+            return False
         try:
-            info = path.stat()
+            if not worker.is_alive():
+                return False
+        except Exception:
+            return None
+        args = getattr(worker, "_args", None)
+        if isinstance(args, tuple) and args:
+            return args[0] == record["job_id"]
+        return None
+
+    @staticmethod
+    def _updated_at(value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return datetime.fromtimestamp(
+                    value,
+                    tz=timezone.utc,
+                ).isoformat(timespec="seconds")
+            except (OverflowError, OSError, ValueError):
+                return None
+        if isinstance(value, str):
+            value = " ".join(value.split())
+            return value[:80] or None
+        return None
+
+    def _public_protected_job(self, record):
+        job = record["job"]
+        status = job["status"]
+        worker_activity = self._worker_activity(record)
+        items = job.get("items", [])
+        item_values = items.values() if isinstance(items, dict) else items
+        uncertain = (
+            status == "billing_uncertain"
+            or job.get("in_flight") is not None
+            or any(
+                isinstance(item, dict)
+                and item.get("status")
+                in {"billing_uncertain", "audio_ready_for_recovery", "in_progress"}
+                for item in item_values
+            )
+            or (
+                isinstance(job.get("failure"), dict)
+                and job["failure"].get("billing_uncertain") is True
+            )
+        )
+        if worker_activity is True:
+            reason = "Currently running"
+        elif uncertain:
+            reason = "Contains an uncertain provider item"
+        elif status in {"paused", "pause_requested"}:
+            reason = "Paused waiting to resume"
+        else:
+            reason = "Interrupted / incomplete"
+
+        title = {
+            "story": job.get("adventure_title"),
+            "phrase": "Reusable voice phrase batch",
+            "sfx": "Sound-effects batch",
+            "audition": "Operator voice audition",
+        }[record["kind"]]
+        if not isinstance(title, str) or not title.strip():
+            title = {
+                "story": "Story production job",
+                "phrase": "Reusable voice phrase batch",
+                "sfx": "Sound-effects batch",
+                "audition": "Operator voice audition",
+            }[record["kind"]]
+        title = " ".join(title.split())[:120]
+        return {
+            "kind": record["kind"],
+            "job_id": record["job_id"],
+            "title": title,
+            "status": status,
+            "updated_at": self._updated_at(job.get("updated_at")),
+            "reason": reason,
+            "can_dismiss": worker_activity is False,
+        }
+
+    def _protected_cache_files(self, records, files):
+        protected_story_jobs = [
+            record
+            for record in records
+            if record["kind"] == "story" and record["protected"]
+        ]
+        files_by_relative = {
+            relative.as_posix(): path
+            for path, relative, _size in files
+        }
+        all_cache_files = {
+            path
+            for path, relative, _size in files
+            if (
+                len(relative.parts) >= 2
+                and relative.parts[0] == "batch_production"
+                and relative.parts[1] in FINISHED_CACHE_ROOTS
+            )
+        }
+        if not protected_story_jobs:
+            return set()
+
+        protected = set()
+        try:
+            for record in protected_story_jobs:
+                protected.update(self._story_cache_files(record, files_by_relative))
+        except Exception as error:
+            LOGGER.warning(
+                "Storage scan protected all story caches because resume references "
+                "could not be verified error_type=%s.",
+                type(error).__name__,
+            )
+            return all_cache_files
+        return protected
+
+    def _story_cache_files(self, record, files_by_relative):
+        job = record["job"]
+        plan_hash = job.get("plan_hash")
+        if not isinstance(plan_hash, str) or not SHA256_PATTERN.fullmatch(plan_hash):
+            raise ValueError("invalid story plan hash")
+        plans_root = getattr(self.producer, "plans_root", None)
+        if not isinstance(plans_root, (str, os.PathLike)):
+            raise ValueError("story plan directory is unavailable")
+        expected_batch_root = (self.root / "batch_production").resolve()
+        if Path(self.producer.batch_root).resolve() != expected_batch_root:
+            raise ValueError("production and storage roots do not match")
+        if Path(plans_root).resolve() != expected_batch_root / "plans":
+            raise ValueError("story plan directory is outside production storage")
+        for name in ("cache", "speech_cache", "music_cache"):
+            cache_root = Path(getattr(self.producer, f"{name}_root"))
+            if cache_root.resolve() != expected_batch_root / name:
+                raise ValueError("story cache directory is outside production storage")
+        plan_path = Path(plans_root) / f"{plan_hash}.json"
+        plan_info = plan_path.lstat()
+        if not stat.S_ISREG(plan_info.st_mode):
+            raise ValueError("story plan is not a regular file")
+        plan = _strict_json(plan_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(plan, dict)
+            or batch_producer._sha256(batch_producer._canonical_json(plan))
+            != plan_hash
+        ):
+            raise ValueError("story plan could not be validated")
+
+        job_items = job.get("items", {})
+        if not isinstance(job_items, dict):
+            raise ValueError("story checkpoint cache items are invalid")
+        cache_keys = set()
+
+        def add_generated_cache_keys(item_key, model, text, voice, direction, duration):
+            cache_keys.add(self._generated_cache_signature(
+                job,
+                item_key,
+                model,
+                text,
+                voice,
+                direction,
+                duration,
+            ))
+            if job.get("mode") != "mock":
+                cache_keys.add(self._generated_cache_signature(
+                    job,
+                    item_key,
+                    model,
+                    text,
+                    voice,
+                    direction,
+                    duration,
+                    provider_kind="provider",
+                ))
+
+        cached_digests = {}
+        for key, item in job_items.items():
+            if (
+                not isinstance(key, str)
+                or not SHA256_PATTERN.fullmatch(key)
+                or not isinstance(item, dict)
+            ):
+                raise ValueError("story checkpoint cache key is invalid")
+            cache_keys.add(key)
+            digest = item.get("content_sha256")
+            if digest is not None:
+                if not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+                    raise ValueError("story checkpoint cache digest is invalid")
+                cached_digests[key] = digest
+
+        speech_cache = plan.get("speech_cache", {})
+        music_cache_by_cue = plan.get("music_cache_by_cue", {})
+        reusable = plan.get("reusable", {})
+        tts_models = plan.get("tts_models", {})
+        scripts = plan.get("script")
+        music = plan.get("music")
+        if (
+            not isinstance(speech_cache, dict)
+            or not isinstance(music_cache_by_cue, dict)
+            or not isinstance(reusable, dict)
+            or not isinstance(tts_models, dict)
+            or not isinstance(scripts, dict)
+            or not isinstance(music, list)
+        ):
+            raise ValueError("story plan cache references are incomplete")
+
+        speech_keys = set()
+        for turn_key, reference in speech_cache.items():
+            if (
+                not isinstance(turn_key, str)
+                or not isinstance(reference, dict)
+                or not isinstance(reference.get("key_sha256"), str)
+                or not SHA256_PATTERN.fullmatch(reference["key_sha256"])
+                or not all(
+                    isinstance(reference.get(field), str)
+                    and SHA256_PATTERN.fullmatch(reference[field])
+                    for field in ("master_sha256", "telephone_sha256")
+                )
+            ):
+                raise ValueError("story speech cache reference is invalid")
+            speech_keys.add(reference["key_sha256"])
+
+        music_keys = set()
+        for reference in music_cache_by_cue.values():
+            if (
+                not isinstance(reference, dict)
+                or not isinstance(reference.get("key_sha256"), str)
+                or not SHA256_PATTERN.fullmatch(reference["key_sha256"])
+                or not isinstance(reference.get("content_sha256"), str)
+                or not SHA256_PATTERN.fullmatch(reference["content_sha256"])
+            ):
+                raise ValueError("story music cache reference is invalid")
+            music_keys.add(reference["key_sha256"])
+
+        for cue_index, cue in enumerate(music):
+            if not isinstance(cue, dict):
+                raise ValueError("story music cue is invalid")
+            reference = cue.get("music_cache")
+            if reference is not None:
+                if (
+                    not isinstance(reference, dict)
+                    or not isinstance(reference.get("key_sha256"), str)
+                    or not SHA256_PATTERN.fullmatch(reference["key_sha256"])
+                    or not isinstance(reference.get("content_sha256"), str)
+                    or not SHA256_PATTERN.fullmatch(reference["content_sha256"])
+                ):
+                    raise ValueError("story music cache reference is invalid")
+                music_keys.add(reference["key_sha256"])
+            elif not cue.get("reuse"):
+                model = cue.get("model")
+                prompt = cue.get("prompt")
+                duration = cue.get(
+                    "synthesis_duration_seconds",
+                    cue.get("duration_seconds"),
+                )
+                if (
+                    not isinstance(model, str)
+                    or not isinstance(prompt, str)
+                    or not isinstance(duration, (int, float))
+                    or isinstance(duration, bool)
+                ):
+                    raise ValueError("story music cache key cannot be determined")
+                add_generated_cache_keys(
+                    f"music:{cue_index}",
+                    model,
+                    prompt,
+                    None,
+                    "",
+                    duration,
+                )
+
+        for event_id, turns in scripts.items():
+            if not isinstance(event_id, str) or not isinstance(turns, list):
+                raise ValueError("story script cache keys are invalid")
+            for turn_index, turn in enumerate(turns):
+                if not isinstance(turn, dict):
+                    raise ValueError("story script turn is invalid")
+                if turn.get("type") == "sfx":
+                    continue
+                turn_key = f"{event_id}\0{turn_index}"
+                if reusable.get(turn_key):
+                    continue
+                model = tts_models.get(turn_key)
+                if (
+                    not isinstance(model, str)
+                    or not isinstance(turn.get("text"), str)
+                    or not isinstance(turn.get("voice_id"), str)
+                ):
+                    raise ValueError("story speech cache key cannot be determined")
+                direction = batch_producer._turn_tts_direction(turn)
+                speech_keys.add(
+                    batch_producer.BatchProducer._speech_cache_key(turn, model)
+                )
+                add_generated_cache_keys(
+                    f"speech:{event_id}:{turn_index}",
+                    model,
+                    turn["text"],
+                    turn["voice_id"],
+                    direction,
+                    None,
+                )
+
+        protected = set()
+        for key in speech_keys:
+            protected.update({
+                Path(self.producer.speech_cache_root) / f"{key}.json",
+                Path(self.producer.speech_cache_root) / f"{key}.master.wav",
+                Path(self.producer.speech_cache_root) / f"{key}.telephone.wav",
+            })
+        for key in music_keys:
+            protected.update({
+                Path(self.producer.music_cache_root) / f"{key}.json",
+                Path(self.producer.music_cache_root) / f"{key}.wav",
+            })
+        for key in cache_keys:
+            index_relative = f"batch_production/cache/{key}.json"
+            index_path = files_by_relative.get(index_relative)
+            digest = cached_digests.get(key)
+            if index_path is not None:
+                index = _strict_json(index_path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(index, dict)
+                    or not isinstance(index.get("content_sha256"), str)
+                    or not SHA256_PATTERN.fullmatch(index["content_sha256"])
+                    or index.get("filename") != f"{index['content_sha256']}.audio"
+                    or (digest is not None and digest != index["content_sha256"])
+                ):
+                    raise ValueError("story generated cache index is invalid")
+                digest = index["content_sha256"]
+            protected.add(Path(self.producer.cache_root) / f"{key}.json")
+            if digest is not None:
+                protected.add(Path(self.producer.cache_root) / f"{digest}.audio")
+        return protected
+
+    @staticmethod
+    def _generated_cache_signature(
+        job,
+        item_key,
+        model,
+        text,
+        voice,
+        direction,
+        duration,
+        *,
+        provider_kind=None,
+    ):
+        return batch_producer._sha256(batch_producer._canonical_json({
+            "plan_hash": job["plan_hash"],
+            "provider_kind": (
+                provider_kind
+                or ("mock" if job.get("mode") == "mock" else "gemini-v1")
+            ),
+            "item_key": item_key,
+            "model": model,
+            "text": text,
+            "voice": voice,
+            "direction": direction,
+            "duration": duration,
+        }))
+
+    def _history_ledger_ids(self):
+        path = getattr(
+            self.store,
+            "history_ledger_path",
+            self.root / "adventure_history_ledger.json",
+        )
+        try:
+            info = Path(path).lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return set(), set()
+            ledger = _strict_json(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set(), set()
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
+            LOGGER.warning(
+                "Storage scan could not inspect the History Ledger error_type=%s.",
+                type(error).__name__,
+            )
+            return set(), set()
+        if not isinstance(ledger, dict):
+            return set(), set()
+        entries = ledger.get("entries")
+        ids = set(entries) if isinstance(entries, dict) else set()
+        revisions = set()
+        dismissed = ledger.get("dismissed_entries", [])
+        if isinstance(dismissed, list):
+            revisions.update(
+                (item["adventure_id"], item["revision"])
+                for item in dismissed
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("adventure_id"), str)
+                    and type(item.get("revision")) is int
+                )
+            )
+        return ids, revisions
+
+    @staticmethod
+    def _valid_package_filename(filename):
+        return (
+            isinstance(filename, str)
+            and filename not in {".zip", "..zip"}
+            and Path(filename).name == filename
+            and "/" not in filename
+            and "\\" not in filename
+            and PACKAGE_FILENAME_PATTERN.fullmatch(filename) is not None
+        )
+
+    def _unimported_package_details(self, files, package_classes):
+        ledger_ids, ledger_revisions = self._history_ledger_ids()
+        result = []
+        for path, _relative, size in files:
+            if package_classes.get(path) != "unimported_packages":
+                continue
+            filename = path.name
+            if not self._valid_package_filename(filename):
+                raise StorageManagementError(
+                    "package_name_unsafe",
+                    "A retained story ZIP has a filename that cannot be safely presented or removed.",
+                    next_action="Keep the ZIP untouched and rename it to a plain basename ending in .zip before refreshing.",
+                )
+            details = self._archive_details(path)
+            readable = details is not None
+            adventure_id = details.get("adventure_id") if readable else None
+            revision = details.get("revision") if readable else None
+            if (
+                readable
+                and (
+                    adventure_id in ledger_ids
+                    or (adventure_id, revision) in ledger_revisions
+                )
+            ):
+                status_note = (
+                    "Previously imported and removed from Adventure Library "
+                    "(kept in History Ledger)"
+                )
+            elif readable and details.get("event_kind") == "special":
+                status_note = "Legacy special package (not currently in Adventure Library)"
+            elif readable:
+                status_note = "Not currently in Adventure Library"
+            else:
+                status_note = "Unreadable or incomplete ZIP archive"
+            entry = {
+                "filename": filename,
+                "bytes": size,
+                "size": _display_size(size),
+                "title": (
+                    details.get("title")
+                    if readable and details.get("title")
+                    else "Unreadable story ZIP"
+                ),
+                "status_note": status_note,
+            }
+            if readable:
+                entry["adventure_id"] = adventure_id
+                entry["revision"] = revision
+            result.append(entry)
+        return sorted(result, key=lambda entry: entry["filename"])
+
+    def _archive_identity(self, path):
+        details = self._archive_details(path)
+        if details is None:
+            return None
+        return (
+            details["adventure_id"],
+            details["revision"],
+            details["fingerprint"],
+        )
+
+    def _archive_details(self, path):
+        try:
+            info = path.lstat()
             signature = (
                 info.st_mtime_ns,
                 info.st_ctime_ns,
@@ -309,6 +800,8 @@ class StorageManager:
                 getattr(info, "st_ino", None),
             )
         except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
             return None
         with self._archive_cache_lock:
             cached = self._archive_identity_cache.get(os.fspath(path))
@@ -321,23 +814,33 @@ class StorageManager:
             adventure_id, revision, _metadata = (
                 prepared_adventures._validate_metadata(adventure)
             )
-            identity = (adventure_id, revision, fingerprint)
+            metadata = adventure.get("metadata", {})
+            title = metadata.get("title") if isinstance(metadata, dict) else None
+            if not isinstance(title, str) or not title.strip():
+                title = None
+            details = {
+                "adventure_id": adventure_id,
+                "revision": revision,
+                "fingerprint": fingerprint,
+                "event_kind": adventure.get("event_kind"),
+                "title": " ".join(title.split())[:120] if title else None,
+            }
         except Exception as error:
             LOGGER.warning(
                 "Storage scan kept an unverifiable package error_type=%s.",
                 type(error).__name__,
             )
-            identity = None
+            details = None
         with self._archive_cache_lock:
             self._archive_identity_cache[os.fspath(path)] = (
                 signature,
-                identity,
+                details,
             )
             if len(self._archive_identity_cache) > 256:
                 self._archive_identity_cache.pop(
                     next(iter(self._archive_identity_cache))
                 )
-        return identity
+        return details
 
     def _verified_master_candidates(self, files, registry):
         grouped = {}
@@ -588,25 +1091,39 @@ class StorageManager:
     def _breakdown(self):
         records = self._snapshot_jobs()
         files = self._walk_files()
-        protected_jobs = {
-            (record["kind"], record["job_id"])
-            for record in records
-            if self._is_protected_job(record)
+        protected_records = [
+            record for record in records if self._is_protected_job(record)
+        ]
+        protected_ids = {record["job_id"] for record in protected_records}
+        protected_story_ids = {
+            record["job_id"]
+            for record in protected_records
+            if record["kind"] == "story"
         }
-        protected_ids = {job_id for _kind, job_id in protected_jobs}
         protected_plan_hashes = {
             record["job"].get("plan_hash")
             for record in records
             if record["protected"]
             and isinstance(record["job"].get("plan_hash"), str)
         }
+        protected_cache_files = self._protected_cache_files(records, files)
         raw_candidates, raw_uncertain = self._verified_returned_audio(records)
         candidate_masters = set()
         invalid_masters = 0
         unreadable_packages = 0
         imported_packages = set()
         package_classes = {}
-        cache_cleanup_available = not protected_jobs
+        reclaimable_cache_artifacts = set(raw_candidates)
+        reclaimable_cache_artifacts.update(
+            path
+            for path, relative, _size in files
+            if (
+                len(relative.parts) >= 2
+                and relative.parts[0] == "batch_production"
+                and relative.parts[1] in FINISHED_CACHE_ROOTS
+                and path not in protected_cache_files
+            )
+        )
         size_by_category = {
             name: 0
             for name in (
@@ -617,6 +1134,7 @@ class StorageManager:
                 "sound_archive",
                 "active_jobs",
                 "finished_artifacts",
+                "job_history",
                 "core_state",
             )
         }
@@ -635,15 +1153,17 @@ class StorageManager:
                     == ("batch_production", "packages")
                     and path.suffix.lower() == ".zip"
                 ):
-                    if path.stem in protected_ids:
+                    if path.stem in protected_story_ids:
                         package_classes[path] = "active_jobs"
                         continue
-                    identity = self._archive_identity(path)
-                    if identity is None:
+                    details = self._archive_details(path)
+                    if details is None:
                         package_classes[path] = "unimported_packages"
                         unreadable_packages += 1
                         continue
-                    adventure_id, revision, fingerprint = identity
+                    adventure_id = details["adventure_id"]
+                    revision = details["revision"]
+                    fingerprint = details["fingerprint"]
                     revision_info = (
                         package_registry.get(adventure_id, {})
                         .get("revisions", {})
@@ -657,22 +1177,24 @@ class StorageManager:
                         imported_packages.add(path)
                     else:
                         package_classes[path] = "unimported_packages"
+        unimported_packages = self._unimported_package_details(
+            files,
+            package_classes,
+        )
 
         for path, relative, size in files:
             parts = relative.parts
-            category = "core_state"
-            if parts[0] == "prepared_adventures":
+            if path in reclaimable_cache_artifacts:
+                category = "finished_artifacts"
+            elif path in protected_cache_files:
+                category = "active_jobs"
+            elif parts[0] == "prepared_adventures":
                 if (
                     len(parts) >= 6
                     and parts[2] == "revisions"
                     and parts[4] == "masters"
                 ):
                     category = "installed_masters"
-                elif len(parts) >= 2 and parts[1] in {
-                    ".master-prune-staging",
-                    ".staging",
-                }:
-                    category = "finished_artifacts"
                 elif (
                     len(parts) >= 7
                     and parts[1] == ".master-prune-backups"
@@ -684,6 +1206,8 @@ class StorageManager:
                     ".registry.lock",
                 }:
                     category = "installed_audio"
+                else:
+                    category = "core_state"
             elif parts[0] == "audio_library":
                 category = "sound_archive"
             elif parts[0] in {
@@ -692,21 +1216,14 @@ class StorageManager:
                 "generation-recovery",
                 "test-results",
             }:
-                job_id = path.stem
                 category = (
-                    "active_jobs"
-                    if job_id in protected_ids
-                    else "finished_artifacts"
+                    "active_jobs" if path.stem in protected_ids else "job_history"
                 )
             elif parts[0] == "batch_production":
                 if len(parts) >= 3 and parts[1] == "packages":
-                    category = package_classes.get(path, "finished_artifacts")
+                    category = package_classes.get(path, "job_history")
                 elif len(parts) >= 2 and parts[1] in FINISHED_CACHE_ROOTS:
-                    category = (
-                        "active_jobs"
-                        if not cache_cleanup_available
-                        else "finished_artifacts"
-                    )
+                    category = "finished_artifacts"
                 elif len(parts) >= 2 and parts[1] in {
                     "phrase-jobs",
                     "sfx-jobs",
@@ -714,15 +1231,9 @@ class StorageManager:
                     "preparation-progress",
                     "jobs",
                 }:
-                    job_id = (
-                        parts[2]
-                        if len(parts) > 3
-                        else path.stem
-                    )
+                    job_id = parts[2] if len(parts) > 3 else path.stem
                     category = (
-                        "active_jobs"
-                        if job_id in protected_ids
-                        else "finished_artifacts"
+                        "active_jobs" if job_id in protected_ids else "job_history"
                     )
                 elif len(parts) >= 2 and parts[1] in {
                     "plans",
@@ -732,10 +1243,12 @@ class StorageManager:
                     category = (
                         "active_jobs"
                         if path.stem in protected_plan_hashes
-                        else "finished_artifacts"
+                        else "job_history"
                     )
                 else:
-                    category = "finished_artifacts"
+                    category = "job_history"
+            else:
+                category = "core_state"
             size_by_category[category] += size
 
         total = sum(size_by_category.values())
@@ -749,17 +1262,6 @@ class StorageManager:
             for path, _relative, size in files
             if path in imported_packages
         )
-        cache_candidates = {
-            path
-            for path, relative, _size in files
-            if (
-                len(relative.parts) >= 2
-                and relative.parts[0] == "batch_production"
-                and relative.parts[1] in FINISHED_CACHE_ROOTS
-                and cache_cleanup_available
-            )
-        }
-        reclaimable_cache_artifacts = cache_candidates | set(raw_candidates)
         reclaimable_caches = sum(
             size
             for path, _relative, size in files
@@ -777,9 +1279,11 @@ class StorageManager:
             ("sound_archive", "The Sound Archive", "Protected",
              "All recordings, catalogue metadata, and archive temporary files."),
             ("active_jobs", "Active / Paused / Uncertain Production Jobs & Resume Caches",
-             "Protected", "Includes checkpoints and all caches while any job may resume."),
+             "Protected", "Includes protected checkpoints, packages, and only their required resume caches."),
             ("finished_artifacts", "Finished Job Caches & Temporary Artefacts",
-             "Reclaimable", "Reports and job records remain unless explicitly listed as safe."),
+             "Reclaimable", "Only verified finished caches and duplicate clips already verified in The Sound Archive."),
+            ("job_history", "Job History, Plans & Reports", "Protected",
+             "Production records, plans, and reports are retained and are not included in clean-up totals."),
             ("core_state", "History Ledger & Core App State", "Protected",
              "Includes the permanent History Ledger and protected application state."),
         ]
@@ -792,8 +1296,6 @@ class StorageManager:
         for key, title, protection, description in categories:
             size = size_by_category[key]
             eligible = candidate_sizes.get(key, 0)
-            if key == "finished_artifacts":
-                eligible = reclaimable_caches
             if key == "installed_masters":
                 eligible = reclaimable_masters
             categories_result.append({
@@ -842,6 +1344,14 @@ class StorageManager:
                 }
                 for action, size in candidate_sizes.items()
             },
+            "protected_jobs": [
+                self._public_protected_job(record)
+                for record in sorted(
+                    protected_records,
+                    key=lambda item: (item["kind"], item["job_id"]),
+                )
+            ],
+            "unimported_packages": unimported_packages,
             "unverified_items": (
                 unreadable_packages + invalid_masters + raw_uncertain
             ),
@@ -850,6 +1360,235 @@ class StorageManager:
     def breakdown(self):
         with self._operation_lock:
             return self._breakdown()
+
+    def dismiss_job(self, kind, job_id):
+        if (
+            not isinstance(kind, str)
+            or kind not in {"story", "phrase", "sfx", "audition"}
+            or not isinstance(job_id, str)
+            or not JOB_ID_PATTERN.fullmatch(job_id)
+        ):
+            raise StorageManagementError(
+                "invalid_job_dismissal",
+                "Choose a valid production job before dismissing it.",
+                status=400,
+            )
+        with self._operation_lock:
+            with ExitStack() as stack:
+                for lock in self._producer_locks():
+                    stack.enter_context(lock)
+                records = self._snapshot_jobs()
+                record = next(
+                    (
+                        item for item in records
+                        if item["kind"] == kind and item["job_id"] == job_id
+                    ),
+                    None,
+                )
+                if record is None:
+                    raise StorageManagementError(
+                        "job_not_found",
+                        "The saved production job could not be found.",
+                        status=404,
+                        next_action="Refresh Storage & Clean-Up and select a job that is still protected.",
+                    )
+                if not record["protected"]:
+                    raise StorageManagementError(
+                        "job_not_protected",
+                        "This production job is no longer protected and was not changed.",
+                        status=409,
+                        next_action="Refresh Storage & Clean-Up before choosing another action.",
+                    )
+                if self._worker_activity(record) is not False:
+                    raise StorageManagementError(
+                        "job_currently_running",
+                        "This job may still be executing in a live worker and cannot be dismissed yet.",
+                        status=409,
+                        next_action="Wait for its worker to stop, refresh Storage & Clean-Up, and try again.",
+                    )
+                job = record["job"]
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["outcome"] = "cancelled"
+                job["in_flight"] = None
+                job["cancel_requested"] = True
+                job["dismissed_by_owner"] = True
+                job["next_action"] = (
+                    "Dismissed by the owner. This job will not resume; installed "
+                    "stories, The Sound Archive, and the History Ledger are unchanged."
+                )
+                items = job.get("items", [])
+                item_values = items.values() if isinstance(items, dict) else items
+                for item in item_values:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("status") in {
+                            "queued",
+                            "pending",
+                            "in_progress",
+                            "billing_uncertain",
+                            "audio_ready_for_recovery",
+                        }
+                    ):
+                        item["status"] = "cancelled"
+                        item["dismissed_by_owner"] = True
+                saver_name = {
+                    "story": "_save_job",
+                    "phrase": "_save_phrase_batch_job",
+                    "sfx": "_save_sfx_batch_job",
+                    "audition": "_save_operator_audition",
+                }[kind]
+                saver = getattr(self.producer, saver_name, None)
+                if not callable(saver):
+                    raise StorageManagementError(
+                        "job_save_unavailable",
+                        "The job was not dismissed because its atomic save helper is unavailable.",
+                        next_action="Keep all files and restore the production service before retrying.",
+                    )
+                try:
+                    saver(job)
+                    invalidate = getattr(
+                        self.producer,
+                        "_invalidate_job_list_cache",
+                        None,
+                    )
+                    if callable(invalidate):
+                        invalidate()
+                except Exception as error:
+                    LOGGER.error(
+                        "Storage could not save owner job dismissal kind=%s error_type=%s.",
+                        kind,
+                        type(error).__name__,
+                    )
+                    raise StorageManagementError(
+                        "job_save_failed",
+                        "The job dismissal could not be saved; its files were left untouched.",
+                        next_action="Refresh Storage & Clean-Up. If the job remains protected, restore local storage and retry.",
+                    ) from error
+                return {
+                    "status": "dismissed",
+                    "job_id": job_id,
+                    "breakdown": self._breakdown(),
+                }
+
+    def delete_package(self, filename, expected_bytes):
+        if (
+            not self._valid_package_filename(filename)
+            or isinstance(expected_bytes, bool)
+            or not isinstance(expected_bytes, int)
+            or expected_bytes < 0
+        ):
+            raise StorageManagementError(
+                "invalid_package_deletion",
+                "Choose a safe .zip basename and its exact measured size.",
+                status=400,
+            )
+        with self._operation_lock:
+            with ExitStack() as stack:
+                for lock in self._producer_locks():
+                    stack.enter_context(lock)
+                packages_root = Path(self.producer.packages_root)
+                expected_batch_root = (self.root / "batch_production").resolve()
+                if (
+                    Path(self.producer.batch_root).resolve() != expected_batch_root
+                    or packages_root.resolve() != expected_batch_root / "packages"
+                ):
+                    raise StorageManagementError(
+                        "package_path_unsafe",
+                        "The configured story package directory is outside BooMyers production storage.",
+                        status=400,
+                    )
+                path = packages_root / filename
+                try:
+                    root_info = packages_root.lstat()
+                except OSError as error:
+                    raise StorageManagementError(
+                        "package_directory_unavailable",
+                        "The story package directory could not be verified.",
+                        next_action="Keep all ZIPs and restore readable production storage before retrying.",
+                    ) from error
+                if (
+                    stat.S_ISLNK(root_info.st_mode)
+                    or not stat.S_ISDIR(root_info.st_mode)
+                    or path.parent != packages_root
+                ):
+                    raise StorageManagementError(
+                        "package_path_unsafe",
+                        "The requested ZIP is not in the protected package directory.",
+                        status=400,
+                    )
+                records = self._snapshot_jobs()
+                if any(
+                    record["job_id"] == path.stem
+                    and (
+                        record["protected"]
+                        or self._worker_activity(record) is not False
+                    )
+                    for record in records
+                ):
+                    raise StorageManagementError(
+                        "package_job_protected",
+                        "This ZIP belongs to a protected production job and was not deleted.",
+                        status=409,
+                        next_action="Dismiss the stale job first, or wait for its live worker to stop.",
+                    )
+                preview = self._breakdown()
+                entry = next(
+                    (
+                        item
+                        for item in preview["unimported_packages"]
+                        if item["filename"] == filename
+                    ),
+                    None,
+                )
+                if entry is None:
+                    raise StorageManagementError(
+                        "package_not_unimported",
+                        "This ZIP is no longer classified as an unimported story package.",
+                        status=409,
+                        next_action="Refresh Storage & Clean-Up and confirm the ZIP's current status.",
+                    )
+                signature = self._regular_file_signature(path)
+                if (
+                    signature is None
+                    or signature[0] != expected_bytes
+                    or entry["bytes"] != expected_bytes
+                ):
+                    raise StorageManagementError(
+                        "storage_changed",
+                        "The story ZIP changed after its size was shown; nothing was deleted.",
+                        status=409,
+                        next_action="Refresh Storage & Clean-Up and confirm the new exact size.",
+                    )
+                if self._regular_file_signature(path) != signature:
+                    raise StorageManagementError(
+                        "storage_changed",
+                        "The story ZIP changed while deletion was being prepared; nothing was deleted.",
+                        status=409,
+                        next_action="Refresh Storage & Clean-Up and confirm the current package.",
+                    )
+                try:
+                    path.unlink()
+                except OSError as error:
+                    raise StorageManagementError(
+                        "package_delete_failed",
+                        "The story ZIP could not be deleted; installed stories and permanent records were left untouched.",
+                        next_action="Keep the ZIP and check local storage permissions before retrying.",
+                    ) from error
+                with self._archive_cache_lock:
+                    self._archive_identity_cache.pop(os.fspath(path), None)
+                invalidate = getattr(
+                    self.producer,
+                    "_invalidate_job_list_cache",
+                    None,
+                )
+                if callable(invalidate):
+                    invalidate()
+                return {
+                    "status": "deleted",
+                    "bytes_deleted": expected_bytes,
+                    "breakdown": self._breakdown(),
+                }
 
     def _imported_package_candidates(self):
         records = self._snapshot_jobs()
@@ -890,17 +1629,8 @@ class StorageManager:
 
     def _cleanup_finished_caches(self, expected_bytes):
         records = self._snapshot_jobs()
-        if any(record["protected"] for record in records):
-            raise StorageManagementError(
-                "resume_work_protected",
-                "A production job may still need its saved clips or resume caches.",
-                status=409,
-                next_action=(
-                    "Resume or safely finish the protected jobs first. No cache or "
-                    "job audio was removed."
-                ),
-            )
         files = self._walk_files()
+        protected_cache_files = self._protected_cache_files(records, files)
         raw_candidates, _uncertain = self._verified_returned_audio(records)
         cache_candidates = {
             path
@@ -909,6 +1639,7 @@ class StorageManager:
                 len(relative.parts) >= 2
                 and relative.parts[0] == "batch_production"
                 and relative.parts[1] in FINISHED_CACHE_ROOTS
+                and path not in protected_cache_files
             )
         }
         candidates = cache_candidates | set(raw_candidates)

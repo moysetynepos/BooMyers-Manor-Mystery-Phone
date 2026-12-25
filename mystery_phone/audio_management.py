@@ -3346,6 +3346,83 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         path = self._path()
         if self._serve_boomyers_post(path) is not False:
             return
+        if path in {
+            "/api/storage/dismiss-job",
+            "/api/storage/delete-package",
+        }:
+            manager = self.server.storage_manager
+            if manager is None:
+                return self._send_error(
+                    503,
+                    "Storage & Clean-Up is unavailable in this installation.",
+                    code="storage_management_unavailable",
+                    stage="storage_action",
+                    next_action="Keep existing files untouched and check the Production Office configuration.",
+                )
+            try:
+                body = self._json_body(maximum=2048)
+                if not isinstance(body, dict):
+                    raise storage_management.StorageManagementError(
+                        "invalid_storage_action",
+                        "The storage action request must be a JSON object.",
+                        status=400,
+                    )
+                if path == "/api/storage/dismiss-job":
+                    if set(body) != {"kind", "job_id"}:
+                        raise storage_management.StorageManagementError(
+                            "invalid_job_dismissal",
+                            "Choose a valid production job before dismissing it.",
+                            status=400,
+                        )
+                    result = manager.dismiss_job(body["kind"], body["job_id"])
+                else:
+                    if set(body) != {"filename", "expected_bytes"}:
+                        raise storage_management.StorageManagementError(
+                            "invalid_package_deletion",
+                            "Choose a safe .zip basename and its exact measured size.",
+                            status=400,
+                        )
+                    result = manager.delete_package(
+                        body["filename"],
+                        body["expected_bytes"],
+                    )
+            except storage_management.StorageManagementError as error:
+                LOG.warning(
+                    "Storage action refused or incomplete code=%s error_type=%s.",
+                    error.code,
+                    type(error).__name__,
+                )
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": "storage_action",
+                    "next_action": error.next_action,
+                })
+            except (OSError, RuntimeError, TypeError, ValueError) as error:
+                LOG.error(
+                    "Storage action failed stage=storage_action error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The storage action stopped before its result could be verified.",
+                    code="storage_action_failed",
+                    stage="storage_action",
+                    next_action="Keep remaining files untouched and refresh Storage & Clean-Up before retrying.",
+                )
+            except Exception as error:
+                LOG.error(
+                    "Storage action failed stage=storage_action error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The storage action stopped before its result could be verified.",
+                    code="storage_action_failed",
+                    stage="storage_action",
+                    next_action="Keep remaining files untouched and refresh Storage & Clean-Up before retrying.",
+                )
+            return self._send_json(200, result)
         if path == "/api/storage/cleanup":
             manager = self.server.storage_manager
             if manager is None:
