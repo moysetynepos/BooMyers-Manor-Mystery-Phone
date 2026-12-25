@@ -1,5 +1,11 @@
 # BooMyers Mystery Phone updates
 
+## 0.1.59
+
+- Split Flash and Flash-Lite speech production, batch eligible two-speaker
+  scenes, clean imported build files safely, and expand permanent spoiler-free
+  story history.
+
 ## 0.1.58
 
 - Show protected production jobs and leftover story ZIPs with safe per-item

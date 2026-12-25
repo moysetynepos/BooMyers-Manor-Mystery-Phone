@@ -645,7 +645,10 @@ for (const source of [
         self.assertIn('"Mix (recommended)"', JAVASCRIPT)
         self.assertIn('"New recordings only"', JAVASCRIPT)
         self.assertIn('tts_model: "gemini-3.8-flash-tts"', JAVASCRIPT)
-        self.assertNotIn("Flash-Lite", JAVASCRIPT)
+        self.assertNotIn(
+            "Flash-Lite",
+            _function_source("renderReusableVoicePhraseCard"),
+        )
         self.assertIn("api/batch-production/phrase-batches/plan", JAVASCRIPT)
         self.assertIn("api/batch-production/phrase-batches/jobs", JAVASCRIPT)
         self.assertNotRegex(
@@ -675,7 +678,6 @@ for (const source of [
             "Offline mock rehearsal",
             "Download Deterministic Test Fixture",
             'card("Prepared library"',
-            "3.8 Flash-Lite",
             "Authored-Script Audio Production",
             "Create Network-Free Phrase Plan",
             "Create Network-Free Plan",
@@ -685,6 +687,38 @@ for (const source of [
         ):
             self.assertNotIn(retired, JAVASCRIPT)
         self.assertIn('"Voice quality: 3.8 Flash"', story)
+        self.assertIn('"3.8 Flash-Lite"', story)
+        self.assertIn("speech_model_breakdown", story)
+        self.assertIn(
+            "Combine 2-speaker banter into single calls",
+            story,
+        )
+        self.assertIn(
+            "production.combine_two_speaker_scenes = combineTwoSpeakerScenes",
+            _function_source("createBatchPlan"),
+        )
+        self.assertIn("cleanup?.caches_cleaned", story)
+        self.assertIn("cleanup?.deferred_reason", story)
+        self.assertIn(
+            "Installed in Adventure Library (build files cleaned)",
+            story,
+        )
+        self.assertIn(
+            "the saved package ZIP has been cleared from storage.",
+            story,
+        )
+        self.assertIn(
+            "Story imported and ready to play",
+            _function_source("importSavedPackage"),
+        )
+        self.assertIn(
+            "cleanup?.deferred_reason",
+            _function_source("importSavedPackage"),
+        )
+        self.assertIn(
+            "freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.",
+            _function_source("importSavedPackage"),
+        )
         self.assertIn('"Voice quality: 3.8 Flash"', phrases)
         self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
@@ -2335,6 +2369,7 @@ class Element {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener() {}
 }
 function walk(element) {
   return [element, ...element.children.flatMap((child) => walk(child))];
@@ -2355,6 +2390,7 @@ const context = {
   batchRestoreError: "",
   batchJobsLoaded: true,
   batchMode: "offline-assets",
+  combineTwoSpeakerScenes: true,
   Headers,
   fetch: async (path, options) => {
     assert.equal(path, "api/batch-production/plan");
@@ -2589,6 +2625,7 @@ const context = {
   batchJob: failed,
   batchRecentJobs: [failed, review],
   batchMode: "offline-assets",
+  combineTwoSpeakerScenes: true,
   voiceReuseMode: "mix",
   batchError: "",
   batchRestoreError: "",
@@ -2716,6 +2753,34 @@ maxRequests.value = "73";
 maxRequests.listeners.input();
 assert.equal(resumeLimitError.hidden, true);
 assert.equal(resumeButton.disabled, false);
+context.batchJob = {
+  ...review,
+  status: "completed",
+  import_status: "ready",
+  package_available: false,
+  package_cleanup_status: "imported_zip_cleared",
+  auto_cleanup: { attempted: true, zip_deleted: true, caches_cleaned: true },
+  report_available: true,
+  review_report_endpoint: `api/batch-production/jobs/${review.job_id}/production-review-report`,
+};
+const previousLinkCount = links.length;
+context.renderProduction();
+const cleanedElements = walk(app);
+assert.ok(cleanedElements.some((element) =>
+  element.textContent === "Installed in Adventure Library (build files cleaned)"
+));
+assert.ok(cleanedElements.some((element) =>
+  element.tagName === "button" && element.textContent === "View Report"
+));
+assert.ok(cleanedElements.some((element) =>
+  element.tagName === "button" && element.textContent === "View Review Report"
+));
+assert.equal(cleanedElements.some((element) =>
+  element.tagName === "button" && element.textContent === "Import Saved Package"
+), false);
+assert.equal(links.slice(previousLinkCount).some((link) =>
+  link.textContent === "Download Prepared Package"
+), false);
 """
         source = source.replace(
             "__VOICE_REUSE_MODE_PICKER__",
@@ -3022,7 +3087,10 @@ const viewPlainTextReport = __VIEW_PLAIN_TEXT_REPORT__;
         )
         self.assertNotRegex(JAVASCRIPT, r"<select\b|\bnew Option\s*\(")
         self.assertNotIn("ttsModelPicker", JAVASCRIPT)
-        self.assertNotIn("3.8 Flash-Lite", JAVASCRIPT)
+        self.assertIn(
+            '"3.8 Flash-Lite"',
+            _function_source("renderBatchProduction"),
+        )
         self.assertIn('production.character_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
         self.assertIn('production.operator_tts_model ||= "gemini-3.8-flash-tts"', JAVASCRIPT)
 

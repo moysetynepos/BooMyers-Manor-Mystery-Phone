@@ -3,7 +3,13 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 import re
+
+try:
+    from . import puzzle_quality
+except ImportError:
+    import puzzle_quality
 
 
 VOICE_ROSTER = (
@@ -36,6 +42,11 @@ VOICE_ROSTER = (
     "Vindemiatrix",
     "Zephyr",
     "Zubenelgenubi",
+)
+PUZZLE_STYLES = tuple(puzzle_quality.PUZZLE_MECHANISM_TAXONOMY)
+TTS_MODELS = (
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
 )
 
 PUZZLE_FAMILY_NAMES = {
@@ -177,6 +188,18 @@ def _text(value):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _duration_minutes(value):
+    if type(value) is int and value >= 0:
+        return value
+    if (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value >= 0
+    ):
+        return int(round(value))
+    return None
+
+
 def _speaker_key(value):
     return " ".join(_text(value).casefold().split())
 
@@ -208,7 +231,7 @@ def _stage_family(stage):
     ) % 11 + 1
 
 
-def _story_dna(metadata):
+def _story_dna(metadata, character_names=()):
     source = metadata.get("story_dna")
     if not isinstance(source, dict):
         return None
@@ -225,6 +248,11 @@ def _story_dna(metadata):
             result[field] = value[:120]
     antagonists = source.get("antagonists")
     if isinstance(antagonists, list):
+        character_names = [
+            name
+            for name in character_names
+            if isinstance(name, str) and name.strip()
+        ]
         result["antagonists"] = [
             {
                 "archetype": _text(item.get("archetype"))[:120],
@@ -233,13 +261,29 @@ def _story_dna(metadata):
             for item in antagonists[:3]
             if isinstance(item, dict)
             and (_text(item.get("archetype")) or _text(item.get("delivery")))
+            and not any(
+                re.search(
+                    rf"\b{re.escape(name)}\b",
+                    _text(item.get("archetype"))
+                    + " "
+                    + _text(item.get("delivery")),
+                    re.IGNORECASE,
+                )
+                for name in character_names
+            )
         ]
     twist = _text(source.get("twist")) or "none"
     result["twist"] = twist[:120]
     return result
 
 
-def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=None):
+def entry_from_adventure(
+    adventure,
+    imported_at,
+    played_at=None,
+    audio_script=None,
+    production_metadata=None,
+):
     """Extract only validated, spoiler-conscious metadata from an ordinary story."""
     if not isinstance(adventure, dict) or adventure.get("event_kind") != "ordinary":
         return None
@@ -253,93 +297,242 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
 
     characters = adventure.get("characters")
     character_by_key = {}
-    character_default_effects = {}
-    direction_effects = {}
+    directions_by_key = {}
     voice_effects = {}
-
-    def add_voice(voice_id, effect="none", role=None):
-        if (
-            not isinstance(voice_id, str)
-            or not voice_id.strip()
-            or voice_id == "Kore"
-            or role == "operator"
-            or effect not in _VOICE_EFFECT_ORDER
-        ):
-            return
-        voice_id = voice_id.strip()
-        effects = voice_effects.setdefault(voice_id, [])
-        if effect not in effects:
-            effects.append(effect)
+    voice_profiles = set()
+    non_operator_speakers = set()
+    model_turn_counts = Counter()
+    model_role_speakers = {model: set() for model in TTS_MODELS}
+    tts_models_seen = set()
+    production = adventure.get("production")
+    if not isinstance(production, dict):
+        production = metadata.get("production")
+    production = dict(production) if isinstance(production, dict) else {}
+    if isinstance(production_metadata, dict):
+        production.update(production_metadata)
+    production_default_model = (
+        production.get("tts_model")
+        or metadata.get("tts_model")
+        or "gemini-3.8-flash-tts"
+    )
+    if production_default_model not in TTS_MODELS:
+        production_default_model = "gemini-3.8-flash-tts"
 
     for character in characters if isinstance(characters, list) else []:
         if not isinstance(character, dict):
             continue
-        role = character.get("role")
-        voice_id = character.get("voice_id")
-        default_effect = character.get("voice_effect") or "none"
-        keys = (
-            character.get("id"),
-            character.get("name"),
-        )
-        for key in keys:
-            if isinstance(key, str):
+        for key in (character.get("id"), character.get("name")):
+            if isinstance(key, str) and key.strip():
                 normalized_key = _speaker_key(key)
                 character_by_key[normalized_key] = character
-                character_default_effects[normalized_key] = default_effect
-        add_voice(voice_id, default_effect, role)
 
     directions = case.get("character_voice_directions")
     for direction in directions if isinstance(directions, list) else []:
-        if not isinstance(direction, dict):
-            continue
-        speaker_key = _speaker_key(direction.get("speaker"))
-        character = character_by_key.get(speaker_key)
-        if character:
-            if "voice_effect" in direction:
-                direction_effect = direction.get("voice_effect")
-                if direction_effect:
-                    direction_effects[speaker_key] = direction_effect
-                    add_voice(
-                        character.get("voice_id"),
-                        direction_effect,
-                        character.get("role"),
+        if isinstance(direction, dict):
+            speaker_key = _speaker_key(direction.get("speaker"))
+            if speaker_key:
+                directions_by_key[speaker_key] = direction
+
+    def resolved_voice(speaker, turn=None):
+        turn = turn if isinstance(turn, dict) else {}
+        speaker_key = _speaker_key(speaker)
+        character = character_by_key.get(speaker_key, {})
+        direction = directions_by_key.get(speaker_key, {})
+        model_direction = direction
+        if not model_direction and isinstance(character, dict):
+            model_direction = next(
+                (
+                    directions_by_key[key]
+                    for key in (
+                        _speaker_key(character.get("id")),
+                        _speaker_key(character.get("name")),
                     )
+                    if key in directions_by_key
+                ),
+                {},
+            )
+        voice_id = turn.get("voice_id") or character.get("voice_id")
+        role = turn.get("role") or character.get("role")
+        effect = (
+            turn.get("voice_effect")
+            or model_direction.get("voice_effect")
+            or character.get("voice_effect")
+            or "none"
+        )
+        production_role_model = (
+            production.get("operator_tts_model")
+            if role == "operator"
+            else production.get("character_tts_model")
+        )
+        model = (
+            turn.get("tts_model")
+            or model_direction.get("tts_model")
+            or character.get("tts_model")
+            or production_role_model
+            or production_default_model
+        )
+        if effect not in _VOICE_EFFECT_ORDER:
+            effect = "none"
+        if model not in TTS_MODELS:
+            model = "gemini-3.8-flash-tts"
+        return speaker_key, voice_id, role, effect, model
+
+    def add_voice(speaker, turn=None, *, count_turn=False):
+        speaker_key, voice_id, role, effect, model = resolved_voice(speaker, turn)
+        character = character_by_key.get(speaker_key)
+        role_identity = _speaker_key(
+            character.get("id") if isinstance(character, dict) else speaker
+        )
+        identity = role_identity or speaker_key
+        tts_models_seen.add(model)
+        model_role_speakers[model].add(identity)
+        if count_turn:
+            model_turn_counts[model] += 1
+        if (
+            not isinstance(voice_id, str)
+            or not voice_id.strip()
+            or voice_id.strip() == "Kore"
+            or role == "operator"
+            or not speaker_key
+        ):
+            return
+        voice_id = voice_id.strip()
+        non_operator_speakers.add(identity)
+        voice_effects.setdefault(voice_id, set()).add(effect)
+        voice_profiles.add((voice_id, effect, model))
+
+    for character in characters if isinstance(characters, list) else []:
+        if not isinstance(character, dict):
+            continue
+        add_voice(character.get("id") or character.get("name"))
 
     scripts = [audio_script, adventure.get("audio_script")]
+    seen_turns = set()
+    multi_speaker_call_ids = set()
     for script in scripts:
         events = script.get("events") if isinstance(script, dict) else None
         if not isinstance(events, dict):
             continue
-        for turns in events.values():
+        for event_id, turns in events.items():
             if not isinstance(turns, list):
                 continue
-            for turn in turns:
-                if not isinstance(turn, dict):
+            for turn_index, turn in enumerate(turns):
+                if not isinstance(turn, dict) or turn.get("type") == "sfx":
                     continue
+                identity = (event_id, turn_index)
+                if identity in seen_turns:
+                    continue
+                seen_turns.add(identity)
                 speaker = (
                     turn.get("speaker_id")
                     or turn.get("character_id")
                     or turn.get("speaker")
                 )
-                character = character_by_key.get(_speaker_key(speaker))
-                voice_id = turn.get("voice_id")
-                role = turn.get("role")
-                if character:
-                    voice_id = voice_id or character.get("voice_id")
-                    role = role or character.get("role")
-                effect = (
-                    turn.get("voice_effect")
-                    or direction_effects.get(_speaker_key(speaker))
-                    or character_default_effects.get(_speaker_key(speaker))
-                    or "none"
-                )
-                add_voice(
-                    voice_id,
-                    effect,
-                    role,
-                )
+                add_voice(speaker, turn, count_turn=True)
+                if turn.get("multi_speaker_batch") is True:
+                    multi_speaker_call_ids.add(
+                        turn.get("multi_speaker_batch_id")
+                        or (event_id, turn_index)
+                    )
+    multi_speaker_calls = len(multi_speaker_call_ids)
+
+    mix_metadata = production.get("tts_model_mix")
+    if not isinstance(mix_metadata, dict):
+        mix_metadata = {}
+    metadata_speaking_cast_count = production.get("speaking_cast_count", 0)
+    if type(metadata_speaking_cast_count) is not int:
+        metadata_speaking_cast_count = 0
+    metadata_model_role_counts = {
+        "gemini-3.8-flash-tts": mix_metadata.get("flash_roles", 0),
+        "gemini-3.8-flash-lite-tts": mix_metadata.get(
+            "flash_lite_roles", 0
+        ),
+    }
+    for model, metadata_key in (
+        ("gemini-3.8-flash-tts", "flash_turns"),
+        ("gemini-3.8-flash-lite-tts", "flash_lite_turns"),
+    ):
+        count = mix_metadata.get(metadata_key, 0)
+        if type(count) is int and count > model_turn_counts[model]:
+            model_turn_counts[model] = count
+        role_count = metadata_model_role_counts[model]
+        metadata_model_role_counts[model] = (
+            role_count if type(role_count) is int and role_count > 0 else 0
+        )
+    provider_models = production.get("provider_models")
+    if isinstance(provider_models, dict):
+        tts_models_seen.update(
+            model for model in provider_models if model in TTS_MODELS
+        )
+    source_profiles = production.get("voice_cast_profile")
+    if isinstance(source_profiles, list):
+        for profile in source_profiles:
+            if not isinstance(profile, dict):
+                continue
+            voice_id = _text(profile.get("voice_id"))
+            model = profile.get("tts_model")
+            effect = profile.get("voice_effect", "none")
+            if (
+                not voice_id
+                or voice_id == "Kore"
+                or model not in TTS_MODELS
+                or effect not in _VOICE_EFFECT_ORDER
+            ):
+                continue
+            voice_profiles.add((voice_id, effect, model))
+            voice_effects.setdefault(voice_id, set()).add(effect)
+            tts_models_seen.add(model)
+    source_diagnostics = production.get("multi_speaker_diagnostics")
+    if isinstance(source_diagnostics, list):
+        for diagnostic in source_diagnostics:
+            if not isinstance(diagnostic, dict):
+                continue
+            model = diagnostic.get("model")
+            speakers = diagnostic.get("speakers")
+            if not isinstance(speakers, list):
+                continue
+            for speaker in speakers:
+                if not isinstance(speaker, dict):
+                    continue
+                voice_id = _text(speaker.get("voice_id"))
+                speaker_id = _text(speaker.get("speaker_id"))
+                speaker_model = speaker.get("tts_model", model)
+                effect = speaker.get("voice_effect", "none")
+                if speaker_model not in TTS_MODELS:
+                    speaker_model = model
+                if speaker_model not in TTS_MODELS:
+                    continue
+                tts_models_seen.add(speaker_model)
+                if speaker_id:
+                    model_role_speakers[speaker_model].add(speaker_id)
+                if not voice_id or voice_id == "Kore":
+                    continue
+                if speaker_id:
+                    non_operator_speakers.add(speaker_id)
+                if effect not in _VOICE_EFFECT_ORDER:
+                    effect = "none"
+                voice_profiles.add((voice_id, effect, speaker_model))
+                voice_effects.setdefault(voice_id, set()).add(effect)
+    summary = production.get("speech_call_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    diagnostic_calls = (
+        production.get("multi_speaker_call_count")
+        or summary.get("two_speaker_calls")
+        or mix_metadata.get("two_speaker_batched_calls")
+        or (len(source_diagnostics) if isinstance(source_diagnostics, list) else 0)
+    )
+    if type(diagnostic_calls) is int and diagnostic_calls > 0:
+        multi_speaker_calls = max(multi_speaker_calls, diagnostic_calls)
+    voice_effects_used = sorted(
+        effect
+        for effect in _VOICE_EFFECT_ORDER
+        if effect != "none"
+        and any(effect in effects for effects in voice_effects.values())
+    )
 
     family_values = []
+    puzzle_styles = []
     mechanic_ids = []
     listening_stages = []
     keypad_word_stages = []
@@ -350,6 +543,9 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
         mechanic = _text(stage.get("puzzle_mechanic_id"))
         if mechanic:
             mechanic_ids.append(mechanic)
+        style = stage.get("puzzle_style")
+        if style in PUZZLE_STYLES and style not in puzzle_styles:
+            puzzle_styles.append(style)
         family = _stage_family(stage)
         if family is not None and family not in family_values:
             family_values.append(family)
@@ -365,16 +561,125 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
         if isinstance(answer, str) and _FOUR_DIGIT_CODE.fullmatch(answer):
             codes.append(answer)
 
+    all_scripts = [
+        script for script in scripts
+        if isinstance(script, dict) and isinstance(script.get("events"), dict)
+    ]
+    music_sources = [
+        production.get("music_cues"),
+        production.get("music"),
+        metadata.get("music_cues"),
+    ]
+    uses_underscore_music = production.get("uses_underscore_music") is True or any(
+        isinstance(cue, dict)
+        and (
+            cue.get("type") == "underscore"
+            or cue.get("kind") == "underscore"
+            or cue.get("cue_type") == "underscore"
+        )
+        for source in music_sources
+        for cue in (source if isinstance(source, list) else [])
+    )
+    reused_operator_opening = any(
+        isinstance(item, dict)
+        and item.get("event_id") == "opening"
+        and item.get("role") == "operator"
+        for item in production.get("selected_reusable_phrases", [])
+    ) or any(
+        isinstance(item, dict)
+        and item.get("event_id") == "opening"
+        and item.get("role") == "operator"
+        for item in production.get("phrase_slots", [])
+    )
+    authored_operator_opening = any(
+        event_id == "opening"
+        and isinstance(turns, list)
+        and any(
+            isinstance(turn, dict)
+            and (
+                turn.get("role") == "operator"
+                or turn.get("voice_id") == "Kore"
+                or resolved_voice(
+                    turn.get("speaker_id")
+                    or turn.get("character_id")
+                    or turn.get("speaker"),
+                    turn,
+                )[2] == "operator"
+            )
+            for turn in turns
+        )
+        for script in all_scripts
+        for event_id, turns in script["events"].items()
+    )
+    has_custom_operator_opening = (
+        production.get("has_custom_operator_opening") is True
+        or metadata.get("has_custom_operator_opening") is True
+        or (authored_operator_opening and not reused_operator_opening)
+    )
+    model_mix = {
+        "flash_turns": model_turn_counts["gemini-3.8-flash-tts"],
+        "flash_lite_turns": model_turn_counts["gemini-3.8-flash-lite-tts"],
+        "flash_roles": max(
+            len(model_role_speakers["gemini-3.8-flash-tts"]),
+            metadata_model_role_counts["gemini-3.8-flash-tts"],
+        ),
+        "flash_lite_roles": max(
+            len(model_role_speakers["gemini-3.8-flash-lite-tts"]),
+            metadata_model_role_counts["gemini-3.8-flash-lite-tts"],
+        ),
+        "two_speaker_batched_calls": multi_speaker_calls,
+    }
+    profile_rows = [
+        {
+            "voice_id": voice_id,
+            "voice_effect": effect,
+            "tts_model": model,
+        }
+        for voice_id, effect, model in sorted(voice_profiles)
+    ]
+    used_models = sorted(model for model in tts_models_seen if model in TTS_MODELS)
+    code_hashes = sorted({
+        hashlib.sha256(("boo-history-code:" + code).encode("ascii")).hexdigest()
+        for code in codes
+    })
+    character_names = [
+        item.get("name")
+        for item in (characters if isinstance(characters, list) else [])
+        if isinstance(item, dict)
+    ]
     return {
         "adventure_id": adventure["adventure_id"],
         "revision": adventure["revision"],
         "title": metadata.get("title", ""),
         "theme_id": metadata.get("theme_id", ""),
         "difficulty": metadata.get("difficulty"),
+        "stage_count": len(stages),
+        "length_category": _text(metadata.get("length_category")),
+        "estimated_duration_minutes": _duration_minutes(
+            metadata.get("estimated_duration_minutes")
+        ),
         "imported_at": imported_at,
         "played_at": played_at,
+        "play_count": 1 if played_at else 0,
+        "completed_count": 1 if played_at else 0,
+        "last_played_at": played_at,
+        "last_outcome": None,
+        "last_play_session_id": None,
+        "last_completed_session_id": None,
+        "rating": None,
+        "player_note": None,
         "removed_from_library": False,
         "removed_at": None,
+        "voices_used": sorted(voice_effects),
+        "voice_cast_profile": profile_rows,
+        "tts_models_used": used_models,
+        "tts_model_mix": model_mix,
+        "voice_effects_used": voice_effects_used,
+        "speaking_cast_count": max(
+            len(non_operator_speakers), metadata_speaking_cast_count
+        ),
+        "uses_underscore_music": uses_underscore_music,
+        "has_custom_operator_opening": has_custom_operator_opening,
         "voices": [
             {
                 "voice_id": voice_id,
@@ -387,10 +692,12 @@ def entry_from_adventure(adventure, imported_at, played_at=None, audio_script=No
         ],
         "puzzle_mechanic_ids": mechanic_ids,
         "puzzle_families": family_values,
+        "puzzle_styles": puzzle_styles,
         "listening_stages": listening_stages,
         "keypad_word_stages": keypad_word_stages,
         "codes_used": codes,
-        "story_dna": _story_dna(metadata),
+        "code_hashes": code_hashes,
+        "story_dna": _story_dna(metadata, character_names),
     }
 
 
@@ -453,9 +760,13 @@ def public_entry(entry):
     result = {
         key: value
         for key, value in entry.items()
-        if key != "codes_used"
+        if key not in {"codes_used", "code_hashes"}
     }
     result["title"] = _redact_answer_text(result.get("title"), codes)
+    result["player_note"] = _redact_answer_text(
+        result.get("player_note"),
+        codes,
+    )
     result["puzzle_mechanic_ids"] = _redact_answer_text(
         result.get("puzzle_mechanic_ids", []), codes
     )
@@ -467,6 +778,314 @@ def public_entry(entry):
             story_dna["twist_hidden"] = True
         result["story_dna"] = story_dna
     return result
+
+
+def history_summary(entries, *, theme_profiles=None, now=None):
+    """Return complete non-spoiler all-time production variety rollups."""
+    now = now or datetime.now(timezone.utc)
+    records = list(entries)
+    active_profiles = {
+        theme_id: profile
+        for theme_id, profile in (theme_profiles or {}).items()
+        if isinstance(profile, dict) and profile.get("selectable") is True
+    }
+    ordered = sorted(records, key=entry_date, reverse=True)
+
+    def voices_for(entry):
+        values = entry.get("voices_used")
+        if not isinstance(values, list):
+            values = [
+                voice.get("voice_id")
+                for voice in entry.get("voices", [])
+                if isinstance(voice, dict)
+            ]
+        return {
+            value for value in values
+            if isinstance(value, str) and value in VOICE_ROSTER
+        }
+
+    voice_counts = Counter(
+        voice for entry in records for voice in voices_for(entry)
+    )
+    voice_last_used = {}
+    recent = ordered[:5]
+    recent_voices = []
+    recent_pairings = []
+    for entry in records:
+        when = entry_date(entry)
+        for voice in voices_for(entry):
+            if voice not in voice_last_used or when > voice_last_used[voice]:
+                voice_last_used[voice] = when
+    for entry in recent:
+        voices = sorted(voices_for(entry))
+        recent_voices.append({
+            "theme_id": entry.get("theme_id"),
+            "voices": voices,
+        })
+        profiles = entry.get("voice_cast_profile", [])
+        for profile in profiles if isinstance(profiles, list) else []:
+            if (
+                isinstance(profile, dict)
+                and profile.get("voice_id") in VOICE_ROSTER
+                and isinstance(profile.get("voice_effect"), str)
+            ):
+                recent_pairings.append({
+                    "voice_id": profile["voice_id"],
+                    "voice_effect": profile["voice_effect"],
+                })
+    recent_pairings = list({
+        (item["voice_id"], item["voice_effect"]): item
+        for item in recent_pairings
+    }.values())[-20:]
+    nonzero_voice_counts = [
+        count for count in voice_counts.values() if count > 0
+    ]
+    least_used = min(nonzero_voice_counts, default=None)
+    voices = [
+        {
+            "voice_id": voice,
+            "count": voice_counts[voice],
+            "last_used_at": (
+                voice_last_used[voice].isoformat(timespec="seconds")
+                if voice in voice_last_used
+                else None
+            ),
+        }
+        for voice in VOICE_ROSTER
+    ]
+
+    theme_counts = Counter(
+        entry.get("theme_id")
+        for entry in records
+        if entry.get("theme_id") in active_profiles
+    )
+    themes = []
+    for theme_id, profile in sorted(
+        active_profiles.items(),
+        key=lambda item: item[1].get("display_name", item[0]).casefold(),
+    ):
+        theme_entries = [
+            entry for entry in records if entry.get("theme_id") == theme_id
+        ]
+        played_count = sum(
+            (
+                entry.get("completed_count", 0) > 0
+                or entry.get("played_at") is not None
+            )
+            for entry in theme_entries
+        )
+        started_count = sum(
+            entry.get("play_count", entry.get("played_at") is not None) > 0
+            for entry in theme_entries
+        )
+        themes.append({
+            "theme_id": theme_id,
+            "display_name": profile.get("display_name", theme_id),
+            "built_count": theme_counts[theme_id],
+            "started_count": started_count,
+            "played_count": played_count,
+        })
+
+    family_counts = Counter(
+        family
+        for entry in records
+        for family in entry.get("puzzle_families", [])
+        if type(family) is int and 1 <= family <= 11
+    )
+    nonzero_family_counts = [
+        family_counts[family]
+        for family in range(1, 12)
+        if family_counts[family] > 0
+    ]
+    least_used_family_count = min(nonzero_family_counts, default=None)
+    styles_counts = Counter(
+        style
+        for entry in records
+        for style in entry.get("puzzle_styles", [])
+        if style in PUZZLE_STYLES
+    )
+    code_hashes_by_entry = []
+    for entry in records:
+        hashes = entry.get("code_hashes")
+        if "code_hashes" not in entry:
+            codes = entry.get("codes_used", [])
+            hashes = (
+                [
+                    hashlib.sha256(
+                        ("boo-history-code:" + code).encode("ascii")
+                    ).hexdigest()
+                    for code in codes
+                    if isinstance(code, str)
+                    and _FOUR_DIGIT_CODE.fullmatch(code)
+                ]
+                if isinstance(codes, list)
+                else []
+            )
+        code_hashes_by_entry.append(hashes if isinstance(hashes, list) else [])
+    code_counts = Counter(
+        code_hash
+        for hashes in code_hashes_by_entry
+        for code_hash in hashes
+        if isinstance(code_hash, str) and re.fullmatch(r"[a-f0-9]{64}", code_hash)
+    )
+    story_dna_fields = (
+        "story_format",
+        "tone",
+        "opening_hook",
+        "victory_flavour",
+        "failure_flavour",
+    )
+    dna_counts = {
+        field: Counter()
+        for field in story_dna_fields
+    }
+    archetype_counts = Counter()
+    delivery_counts = Counter()
+    twists = Counter()
+    for entry in records:
+        codes = entry.get("codes_used", [])
+        dna = _redact_answer_text(entry.get("story_dna") or {}, codes)
+        for field in story_dna_fields:
+            value = dna.get(field)
+            if isinstance(value, str) and value:
+                dna_counts[field][value] += 1
+        for antagonist in dna.get("antagonists", []):
+            if not isinstance(antagonist, dict):
+                continue
+            if antagonist.get("archetype"):
+                archetype_counts[antagonist["archetype"]] += 1
+            if antagonist.get("delivery"):
+                delivery_counts[antagonist["delivery"]] += 1
+        twists["none" if dna.get("twist", "none") == "none" else "twist"] += 1
+    model_totals = Counter()
+    effects = Counter()
+    for entry in records:
+        mix = entry.get("tts_model_mix")
+        if isinstance(mix, dict):
+            for key, value in mix.items():
+                if type(value) is int and value >= 0:
+                    model_totals[key] += value
+        effects.update(
+            effect
+            for effect in entry.get("voice_effects_used", [])
+            if isinstance(effect, str)
+        )
+
+    def counter_rows(counter):
+        return [
+            {"value": value, "count": count}
+            for value, count in counter.most_common()
+        ]
+
+    return {
+        "voice_coverage": {
+            "voices": voices,
+            "untouched_voices": [
+                voice["voice_id"] for voice in voices if voice["count"] == 0
+            ],
+            "least_used_voices": [
+                voice["voice_id"] for voice in voices
+                if least_used is not None and voice["count"] == least_used
+            ],
+            "recent_last_five": recent_voices,
+            "recent_voice_effect_pairings": recent_pairings,
+        },
+        "theme_coverage": {
+            "themes": themes,
+            "untouched_active_themes": [
+                item["theme_id"] for item in themes if item["built_count"] == 0
+            ],
+            "built_but_not_yet_played": [
+                item["theme_id"] for item in themes
+                if item["built_count"] > 0 and item["played_count"] == 0
+            ],
+        },
+        "puzzle_coverage": {
+            "families": [
+                {
+                    "family": family,
+                    "name": PUZZLE_FAMILY_NAMES[family],
+                    "count": family_counts[family],
+                }
+                for family in range(1, 12)
+            ],
+            "untouched_families": [
+                family for family in range(1, 12) if family_counts[family] == 0
+            ],
+            "least_used_families": [
+                family for family in range(1, 12)
+                if (
+                    least_used_family_count is not None
+                    and family_counts[family] == least_used_family_count
+                )
+            ],
+            "styles": [
+                {"style": style, "count": styles_counts[style]}
+                for style in PUZZLE_STYLES
+            ],
+            "recent_last_five": [
+                {
+                    "puzzle_families": entry.get("puzzle_families", []),
+                    "puzzle_mechanic_ids": entry.get("puzzle_mechanic_ids", []),
+                    "listening_stage_numbers": entry.get("listening_stages", []),
+                }
+                for entry in recent
+            ],
+            "guarded_unique_code_count": len(code_counts),
+            "guarded_code_collision_count": sum(
+                count - 1 for count in code_counts.values() if count > 1
+            ),
+        },
+        "story_dna_frequency": {
+            **{
+                field: counter_rows(counter)
+                for field, counter in dna_counts.items()
+            },
+            "antagonist_archetypes": counter_rows(archetype_counts),
+            "antagonist_delivery_modes": counter_rows(delivery_counts),
+            "twist_rate": {
+                "none": twists["none"],
+                "twist": twists["twist"],
+            },
+        },
+        "story_scale": {
+            "built_count": len(records),
+            "total_plays": sum(
+                entry.get("play_count", entry.get("played_at") is not None)
+                for entry in records
+            ),
+            "total_completions": sum(
+                (
+                    entry.get("completed_count", 0) > 0
+                    or entry.get("played_at") is not None
+                )
+                for entry in records
+            ),
+            "by_stage_count": [
+                {"stage_count": stage_count, "count": count}
+                for stage_count, count in sorted(Counter(
+                    entry.get("stage_count", 0) for entry in records
+                ).items())
+            ],
+            "by_length_category": counter_rows(Counter(
+                entry.get("length_category")
+                for entry in records
+                if entry.get("length_category")
+            )),
+        },
+        "audio_coverage": {
+            "tts_model_mix": dict(model_totals),
+            "voice_effects": counter_rows(effects),
+            "stories_with_underscore_music": sum(
+                entry.get("uses_underscore_music") is True
+                for entry in records
+            ),
+            "stories_with_custom_operator_opening": sum(
+                entry.get("has_custom_operator_opening") is True
+                for entry in records
+            ),
+        },
+    }
 
 
 def _antagonist_summary(story_dna):
@@ -701,6 +1320,161 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
             )
     if not by_theme:
         lines.append("- No active-theme stories are recorded.")
+
+    rollups = history_summary(
+        records,
+        theme_profiles=theme_profiles,
+        now=now,
+    )
+    lines.append("6. Complete All-Time Coverage")
+    voice_coverage = rollups["voice_coverage"]
+    lines.append(
+        "- Untouched voices: "
+        + (", ".join(voice_coverage["untouched_voices"]) or "none")
+    )
+    lines.append(
+        "- Least-used voices: "
+        + (", ".join(voice_coverage["least_used_voices"]) or "none used")
+    )
+    lines.append(
+        "- Recent last-five voice sets: "
+        + (
+            "; ".join(
+                f"{item.get('theme_id', 'unknown')}: "
+                f"{', '.join(item['voices']) or 'no non-Operator voices'}"
+                for item in voice_coverage["recent_last_five"]
+            )
+            or "none"
+        )
+    )
+    lines.append(
+        "- Recent voice/effect pairings: "
+        + (
+            ", ".join(
+                f"{item['voice_id']} + {item['voice_effect']}"
+                for item in voice_coverage["recent_voice_effect_pairings"]
+            )
+            or "none"
+        )
+    )
+    theme_coverage = rollups["theme_coverage"]
+    lines.append(
+        "- Active themes built / played: "
+        + "; ".join(
+            f"{item['display_name']} {item['built_count']} / {item['played_count']}"
+            for item in theme_coverage["themes"]
+        )
+    )
+    lines.append(
+        "- Untouched active themes: "
+        + (
+            ", ".join(theme_coverage["untouched_active_themes"])
+            or "none"
+        )
+    )
+    lines.append(
+        "- Built but not yet played themes: "
+        + (
+            ", ".join(theme_coverage["built_but_not_yet_played"])
+            or "none"
+        )
+    )
+    puzzle_coverage = rollups["puzzle_coverage"]
+    lines.append(
+        "- Puzzle styles: "
+        + ", ".join(
+            f"{item['style']} ({item['count']})"
+            for item in puzzle_coverage["styles"]
+        )
+    )
+    lines.append(
+        "- Untouched puzzle families: "
+        + (
+            ", ".join(str(value) for value in puzzle_coverage["untouched_families"])
+            or "none"
+        )
+    )
+    lines.append(
+        "- Least-used puzzle families: "
+        + (
+            ", ".join(
+                str(item["family"])
+                for item in puzzle_coverage["families"]
+                if item["count"]
+                == min(
+                    (family["count"] for family in puzzle_coverage["families"]),
+                    default=0,
+                )
+            )
+            or "none"
+        )
+    )
+    lines.append(
+        "- Guarded unique four-digit codes: "
+        f"{puzzle_coverage['guarded_unique_code_count']}; collisions: "
+        f"{puzzle_coverage['guarded_code_collision_count']} (answers withheld)"
+    )
+    dna_frequency = rollups["story_dna_frequency"]
+    for label, key in (
+        ("Formats", "story_format"),
+        ("Antagonist archetypes", "antagonist_archetypes"),
+        ("Antagonist delivery", "antagonist_delivery_modes"),
+        ("Opening hooks", "opening_hook"),
+        ("Tones", "tone"),
+        ("Victory flavours", "victory_flavour"),
+        ("Failure flavours", "failure_flavour"),
+    ):
+        lines.append(
+            f"- {label}: "
+            + (
+                ", ".join(
+                    f"{item['value']} ({item['count']})"
+                    for item in dna_frequency[key]
+                )
+                or "none"
+            )
+        )
+    lines.append(
+        "- Twist / no-twist stories: "
+        f"{dna_frequency['twist_rate']['twist']} / "
+        f"{dna_frequency['twist_rate']['none']}"
+    )
+    scale = rollups["story_scale"]
+    lines.append(
+        "- Scale / play history: "
+        f"{scale['built_count']} stories; {scale['total_plays']} starts; "
+        f"{scale['total_completions']} completions; stages "
+        + (
+            ", ".join(
+                f"{item['stage_count']} ({item['count']})"
+                for item in scale["by_stage_count"]
+            )
+            or "none"
+        )
+    )
+    audio_coverage = rollups["audio_coverage"]
+    lines.append(
+        "- TTS model turns / roles / batched calls: "
+        + ", ".join(
+            f"{key}={value}"
+            for key, value in sorted(audio_coverage["tts_model_mix"].items())
+        )
+    )
+    lines.append(
+        "- Voice effects: "
+        + (
+            ", ".join(
+                f"{item['value']} ({item['count']})"
+                for item in audio_coverage["voice_effects"]
+            )
+            or "none"
+        )
+    )
+    lines.append(
+        "- Underscore music / custom Operator openings: "
+        f"{audio_coverage['stories_with_underscore_music']} / "
+        f"{audio_coverage['stories_with_custom_operator_opening']}"
+    )
     return "\n".join(lines)
 
 

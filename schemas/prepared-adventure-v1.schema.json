@@ -186,10 +186,40 @@
               "intercom",
               "radio"
             ]
+          },
+          "tts_model": {
+            "enum": [
+              "gemini-3.8-flash-tts",
+              "gemini-3.8-flash-lite-tts"
+            ]
           }
         },
         "additionalProperties": false
       }
+    },
+    "production": {
+      "type": "object",
+      "properties": {
+        "tts_model": {
+          "enum": [
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts"
+          ]
+        },
+        "character_tts_model": {
+          "enum": [
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts"
+          ]
+        },
+        "operator_tts_model": {
+          "enum": [
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts"
+          ]
+        }
+      },
+      "additionalProperties": true
     },
     "case": {
       "$ref": "#/$defs/case"
@@ -383,6 +413,12 @@
                   "intercom",
                   "radio"
                 ]
+              },
+              "tts_model": {
+                "enum": [
+                  "gemini-3.8-flash-tts",
+                  "gemini-3.8-flash-lite-tts"
+                ]
               }
             },
             "additionalProperties": false
@@ -512,6 +548,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 800
+        },
+        "tts_model": {
+          "enum": [
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts"
+          ]
         }
       },
       "additionalProperties": false

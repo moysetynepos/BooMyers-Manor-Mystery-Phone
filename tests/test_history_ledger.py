@@ -1,8 +1,13 @@
 import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from mystery_phone import creative_resources, history_ledger
+from mystery_phone import (
+    creative_resources,
+    history_ledger,
+    prepared_adventures,
+)
 
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -82,6 +87,303 @@ def _story(
 
 
 class HistoryLedgerHelperTests(unittest.TestCase):
+    def test_history_metadata_normalizes_null_and_float_for_ledger_round_trip(self):
+        story = _story("normalized-history-metadata")
+        story["metadata"]["length_category"] = None
+        story["metadata"]["estimated_duration_minutes"] = 7.5
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = prepared_adventures.PreparedAdventureStore(directory)
+            store._write_history_ledger({
+                "version": 1,
+                "entries": {story["adventure_id"]: entry},
+                "dismissed_entries": [],
+            })
+
+            persisted = store._read_history_ledger()["entries"][
+                story["adventure_id"]
+            ]
+
+        self.assertEqual(persisted["length_category"], "")
+        self.assertEqual(persisted["estimated_duration_minutes"], 8)
+
+    def test_short_character_names_do_not_strip_antagonist_archetypes(self):
+        story = _story("short-name-antagonists")
+        story["characters"].extend([
+            {"id": "ed", "name": "Ed", "role": "character"},
+            {"id": "al", "name": "Al", "role": "character"},
+        ])
+        story["metadata"]["story_dna"]["antagonists"] = [
+            {"archetype": "possessed witness", "delivery": "by letter"},
+            {"archetype": "false ally", "delivery": "through a recording"},
+        ]
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+        )
+
+        self.assertEqual(
+            entry["story_dna"]["antagonists"],
+            [
+                {"archetype": "possessed witness", "delivery": "by letter"},
+                {
+                    "archetype": "false ally",
+                    "delivery": "through a recording",
+                },
+            ],
+        )
+
+    def test_name_matched_direction_and_character_model_have_no_phantom_voice(self):
+        story = _story("name-matched-voice-direction")
+        lite = "gemini-3.8-flash-lite-tts"
+        story["production"] = {
+            "tts_model": "gemini-3.8-flash-tts",
+            "character_tts_model": lite,
+        }
+        story["case"]["character_voice_directions"] = [{
+            "speaker": "Mara Vale",
+            "voice_effect": "intercom",
+        }]
+        script = {
+            "events": {
+                "stage:1": [
+                    {"speaker_id": "caller", "text": "A name-matched line."},
+                ]
+            }
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            audio_script=script,
+        )
+
+        self.assertIn(lite, entry["tts_models_used"])
+        self.assertEqual(
+            entry["voice_cast_profile"],
+            [{
+                "voice_id": "Achernar",
+                "voice_effect": "intercom",
+                "tts_model": lite,
+            }],
+        )
+        self.assertEqual(entry["voice_effects_used"], ["intercom"])
+
+    def test_rollups_separate_started_from_completed_and_keep_legacy_code_hashes(self):
+        entry = history_ledger.entry_from_adventure(
+            _story("started-only-story", families=(1,)),
+            "2026-11-30T00:00:00+00:00",
+        )
+        entry["play_count"] = 1
+        entry["completed_count"] = 0
+        entry["played_at"] = None
+        entry.pop("code_hashes")
+
+        summary = history_ledger.history_summary(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+
+        theme = next(
+            item
+            for item in summary["theme_coverage"]["themes"]
+            if item["theme_id"] == entry["theme_id"]
+        )
+        self.assertEqual(theme["started_count"], 1)
+        self.assertEqual(theme["played_count"], 0)
+        self.assertIn(
+            entry["theme_id"],
+            summary["theme_coverage"]["built_but_not_yet_played"],
+        )
+        self.assertEqual(
+            summary["puzzle_coverage"]["least_used_families"],
+            [1],
+        )
+        self.assertNotIn(
+            1,
+            summary["puzzle_coverage"]["untouched_families"],
+        )
+        self.assertEqual(
+            summary["puzzle_coverage"]["guarded_unique_code_count"],
+            len(entry["codes_used"]),
+        )
+
+    def test_extracts_flash_models_and_operator_exclusions_from_all_sources(self):
+        story = _story("model-history-story")
+        story["characters"][1]["tts_model"] = "gemini-3.8-flash-lite-tts"
+        story["case"]["character_voice_directions"] = [{
+            "speaker": "Mara Vale",
+            "tts_model": "gemini-3.8-flash-tts",
+            "voice_effect": "intercom",
+        }]
+        script = {
+            "events": {
+                "stage:1": [
+                    {
+                        "speaker_id": "caller",
+                        "tts_model": "gemini-3.8-flash-lite-tts",
+                        "voice_effect": "radio",
+                        "text": "A first turn.",
+                        "multi_speaker_batch": True,
+                        "multi_speaker_batch_id": "scene-one",
+                    },
+                    {
+                        "speaker_id": "caller",
+                        "text": "The direction model wins.",
+                    },
+                    {
+                        "speaker_id": "operator",
+                        "role": "operator",
+                        "voice_id": "Kore",
+                        "tts_model": "gemini-3.8-flash-lite-tts",
+                        "text": "Operator audio is model-tracked, not cast.",
+                    },
+                ]
+            }
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            audio_script=script,
+            production_metadata={"multi_speaker_diagnostics": [{}]},
+        )
+
+        self.assertEqual(
+            set(entry["tts_models_used"]),
+            {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"},
+        )
+        self.assertEqual(entry["tts_model_mix"]["flash_turns"], 1)
+        self.assertEqual(entry["tts_model_mix"]["flash_lite_turns"], 2)
+        self.assertEqual(entry["tts_model_mix"]["two_speaker_batched_calls"], 1)
+        self.assertEqual(entry["speaking_cast_count"], 1)
+        self.assertEqual(entry["voices_used"], ["Achernar"])
+        self.assertTrue(all(
+            row["voice_id"] != "Kore" and "character_name" not in row
+            for row in entry["voice_cast_profile"]
+        ))
+
+    def test_extracts_voice_and_model_mix_from_production_metadata(self):
+        story = _story("production-metadata-history")
+        production = {
+            "provider_models": {
+                "gemini-3.8-flash-tts": "gemini-3.8-flash-tts",
+                "gemini-3.8-flash-lite-tts":
+                    "gemini-3.8-flash-lite-tts",
+            },
+            "voice_cast_profile": [
+                {
+                    "voice_id": "Achird",
+                    "voice_effect": "radio",
+                    "tts_model": "gemini-3.8-flash-lite-tts",
+                },
+                {
+                    "voice_id": "Kore",
+                    "voice_effect": "none",
+                    "tts_model": "gemini-3.8-flash-tts",
+                },
+            ],
+            "speaking_cast_count": 2,
+            "tts_model_mix": {
+                "flash_turns": 5,
+                "flash_lite_turns": 3,
+                "flash_roles": 1,
+                "flash_lite_roles": 1,
+                "two_speaker_batched_calls": 2,
+            },
+            "multi_speaker_diagnostics": [
+                {
+                    "model": "gemini-3.8-flash-lite-tts",
+                    "speakers": [
+                        {
+                            "speaker_id": "caller",
+                            "voice_id": "Achird",
+                            "voice_effect": "radio",
+                        },
+                        {
+                            "speaker_id": "witness",
+                            "voice_id": "Orus",
+                            "voice_effect": "telephone",
+                        },
+                    ],
+                }
+            ],
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            production_metadata=production,
+        )
+
+        self.assertEqual(
+            set(entry["tts_models_used"]),
+            {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"},
+        )
+        self.assertEqual(entry["tts_model_mix"]["flash_turns"], 5)
+        self.assertEqual(entry["tts_model_mix"]["flash_lite_turns"], 3)
+        self.assertEqual(entry["tts_model_mix"]["two_speaker_batched_calls"], 2)
+        self.assertEqual(entry["speaking_cast_count"], 2)
+        self.assertEqual(
+            {row["voice_id"] for row in entry["voice_cast_profile"]},
+            {"Achernar", "Achird", "Orus"},
+        )
+        self.assertNotIn("Kore", entry["voices_used"])
+
+    def test_rollups_include_complete_rosters_and_guarded_code_counts(self):
+        story = _story(
+            "rollup-story",
+            families=tuple(range(1, 12)),
+            mechanics=(
+                "keypad_word", "listening_recall", "witness_contradiction",
+                "alibi_timeline", "spatial_reasoning", "object_relation_match",
+                "number_conversion", "cross_stage_deduction", "theme_special",
+                "survival_logic", "folklore_mystery_lore",
+            ),
+            codes=tuple(f"{index:04d}" for index in range(1, 12)),
+        )
+        for stage in story["case"]["stages"]:
+            stage["puzzle_style"] = history_ledger.PUZZLE_STYLES[
+                (stage["stage"] - 1) % len(history_ledger.PUZZLE_STYLES)
+            ]
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            played_at="2026-11-30T00:00:00+00:00",
+        )
+        entry["play_count"] = 2
+        entry["completed_count"] = 1
+
+        summary = history_ledger.history_summary(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        brief = history_ledger.build_showrunner_brief(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+
+        self.assertEqual(len(summary["voice_coverage"]["voices"]), 29)
+        self.assertTrue(summary["voice_coverage"]["untouched_voices"])
+        self.assertEqual(len(summary["theme_coverage"]["themes"]), 19)
+        self.assertTrue(summary["theme_coverage"]["untouched_active_themes"])
+        self.assertEqual(len(summary["puzzle_coverage"]["families"]), 11)
+        self.assertEqual(len(summary["puzzle_coverage"]["styles"]), 9)
+        self.assertEqual(
+            summary["puzzle_coverage"]["guarded_unique_code_count"],
+            11,
+        )
+        self.assertNotIn("0001", json.dumps(summary))
+        self.assertNotIn("0001", brief)
+        self.assertIn("least-used puzzle families", brief.lower())
+
     def test_extracts_voice_effect_pairings_families_codes_and_redaction(self):
         story = _story(
             "extract-story",
@@ -128,7 +430,7 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         self.assertEqual(len(entry["puzzle_families"]), 4)
         voice = next(item for item in entry["voices"] if item["voice_id"] == "Achernar")
         self.assertEqual(
-            voice["voice_effects"], ["radio", "intercom", "tannoy"]
+            voice["voice_effects"], ["intercom", "tannoy"]
         )
         self.assertNotIn("Kore", {item["voice_id"] for item in entry["voices"]})
 
@@ -313,7 +615,7 @@ class HistoryLedgerHelperTests(unittest.TestCase):
             "- Achernar: 12 stories; last 2026-11-30T00:00:00+00:00;",
             scoreboard_lines[-1],
         )
-        self.assertIn("Achernar + radio", scoreboard_lines[-1])
+        self.assertIn("Achernar + intercom", scoreboard_lines[-1])
         self.assertIn(
             "Title recent-0",
             recent_window,
@@ -529,7 +831,71 @@ class HistoryLedgerHelperTests(unittest.TestCase):
         overused_warning = next(
             item for item in advisories if "Overused recent voices" in item
         )
-        self.assertIn("Achernar (radio, intercom, tannoy)", overused_warning)
+        self.assertIn("Achernar (intercom, tannoy)", overused_warning)
+
+    def test_variety_advisories_include_flash_lite_two_speaker_cast(self):
+        lite = "gemini-3.8-flash-lite-tts"
+        draft = _story("flash-lite-two-speaker-draft")
+        draft["characters"].append({
+            "id": "witness",
+            "name": "Inspector Vale",
+            "role": "character",
+            "voice_id": "Puck",
+        })
+        prior = _story("flash-lite-two-speaker-prior")
+        prior["characters"].append({
+            "id": "witness",
+            "name": "Inspector Vale",
+            "role": "character",
+            "voice_id": "Puck",
+        })
+        audio_script = {
+            "events": {
+                "stage:1": [
+                    {
+                        "speaker_id": "caller",
+                        "tts_model": lite,
+                        "multi_speaker_batch": True,
+                        "multi_speaker_batch_id": "stage-one",
+                        "text": "The north gate is open.",
+                    },
+                    {
+                        "speaker_id": "witness",
+                        "tts_model": lite,
+                        "multi_speaker_batch": True,
+                        "multi_speaker_batch_id": "stage-one",
+                        "text": "Then the road is clear.",
+                    },
+                ]
+            }
+        }
+        prior_entry = history_ledger.entry_from_adventure(
+            prior,
+            (NOW - timedelta(days=1)).isoformat(),
+        )
+
+        advisories, _collisions = history_ledger.variety_advisories(
+            draft,
+            [prior_entry],
+            now=NOW,
+            audio_script=audio_script,
+        )
+        planned_entry = history_ledger.entry_from_adventure(
+            draft,
+            "",
+            audio_script=audio_script,
+        )
+
+        warning = next(
+            item for item in advisories if "Overused recent voices" in item
+        )
+        self.assertIn("Achernar", warning)
+        self.assertIn("Puck", warning)
+        self.assertEqual(planned_entry["tts_model_mix"]["flash_lite_turns"], 2)
+        self.assertEqual(
+            planned_entry["tts_model_mix"]["two_speaker_batched_calls"],
+            1,
+        )
 
     def test_production_preflight_warns_without_spoiler_content(self):
         class FakeLibrary:

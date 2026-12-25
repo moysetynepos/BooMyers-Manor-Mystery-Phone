@@ -767,29 +767,145 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         self.assertEqual(entry["keypad_word_stages"], [2])
         self.assertEqual(
             entry["voices"],
-            [{"voice_id": "Achernar", "voice_effects": ["radio", "intercom"]}],
+            [{"voice_id": "Achernar", "voice_effects": ["intercom"]}],
         )
         self.assertNotIn("twist", entry["story_dna"])
         self.assertTrue(entry["story_dna"]["twist_hidden"])
 
-        self.store.mark_played("history-lifecycle", 1)
+        self.store.mark_started(
+            "history-lifecycle",
+            1,
+            "2026-12-01T12:00:00+00:00",
+            "a" * 32,
+        )
+        self.store.mark_started(
+            "history-lifecycle",
+            1,
+            "2026-12-01T12:00:01+00:00",
+            "a" * 32,
+        )
+        self.store.mark_played(
+            "history-lifecycle",
+            1,
+            outcome="success",
+            session_id="a" * 32,
+        )
+        self.store.mark_played(
+            "history-lifecycle",
+            1,
+            outcome="success",
+            session_id="a" * 32,
+        )
         played = self.store.history_ledger()[0]
         self.assertIsNotNone(played["played_at"])
+        self.assertEqual(played["play_count"], 1)
+        self.assertEqual(played["completed_count"], 1)
+        self.assertEqual(played["last_outcome"], "success")
+        self.assertEqual(played["rating"], None)
+        self.assertEqual(played["player_note"], None)
         brief = self.store.showrunner_brief()
         self.assertIn("The second message was sent earlier.", brief)
         self.assertNotIn("2846", brief)
         self.assertNotIn("7319", brief)
 
+        first_completion = played["played_at"]
+        with self.store._locked():
+            self.store._set_history_completed_unlocked(
+                "history-lifecycle",
+                1,
+                "9999-12-31T23:59:59+00:00",
+                "success",
+                "b" * 32,
+            )
+        replayed = self.store.history_ledger()[0]
+        self.assertEqual(replayed["played_at"], first_completion)
+        self.assertEqual(
+            replayed["last_played_at"],
+            "9999-12-31T23:59:59+00:00",
+        )
+        self.assertEqual(replayed["completed_count"], 2)
+
         self.store.delete_adventure("history-lifecycle", confirm=True)
         removed = self.store.history_ledger()[0]
         self.assertTrue(removed["removed_from_library"])
         self.assertIsNotNone(removed["removed_at"])
+        self.assertEqual(removed["completed_count"], 2)
 
         result = self.store.remove_history_entry("history-lifecycle", 1)
 
         self.assertEqual(result["status"], "removed")
         self.assertFalse(result["dismissed_from_backfill"])
         self.assertEqual(self.store.history_ledger(), [])
+
+    def test_engine_play_completion_and_deletion_preserve_permanent_history(self):
+        self.store.import_packages([self.package("engine-history-play.zip")])
+        output_wav = self.root / "engine-playback.wav"
+        state_path = self.root / "engine-state.json"
+        history_path = self.root / "engine-case-history.json"
+        original_prepared_state = engine._prepared_state
+
+        def prepared_state_with_engine_session(selection):
+            state = original_prepared_state(selection)
+            state["case_id"] = "engine:prepared:session-1"
+            state["started_at"] = None
+            return state
+
+        with (
+            patch.object(engine, "_prepared_store", return_value=self.store),
+            patch.object(
+                engine,
+                "_prepared_state",
+                side_effect=prepared_state_with_engine_session,
+            ),
+            patch.object(engine, "STATE_FILE", str(state_path)),
+            patch.object(engine, "HISTORY_FILE", str(history_path)),
+            patch.object(engine, "MEDIA_DIR", str(self.root / "engine-media")),
+            patch.object(engine, "OUTPUT_WAV", str(output_wav)),
+        ):
+            self.assertTrue(
+                engine.start_prepared_adventure(
+                    FIXTURE_ID,
+                    output_wav=str(output_wav),
+                )
+            )
+            started = self.store.history_ledger()[0]
+            self.assertEqual(started["play_count"], 1)
+            self.assertEqual(
+                started["last_play_session_id"],
+                "engine:prepared:session-1",
+            )
+            self.assertIsNotNone(started["last_played_at"])
+
+            state = engine.load_state()
+            for stage in state["case"]["stages"]:
+                self.assertTrue(
+                    engine.handle_dial(
+                        stage["answer"],
+                        output_wav=str(output_wav),
+                    )
+                )
+
+            completed_state = engine.load_state()
+            self.assertEqual(completed_state["terminal_outcome"], "success")
+            completed = self.store.history_ledger()[0]
+            self.assertEqual(completed["play_count"], 1)
+            self.assertEqual(completed["completed_count"], 1)
+            self.assertEqual(completed["last_outcome"], "success")
+            self.assertEqual(
+                completed["last_play_session_id"],
+                "engine:prepared:session-1",
+            )
+            self.assertEqual(
+                completed["last_completed_session_id"],
+                "engine:prepared:session-1",
+            )
+            self.store.delete_adventure(FIXTURE_ID, confirm=True)
+
+            removed = self.store.history_ledger()[0]
+            self.assertTrue(removed["removed_from_library"])
+            self.assertEqual(removed["play_count"], 1)
+            self.assertEqual(removed["completed_count"], 1)
+            self.assertEqual(removed["last_outcome"], "success")
 
     def test_history_ledger_backfill_dismissal_and_new_revision(self):
         ordinary = self.package(
@@ -839,6 +955,61 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
         self.assertEqual(ledger["dismissed_entries"], [])
 
+    def test_legacy_history_entry_migrates_and_feedback_survives_reimport(self):
+        package = self.package(
+            "legacy-history-entry.zip",
+            adventure_id="legacy-history-entry",
+        )
+        self.store.import_packages([package])
+        ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
+        legacy_fields = {
+            "adventure_id",
+            "revision",
+            "title",
+            "theme_id",
+            "difficulty",
+            "imported_at",
+            "played_at",
+            "removed_from_library",
+            "removed_at",
+            "voices",
+            "puzzle_mechanic_ids",
+            "puzzle_families",
+            "listening_stages",
+            "keypad_word_stages",
+            "codes_used",
+            "story_dna",
+        }
+        ledger["entries"]["legacy-history-entry"] = {
+            key: value
+            for key, value in ledger["entries"]["legacy-history-entry"].items()
+            if key in legacy_fields
+        }
+        self.store.history_ledger_path.write_text(
+            json.dumps(ledger),
+            encoding="utf-8",
+        )
+
+        migrated = self.store.history_ledger()[0]
+        self.assertGreater(migrated["stage_count"], 0)
+        self.assertIn("puzzle_styles", migrated)
+        self.assertEqual(migrated["rating"], None)
+        self.assertEqual(migrated["player_note"], None)
+
+        ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
+        ledger["entries"]["legacy-history-entry"]["rating"] = 5
+        ledger["entries"]["legacy-history-entry"]["player_note"] = "A useful note."
+        self.store.history_ledger_path.write_text(
+            json.dumps(ledger),
+            encoding="utf-8",
+        )
+        imported = self.store.import_packages([package])[0]
+
+        self.assertEqual(imported["import_operation_status"], "already_available")
+        retained = self.store.history_ledger()[0]
+        self.assertEqual(retained["rating"], 5)
+        self.assertEqual(retained["player_note"], "A useful note.")
+
     def test_play_completion_survives_history_ledger_write_failure(self):
         package = self.package(
             "history-ledger-write-failure.zip",
@@ -848,10 +1019,15 @@ class PreparedAdventurePackageTests(unittest.TestCase):
 
         with patch.object(
             self.store,
-            "_set_history_played_unlocked",
+            "_set_history_completed_unlocked",
             side_effect=OSError("simulated local ledger failure"),
         ):
-            self.store.mark_played("history-ledger-write-failure", 1)
+            self.store.mark_played(
+                "history-ledger-write-failure",
+                1,
+                outcome="failure",
+                session_id="b" * 32,
+            )
 
         registry = self.store._read_registry()
         self.assertIsNotNone(

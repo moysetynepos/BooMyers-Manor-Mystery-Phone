@@ -26,7 +26,7 @@ else:
     from delivery import DeliveryConflict, TERMINAL_STATES
 
 
-APPLICATION_VERSION = "0.1.58"
+APPLICATION_VERSION = "0.1.59"
 SILENT_TEST_ADVENTURE_ID = prepared_fixture.FIXTURE_ID
 LOGGER = logging.getLogger("boomyers.mobile_interface")
 MAX_IMPORTED_PACKAGES = 8
@@ -386,10 +386,18 @@ class BooMyersApplication:
         return self._store().public_puzzle_history()
 
     def history_ledger(self):
-        return {"entries": self._store().history_ledger()}
+        store = self._store()
+        return {
+            "entries": store.history_ledger(),
+            "summary": store.history_summary(),
+        }
 
     def showrunner_brief(self):
-        return {"brief": self._store().showrunner_brief()}
+        store = self._store()
+        return {
+            "brief": store.showrunner_brief(),
+            "summary": store.history_summary(),
+        }
 
     def remove_history_entry(self, body):
         if (
