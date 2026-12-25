@@ -150,6 +150,12 @@
   let sfxBatchBusy = false;
   let sfxBatchJobsLoaded = false;
   let sfxBatchPollingTimer = null;
+  let storageBreakdown = null;
+  let storageBreakdownLoaded = false;
+  let storageBreakdownLoading = false;
+  let storageBreakdownError = "";
+  let storageBreakdownStale = false;
+  let storageCleanupBusy = false;
   let phraseReviewSelection = new Set();
   let sfxReviewSelection = new Set();
   let showReviewedPhraseItems = false;
@@ -2177,6 +2183,7 @@
           throw new Error("The server did not confirm adventure deletion.");
         }
         invalidateShowrunnerBriefCache();
+        invalidateStorageBreakdown();
         selectedAdventure = null;
         randomCatalog = null;
         libraryPage = 1;
@@ -3299,6 +3306,8 @@
     const reviewViewState = {
       phraseOpen: app.querySelector('[data-review-drawer="phrases"]')?.open === true,
       sfxOpen: app.querySelector('[data-review-drawer="sfx"]')?.open === true,
+      toolsOpen: app.querySelector(".production-tools-drawer")?.open === true,
+      storageOpen: app.querySelector("[data-storage-drawer]")?.open === true,
       scrollX: window.scrollX,
       scrollY: window.scrollY,
     };
@@ -3425,7 +3434,10 @@
       ));
     }
     tools.append(importCard);
+    tools.append(renderStorageDrawer(reviewViewState.storageOpen));
     app.append(tools);
+    const toolsDrawer = app.querySelector(".production-tools-drawer");
+    if (toolsDrawer) toolsDrawer.open = reviewViewState.toolsOpen;
     const phraseDrawer = app.querySelector('[data-review-drawer="phrases"]');
     const sfxDrawer = app.querySelector('[data-review-drawer="sfx"]');
     if (phraseDrawer) phraseDrawer.open = reviewViewState.phraseOpen;
@@ -3437,6 +3449,187 @@
     } else {
       window.scrollTo(reviewViewState.scrollX, reviewViewState.scrollY);
     }
+  }
+
+  function invalidateStorageBreakdown() {
+    if (storageBreakdownLoaded) storageBreakdownStale = true;
+  }
+
+  async function loadStorageBreakdown() {
+    if (storageBreakdownLoading) return;
+    storageBreakdownLoading = true;
+    storageBreakdownError = "";
+    if (currentPage === "production") renderProduction();
+    try {
+      const result = await api("api/storage/breakdown");
+      if (
+        !result
+        || !Array.isArray(result.categories)
+        || !result.cleanup_actions
+        || typeof result.total_size !== "string"
+      ) {
+        throw new Error("The storage breakdown response was incomplete.");
+      }
+      storageBreakdown = result;
+      storageBreakdownLoaded = true;
+      storageBreakdownStale = false;
+    } catch (error) {
+      storageBreakdownError = formatErrorForDisplay(
+        error,
+        "Storage could not be measured safely.",
+      );
+    } finally {
+      storageBreakdownLoading = false;
+      if (currentPage === "production") renderProduction();
+    }
+  }
+
+  function confirmStorageCleanup(action, label, bytes, size) {
+    const protectedText = {
+      unused_masters:
+        "Only verified unused masters/ copies are removed. Playable story audio, installed stories, the Sound Archive, every job, active gameplay, and the permanent History Ledger stay untouched.",
+      imported_packages:
+        "Only exact source ZIPs for already-installed and verified revisions are removed. Unimported ZIPs, active or uncertain jobs, installed stories, the Sound Archive, active gameplay, and the permanent History Ledger stay untouched.",
+      finished_caches:
+        "Only finished cache files and duplicate clips already verified in the Sound Archive are removed. Every queued, active, paused, or billing-uncertain job and its resume files, playable stories, the Sound Archive, active gameplay, and the permanent History Ledger stay untouched.",
+    }[action];
+    confirmAction({
+      icon: "warning",
+      title: label,
+      message: `This can reclaim exactly ${size} (${bytes.toLocaleString()} bytes). ${protectedText}`,
+      confirm: "Remove Verified Files",
+      destructive: true,
+      onConfirm: async () => {
+        storageCleanupBusy = true;
+        renderProduction();
+        try {
+          const result = await api("api/storage/cleanup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action,
+              expected_reclaimable_bytes: bytes,
+            }),
+          });
+          if (!result.breakdown || typeof result.bytes_reclaimed !== "number") {
+            throw new Error("The server did not verify the clean-up result.");
+          }
+          storageBreakdown = result.breakdown;
+          storageBreakdownLoaded = true;
+          storageBreakdownStale = false;
+          notify(result.summary || "Storage clean-up finished.", "success", true);
+        } catch (error) {
+          storageBreakdownStale = storageBreakdownLoaded;
+          throw error;
+        } finally {
+          storageCleanupBusy = false;
+          if (currentPage === "production") renderProduction();
+        }
+      },
+    });
+  }
+
+  function renderStorageDrawer(restoreOpen) {
+    const drawer = node("details", "production-drawer production-storage-drawer");
+    drawer.dataset.storageDrawer = "true";
+    drawer.open = restoreOpen;
+    drawer.append(node("summary", "", "Storage & Clean-Up"));
+    const content = node("div", "storage-content");
+    const refresh = button(
+      storageBreakdownLoading ? "Measuring storage…" : "Refresh Storage",
+      "button-secondary button-wide",
+      () => { void loadStorageBreakdown(); },
+      { disabled: storageBreakdownLoading || storageCleanupBusy },
+    );
+    content.append(refresh);
+    if (storageBreakdownLoading) {
+      const loading = node("section", "loading-card storage-loading");
+      loading.setAttribute("role", "status");
+      loading.append(
+        node("span", "loading-indicator"),
+        node("p", "", "Measuring BooMyers storage…"),
+      );
+      content.append(loading);
+    } else if (storageBreakdownError) {
+      const error = node("p", "dialog-error", storageBreakdownError);
+      error.setAttribute("role", "alert");
+      content.append(error);
+    } else if (!storageBreakdownLoaded) {
+      content.append(node(
+        "p",
+        "muted-copy",
+        "Storage is measured only when this section is opened or refreshed.",
+      ));
+    } else if (storageBreakdown) {
+      if (storageBreakdownStale) {
+        content.append(node(
+          "p",
+          "storage-stale-note",
+          "Storage may have changed since this measurement. Refresh before clean-up.",
+        ));
+      }
+      content.append(
+        node("h3", "storage-total", `Total BooMyers data: ${storageBreakdown.total_size}`),
+        node(
+          "p",
+          `storage-warning storage-warning-${storageBreakdown.backup_warning_level || "normal"}`,
+          storageBreakdown.backup_warning,
+        ),
+      );
+      const categories = node("div", "storage-category-list");
+      for (const category of storageBreakdown.categories) {
+        const row = node("article", "storage-category");
+        const title = node("h4", "", category.title);
+        const amount = node("strong", "storage-category-size", category.size);
+        row.append(
+          node("div", "storage-category-heading"),
+        );
+        row.firstChild.append(title, amount);
+        row.append(
+          node("span", `storage-protection storage-protection-${category.protection === "Protected" ? "protected" : "reclaimable"}`, category.protection),
+          node("p", "muted-copy", category.description),
+        );
+        categories.append(row);
+      }
+      content.append(categories);
+      const cleanupActions = [
+        ["unused_masters", "Remove Unused Master Copies"],
+        ["imported_packages", "Delete Already-Imported Story ZIPs"],
+        ["finished_caches", "Clear Finished Job Caches & Temporary Artefacts"],
+      ];
+      const actionList = node("div", "storage-action-list");
+      for (const [action, label] of cleanupActions) {
+        const details = storageBreakdown.cleanup_actions[action];
+        const bytes = Number(details?.reclaimable_bytes || 0);
+        const size = details?.reclaimable_size || formatBytes(bytes);
+        const row = node("section", "storage-cleanup-action");
+        row.append(
+          node("h4", "", label),
+          node("p", "muted-copy", `${size} can be reclaimed after verification.`),
+          button(
+            label,
+            "button-secondary button-wide",
+            () => confirmStorageCleanup(action, label, bytes, size),
+            {
+              disabled: storageCleanupBusy || storageBreakdownStale || bytes <= 0,
+            },
+          ),
+        );
+        actionList.append(row);
+      }
+      content.append(actionList);
+    }
+    drawer.append(content);
+    drawer.addEventListener("toggle", () => {
+      if (
+        drawer.open
+        && (!storageBreakdownLoaded || storageBreakdownStale)
+        && !storageBreakdownLoading
+      ) {
+        void loadStorageBreakdown();
+      }
+    });
+    return drawer;
   }
 
   function jsonFilePicker(title, accept, selectedFile, disabled, onChange) {
@@ -3500,6 +3693,13 @@
     }
     field.append(segmented);
     return field;
+  }
+
+  function productionListLoading(message) {
+    const loading = node("section", "loading-card production-list-loading");
+    loading.setAttribute("role", "status");
+    loading.append(node("span", "loading-indicator"), node("p", "", message));
+    return loading;
   }
 
   function renderBatchProduction() {
@@ -3575,6 +3775,9 @@
       { disabled: batchBusy || !batchAdventureFile },
     );
     panel.append(planButton);
+    if (!batchJobsLoaded) {
+      panel.append(productionListLoading("Loading recent story jobs…"));
+    }
     if (batchError) {
       panel.append(node("p", "error-message", formatErrorForDisplay(batchError)));
     }
@@ -3971,10 +4174,15 @@
             || `api/batch-production/jobs/${batchJob.job_id}/package`,
           `prepared-adventure-${batchJob.job_id}.zip`,
         ));
+      } else if (batchJob.package_cleanup_status === "imported_zip_cleared") {
+        panel.append(statusRow(
+          "Saved package",
+          "Imported successfully; the ZIP has been cleared from storage.",
+        ));
       }
     }
     app.append(panel);
-    if (!batchJobsLoaded && !batchJob) loadLatestBatchJob();
+    if (!batchJobsLoaded) loadLatestBatchJob();
     if (batchJob && ["queued", "running", "pause_requested"].includes(batchJob.status)) {
       scheduleBatchProgress();
     }
@@ -4154,6 +4362,9 @@
         phraseList,
       );
       panel.append(phraseDrawer);
+    }
+    if (!voicePhraseBatchJobsLoaded) {
+      panel.append(productionListLoading("Loading recent voice phrase jobs…"));
     }
     if (voicePhraseBatchJob?.job_id) {
       const job = voicePhraseBatchJob;
@@ -4418,6 +4629,9 @@
         plannedList,
       );
       panel.append(plannedDrawer);
+    }
+    if (!sfxBatchJobsLoaded) {
+      panel.append(productionListLoading("Loading recent sound effect jobs…"));
     }
     if (sfxBatchJob?.job_id) {
       const job = sfxBatchJob;
@@ -5001,6 +5215,7 @@
       if (response.job?.job_id !== state.job.job_id) {
         throw new Error("The batch review response could not be matched to the selected job.");
       }
+      invalidateStorageBreakdown();
       rememberReviewedBatch(kind, response.job);
       const completedIds = new Set(
         (response.results || [])
@@ -5163,6 +5378,7 @@
 
   function rememberVoicePhraseBatchJob(job) {
     if (!job || !job.job_id) return;
+    invalidateStorageBreakdown();
     if (
       voicePhraseBatchJob
       && voicePhraseBatchJob.job_id !== job.job_id
@@ -5383,6 +5599,7 @@
 
   function rememberSfxBatchJob(job) {
     if (!job || !job.job_id) return;
+    invalidateStorageBreakdown();
     if (sfxBatchJob && sfxBatchJob.job_id !== job.job_id) {
       sfxReviewSelection.clear();
       showReviewedSfxItems = false;
@@ -5857,6 +6074,7 @@
       batchJob = job;
       return;
     }
+    invalidateStorageBreakdown();
     const savedJob = batchRecentJobs.find((saved) => saved.job_id === job.job_id);
     batchJob = { ...(savedJob || {}), ...job };
     batchRecentJobs = [
@@ -5934,6 +6152,7 @@
         body: form,
       });
       invalidateShowrunnerBriefCache();
+      invalidateStorageBreakdown();
       selectedPackages = [];
       importReportAvailable = true;
       randomCatalog = null;

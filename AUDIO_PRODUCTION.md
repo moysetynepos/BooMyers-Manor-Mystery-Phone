@@ -710,6 +710,22 @@ permanent and temporary use, free storage, and whether the soft threshold or
 reserve is reached. The owner-reported approximately 160 GB free on the mini
 PC is not a measurement made by this development environment.
 
+Prepared story ZIPs are fully checked, including every entry hash, before
+installation. Source fingerprints remain in the registry for idempotent
+re-import, but redundant `masters/` are omitted from installed revisions and
+newly produced ZIPs; playback uses the validated prepared audio. External and
+legacy packages may still include up to 128 original-master references.
+
+The Production Office's **More Tools & Exports → Storage & Clean-Up** measures
+the add-on data directory only when opened or refreshed. It separates playable
+stories, unused installed masters, imported and unimported ZIPs, the Sound
+Archive, resumable production work, temporary artefacts, and protected core
+state, with a warning as BooMyers approaches the shared 5 GB Home Assistant
+Cloud backup ceiling. Confirmed clean-up re-verifies installed revisions,
+removes only exact ZIPs for verified installed content, and preserves caches
+whenever any production job may resume. Playable stories, the Sound Archive,
+active gameplay, and the permanent History Ledger are never clean-up targets.
+
 Uploads are limited by default to 25 MiB and 600 seconds. Audio is limited to
 1-8 channels and 4-192 kHz before telephone conversion. The add-on Dockerfile
 already installs FFmpeg, which supplies `ffmpeg` and `ffprobe` for decoding,
