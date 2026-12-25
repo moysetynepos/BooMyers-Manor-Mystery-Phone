@@ -174,16 +174,6 @@
   let deliveryAvailability = "unknown";
   let deliveryPollTimer = null;
   let deliveryPollCount = 0;
-  let ringtoneContext = null;
-  let ringtoneTimer = null;
-  let ringtoneOscillators = [];
-  let ringtoneSources = [];
-  let ringtoneMessage = "";
-  let ringtoneBuffer = null;
-  let ringtoneBufferPromise = null;
-  let ringtonePlaybackMode = null;
-  let ringtoneStartingGeneration = null;
-  let ringtonePlaybackGeneration = 0;
   let storyWakeLock = null;
   let storyWakeLockRequest = null;
   let storyWakeLockGeneration = 0;
@@ -1101,14 +1091,6 @@
   }
 
   function goto(page, options = {}) {
-    if (
-      currentPage === "incoming"
-      && page !== "incoming"
-      && pendingDelivery?.status === "visual_pending"
-    ) {
-      void declineIncomingDelivery();
-      return;
-    }
     if (currentPage === "player" && page !== "player" && page !== "keypad") {
       pauseForNavigation();
     }
@@ -1133,7 +1115,7 @@
       return { page: "theme", id: value.slice("theme:".length) };
     }
     return { page: sections.some(([id]) => id === value) || [
-      "archives", "player", "keypad", "dial-keypad", "incoming", "delivery",
+      "archives", "player", "keypad", "dial-keypad", "delivery",
     ].includes(value) ? value : "dashboard" };
   }
 
@@ -1213,6 +1195,8 @@
           if (compact) {
             randomChoices.destination = destination.destination;
             drawRandomDialog();
+          } else if (destination.destination === "home_assistant") {
+            void performAction(action, extra, { closeDialog: true });
           } else {
             void requestDelivery(destination.destination, action, extra);
           }
@@ -1237,259 +1221,6 @@
       grid.append(control);
     }
     return grid;
-  }
-
-  function prepareRingtone() {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) {
-      ringtoneMessage = "Local ringtone is not supported by this browser.";
-      return Promise.resolve(null);
-    }
-    try {
-      ringtoneContext ||= new AudioContextClass();
-      return Promise.resolve(ringtoneContext.resume()).then(
-        () => ringtoneContext,
-        () => {
-          ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-          return null;
-        },
-      );
-    } catch {
-      ringtoneMessage = "Local ringtone could not start. Use the on-screen Answer control.";
-      return Promise.resolve(null);
-    }
-  }
-
-  function loadRingtoneBuffer() {
-    if (ringtoneBuffer) return Promise.resolve(ringtoneBuffer);
-    if (ringtoneBufferPromise) return ringtoneBufferPromise;
-    if (!ringtoneContext?.decodeAudioData || typeof fetch !== "function") {
-      return Promise.reject(new Error("Buffered ringtone playback is unavailable."));
-    }
-    ringtoneBufferPromise = fetch("api/boomyers/ringtone.wav", {
-      credentials: "same-origin",
-      cache: "force-cache",
-    }).then((response) => {
-      if (!response.ok) throw new Error("The local ringtone could not be loaded.");
-      return response.arrayBuffer();
-    }).then((content) => ringtoneContext.decodeAudioData(content)).then((buffer) => {
-      if (!buffer || !Number.isFinite(buffer.duration) || buffer.duration <= 0) {
-        throw new Error("The local ringtone recording is invalid.");
-      }
-      ringtoneBuffer = buffer;
-      return buffer;
-    }).catch((error) => {
-      ringtoneBufferPromise = null;
-      throw error;
-    });
-    return ringtoneBufferPromise;
-  }
-
-  function playRingtoneBell(when) {
-    const partials = [
-      [820, 0.024],
-      [1240, 0.016],
-      [1690, 0.009],
-      [2480, 0.004],
-    ];
-    const bells = [
-      { detune: -6, offset: 0, level: 0.58 },
-      { detune: 7, offset: 0.02, level: 0.42 },
-    ];
-    const hammerInterval = 1 / 25;
-    const ringEndsAt = when + 0.4;
-    for (const [frequency, level] of partials) {
-      for (const bell of bells) {
-        const oscillator = ringtoneContext.createOscillator();
-        const gain = ringtoneContext.createGain();
-        const startAt = when + bell.offset;
-        const peak = level * bell.level;
-        oscillator.type = "sine";
-        oscillator.frequency.value = frequency;
-        oscillator.detune.value = bell.detune;
-        gain.gain.setValueAtTime(0.0001, startAt);
-        gain.gain.exponentialRampToValueAtTime(peak, startAt + 0.002);
-        for (let strike = hammerInterval; strike <= 0.28; strike += hammerInterval) {
-          const strikeAt = startAt + strike;
-          gain.gain.setValueAtTime(peak * 0.18, strikeAt - 0.006);
-          gain.gain.exponentialRampToValueAtTime(peak, strikeAt + 0.0015);
-          gain.gain.exponentialRampToValueAtTime(peak * 0.3, strikeAt + 0.026);
-        }
-        gain.gain.setValueAtTime(peak * 0.2, when + 0.34);
-        gain.gain.exponentialRampToValueAtTime(0.0001, ringEndsAt);
-        oscillator.connect(gain);
-        gain.connect(ringtoneContext.destination);
-        oscillator.start(startAt);
-        oscillator.stop(ringEndsAt + 0.005);
-        ringtoneOscillators.push(oscillator);
-        oscillator.addEventListener("ended", () => {
-          ringtoneOscillators = ringtoneOscillators.filter((item) => item !== oscillator);
-          oscillator.disconnect();
-          gain.disconnect();
-        }, { once: true });
-      }
-    }
-  }
-
-  function playRingtoneCycle() {
-    if (!ringtoneContext || ringtoneContext.state !== "running") {
-      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-      return;
-    }
-    const now = ringtoneContext.currentTime;
-    playRingtoneBell(now);
-    playRingtoneBell(now + 0.6);
-  }
-
-  function playOfflineRingtone(generation, repeat) {
-    if (generation !== ringtonePlaybackGeneration) return;
-    const showBlocked = () => {
-      if (generation !== ringtonePlaybackGeneration) return;
-      ringtoneMessage = "Browser audio is blocked. Use the on-screen Answer control.";
-      if (currentPage === "incoming") render();
-    };
-    prepareRingtone().then((context) => {
-      if (generation !== ringtonePlaybackGeneration) return;
-      if (!context || context.state !== "running") {
-        showBlocked();
-        return;
-      }
-      ringtoneStartingGeneration = null;
-      ringtonePlaybackMode = "synthetic";
-      ringtoneMessage = "Local offline ringtone is playing on this device.";
-      playRingtoneCycle();
-      if (repeat) ringtoneTimer = window.setInterval(playRingtoneCycle, 2700);
-      if (currentPage === "incoming") render();
-    }).catch(showBlocked);
-  }
-
-  function playBufferedRingtone(generation, repeat, buffer) {
-    if (generation !== ringtonePlaybackGeneration) return;
-    if (!ringtoneContext || ringtoneContext.state !== "running") {
-      throw new Error("Browser audio is blocked.");
-    }
-    const source = ringtoneContext.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ringtoneContext.destination);
-    ringtoneSources.push(source);
-    source.addEventListener("ended", () => {
-      ringtoneSources = ringtoneSources.filter((item) => item !== source);
-      source.disconnect();
-    }, { once: true });
-    source.start();
-    if (repeat) {
-      ringtoneTimer = window.setTimeout(() => {
-        ringtoneTimer = null;
-        if (generation !== ringtonePlaybackGeneration) return;
-        try {
-          playBufferedRingtone(generation, true, buffer);
-        } catch {
-          ringtoneMessage = "The buffered ringtone stopped. Use the on-screen controls.";
-          if (currentPage === "incoming") render();
-        }
-      }, Math.max(1000, Math.round((buffer.duration - 0.3) * 1000)));
-    }
-    ringtoneStartingGeneration = null;
-    ringtonePlaybackMode = "recorded";
-    ringtoneMessage = repeat
-      ? "The fully buffered Sound Archive twin-bell recording is playing on this device."
-      : "Playing one fully buffered Sound Archive twin-bell recording.";
-    if (currentPage === "incoming") render();
-  }
-
-  function playRecordedRingtone(generation, repeat) {
-    if (generation !== ringtonePlaybackGeneration) return;
-    ringtoneStartingGeneration = generation;
-    prepareRingtone().then((context) => {
-      if (generation !== ringtonePlaybackGeneration) return null;
-      if (!context || context.state !== "running") {
-        throw new Error("Browser audio is blocked.");
-      }
-      return loadRingtoneBuffer();
-    }).then((buffer) => {
-      if (generation !== ringtonePlaybackGeneration || !buffer) return;
-      playBufferedRingtone(generation, repeat, buffer);
-    }).catch(() => {
-      if (generation !== ringtonePlaybackGeneration) return;
-      if (ringtonePlaybackMode === "recorded") {
-        ringtoneStartingGeneration = null;
-        ringtoneMessage = "The buffered ringtone stopped. Use the on-screen controls.";
-        if (currentPage === "incoming") render();
-        return;
-      }
-      playOfflineRingtone(generation, repeat);
-    });
-  }
-
-  function startRingtone() {
-    const delivery = pendingDelivery || state?.current_delivery;
-    if (state?.silent_test_mode || delivery?.silent_test === true) {
-      stopRingtone();
-      ringtoneMessage = "Silent Test Mode is active; audible browser ringing is suppressed.";
-      return;
-    }
-    if (
-      !delivery
-      || delivery.destination !== "home_assistant"
-    ) {
-      stopRingtone();
-      ringtoneMessage = "This is not an incoming Home Assistant visual delivery.";
-      return;
-    }
-    if (
-      ringtonePlaybackMode
-      || ringtoneStartingGeneration === ringtonePlaybackGeneration
-    ) return;
-    stopRingtone(false);
-    playRecordedRingtone(ringtonePlaybackGeneration, true);
-  }
-
-  async function testRingtone() {
-    try {
-      updateApplicationState(await api("api/boomyers/state"));
-    } catch (error) {
-      notify(
-        `Silent Test Mode could not be verified; no ringtone was played. ${error.message}`,
-        "error",
-        true,
-      );
-      return;
-    }
-    if (state?.silent_test_mode === true) {
-      ringtoneMessage = "Silent Test Mode is active; audible ringing is suppressed.";
-      notify(ringtoneMessage, "warning", true);
-      return;
-    }
-    stopRingtone(false);
-    playRecordedRingtone(ringtonePlaybackGeneration, false);
-  }
-
-  function stopRingtone(clearMessage = true) {
-    ringtonePlaybackGeneration += 1;
-    ringtonePlaybackMode = null;
-    ringtoneStartingGeneration = null;
-    if (ringtoneTimer !== null) {
-      window.clearInterval(ringtoneTimer);
-      window.clearTimeout(ringtoneTimer);
-      ringtoneTimer = null;
-    }
-    for (const source of ringtoneSources) {
-      try {
-        source.stop();
-      } catch {
-        // The source may already have ended.
-      }
-    }
-    ringtoneSources = [];
-    for (const oscillator of ringtoneOscillators) {
-      try {
-        oscillator.stop();
-      } catch {
-        // The oscillator may already have stopped at the end of its local pulse.
-      }
-    }
-    ringtoneOscillators = [];
-    if (clearMessage) ringtoneMessage = "";
   }
 
   function releaseStoryWakeLock() {
@@ -1615,20 +1346,15 @@
   }
 
   async function requestDelivery(destination, action, extra = {}) {
+    if (destination === "home_assistant") {
+      return performAction(action, extra, { closeDialog: true });
+    }
     if (busy) return null;
     stopDeliveryPolling();
     busy = true;
-    if (destination === "home_assistant") prepareRingtone();
     notify("Preparing the selected local delivery…", "processing", true);
     try {
       if (!state) await loadState();
-      if (
-        currentPage === "incoming"
-        && pendingDelivery?.status === "visual_pending"
-        && ringtoneTimer === null
-      ) {
-        startRingtone();
-      }
       const result = await api("api/boomyers/deliveries", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1644,21 +1370,14 @@
       pendingDelivery = result.delivery;
       deliveryAvailability = result.availability || "unknown";
       deliveryPollCount = 0;
-      if (destination === "home_assistant" && result.status === "incoming") {
-        currentPage = "incoming";
-        window.history.pushState({ page: "incoming" }, "", "#incoming");
-        startRingtone();
-      } else {
-        currentPage = "delivery";
-        window.history.pushState({ page: "delivery" }, "", "#delivery");
-      }
+      currentPage = "delivery";
+      window.history.pushState({ page: "delivery" }, "", "#delivery");
       if (dialog.open) dialog.close();
       clearProcessingToast();
       render();
       scheduleDeliveryPoll();
       return result;
     } catch (error) {
-      stopRingtone();
       const reason = formatErrorForDisplay(error);
       if (dialog.open) showDialogError(reason);
       else notify(reason, "error", true);
@@ -1874,10 +1593,8 @@
   }
 
   async function render() {
-    const initialLoad = state === null;
     app.replaceChildren();
     const page = currentPageFromHash();
-    if (page.page !== "incoming") stopRingtone();
     if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
       currentPage = "adventure";
@@ -1885,13 +1602,6 @@
       return;
     }
     currentPage = page.page;
-    if (
-      currentPage === "incoming"
-      && pendingDelivery?.status === "visual_pending"
-      && ringtoneTimer === null
-    ) {
-      startRingtone();
-    }
     try {
       if (!state) await loadState();
     } catch (error) {
@@ -1908,14 +1618,6 @@
       );
       return;
     }
-    if (
-      initialLoad
-      && (window.location.hash === "" || window.location.hash === "#dashboard")
-      && state?.current_delivery?.status === "visual_pending"
-    ) {
-      currentPage = "incoming";
-      window.history.replaceState({ page: "incoming" }, "", "#incoming");
-    }
     const renderers = {
       dashboard: renderDashboard,
       telephone: renderTelephone,
@@ -1928,7 +1630,6 @@
       archives: renderArchives,
       player: renderPlayer,
       keypad: renderAnswerKeypad,
-      incoming: renderIncoming,
       delivery: renderDelivery,
     };
     (renderers[currentPage] || renderDashboard)();
@@ -1994,7 +1695,7 @@
         if (tile.page === "random") {
           openRandomDialog();
         } else if (tile.page === "resume") {
-          openDestinationDialog("resume", {}, "Resume Adventure");
+          void performAction("resume");
         } else {
           goto(tile.page);
         }
@@ -2645,21 +2346,30 @@
         { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
         {
           label: randomChoices.destination === "home_assistant"
-            ? "Continue to Incoming Call"
+            ? "Open The Telephone"
             : randomChoices.destination === "linphone"
               ? "Call My Mobile"
               : "Ring the Landline",
           className: "button-primary",
           disabled: !randomCatalog?.adventures?.length,
           id: "random-play-button",
-          onClick: () => requestDelivery(
-            randomChoices.destination,
-            "random",
-            {
+          onClick: () => {
+            const selection = {
               theme_id: randomChoices.theme || null,
-              difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
-            },
-          ),
+              difficulty: randomChoices.difficulty
+                ? Number(randomChoices.difficulty)
+                : null,
+            };
+            if (randomChoices.destination === "home_assistant") {
+              void performAction("random", selection, { closeDialog: true });
+            } else {
+              void requestDelivery(
+                randomChoices.destination,
+                "random",
+                selection,
+              );
+            }
+          },
         },
       ],
     });
@@ -2812,141 +2522,6 @@
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
-  async function answerIncomingDelivery() {
-    if (busy || !pendingDelivery) return;
-    busy = true;
-    stopRingtone();
-    notify("Answering the local incoming call…", "processing", true);
-    try {
-      const result = await api("api/boomyers/deliveries/answer", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          delivery_id: pendingDelivery.delivery_id,
-          attempt_id: pendingDelivery.attempt_id,
-        }),
-      });
-      updateApplicationState(result.state);
-      pendingDelivery = result.delivery;
-      setAudioSource(result.audio_url || result.state.current_audio_url);
-      currentPage = "player";
-      window.history.replaceState({ page: "player" }, "", "#player");
-      clearProcessingToast();
-      render();
-    } catch (error) {
-      notify(`${error.message} The prepared adventure remains unchanged.`, "error", true);
-      try {
-        const status = await api("api/boomyers/deliveries/status", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            delivery_id: pendingDelivery.delivery_id,
-            attempt_id: pendingDelivery.attempt_id,
-          }),
-        });
-        pendingDelivery = status.delivery;
-        updateApplicationState(status.state);
-        currentPage = "incoming";
-        render();
-      } catch {
-        render();
-      }
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  async function declineIncomingDelivery() {
-    if (busy || !pendingDelivery) return;
-    busy = true;
-    stopRingtone();
-    notify("Declining the incoming call…", "processing", true);
-    try {
-      const result = await api("api/boomyers/deliveries/decline", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          delivery_id: pendingDelivery.delivery_id,
-          attempt_id: pendingDelivery.attempt_id,
-        }),
-      });
-      updateApplicationState(result.state);
-      pendingDelivery = result.delivery;
-      currentPage = "delivery";
-      window.history.replaceState({ page: "delivery" }, "", "#delivery");
-      notify(result.message, "warning", true);
-      render();
-    } catch (error) {
-      notify(`${error.message} No new adventure was started.`, "error", true);
-      render();
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  function renderIncoming() {
-    if (pendingDelivery?.status !== "visual_pending") stopRingtone();
-    const answerRecoverable = ["visual_pending", "answer_claimed"].includes(
-      pendingDelivery?.status,
-    );
-    const resuming = pendingDelivery?.action === "resume";
-    app.append(sectionHeading(
-      "phone",
-      resuming ? "Adventure Ready to Resume" : "Adventure Waiting",
-      "A local Home Assistant visual presentation.",
-    ));
-    const panel = node("section", "surface-card incoming-call-panel");
-    const phoneMark = node("span", "incoming-call-mark");
-    phoneMark.append(svgIcon("phone", 40));
-    const callDetails = [
-      phoneMark,
-      node("p", "eyebrow", resuming ? "Paused adventure" : "Prepared adventure"),
-      node("h2", "incoming-call-title", resuming ? "Your adventure is waiting to resume" : "A mystery is waiting"),
-      node(
-        "p",
-        "body-copy",
-        resuming
-          ? "Answer to return to your saved local adventure. Declining leaves it paused."
-          : "Answer to open the existing local player. Declining does not start the adventure.",
-      ),
-      statusRow("Destination", "Home Assistant visual player"),
-      statusRow("Delivery", deliveryStatusText(
-        pendingDelivery?.status,
-        pendingDelivery?.destination,
-      )),
-    ];
-    callDetails.push(node(
-        "p",
-        "ringtone-status",
-        ringtoneMessage || "Local ringtone is off. Use the on-screen controls.",
-    ));
-    panel.append(...callDetails);
-    const actions = node("div", "incoming-call-actions");
-    const decline = button("DECLINE", "button-danger", declineIncomingDelivery, {
-      disabled: busy || pendingDelivery?.status !== "visual_pending",
-    });
-    const answer = button("ANSWER", "button-positive", answerIncomingDelivery, {
-      disabled: busy || !answerRecoverable,
-    });
-    prependIcon(decline, "phoneOff", 20);
-    prependIcon(answer, "phone", 20);
-    actions.append(decline, answer);
-    panel.append(actions);
-    const cancel = button("Cancel and return", "button-quiet button-wide", declineIncomingDelivery, {
-      disabled: busy || pendingDelivery?.status !== "visual_pending",
-    });
-    panel.append(cancel);
-    if (pendingDelivery?.status !== "visual_pending") {
-      panel.append(
-        node("p", "delivery-warning", `${deliveryStatusText(pendingDelivery?.status, pendingDelivery?.destination)} No adventure started.`),
-        button("Return to Adventure Library", "button-quiet button-wide", () => goto("library")),
-      );
-    }
-    app.append(panel);
-  }
-
   function deliveryStatusText(status, destination) {
     if (["origination_requested", "ringing"].includes(status)) {
       const target = destination === "linphone"
@@ -2957,10 +2532,6 @@
       return `Calling ${target}; a ring has not been confirmed.`;
     }
     return ({
-      incoming_call: "Incoming call presentation is ready.",
-      visual_pending: "Awaiting answer.",
-      answer_claimed: "Answer is being confirmed.",
-      answer_claim_released: "Awaiting answer.",
       queued: "Saved; delivery has not been dispatched.",
       audio_prepared: "Recording ready.",
       ready_webhook_dispatching: "Sending the request to Home Assistant.",
@@ -2980,8 +2551,8 @@
       origination_failed: "Asterisk could not start the call.",
       ready_webhook_failed: "Home Assistant did not accept the delivery request.",
       audio_preparation_failed: "The local recording could not be prepared for this delivery.",
-      cancelled: "Call declined or cancelled. No new adventure was started.",
-      expired: "This incoming call expired. No new adventure was started.",
+      cancelled: "Call cancelled.",
+      expired: "The delivery expired.",
     })[status] || "Delivery status is unavailable; export a support report for details.";
   }
 
@@ -3031,7 +2602,6 @@
   async function cancelCurrentDelivery() {
     if (busy || !pendingDelivery) return;
     busy = true;
-    stopRingtone();
     try {
       const result = await api("api/boomyers/deliveries/cancel", {
         method: "POST",
@@ -3065,7 +2635,7 @@
     updateApplicationState(result.state);
     notify(
       enabled
-        ? "Silent Test Mode is active. Telephone delivery and browser ringing are blocked."
+        ? "Silent Test Mode is active. Telephone origination is blocked; the test fixture opens silently in The Telephone."
         : "Silent Test Mode is off. Normal delivery behavior is restored.",
       "success",
       true,
@@ -3078,8 +2648,8 @@
       icon: enabled ? "warning" : "check",
       title: enabled ? "Enable Silent Test Mode?" : "Leave Silent Test Mode?",
       message: enabled
-        ? "This blocks telephone origination and audible prepared playback. Only the verified deterministic non-spoiler fixture can be opened in the visual player. If owner-device notifications are configured, test alerts use the separate Silent Test channel, which must be silent in Android settings."
-        : "Pending test calls will be cancelled. Normal delivery behavior will resume; Android notification sound remains controlled by Companion App and Android settings.",
+        ? "This blocks telephone origination and audible prepared playback. Only the verified deterministic non-spoiler fixture can be opened in The Telephone."
+        : "Normal gameplay and delivery behavior will resume. Android notification sound remains controlled by Companion App and Android settings.",
       confirm: enabled ? "Enable Silent Test Mode" : "Leave Silent Test Mode",
       destructive: enabled,
       onConfirm: () => changeSilentTestMode(enabled),
@@ -3089,15 +2659,11 @@
   function startSilentTestDelivery() {
     const fixture = state?.silent_test_fixture;
     if (!state?.silent_test_mode || !fixture || busy) return;
-    void requestDelivery(
-      "home_assistant",
-      "start",
-      {
-        adventure_id: fixture.adventure_id,
-        revision: fixture.revision,
-        allow_replay: false,
-      },
-    );
+    void performAction("start", {
+      adventure_id: fixture.adventure_id,
+      revision: fixture.revision,
+      allow_replay: true,
+    });
   }
 
   function renderDelivery() {
@@ -6528,29 +6094,13 @@
     }
     app.append(readiness, destinationStatusCard);
 
-    const ringtone = card("Local browser ringtone", null);
-    ringtone.append(
-      node(
-        "p",
-        "body-copy",
-        "Incoming Home Assistant visual deliveries can ring in this browser. Browser audio may require a user gesture; the on-screen answer and decline controls remain available.",
-      ),
-      button(
-        "Test Ringtone",
-        "button-secondary button-wide",
-        testRingtone,
-        { disabled: state.silent_test_mode === true },
-      ),
-    );
-    app.append(ringtone);
-
     const silent = card("Silent Test Mode", null);
     const silentMode = state.silent_test_mode === true;
     if (silentMode) {
       silent.append(
         node("span", "state-pill warning", "SILENT TEST MODE IS ON"),
-        statusRow("Browser ringtone", "Suppressed"),
-        statusRow("Prepared audio", "Suppressed in the player"),
+        statusRow("Test fixture", "Opens directly in The Telephone"),
+        statusRow("Prepared audio", "Suppressed while Silent Test Mode is on"),
         statusRow("Telephone origination", "Blocked"),
       );
     } else {
@@ -6559,7 +6109,7 @@
         node(
           "p",
           "body-copy",
-          "Enable this mode before testing. It blocks telephone origination and browser ringing; it does not send notifications or change device sound settings.",
+          "Enable this mode before testing. It blocks telephone origination and plays only the deterministic fixture silently in The Telephone.",
         ),
       );
     }
@@ -6575,7 +6125,7 @@
     if (silentMode && state.silent_test_fixture_available) {
       silentActions.append(
         button(
-          "Deliver Non-Spoiler Test Call",
+          "Open Non-Spoiler Test Fixture",
           "button-primary",
           startSilentTestDelivery,
           { disabled: busy },
@@ -6583,7 +6133,7 @@
       );
     } else if (silentMode) {
       silentActions.append(
-        node("p", "availability-note", "Import the deterministic technical fixture to enable test delivery."),
+        node("p", "availability-note", "Import the deterministic technical fixture to open it directly in The Telephone."),
       );
     }
     silent.append(silentActions);
@@ -6592,7 +6142,7 @@
         node(
           "p",
           "muted-copy",
-          "The test uses only the verified deterministic fixture revision. It never selects another adventure or originates a telephone call. Leaving the mode cancels unanswered test deliveries.",
+          "The test uses only the verified deterministic fixture revision. It never selects another adventure or originates a telephone call.",
         ),
       );
     }
@@ -6695,14 +6245,6 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
-    if (
-      currentPage === "incoming"
-      && target.page !== "incoming"
-      && pendingDelivery?.status === "visual_pending"
-    ) {
-      void declineIncomingDelivery();
-      return;
-    }
     if (target.page === "adventure") {
       currentPage = "adventure";
       render();
@@ -6713,14 +6255,6 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
-    if (
-      currentPage === "incoming"
-      && target.page !== "incoming"
-      && pendingDelivery?.status === "visual_pending"
-    ) {
-      void declineIncomingDelivery();
-      return;
-    }
     currentPage = target.page;
     render();
   });
@@ -6734,7 +6268,6 @@
       const oldDelivery = JSON.stringify(state?.current_delivery);
       await loadState();
       if (!wasSilentTestMode && state.silent_test_mode) {
-        stopRingtone();
         audio.pause();
         audio.removeAttribute("src");
         audio.load();

@@ -43,7 +43,6 @@ ACTIVE_CALL_STATES = {
 }
 
 PHONE_DESTINATIONS = {"physical_telephone", "linphone"}
-VISUAL_DESTINATION = "home_assistant"
 INITIATION_TYPES = {
     "telephone_originated",
     "linphone_originated",
@@ -238,7 +237,7 @@ class DeliveryJournal:
             raise ValueError("Invalid delivery initiation type.")
         if initiation_type == "scheduled_authorized":
             raise DeliveryConflict("Scheduled delivery is disabled.")
-        if destination not in PHONE_DESTINATIONS | {VISUAL_DESTINATION}:
+        if destination not in PHONE_DESTINATIONS:
             raise ValueError("Invalid delivery destination.")
         if (
             destination_extension is None
@@ -495,72 +494,6 @@ class DeliveryJournal:
             self._write()
             return copy.deepcopy(attempt)
 
-    def reserve_visual_delivery(
-        self,
-        job_id,
-        attempt_id,
-        *,
-        request_id,
-        action,
-        adventure_id=None,
-        revision=None,
-        gameplay_session_id=None,
-        transaction_id=None,
-        expires_in=90,
-        expected_state_version=None,
-        allow_replay=False,
-        silent_test=False,
-    ):
-        if action not in {"start", "random", "resume"}:
-            raise ValueError("Invalid visual delivery action.")
-        if (
-            isinstance(expires_in, bool)
-            or not isinstance(expires_in, int)
-            or not 1 <= expires_in <= 600
-        ):
-            raise ValueError("Invalid visual delivery expiry.")
-        if expected_state_version is not None and (
-            not isinstance(expected_state_version, str)
-            or not IDENTIFIER_PATTERN.fullmatch(expected_state_version)
-        ):
-            raise ValueError("Invalid visual delivery state version.")
-        if type(allow_replay) is not bool:
-            raise ValueError("Invalid visual delivery replay choice.")
-        if type(silent_test) is not bool:
-            raise ValueError("Invalid silent test delivery flag.")
-        attempt, created = self.create(
-            job_id,
-            attempt_id,
-            None,
-            initiation_type="dashboard_originated",
-            destination=VISUAL_DESTINATION,
-            request_id=request_id,
-            adventure_id=adventure_id,
-            revision=revision,
-            gameplay_session_id=gameplay_session_id,
-            transaction_id=transaction_id,
-        )
-        if not created:
-            return attempt, False
-        with self._lock:
-            current = self._data["attempts"].get(job_id)
-            if (
-                not current
-                or current.get("attempt_id") != attempt_id
-                or current.get("status") != "queued"
-            ):
-                raise DeliveryConflict("Visual delivery reservation is stale.")
-            current["source_action"] = action
-            current["expected_state_version"] = expected_state_version
-            current["allow_replay"] = allow_replay
-            current["silent_test"] = silent_test
-            current["status"] = "visual_pending"
-            current["expires_at"] = self.clock() + expires_in
-            current["acknowledgement_state"] = "awaiting_owner"
-            self._append_event(current, "incoming_call")
-            self._write()
-            return copy.deepcopy(current), True
-
     def bind_gameplay(
         self,
         job_id,
@@ -582,9 +515,6 @@ class DeliveryJournal:
                 not in {
                     "queued",
                     "audio_prepared",
-                    "visual_pending",
-                    "answer_claimed",
-                    "answered",
                 }
             ):
                 raise DeliveryConflict("Delivery attempt is unknown or stale.")
@@ -614,110 +544,6 @@ class DeliveryJournal:
             )
             self._write()
             return copy.deepcopy(attempt)
-
-    def claim_visual_delivery(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if not attempt or attempt.get("attempt_id") != attempt_id:
-                raise DeliveryConflict("Delivery attempt is unknown or stale.")
-            if attempt.get("destination") != VISUAL_DESTINATION:
-                raise DeliveryConflict("This is not a visual delivery.")
-            if attempt.get("status") == "answered":
-                return copy.deepcopy(attempt), False
-            if attempt.get("status") == "answer_claimed":
-                return copy.deepcopy(attempt), False
-            if attempt.get("status") != "visual_pending":
-                raise DeliveryConflict("Visual delivery is no longer claimable.")
-            if attempt.get("expires_at", 0) <= self.clock():
-                attempt["status"] = "expired"
-                attempt["acknowledgement_state"] = "expired"
-                attempt["recovery_state"] = "not_started"
-                self._append_event(attempt, "expired")
-                self._write()
-                raise DeliveryConflict("Visual delivery has expired.")
-            attempt["status"] = "answer_claimed"
-            attempt["acknowledgement_state"] = "answer_claimed"
-            self._append_event(attempt, "answer_claimed")
-            self._write()
-            return copy.deepcopy(attempt), True
-
-    def complete_visual_delivery(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if not attempt or attempt.get("attempt_id") != attempt_id:
-                raise DeliveryConflict("Delivery attempt is unknown or stale.")
-            if attempt.get("status") == "answered":
-                return copy.deepcopy(attempt), False
-            if attempt.get("status") != "answer_claimed":
-                raise DeliveryConflict("Visual delivery was not claimed for Answer.")
-            attempt["status"] = "answered"
-            attempt["acknowledgement_state"] = "answered"
-            self._append_event(attempt, "answered")
-            self._write()
-            return copy.deepcopy(attempt), True
-
-    def release_visual_delivery_claim(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("status") != "answer_claimed"
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            if attempt.get("expires_at", 0) <= self.clock():
-                attempt["status"] = "expired"
-                attempt["acknowledgement_state"] = "expired"
-                self._append_event(attempt, "expired")
-            else:
-                attempt["status"] = "visual_pending"
-                attempt["acknowledgement_state"] = "awaiting_owner"
-                self._append_event(attempt, "answer_claim_released")
-            self._write()
-            return copy.deepcopy(attempt)
-
-    def expire_visual_delivery(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("status") != "visual_pending"
-                or attempt.get("expires_at", 0) > self.clock()
-            ):
-                return copy.deepcopy(attempt) if attempt else None
-            attempt["status"] = "expired"
-            attempt["acknowledgement_state"] = "expired"
-            attempt["recovery_state"] = "not_started"
-            self._append_event(attempt, "expired")
-            self._write()
-            return copy.deepcopy(attempt)
-
-    def cancel_visual_delivery(self, job_id, attempt_id):
-        with self._lock:
-            attempt = self._data["attempts"].get(job_id)
-            if not attempt or attempt.get("attempt_id") != attempt_id:
-                raise DeliveryConflict("Delivery attempt is unknown or stale.")
-            if attempt.get("destination") != VISUAL_DESTINATION:
-                raise DeliveryConflict("This is not a visual delivery.")
-            if attempt.get("status") in TERMINAL_STATES:
-                return copy.deepcopy(attempt), False
-            if attempt.get("status") != "visual_pending":
-                raise DeliveryConflict("Visual delivery has already been answered.")
-            attempt["status"] = "cancelled"
-            attempt["acknowledgement_state"] = "declined"
-            attempt["recovery_state"] = "not_started"
-            self._append_event(attempt, "cancelled")
-            self._write()
-            return copy.deepcopy(attempt), True
-
-
-
-
-
-
-
-
 
     def caller_hung_up(self, job_id, origin_channel_id):
         attempt = self.caller_hung_up_by_origin(origin_channel_id, job_id)
@@ -1124,10 +950,7 @@ class DeliveryJournal:
                 raise DeliveryConflict("Delivery identifiers are unknown or stale.")
             if attempt.get("status") in TERMINAL_STATES:
                 return copy.deepcopy(attempt), False
-            if (
-                attempt.get("status") == "playback_started"
-                and attempt.get("destination") != VISUAL_DESTINATION
-            ):
+            if attempt.get("status") == "playback_started":
                 raise DeliveryConflict("Delivery playback has already started.")
             was_in_flight = attempt.get("status") in ACTIVE_CALL_STATES
             attempt["status"] = "cancelled"

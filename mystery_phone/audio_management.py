@@ -2367,34 +2367,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                     503,
                     "Prepared adventure state could not be read safely.",
                 )
-        if path == "/api/boomyers/ringtone.wav":
-            try:
-                content = prepared_fixture.rotary_twin_bell_wav()
-                with wave.open(io.BytesIO(content), "rb") as wav_file:
-                    if (
-                        wav_file.getnchannels() != 1
-                        or wav_file.getsampwidth() != 2
-                        or wav_file.getframerate() != 8000
-                        or wav_file.getcomptype() != "NONE"
-                        or wav_file.getnframes() != 24000
-                    ):
-                        raise ValueError(
-                            "The synthesized ringtone failed WAV validation."
-                        )
-            except (
-                ArithmeticError,
-                OSError,
-                ValueError,
-                wave.Error,
-            ) as error:
-                LOG.warning(
-                    "Local ringtone synthesis failed stage=render error_type=%s.",
-                    type(error).__name__,
-                )
-                return self._send_error(
-                    503, "The local telephone ringtone could not be synthesized."
-                )
-            return self._send_bytes(200, content, "audio/wav")
         if path == "/api/boomyers/library":
             application = self._mobile_application()
             if application is None:
@@ -2567,11 +2539,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, application.act(body))
             if path == "/api/boomyers/deliveries":
                 body = self._json_body()
-                if body.get("destination") == "home_assistant":
-                    return self._delivery_response(
-                        application,
-                        lambda: application.reserve_visual_delivery(body),
-                    )
                 return self._delivery_response(
                     application,
                     lambda: application.initiate_telephone_delivery(body),
@@ -2581,18 +2548,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     200,
                     application.set_silent_test_mode(body),
-                )
-            if path == "/api/boomyers/deliveries/answer":
-                body = self._json_body()
-                return self._delivery_response(
-                    application,
-                    lambda: application.answer_visual_delivery(body),
-                )
-            if path == "/api/boomyers/deliveries/decline":
-                body = self._json_body()
-                return self._delivery_response(
-                    application,
-                    lambda: application.decline_visual_delivery(body),
                 )
             if path == "/api/boomyers/deliveries/status":
                 body = self._json_body()

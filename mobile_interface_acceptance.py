@@ -548,30 +548,43 @@ def run_acceptance(results_root=None):
                         and destinations["linphone"]["availability"] == "unknown"
                         and destinations["physical_telephone"]["availability"] == "unknown",
                         "Local Home Assistant play remains independent of unknown SIP endpoints",
-                        "visual available; both telephone endpoints unknown",
+                        "local available; both telephone endpoints unknown",
                         str({
                             name: item["availability"]
                             for name, item in destinations.items()
                         }),
                     )
-                    visual_state = delivery_application.state()
-                    incoming = delivery_application.reserve_visual_delivery({
+                    before_start = delivery_application.state()
+                    local_start = delivery_application.act({
                         "action": "start",
                         "action_id": uuid.uuid4().hex,
-                        "state_version": visual_state["state_version"],
-                        "destination": "home_assistant",
+                        "state_version": before_start["state_version"],
                         "adventure_id": FIXTURE_ID,
                         "revision": store.public_adventure(FIXTURE_ID)["revision"],
-                        "screen_owner_id": uuid.uuid4().hex,
+                        "allow_replay": False,
                     })
-                    answered = delivery_application.answer_visual_delivery({
-                        "delivery_id": incoming["delivery"]["delivery_id"],
-                        "attempt_id": incoming["delivery"]["attempt_id"],
-                    })
+                    require(
+                        local_start["status"] == "completed"
+                        and local_start["audio_url"].startswith(
+                            "api/boomyers/audio/"
+                        )
+                        and delivery_journal.all_attempts() == []
+                        and dispatched == [],
+                        "Home Assistant gameplay starts directly with prepared audio and no delivery handoff",
+                        "active fixture; ready local audio; no delivery attempt",
+                        str({
+                            "status": local_start["status"],
+                            "audio_ready": bool(local_start["audio_url"]),
+                            "delivery_attempts": len(
+                                delivery_journal.all_attempts()
+                            ),
+                            "dispatches": len(dispatched),
+                        }),
+                    )
                     hinted = delivery_application.act({
                         "action": "hint",
                         "action_id": uuid.uuid4().hex,
-                        "state_version": answered["state"]["state_version"],
+                        "state_version": local_start["state"]["state_version"],
                     })
                     paused = delivery_application.act({
                         "action": "pause",
@@ -600,6 +613,7 @@ def run_acceptance(results_root=None):
                         key: after_handoff.get(key)
                         for key in preserved
                     }
+                    attempts = delivery_journal.all_attempts()
                     require(
                         handoff["delivery"]["destination"] == "linphone"
                         and dispatched[-1]["destination_extension"] == "8002"
@@ -615,10 +629,9 @@ def run_acceptance(results_root=None):
                     require(
                         actual == preserved
                         and after_handoff.get("active") is True
-                        and delivery_journal.get(
-                            incoming["delivery"]["delivery_id"]
-                        )["status"] == "cancelled",
-                        "Paused transport handover preserves gameplay state and revokes visual authority",
+                        and len(attempts) == 1
+                        and attempts[0]["destination"] == "linphone",
+                        "Paused transport handover preserves gameplay state and creates only the selected Linphone delivery",
                         str(preserved),
                         str(actual),
                     )

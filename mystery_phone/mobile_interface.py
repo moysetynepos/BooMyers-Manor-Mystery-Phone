@@ -63,12 +63,7 @@ def sfx_provider_execution_enabled(options):
 SAFE_DELIVERY_EVENTS = {
     "queued",
     "caller_disconnected",
-    "incoming_call",
-    "answer_claimed",
-    "answer_claim_released",
     "audio_prepared",
-    "visual_pending",
-    "answer_claimed",
     "audio_preparation_failed",
     "ready_webhook_dispatching",
     "ready_webhook_accepted",
@@ -489,27 +484,15 @@ class BooMyersApplication:
             attempt
             for attempt in self.delivery_journal.all_attempts()
             if attempt.get("status") not in TERMINAL_STATES
-            and (
-                attempt.get("status") == "visual_pending"
-                or current_case_id is not None
+            and current_case_id is not None
                 and (
                     attempt.get("case_id") == current_case_id
                     or attempt.get("gameplay_session_id") == current_case_id
-                ),
-            )
+                )
         ]
         if candidates:
             return max(candidates, key=lambda item: item.get("created_at", 0))
-        pending = [
-            attempt
-            for attempt in self.delivery_journal.all_attempts()
-            if attempt.get("status") == "visual_pending"
-        ]
-        return (
-            max(pending, key=lambda item: item.get("created_at", 0))
-            if pending
-            else None
-        )
+        return None
 
 
     def _current_delivery_attempt(self, state):
@@ -605,10 +588,6 @@ class BooMyersApplication:
     def _safe_delivery(attempt):
         if not isinstance(attempt, dict):
             return None
-        reveal_adventure = not (
-            attempt.get("destination") == "home_assistant"
-            and attempt.get("status") == "visual_pending"
-        )
         job_id = attempt.get("job_id")
         attempt_id = attempt.get("attempt_id")
         destination = attempt.get("destination")
@@ -642,7 +621,6 @@ class BooMyersApplication:
                 if isinstance(destination, str) and destination in {
                     "physical_telephone",
                     "linphone",
-                    "home_assistant",
                 }
                 else "unknown"
             ),
@@ -651,17 +629,10 @@ class BooMyersApplication:
                 if isinstance(status, str) and status in SAFE_DELIVERY_EVENTS
                 else "unknown"
             ),
-            "action": (
-                attempt.get("source_action")
-                if attempt.get("source_action") in {"start", "random", "resume"}
-                else "unknown"
-            ),
-            "silent_test": attempt.get("silent_test") is True,
             "acknowledgement_state": (
                 acknowledgement
                 if isinstance(acknowledgement, str)
                 and acknowledgement in SAFE_DELIVERY_EVENTS | {
-                    "awaiting_owner",
                     "not_started",
                     "handoff_accepted",
                     "handoff_failed",
@@ -682,15 +653,13 @@ class BooMyersApplication:
             ),
             "adventure_id": (
                 attempt.get("adventure_id")
-                if reveal_adventure
-                and isinstance(attempt.get("adventure_id"), str)
+                if isinstance(attempt.get("adventure_id"), str)
                 and ADVENTURE_ID_PATTERN.fullmatch(attempt["adventure_id"])
                 else None
             ),
             "revision": (
                 revision
-                if reveal_adventure
-                and isinstance(revision, int)
+                if isinstance(revision, int)
                 and not isinstance(revision, bool)
                 and revision > 0
                 else None
@@ -1006,30 +975,18 @@ class BooMyersApplication:
         }
         attempt = current_delivery
         if attempt:
-            owns_visual_player = (
-                attempt.get("destination") == "home_assistant"
-                and attempt.get("status") in {"answered", "playback_started"}
-            )
             result["transport"] = (
-                "home_assistant"
-                if owns_visual_player
+                "physical_in_flight"
+                if attempt.get("destination", "physical_telephone")
+                == "physical_telephone"
                 else (
-                    "physical_in_flight"
-                    if attempt.get("destination", "physical_telephone")
-                    == "physical_telephone"
-                    else (
-                        f"{attempt['destination']}_in_flight"
-                        if isinstance(attempt.get("destination"), str)
-                        and attempt.get("destination") in {"linphone", "home_assistant"}
-                        else "delivery_in_flight"
-                    )
+                    "linphone_in_flight"
+                    if attempt.get("destination") == "linphone"
+                    else "delivery_in_flight"
                 )
             )
             result["transport_status"] = attempt.get("status", "in progress")
             result["transport_message"] = (
-                "The Home Assistant visual player owns this prepared adventure."
-                if owns_visual_player
-                else
                 "A delivery is in flight. Wait for a safe handover before "
                 "submitting another gameplay action."
             )
@@ -1232,13 +1189,10 @@ class BooMyersApplication:
                 attempt
                 for attempt in attempts
                 if attempt.get("status") not in TERMINAL_STATES
-                and (
-                    attempt.get("destination") in {"physical_telephone", "linphone"}
-                    or (
-                        attempt.get("destination") == "home_assistant"
-                        and attempt.get("silent_test") is not True
-                    )
-                )
+                and attempt.get("destination") in {
+                    "physical_telephone",
+                    "linphone",
+                }
             ]
             if pending_phone:
                 raise MobileInterfaceError(
@@ -1247,55 +1201,15 @@ class BooMyersApplication:
                     status=409,
                     next_action="Wait for or safely cancel the current delivery before enabling Silent Test Mode.",
                 )
-        else:
-            attempts = (
-                self.delivery_journal.all_attempts()
-                if self.delivery_journal
-                else []
-            )
-            pending_test_attempts = [
-                attempt
-                for attempt in attempts
-                if attempt.get("silent_test") is True
-                and attempt.get("status") in {"visual_pending", "answer_claimed"}
-            ]
-            if any(
-                attempt.get("status") == "answer_claimed"
-                for attempt in pending_test_attempts
-            ):
-                raise MobileInterfaceError(
-                    "silent_test_answer_in_progress",
-                    "A test call is currently being accepted and cannot be cancelled safely.",
-                    status=409,
-                    next_action="Wait for the current answer operation to finish, then leave Silent Test Mode.",
-                )
-            for attempt in pending_test_attempts:
-                try:
-                    self.delivery_journal.cancel_visual_delivery(
-                        attempt["job_id"], attempt["attempt_id"]
-                    )
-                except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                    raise MobileInterfaceError(
-                        "silent_test_delivery_not_cancelled",
-                        "A pending silent test delivery could not be safely cancelled.",
-                        status=503,
-                        next_action="Keep Silent Test Mode enabled and cancel the pending incoming call before leaving the mode.",
-                    ) from error
         self.options["silent_test_mode"] = body["enabled"]
         return {"status": "updated", "state": self.state()}
 
 
 
 
-    def _check_transport(self, state, allow_delivery_job_id=None):
+    def _check_transport(self, state):
         attempt = self._physical_attempt(state)
-        if (
-            attempt
-            and attempt.get("destination") == "home_assistant"
-            and attempt.get("status") in {"answered", "playback_started"}
-        ):
-            return
-        if attempt and attempt.get("job_id") != allow_delivery_job_id:
+        if attempt:
             raise MobileInterfaceError(
                 (
                     "physical_delivery_in_flight"
@@ -1303,7 +1217,7 @@ class BooMyersApplication:
                     == "physical_telephone"
                     else "delivery_in_flight"
                 ),
-                "A telephone or visual delivery is still in progress.",
+                "A telephone delivery is still in progress.",
                 status=409,
                 next_action=(
                     "Wait for the existing delivery to finish safely, then "
@@ -1342,7 +1256,7 @@ class BooMyersApplication:
         token = self._register_audio(os.fspath(path), state)
         return f"api/boomyers/audio/{token}" if token else None
 
-    def act(self, body, *, allow_delivery_job_id=None):
+    def act(self, body):
         if not isinstance(body, dict):
             raise MobileInterfaceError(
                 "invalid_request",
@@ -1376,24 +1290,19 @@ class BooMyersApplication:
             )
         if self.options.get("silent_test_mode") is True:
             if action in {"start", "random"}:
-                attempt = (
-                    self.delivery_journal.get(allow_delivery_job_id)
-                    if allow_delivery_job_id and self.delivery_journal
-                    else None
-                )
+                fixture = self._silent_test_fixture()
                 if (
                     action != "start"
-                    or not attempt
-                    or attempt.get("status") != "answer_claimed"
-                    or attempt.get("silent_test") is not True
-                    or attempt.get("adventure_id") != SILENT_TEST_ADVENTURE_ID
-                    or attempt.get("revision") != 1
+                    or not fixture
+                    or body.get("adventure_id") != SILENT_TEST_ADVENTURE_ID
+                    or body.get("revision", fixture["revision"])
+                    != fixture["revision"]
                 ):
                     raise MobileInterfaceError(
-                        "silent_test_delivery_required",
-                        "Silent Test Mode starts only through the verified incoming test call.",
+                        "silent_test_fixture_required",
+                        "Silent Test Mode can start only the verified deterministic fixture.",
                         status=409,
-                        next_action="Use Deliver Non-Spoiler Test Call, then explicitly answer the themed screen.",
+                        next_action="Open the verified non-spoiler fixture from The Control Room.",
                     )
             else:
                 current_state = self.engine.load_state()
@@ -1456,7 +1365,7 @@ class BooMyersApplication:
                     "audio_url": None,
                 }
             self._require_state_version(state, body.get("state_version"))
-            self._check_transport(state, allow_delivery_job_id)
+            self._check_transport(state)
             if action in {"start", "random"}:
                 if isinstance(state, dict) and state.get(
                     "terminal_outcome"
@@ -1753,396 +1662,6 @@ class BooMyersApplication:
 
 
 
-    def reserve_visual_delivery(self, body):
-        with self._silent_test_lock:
-            return self._reserve_visual_delivery(body)
-
-    def _reserve_visual_delivery(self, body):
-        if not isinstance(body, dict) or not self.delivery_journal:
-            raise MobileInterfaceError(
-                "delivery_unavailable",
-                "A safe delivery reservation is not available.",
-                status=503,
-                next_action="Keep the adventure unchanged and export a support report.",
-            )
-        action_id = self._delivery_action_id(body)
-        action = body.get("action")
-        if action not in {"start", "random", "resume"}:
-            raise MobileInterfaceError(
-                "unsupported_delivery_action",
-                "Choose a prepared adventure or resume the paused adventure.",
-            )
-        silent_test = self.options.get("silent_test_mode") is True
-        if silent_test and action == "random":
-            raise MobileInterfaceError(
-                "silent_test_fixture_required",
-                "Silent Test Mode can use only the deterministic test adventure.",
-                status=409,
-                next_action="Choose the Control Room's test-delivery action.",
-            )
-        with self._lock:
-            state = self.engine.load_state()
-            self._require_state_version(state, body.get("state_version"))
-            self._check_transport(state)
-            adventure_id = None
-            revision = None
-            allow_replay = body.get("allow_replay", False)
-            if type(allow_replay) is not bool:
-                raise MobileInterfaceError(
-                    "invalid_replay_choice",
-                    "The replay choice is invalid.",
-                )
-            if action == "resume":
-                if (
-                    not isinstance(state, dict)
-                    or state.get("game_mode") != "prepared"
-                    or state.get("active") is not False
-                    or state.get("terminal_outcome") in {"success", "failure"}
-                    or state.get("pending_transition")
-                ):
-                    raise MobileInterfaceError(
-                        "adventure_not_resumable",
-                        "There is no safely paused prepared adventure to resume.",
-                        status=409,
-                        next_action="Refresh the current adventure; its saved state has not changed.",
-                    )
-                adventure_id = state.get("prepared_adventure_id")
-                revision = state.get("prepared_revision")
-                if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
-                    raise MobileInterfaceError(
-                        "silent_test_fixture_required",
-                        "Silent Test Mode cannot resume a non-test adventure.",
-                        status=409,
-                        next_action="Keep the existing adventure unchanged and leave Silent Test Mode before resuming it.",
-                    )
-            else:
-                if isinstance(state, dict) and state.get(
-                    "terminal_outcome"
-                ) not in {"success", "failure"}:
-                    raise MobileInterfaceError(
-                        "active_adventure_conflict",
-                        "Another adventure is active or paused.",
-                        status=409,
-                        next_action="Resume or deliberately end the existing adventure first.",
-                    )
-                if action == "random":
-                    selection = self._selected_random_adventure(body)
-                    adventure_id = selection["adventure_id"]
-                    revision = selection["revision"]
-                    allow_replay = False
-                else:
-                    adventure_id = body.get("adventure_id")
-                    if silent_test and adventure_id != SILENT_TEST_ADVENTURE_ID:
-                        raise MobileInterfaceError(
-                            "silent_test_fixture_required",
-                            "Silent Test Mode can use only the deterministic test adventure.",
-                            status=409,
-                            next_action="Choose the Control Room's test-delivery action.",
-                        )
-                    adventure = self._store().public_adventure(adventure_id)
-                    requested_revision = body.get("revision")
-                    if (
-                        adventure is None
-                        or requested_revision is not None
-                        and requested_revision != adventure["revision"]
-                    ):
-                        raise MobileInterfaceError(
-                            "adventure_revision_changed",
-                            "The selected prepared revision is no longer the current playable revision.",
-                            status=409,
-                            next_action="Return to the library and review the current adventure revision.",
-                        )
-                    if adventure["played"] and not allow_replay:
-                        raise MobileInterfaceError(
-                            "replay_confirmation_required",
-                            "This adventure has already been played.",
-                            status=409,
-                            next_action="Confirm Play Again to deliberately replay it.",
-                        )
-                    revision = adventure["revision"]
-            if not isinstance(adventure_id, str) or type(revision) is not int:
-                raise MobileInterfaceError(
-                    "adventure_not_available",
-                    "The pinned prepared adventure could not be verified.",
-                    status=409,
-                    next_action="Return to the library and select a ready adventure.",
-                )
-            if any(
-                attempt.get("request_id") == action_id
-                for attempt in self.delivery_journal.all_attempts()
-            ):
-                existing = next(
-                    attempt
-                    for attempt in self.delivery_journal.all_attempts()
-                    if attempt.get("request_id") == action_id
-                )
-                return {
-                    "status": "duplicate",
-                    "delivery": self._safe_delivery(existing),
-                    "state": self.state(),
-                }
-            if action == "resume":
-                latest = state.get("last_transition")
-                transaction_id = (
-                    latest.get("transition_id")
-                    if isinstance(latest, dict)
-                    else None
-                )
-                session_id = state.get("case_id")
-            else:
-                transaction_id = None
-                session_id = None
-            for _ in range(5):
-                job_id = f"{secrets.randbelow(10**12):012d}"
-                attempt_id = uuid.uuid4().hex
-                try:
-                    attempt, created = self.delivery_journal.reserve_visual_delivery(
-                        job_id,
-                        attempt_id,
-                        request_id=action_id,
-                        action=action,
-                        adventure_id=adventure_id,
-                        revision=revision,
-                        gameplay_session_id=session_id,
-                        transaction_id=transaction_id,
-                        expected_state_version=body["state_version"],
-                        allow_replay=allow_replay,
-                        silent_test=silent_test,
-                        expires_in=90,
-                    )
-                except (OSError, RuntimeError, ValueError) as error:
-                    raise MobileInterfaceError(
-                        "delivery_reservation_failed",
-                        "The incoming visual delivery could not be saved.",
-                        status=503,
-                        next_action="The adventure state is unchanged. Export a support report before retrying.",
-                    ) from error
-                if created:
-                    return {
-                        "status": "incoming",
-                        "delivery": self._safe_delivery(attempt),
-                        "state": self.state(),
-                    }
-            raise MobileInterfaceError(
-                "delivery_id_collision",
-                "A unique delivery identity could not be allocated.",
-                status=503,
-                next_action="No adventure was started. Refresh and retry once.",
-            )
-
-    def answer_visual_delivery(self, body):
-        with self._silent_test_lock:
-            return self._answer_visual_delivery(body)
-
-    def _answer_visual_delivery(self, body):
-        if not isinstance(body, dict) or not self.delivery_journal:
-            raise MobileInterfaceError(
-                "delivery_unavailable",
-                "The pending visual delivery cannot be claimed.",
-                status=503,
-            )
-        job_id = body.get("delivery_id")
-        attempt_id = body.get("attempt_id")
-        if (
-            not isinstance(job_id, str)
-            or not re.fullmatch(r"\d{12}", job_id)
-            or not isinstance(attempt_id, str)
-            or not ACTION_ID_PATTERN.fullmatch(attempt_id)
-        ):
-            raise MobileInterfaceError(
-                "invalid_delivery_identity",
-                "The incoming delivery identity is invalid.",
-            )
-        with self._lock:
-            attempt = self.delivery_journal.get(job_id)
-            if (
-                not attempt
-                or attempt.get("attempt_id") != attempt_id
-                or attempt.get("destination") != "home_assistant"
-            ):
-                raise MobileInterfaceError(
-                    "stale_delivery",
-                    "This incoming delivery is no longer current.",
-                    status=409,
-                    next_action="Return to the library and select the adventure again.",
-                )
-            if attempt.get("status") == "answered":
-                state = self.engine.load_state()
-                audio_url = self._action_audio_url(
-                    "resume", state, os.path.join(self.engine.BASE_DIR, "mobile-delivery.wav")
-                )
-                return {
-                    "status": "duplicate",
-                    "message": "This incoming delivery was already answered.",
-                    "delivery": self._safe_delivery(attempt),
-                    "state": self.state(),
-                    "audio_url": audio_url,
-                }
-            if attempt.get("status") not in {"visual_pending", "answer_claimed"}:
-                raise MobileInterfaceError(
-                    "delivery_not_claimable",
-                    "This incoming delivery has expired or was cancelled.",
-                    status=409,
-                    next_action="Choose a destination again; the adventure was not started.",
-                )
-            state = self.engine.load_state()
-            if attempt.get("status") == "visual_pending":
-                self._require_state_version(
-                    state, attempt.get("expected_state_version")
-                )
-                try:
-                    self.delivery_journal.claim_visual_delivery(
-                        job_id, attempt_id
-                    )
-                except DeliveryConflict as error:
-                    raise MobileInterfaceError(
-                        "delivery_not_claimable",
-                        "This incoming delivery has expired or was cancelled.",
-                        status=409,
-                        next_action="Choose a destination again; the adventure was not started.",
-                    ) from error
-            action = attempt.get("source_action")
-            if action == "resume":
-                action_body = {
-                    "action": "resume",
-                    "action_id": attempt["request_id"],
-                    "state_version": attempt["expected_state_version"],
-                }
-                engine_action = "resume"
-            else:
-                current = self._store().public_adventure(
-                    attempt.get("adventure_id")
-                )
-                if current is None or current.get("revision") != attempt.get("revision"):
-                    raise MobileInterfaceError(
-                        "pinned_revision_unavailable",
-                        "The reserved prepared revision changed before Answer.",
-                        status=409,
-                        next_action="Cancel this incoming call and ask the owner to check the pinned revision.",
-                    )
-                action_body = {
-                    "action": "start",
-                    "action_id": attempt["request_id"],
-                    "state_version": attempt["expected_state_version"],
-                    "adventure_id": attempt["adventure_id"],
-                    "allow_replay": attempt.get("allow_replay", False),
-                }
-                engine_action = "start"
-            try:
-                result = self.act(action_body, allow_delivery_job_id=job_id)
-            except prepared_adventures.PreparedAdventureError as error:
-                self.delivery_journal.release_visual_delivery_claim(
-                    job_id, attempt_id
-                )
-                raise MobileInterfaceError(
-                    error.code,
-                    str(error),
-                    status=409 if error.code == "active_adventure_conflict" else 503,
-                    next_action=error.next_action,
-                ) from error
-            except MobileInterfaceError:
-                self.delivery_journal.release_visual_delivery_claim(
-                    job_id, attempt_id
-                )
-                raise
-            updated_state = self.engine.load_state()
-            transition = updated_state.get("last_transition")
-            if not isinstance(transition, dict):
-                raise MobileInterfaceError(
-                    "gameplay_transaction_missing",
-                    "The adventure started without a verifiable gameplay transaction.",
-                    status=503,
-                    next_action="Preserve the current state and export a support report.",
-                )
-            transition_id = transition.get("transition_id")
-            try:
-                bound = self.delivery_journal.bind_gameplay(
-                    job_id,
-                    attempt_id,
-                    transition_id=transition_id,
-                    transaction_id=transition_id,
-                    gameplay_session_id=updated_state["case_id"],
-                    adventure_id=updated_state["prepared_adventure_id"],
-                    revision=updated_state["prepared_revision"],
-                    case_id=updated_state["case_id"],
-                )
-                claimed, _ = self.delivery_journal.complete_visual_delivery(
-                    job_id, attempt_id
-                )
-                self.engine.register_gameplay_delivery_attempt(
-                    job_id, transition_id
-                )
-            except (DeliveryConflict, OSError, RuntimeError, ValueError) as error:
-                raise MobileInterfaceError(
-                    "visual_delivery_claim_failed",
-                    "The visual delivery state could not be safely acknowledged.",
-                    status=503,
-                    next_action="The saved adventure remains recoverable. Export a support report before retrying.",
-                ) from error
-            current_state = self.engine.load_state()
-            output_path = os.path.join(
-                self.engine.BASE_DIR, "mobile-delivery.wav"
-            )
-            audio_url = self._action_audio_url(
-                engine_action, current_state, output_path
-            )
-            state_response = self.state()
-            if audio_url:
-                state_response["current_audio_url"] = audio_url
-                state_response["current_audio_status"] = "recording ready"
-            return {
-                "status": result.get("status", "completed"),
-                "message": self._action_message(engine_action, current_state),
-                "delivery": self._safe_delivery(claimed),
-                "state": state_response,
-                "audio_url": audio_url,
-                "playback": (
-                    "recording ready" if audio_url else "local recording unavailable"
-                ),
-            }
-
-    def decline_visual_delivery(self, body):
-        with self._silent_test_lock:
-            return self._decline_visual_delivery(body)
-
-    def _decline_visual_delivery(self, body):
-        if not isinstance(body, dict) or not self.delivery_journal:
-            raise MobileInterfaceError(
-                "delivery_unavailable",
-                "The incoming delivery could not be cancelled.",
-                status=503,
-            )
-        job_id = body.get("delivery_id")
-        attempt_id = body.get("attempt_id")
-        if (
-            not isinstance(job_id, str)
-            or not re.fullmatch(r"\d{12}", job_id)
-            or not isinstance(attempt_id, str)
-            or not ACTION_ID_PATTERN.fullmatch(attempt_id)
-        ):
-            raise MobileInterfaceError(
-                "invalid_delivery_identity",
-                "The incoming delivery identity is invalid.",
-            )
-        try:
-            attempt, changed = self.delivery_journal.cancel_visual_delivery(
-                job_id, attempt_id
-            )
-        except DeliveryConflict as error:
-            raise MobileInterfaceError(
-                "delivery_cannot_be_cancelled",
-                "This delivery has already been answered or is no longer current.",
-                status=409,
-                next_action="Refresh the page; any active adventure remains saved.",
-            ) from error
-        return {
-            "status": attempt["status"],
-            "changed": changed,
-            "delivery": self._safe_delivery(attempt),
-            "state": self.state(),
-            "message": "The call was declined. No adventure was started.",
-        }
-
     def _delivery_context(self, state):
         transition = state.get("pending_transition")
         if not isinstance(transition, dict):
@@ -2275,7 +1794,7 @@ class BooMyersApplication:
                 "destination_not_configured",
                 settings["reason"],
                 status=409,
-                next_action="Use the Home Assistant visual player or complete the owner preflight.",
+                next_action="Play locally in The Telephone or complete the owner preflight.",
                 details={"destination": settings},
             )
         if self.delivery_dispatcher is None:
@@ -2283,7 +1802,7 @@ class BooMyersApplication:
                 "telephone_dispatch_unavailable",
                 "The server-side Home Assistant delivery handoff is not configured.",
                 status=503,
-                next_action="Use Home Assistant visual playback; no call was attempted.",
+                next_action="Play locally in The Telephone; no call was attempted.",
             )
         action_id = self._delivery_action_id(body)
         with self._lock:
@@ -2499,9 +2018,6 @@ class BooMyersApplication:
                 "This delivery is no longer available.",
                 status=404,
             )
-        attempt = self.delivery_journal.expire_visual_delivery(
-            job_id, attempt_id
-        ) or attempt
         safe = self._safe_delivery(attempt)
         safe["events"] = [
             {
@@ -2532,7 +2048,7 @@ class BooMyersApplication:
                 "silent_test_dial_blocked",
                 "Direct dial codes are disabled while Silent Test Mode is active.",
                 status=409,
-                next_action="Use only the non-spoiler visual fixture delivery.",
+                next_action="Open only the verified fixture directly in The Telephone.",
             )
         if not isinstance(body, dict):
             raise MobileInterfaceError("invalid_request", "Enter a supported test dial code.")
@@ -2896,7 +2412,7 @@ class BooMyersApplication:
                     f"  Selected destination: {safe_destination}",
                     f"  Delivery outcome: {safe_status}",
                     f"  Acknowledgement: "
-                    f"{attempt.get('acknowledgement_state') if attempt.get('acknowledgement_state') in SAFE_DELIVERY_EVENTS | {'awaiting_owner', 'not_started', 'handoff_accepted', 'handoff_failed', 'requested', 'answer_claimed'} else 'unknown'}",
+                    f"{attempt.get('acknowledgement_state') if attempt.get('acknowledgement_state') in SAFE_DELIVERY_EVENTS | {'not_started', 'handoff_accepted', 'handoff_failed', 'requested'} else 'unknown'}",
                     f"  Recovery state: "
                     f"{attempt.get('recovery_state') if attempt.get('recovery_state') in {'recoverable', 'available', 'complete', 'not_started', 'unknown'} else 'unknown'}",
                     f"  Adventure and revision: "

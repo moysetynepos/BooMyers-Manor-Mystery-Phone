@@ -857,44 +857,42 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertTrue(
             invalid.exception.details["requested_value_redacted"]
         )
+        with self.assertRaises(MobileInterfaceError) as local_delivery:
+            self.application.initiate_telephone_delivery({
+                "action": "start",
+                "action_id": "d" * 32,
+                "state_version": before["state_version"],
+                "destination": "home_assistant",
+                "adventure_id": FIXTURE_ID,
+            })
+        self.assertEqual(local_delivery.exception.code, "invalid_destination")
         self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
-    def test_visual_delivery_requires_answer_and_duplicate_answer_is_idempotent(self):
-        journal, _ = self.configure_delivery()
+    def test_local_playback_starts_directly_without_creating_delivery(self):
+        journal, dispatched = self.configure_delivery()
         before = self.application.state()
-        incoming = self.application.reserve_visual_delivery({
+        started = self.application.act({
             "action": "start",
             "action_id": "d" * 32,
             "state_version": before["state_version"],
-            "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
-            "screen_owner_id": "0" * 32,
-        })
-        delivery = incoming["delivery"]
-        self.assertEqual(delivery["status"], "visual_pending")
-        self.assertIsNone(incoming["state"]["active_adventure"])
-
-        answered = self.application.answer_visual_delivery({
-            "delivery_id": delivery["delivery_id"],
-            "attempt_id": delivery["attempt_id"],
-        })
-        duplicate = self.application.answer_visual_delivery({
-            "delivery_id": delivery["delivery_id"],
-            "attempt_id": delivery["attempt_id"],
+            "allow_replay": False,
         })
 
-        self.assertEqual(answered["state"]["active_adventure"]["adventure_id"], FIXTURE_ID)
-        self.assertEqual(answered["delivery"]["status"], "answered")
-        self.assertEqual(duplicate["status"], "duplicate")
-        self.assertEqual(duplicate["state"]["active_adventure"]["lives_left"], 5)
-        self.assertEqual(journal.get(delivery["delivery_id"])["status"], "answered")
+        self.assertEqual(started["status"], "completed")
+        self.assertEqual(
+            started["state"]["active_adventure"]["adventure_id"],
+            FIXTURE_ID,
+        )
+        self.assertTrue(started["audio_url"].startswith("api/boomyers/audio/"))
+        self.assertEqual(journal.all_attempts(), [])
+        self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
-
-    def test_silent_test_mode_is_explicit_fixture_only_and_cancels_pending_test(self):
-        journal, _ = self.configure_delivery()
+    def test_silent_test_mode_starts_only_fixture_directly_and_blocks_calls(self):
+        journal, dispatched = self.configure_delivery()
         self.application._silent_test_delivery_active = lambda: True
         with self.assertRaises(MobileInterfaceError) as busy:
             self.application.set_silent_test_mode({
@@ -911,17 +909,24 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertTrue(enabled["state"]["silent_test_fixture_available"])
 
         with self.assertRaises(MobileInterfaceError) as non_fixture:
-            self.application.reserve_visual_delivery({
+            self.application.act({
                 "action": "start",
                 "action_id": "e" * 32,
                 "state_version": enabled["state"]["state_version"],
                 "adventure_id": "not-the-test-fixture",
-                "screen_owner_id": "0" * 32,
             })
         self.assertEqual(
             non_fixture.exception.code,
             "silent_test_fixture_required",
         )
+
+        with self.assertRaises(MobileInterfaceError) as random:
+            self.application.act({
+                "action": "random",
+                "action_id": "0" * 32,
+                "state_version": enabled["state"]["state_version"],
+            })
+        self.assertEqual(random.exception.code, "silent_test_fixture_required")
 
         with self.assertRaises(MobileInterfaceError) as telephone:
             self.application.initiate_telephone_delivery({
@@ -937,26 +942,30 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             "silent_test_mode_active",
         )
 
-        incoming = self.application.reserve_visual_delivery({
+        started = self.application.act({
             "action": "start",
             "action_id": "1" * 32,
             "state_version": enabled["state"]["state_version"],
-            "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
-            "screen_owner_id": "0" * 32,
+            "allow_replay": True,
         })
-        delivery_id = incoming["delivery"]["delivery_id"]
-        attempt = journal.get(delivery_id)
-        self.assertTrue(attempt["silent_test"])
-        self.assertEqual(attempt["status"], "visual_pending")
+        self.assertEqual(
+            started["state"]["active_adventure"]["adventure_id"],
+            FIXTURE_ID,
+        )
+        self.assertEqual(started["state"]["active_adventure"]["revision"], 1)
+        self.assertIsNone(started["audio_url"])
+        self.assertEqual(journal.all_attempts(), [])
+        self.assertEqual(dispatched, [])
 
         disabled = self.application.set_silent_test_mode({
             "enabled": False,
             "expected_enabled": True,
         })
         self.assertFalse(disabled["state"]["silent_test_mode"])
-        self.assertEqual(journal.get(delivery_id)["status"], "cancelled")
+        self.assertEqual(journal.all_attempts(), [])
+        self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
     def test_silent_test_mode_cannot_take_over_an_existing_test_fixture_session(self):
@@ -1150,14 +1159,23 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "intended_use": "Verify shared audio survives re-opening.",
             },
         )
-        journal_state = self.application.reserve_visual_delivery({
-            "action": "resume",
-            "action_id": "a" * 32,
-            "state_version": paused["state"]["state_version"],
-            "destination": "home_assistant",
-            "screen_owner_id": "0" * 32,
-        })
-        delivery = journal_state["delivery"]
+        delivery_id = "123456789014"
+        Path(journal.path).write_text(
+            json.dumps({
+                "version": 1,
+                "attempts": {
+                    delivery_id: {
+                        "job_id": delivery_id,
+                        "attempt_id": "a" * 32,
+                        "destination": "home_assistant",
+                        "status": "visual_pending",
+                        "events": [],
+                    },
+                },
+                "pending_origin_hangups": {},
+            }),
+            encoding="utf-8",
+        )
 
         newer = build_fixture_package(
             self.root / "fixture-v2.zip",
@@ -1238,7 +1256,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             for item in restored_history
         ))
         self.assertEqual(
-            reopened_journal.get(delivery["delivery_id"])["status"],
+            reopened_journal.get(delivery_id)["status"],
             "cancelled",
         )
         self.assertTrue(recovered)
@@ -1256,27 +1274,23 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(resumed_budget.maximum_requests, 4)
         self.assertEqual(self.provider_calls, [])
 
-    def test_paused_visual_adventure_hands_off_to_independent_linphone_destination(self):
+    def test_paused_local_adventure_hands_off_to_independent_linphone_destination(self):
         journal, dispatched = self.configure_delivery()
         before = self.application.state()
-        incoming = self.application.reserve_visual_delivery({
+        started = self.application.act({
             "action": "start",
             "action_id": "1" * 32,
             "state_version": before["state_version"],
-            "destination": "home_assistant",
             "adventure_id": FIXTURE_ID,
             "revision": self.revision,
-            "screen_owner_id": "0" * 32,
+            "allow_replay": False,
         })
-        answered = self.application.answer_visual_delivery({
-            "delivery_id": incoming["delivery"]["delivery_id"],
-            "attempt_id": incoming["delivery"]["attempt_id"],
-        })
-        active = answered["state"]["active_adventure"]
+        active = started["state"]["active_adventure"]
+        self.assertEqual(journal.all_attempts(), [])
         paused = self.application.act({
             "action": "pause",
             "action_id": "2" * 32,
-            "state_version": answered["state"]["state_version"],
+            "state_version": started["state"]["state_version"],
         })
         handoff = self.application.initiate_telephone_delivery({
             "action": "resume",
@@ -1288,69 +1302,16 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(handoff["delivery"]["destination"], "linphone")
         self.assertEqual(dispatched[-1]["destination_extension"], "8002")
         self.assertEqual(
-            journal.get(incoming["delivery"]["delivery_id"])["status"],
-            "cancelled",
+            len(journal.all_attempts()),
+            1,
         )
+        self.assertEqual(journal.all_attempts()[0]["destination"], "linphone")
         resumed = handoff["state"]["active_adventure"]
         self.assertEqual(resumed["adventure_id"], active["adventure_id"])
         self.assertEqual(resumed["revision"], active["revision"])
         self.assertEqual(resumed["lives_left"], active["lives_left"])
         self.assertEqual(resumed["status"], "active")
         self.assertEqual(self.provider_calls, [])
-
-    def test_visual_delivery_expiry_and_decline_leave_game_unstarted(self):
-        now = [1000.0]
-        journal = DeliveryJournal(
-            self.root / "delivery_attempts.json",
-            clock=lambda: now[0],
-        )
-        self.application.delivery_journal = journal
-        before = self.application.state()
-        incoming = self.application.reserve_visual_delivery({
-            "action": "start",
-            "action_id": "e" * 32,
-            "state_version": before["state_version"],
-            "destination": "home_assistant",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-            "screen_owner_id": "0" * 32,
-        })
-        delivery = incoming["delivery"]
-        now[0] += 91
-        status = self.application.delivery_status({
-            "delivery_id": delivery["delivery_id"],
-            "attempt_id": delivery["attempt_id"],
-        })
-        self.assertEqual(status["delivery"]["status"], "expired")
-        with self.assertRaises(MobileInterfaceError) as expired:
-            self.application.answer_visual_delivery({
-                "delivery_id": delivery["delivery_id"],
-                "attempt_id": delivery["attempt_id"],
-            })
-        self.assertEqual(expired.exception.code, "delivery_not_claimable")
-        self.assertIsNone(self.application.state()["active_adventure"])
-
-        fresh = self.application.state()
-        second = self.application.reserve_visual_delivery({
-            "action": "start",
-            "action_id": "f" * 32,
-            "state_version": fresh["state_version"],
-            "destination": "home_assistant",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-            "screen_owner_id": "0" * 32,
-        })
-        declined = self.application.decline_visual_delivery({
-            "delivery_id": second["delivery"]["delivery_id"],
-            "attempt_id": second["delivery"]["attempt_id"],
-        })
-        duplicate_decline = self.application.decline_visual_delivery({
-            "delivery_id": second["delivery"]["delivery_id"],
-            "attempt_id": second["delivery"]["attempt_id"],
-        })
-        self.assertEqual(declined["status"], "cancelled")
-        self.assertFalse(duplicate_decline["changed"])
-        self.assertIsNone(self.application.state()["active_adventure"])
 
     def test_mobile_actions_share_engine_and_preserve_duplicate_and_stale_guards(self):
         before = self.application.state()

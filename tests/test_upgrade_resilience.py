@@ -207,6 +207,11 @@ class UpgradeResilienceTests(unittest.TestCase):
                         "HISTORY_FILE",
                         str(data_root / "legacy-special-history.json"),
                     ),
+                    patch.object(
+                        engine,
+                        "OUTPUT_WAV",
+                        str(data_root / "legacy-special-output.wav"),
+                    ),
                     patch.object(engine, "MEDIA_DIR", str(player_media_path)),
                     patch.object(
                         engine,
