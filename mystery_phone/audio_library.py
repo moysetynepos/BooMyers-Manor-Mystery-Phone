@@ -979,6 +979,9 @@ class AudioLibrary:
         self.ffmpeg_path = ffmpeg_path or shutil.which("ffmpeg")
         self.ffprobe_path = ffprobe_path or shutil.which("ffprobe")
         self._lock = threading.RLock()
+        self._catalog_cache_signature = None
+        self._catalog_cache = None
+        self._recording_health_cache = {}
         self._ensure_directories()
         if self.catalog_path.exists():
             self._read_catalog()
@@ -1035,6 +1038,9 @@ class AudioLibrary:
                     os.fsync(directory_fd)
                 finally:
                     os.close(directory_fd)
+            self._catalog_cache_signature = None
+            self._catalog_cache = None
+            self._recording_health_cache.clear()
         finally:
             try:
                 os.remove(temporary_name)
@@ -2502,7 +2508,39 @@ class AudioLibrary:
             )
 
     def _catalog(self):
-        return self._read_catalog()
+        with self._lock:
+            try:
+                info = self.catalog_path.stat()
+            except FileNotFoundError:
+                signature = None
+            else:
+                signature = (
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_size,
+                    getattr(info, "st_ino", None),
+                )
+            if (
+                self._catalog_cache is not None
+                and signature == self._catalog_cache_signature
+            ):
+                return json.loads(json.dumps(self._catalog_cache))
+            catalog = self._read_catalog()
+            try:
+                current = self.catalog_path.stat()
+            except OSError:
+                current_signature = None
+            else:
+                current_signature = (
+                    current.st_mtime_ns,
+                    current.st_ctime_ns,
+                    current.st_size,
+                    getattr(current, "st_ino", None),
+                )
+            if signature == current_signature:
+                self._catalog_cache_signature = current_signature
+                self._catalog_cache = json.loads(json.dumps(catalog))
+            return catalog
 
     @staticmethod
     def _source_provenance(asset):
@@ -3184,7 +3222,51 @@ class AudioLibrary:
         except OSError as error:
             raise AudioLibraryError("The recording is unavailable.") from error
 
+    def _recording_health_signature(self, asset):
+        if not isinstance(asset, dict):
+            return None
+        revision = self._revision_for(asset, asset.get("revision"))
+        if revision is None:
+            return None
+        result = []
+        for field in ("file_reference", "telephone_file_reference"):
+            try:
+                path = self._safe_path(revision.get(field))
+                info = path.stat()
+            except FileNotFoundError:
+                result.append((field, "missing"))
+            except (AudioLibraryError, OSError):
+                return None
+            else:
+                result.append((
+                    field,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    info.st_size,
+                    getattr(info, "st_ino", None),
+                ))
+        return tuple(result)
+
     def recording_file_health(self, asset):
+        with self._lock:
+            signature = self._recording_health_signature(asset)
+            asset_id = asset.get("id") if isinstance(asset, dict) else None
+            revision = asset.get("revision") if isinstance(asset, dict) else None
+            cache_key = (asset_id, revision, signature)
+            if signature is not None and cache_key in self._recording_health_cache:
+                return json.loads(json.dumps(self._recording_health_cache[cache_key]))
+            result = self._recording_file_health_uncached(asset)
+            if signature is not None:
+                self._recording_health_cache[cache_key] = json.loads(
+                    json.dumps(result)
+                )
+                if len(self._recording_health_cache) > 512:
+                    self._recording_health_cache.pop(
+                        next(iter(self._recording_health_cache))
+                    )
+            return result
+
+    def _recording_file_health_uncached(self, asset):
         with self._lock:
             if not isinstance(asset, dict):
                 return {

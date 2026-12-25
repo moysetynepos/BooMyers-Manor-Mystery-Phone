@@ -1717,6 +1717,12 @@ class BatchProducer:
         self._process_lock_descriptor = None
         self._pause_requested = threading.Event()
         self._cancel_requested = threading.Event()
+        self._job_summary_cache_lock = threading.RLock()
+        self._job_summary_generation = 0
+        self._job_summary_cache = {}
+        self._cache_integrity_lock = threading.RLock()
+        self._verified_speech_caches = {}
+        self._verified_music_caches = {}
         self.configure_options(options or {})
         self._recover_orphans()
         self._recover_orphan_auditions()
@@ -2264,7 +2270,10 @@ class BatchProducer:
                     and voice_reuse_mode != "pre_recorded_only"
                 ):
                     speech_cache_key = self._speech_cache_key(turn, tts_model)
-                    speech_cache = self._read_speech_cache(speech_cache_key)
+                    speech_cache = self._read_speech_cache(
+                        speech_cache_key,
+                        include_audio=False,
+                    )
                     if speech_cache is not None:
                         speech_cache_by_turn[turn_key] = {
                             "key_sha256": speech_cache_key,
@@ -2987,6 +2996,7 @@ class BatchProducer:
                 model=model,
                 prompt=prompt,
                 duration=synthesis_duration,
+                include_audio=False,
             )
             if cached_music is not None:
                 counts[model]["reuse"] += 1
@@ -3788,6 +3798,7 @@ class BatchProducer:
             _merge_review_dismissals(path, job)
             job["updated_at"] = time.time()
             _atomic_write(path, _canonical_json(job))
+            self._invalidate_job_list_cache()
 
     def _public_phrase_batch_job(self, job):
         public_fields = (
@@ -3986,17 +3997,15 @@ class BatchProducer:
         )
 
     def list_phrase_batch_jobs(self, limit=10):
-        jobs = []
-        paths = sorted(
-            self.phrase_jobs_root.glob("*.json"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
+        return self._cached_job_list(
+            ("phrase", limit),
+            (self.phrase_jobs_root, self.phrase_reports_root),
+            lambda: self._read_recent_job_list(
+                self.phrase_jobs_root,
+                self.get_phrase_batch_job,
+                limit,
+            ),
         )
-        for path in paths[:limit]:
-            job = self.get_phrase_batch_job(path.stem)
-            if job:
-                jobs.append(job)
-        return jobs
 
     def get_phrase_batch_report(self, job_id):
         if not re_full_job_id(job_id):
@@ -5396,6 +5405,7 @@ class BatchProducer:
             _merge_review_dismissals(path, job)
             job["updated_at"] = time.time()
             _atomic_write(path, _canonical_json(job))
+            self._invalidate_job_list_cache()
 
     def _public_sfx_batch_job(self, job):
         public_fields = (
@@ -5903,17 +5913,15 @@ class BatchProducer:
             }
 
     def list_sfx_batch_jobs(self, limit=10):
-        jobs = []
-        paths = sorted(
-            self.sfx_jobs_root.glob("*.json"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
+        return self._cached_job_list(
+            ("sfx", limit),
+            (self.sfx_jobs_root, self.sfx_reports_root),
+            lambda: self._read_recent_job_list(
+                self.sfx_jobs_root,
+                self.get_sfx_batch_job,
+                limit,
+            ),
         )
-        for path in paths[:limit]:
-            job = self.get_sfx_batch_job(path.stem)
-            if job:
-                jobs.append(job)
-        return jobs
 
     def _recover_orphan_sfx_batches(self):
         if self._sfx_batch_worker and self._sfx_batch_worker.is_alive():
@@ -7039,6 +7047,7 @@ class BatchProducer:
                         expected_telephone_sha256=cached_speech.get(
                             "telephone_sha256"
                         ),
+                        include_audio=False,
                     ) is not None
                 model = tts_models.get(turn_key)
                 if (
@@ -7079,6 +7088,7 @@ class BatchProducer:
                     expected_content_sha256=music_cache.get(
                         "content_sha256"
                     ),
+                    include_audio=False,
                 ) is not None
                 if locally_available:
                     cached_items += 1
@@ -7121,19 +7131,90 @@ class BatchProducer:
         return None
 
     def list_jobs(self):
+        return self._cached_job_list(
+            ("jobs", 50),
+            (self.jobs_root, *self._legacy_jobs_roots),
+            lambda: self._read_job_list(),
+        )
+
+    @staticmethod
+    def _directory_signature(directories):
+        signature = []
+        for directory in directories:
+            try:
+                info = directory.stat()
+            except FileNotFoundError:
+                signature.append((os.fspath(directory), None))
+            except OSError:
+                signature.append((os.fspath(directory), "unavailable"))
+            else:
+                signature.append((
+                    os.fspath(directory),
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    getattr(info, "st_ino", None),
+                ))
+        return tuple(signature)
+
+    def _invalidate_job_list_cache(self):
+        with self._job_summary_cache_lock:
+            self._job_summary_generation += 1
+            self._job_summary_cache.clear()
+
+    def invalidate_audio_cache_validation(self):
+        with self._cache_integrity_lock:
+            self._verified_speech_caches.clear()
+            self._verified_music_caches.clear()
+
+    def _cached_job_list(self, key, directories, build):
+        with self._job_summary_cache_lock:
+            generation = self._job_summary_generation
+            signature = self._directory_signature(directories)
+            cached = self._job_summary_cache.get(key)
+            if cached and cached[0] == (generation, signature):
+                return copy.deepcopy(cached[1])
+        result = build()
+        with self._job_summary_cache_lock:
+            current_signature = self._directory_signature(directories)
+            if (
+                generation == self._job_summary_generation
+                and signature == current_signature
+            ):
+                self._job_summary_cache[key] = (
+                    (generation, current_signature),
+                    copy.deepcopy(result),
+                )
+        return result
+
+    def _read_job_list(self):
         jobs = []
-        paths = {
+        job_ids = {
             path.stem
             for root in (self.jobs_root, *self._legacy_jobs_roots)
             for path in root.glob("*.json")
         }
-        for job_id in sorted(paths):
+        for job_id in sorted(job_ids):
             job = self.get_job(job_id)
             if job:
                 jobs.append(job)
         return jobs[-50:]
 
-    def _recent_job_ids(self):
+    @staticmethod
+    def _read_recent_job_list(root, get_job, limit):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer.")
+        paths = sorted(
+            root.glob("*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        return [
+            job
+            for path in paths[:limit]
+            if (job := get_job(path.stem)) is not None
+        ]
+
+    def _recent_job_records(self):
         job_ids = {
             path.stem
             for root in (self.jobs_root, *self._legacy_jobs_roots)
@@ -7165,22 +7246,20 @@ class BatchProducer:
                     updated = record_path.stat().st_mtime
                 except (AttributeError, OSError):
                     continue
-            records.append((updated, job_id))
-        return [
-            job_id
-            for _updated, job_id in sorted(
-                records,
-                key=lambda record: (-record[0], record[1]),
-            )
-        ]
+            records.append((updated, job_id, job))
+        return sorted(
+            records,
+            key=lambda record: (-record[0], record[1]),
+        )
 
-    def describe_job(self, job_id):
+    def describe_job(self, job_id, job=None):
         if not isinstance(job_id, str) or not re_full_job_id(job_id):
             return None
-        try:
-            job = self._load_job(job_id)
-        except BatchProductionError:
-            return None
+        if job is None:
+            try:
+                job = self._load_job(job_id)
+            except BatchProductionError:
+                return None
         if not isinstance(job, dict) or job.get("job_id") != job_id:
             return None
         result = self._public_job(job)
@@ -7215,20 +7294,42 @@ class BatchProducer:
             result["package_endpoint"] = (
                 f"api/batch-production/jobs/{job_id}/package"
             )
-            if self.get_production_review_report(job_id) is not None:
-                result["review_report_endpoint"] = (
-                    f"api/batch-production/jobs/{job_id}/production-review-report"
-                )
+            result["review_report_endpoint"] = (
+                f"api/batch-production/jobs/{job_id}/production-review-report"
+            )
+        elif result.get("import_status") in {
+            "imported",
+            "already_available",
+            "published",
+        }:
+            result["package_cleanup_status"] = "imported_zip_cleared"
         return result
 
     def recent_jobs(self, limit=10):
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative integer.")
-        return [
-            job
-            for job_id in self._recent_job_ids()[:limit]
-            if (job := self.describe_job(job_id)) is not None
-        ]
+        return self._cached_job_list(
+            ("recent", limit),
+            (
+                self.jobs_root,
+                *self._legacy_jobs_roots,
+                self.packages_root,
+                self.reports_root,
+            ),
+            lambda: self._read_recent_story_jobs(limit),
+        )
+
+    def _read_recent_story_jobs(self, limit):
+        if limit == 0:
+            return []
+        jobs = []
+        for _updated, job_id, job in self._recent_job_records():
+            summary = self.describe_job(job_id, job)
+            if summary is not None:
+                jobs.append(summary)
+                if len(jobs) >= limit:
+                    break
+        return jobs
 
     def latest_job(self):
         jobs = self.recent_jobs(limit=1)
@@ -8323,6 +8424,7 @@ class BatchProducer:
                 self.jobs_root / f"{job['job_id']}.json",
                 _canonical_json(job),
             )
+            self._invalidate_job_list_cache()
 
     def _recover_orphans(self):
         if not self._acquire_process_lock():
@@ -8954,7 +9056,6 @@ class BatchProducer:
         sfx_config = production.get("sfx_anchors", {})
         products = {
             "audio": {},
-            "masters": {},
             "quality": {},
             "mix_cues": {},
             "rendered_speaker_diagnostics": {},
@@ -9342,7 +9443,6 @@ class BatchProducer:
                 for cue in mix_diagnostics.get("cues", [])
                 if cue.get("kind") in {"sound_effect", "music"}
             ]
-            master_name = f"masters/{_safe_event_filename(event_id)}.wav"
             master_hash = _sha256(master)
             job["stage"] = f"master_cache:{event_id}"
             cache_content = self._cache_content(master)
@@ -9355,7 +9455,6 @@ class BatchProducer:
                     "status": "needs_review",
                     "master_sha256": master_hash,
                 }
-            products["masters"][master_name] = master
             products["audio"][f"audio/{_safe_event_filename(event_id)}.wav"] = telephone
             products["quality"][event_id] = quality
             job.setdefault("quality_summary", {})[event_id] = {
@@ -9714,6 +9813,23 @@ class BatchProducer:
             return False
         return True
 
+    @staticmethod
+    def _cache_file_signature(paths):
+        signature = []
+        for path in paths:
+            try:
+                info = path.stat()
+            except OSError:
+                return None
+            signature.append((
+                os.fspath(path),
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+                info.st_size,
+                getattr(info, "st_ino", None),
+            ))
+        return tuple(signature)
+
     def _read_music_cache(
         self,
         key_sha256,
@@ -9723,6 +9839,7 @@ class BatchProducer:
         duration,
         provider_kind="gemini-v1",
         expected_content_sha256=None,
+        include_audio=True,
     ):
         if (
             not isinstance(key_sha256, str)
@@ -9743,6 +9860,30 @@ class BatchProducer:
         manifest_path = self.music_cache_root / f"{key_sha256}.json"
         audio_path = self.music_cache_root / f"{key_sha256}.wav"
         maximum_bytes = int(96000 * 2 * 2 * (duration + 2) + 64 * 1024)
+        signature = self._cache_file_signature((manifest_path, audio_path))
+        if signature is None or signature[-1][3] > maximum_bytes:
+            return None
+        with self._cache_integrity_lock:
+            cached = self._verified_music_caches.get(key_sha256)
+        if cached and cached["signature"] == signature:
+            digest = cached["content_sha256"]
+            if (
+                expected_content_sha256 is not None
+                and digest != expected_content_sha256
+            ):
+                return None
+            result = {
+                "key_sha256": key_sha256,
+                "content_sha256": digest,
+            }
+            if include_audio:
+                try:
+                    result["audio"] = audio_path.read_bytes()
+                except OSError:
+                    return None
+                if self._cache_file_signature((manifest_path, audio_path)) != signature:
+                    return None
+            return result
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             digest = manifest.get("content_sha256")
@@ -9760,7 +9901,6 @@ class BatchProducer:
                     expected_content_sha256 is not None
                     and digest != expected_content_sha256
                 )
-                or audio_path.stat().st_size > maximum_bytes
             ):
                 return None
             content = audio_path.read_bytes()
@@ -9775,13 +9915,25 @@ class BatchProducer:
         if (
             _sha256(content) != digest
             or not self._valid_cached_music_wav(content, duration)
+            or self._cache_file_signature((manifest_path, audio_path)) != signature
         ):
             return None
-        return {
-            "audio": content,
+        with self._cache_integrity_lock:
+            self._verified_music_caches[key_sha256] = {
+                "signature": signature,
+                "content_sha256": digest,
+            }
+            if len(self._verified_music_caches) > 256:
+                self._verified_music_caches.pop(
+                    next(iter(self._verified_music_caches))
+                )
+        result = {
             "key_sha256": key_sha256,
             "content_sha256": digest,
         }
+        if include_audio:
+            result["audio"] = content
+        return result
 
     def _write_music_cache(
         self,
@@ -9819,6 +9971,8 @@ class BatchProducer:
                 "filename": audio_path.name,
             }),
         )
+        with self._cache_integrity_lock:
+            self._verified_music_caches.pop(key_sha256, None)
         if self._read_music_cache(
             key_sha256,
             model=model,
@@ -9826,6 +9980,7 @@ class BatchProducer:
             duration=duration,
             provider_kind=provider_kind,
             expected_content_sha256=digest,
+            include_audio=False,
         ) is None:
             raise OSError("The saved Lyria music cache failed verification.")
 
@@ -9893,6 +10048,7 @@ class BatchProducer:
         *,
         expected_master_sha256=None,
         expected_telephone_sha256=None,
+        include_audio=True,
     ):
         if (
             not isinstance(key_sha256, str)
@@ -9902,6 +10058,52 @@ class BatchProducer:
         manifest_path = self.speech_cache_root / f"{key_sha256}.json"
         master_path = self.speech_cache_root / f"{key_sha256}.master.wav"
         telephone_path = self.speech_cache_root / f"{key_sha256}.telephone.wav"
+        maximum_master_bytes = (
+            audio_mixer.MASTER_SAMPLE_RATE
+            * self.library.max_duration_seconds
+            * 2
+            + 64 * 1024
+        )
+        maximum_telephone_bytes = (
+            8000 * self.library.max_duration_seconds * 2 + 64 * 1024
+        )
+        signature = self._cache_file_signature(
+            (manifest_path, master_path, telephone_path)
+        )
+        if (
+            signature is None
+            or signature[1][3] > maximum_master_bytes
+            or signature[2][3] > maximum_telephone_bytes
+        ):
+            return None
+        with self._cache_integrity_lock:
+            cached = self._verified_speech_caches.get(key_sha256)
+        if cached and cached["signature"] == signature:
+            master_digest = cached["master_sha256"]
+            telephone_digest = cached["telephone_sha256"]
+            if (
+                expected_master_sha256 is not None
+                and master_digest != expected_master_sha256
+            ) or (
+                expected_telephone_sha256 is not None
+                and telephone_digest != expected_telephone_sha256
+            ):
+                return None
+            result = {
+                "master_sha256": master_digest,
+                "telephone_sha256": telephone_digest,
+            }
+            if include_audio:
+                try:
+                    result["master"] = master_path.read_bytes()
+                    result["telephone"] = telephone_path.read_bytes()
+                except OSError:
+                    return None
+                if self._cache_file_signature(
+                    (manifest_path, master_path, telephone_path)
+                ) != signature:
+                    return None
+            return result
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             master_digest = manifest.get("master_sha256")
@@ -9925,15 +10127,6 @@ class BatchProducer:
                 )
             ):
                 return None
-            maximum_master_bytes = (
-                audio_mixer.MASTER_SAMPLE_RATE
-                * self.library.max_duration_seconds
-                * 2
-                + 64 * 1024
-            )
-            maximum_telephone_bytes = (
-                8000 * self.library.max_duration_seconds * 2 + 64 * 1024
-            )
             with master_path.open("rb") as master_file:
                 master = master_file.read(maximum_master_bytes + 1)
             with telephone_path.open("rb") as telephone_file:
@@ -9953,13 +10146,29 @@ class BatchProducer:
             or _sha256(telephone) != telephone_digest
             or not self._valid_cached_master_wav(master)
             or not self._valid_cached_speech_wav(telephone)
+            or self._cache_file_signature(
+                (manifest_path, master_path, telephone_path)
+            ) != signature
         ):
             return None
-        return {
-            "master": master,
+        with self._cache_integrity_lock:
+            self._verified_speech_caches[key_sha256] = {
+                "signature": signature,
+                "master_sha256": master_digest,
+                "telephone_sha256": telephone_digest,
+            }
+            if len(self._verified_speech_caches) > 256:
+                self._verified_speech_caches.pop(
+                    next(iter(self._verified_speech_caches))
+                )
+        result = {
             "master_sha256": master_digest,
             "telephone_sha256": telephone_digest,
         }
+        if include_audio:
+            result["master"] = master
+            result["telephone"] = telephone
+        return result
 
     def _valid_cached_master_wav(self, content):
         try:
@@ -10002,7 +10211,10 @@ class BatchProducer:
         if job.get("mode") != "execute":
             return
         try:
-            if self._read_speech_cache(key_sha256) is not None:
+            if self._read_speech_cache(
+                key_sha256,
+                include_audio=False,
+            ) is not None:
                 return
             master = (
                 audio_mixer._master_wav_bytes(
@@ -10044,10 +10256,13 @@ class BatchProducer:
                     "telephone_filename": telephone_path.name,
                 }),
             )
+            with self._cache_integrity_lock:
+                self._verified_speech_caches.pop(key_sha256, None)
             if self._read_speech_cache(
                 key_sha256,
                 expected_master_sha256=master_sha256,
                 expected_telephone_sha256=telephone_sha256,
+                include_audio=False,
             ) is None:
                 warning_codes = job.setdefault("warning_codes", [])
                 if "speech_cache_verification_failed" not in warning_codes:
@@ -10408,13 +10623,9 @@ class BatchProducer:
         files = {}
         for name, content in products["audio"].items():
             files[name] = content
-        for name, content in products["masters"].items():
-            files[name] = content
         event_map = {}
-        original_masters = []
         for event_id in descriptor["events"]:
             filename = f"audio/{_safe_event_filename(event_id)}.wav"
-            master_name = f"masters/{_safe_event_filename(event_id)}.wav"
             event_map[event_id] = {
                 "file": filename,
                 "content_refs": (
@@ -10423,9 +10634,8 @@ class BatchProducer:
                     .get("content_refs", [])
                 ),
             }
-            original_masters.append(master_name)
         adventure["playback_events"] = event_map
-        adventure["original_masters"] = original_masters
+        adventure["original_masters"] = []
         files["adventure.json"] = _canonical_json(adventure)
         source_note = {
             "source": "authored-script batch production",
@@ -10507,6 +10717,7 @@ class BatchProducer:
                 archive_file.flush()
                 os.fsync(archive_file.fileno())
             _atomic_replace(temporary, destination)
+            self._invalidate_job_list_cache()
         except (OSError, zipfile.BadZipFile):
             try:
                 temporary.unlink()

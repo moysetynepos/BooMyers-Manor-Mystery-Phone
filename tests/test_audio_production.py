@@ -97,6 +97,41 @@ class AudioLibraryTests(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
+    def test_catalog_cache_reuses_reads_and_invalidates_after_add_and_delete(self):
+        with patch.object(
+            self.library,
+            "_read_catalog",
+            wraps=self.library._read_catalog,
+        ) as read_catalog:
+            self.assertEqual(self.library.list_assets(), [])
+            self.assertEqual(self.library.list_assets(), [])
+            self.assertEqual(read_catalog.call_count, 1)
+
+            asset = make_asset(self.library, "cache.invalidation")
+            self.assertEqual(len(self.library.list_assets()), 1)
+            self.assertEqual(read_catalog.call_count, 2)
+
+            self.library.delete_asset(asset["id"], asset["revision"])
+            self.assertEqual(self.library.list_assets(), [])
+            self.assertEqual(read_catalog.call_count, 3)
+
+    def test_recording_health_cache_tracks_audio_file_signature(self):
+        asset = make_asset(self.library, "health.cache")
+        with patch.object(
+            self.library,
+            "_recording_file_health_uncached",
+            return_value={"status": "available"},
+        ) as inspect_recording:
+            self.library.recording_file_health(asset)
+            self.library.recording_file_health(asset)
+            self.assertEqual(inspect_recording.call_count, 1)
+
+            revision = asset["revisions"][-1]
+            path = self.library._safe_path(revision["file_reference"])
+            path.write_bytes(path.read_bytes() + b"changed")
+            self.library.recording_file_health(asset)
+            self.assertEqual(inspect_recording.call_count, 2)
+
     def test_acceptance_spoiler_check_ignores_only_valid_opaque_identifiers(self):
         job_id = "00002846000000000000000000000000"
         plan_hash = "7319" + ("a" * 60)

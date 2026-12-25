@@ -703,6 +703,15 @@ for (const source of [
         self.assertIn("Import Story Package", production)
         self.assertIn("512 MiB", production)
         self.assertNotIn("64 MiB", production)
+        storage_drawer = _function_source("renderStorageDrawer")
+        self.assertIn("Storage & Clean-Up", storage_drawer)
+        self.assertIn("Refresh Storage", storage_drawer)
+        self.assertIn("confirmStorageCleanup", storage_drawer)
+        self.assertIn(
+            'api("api/storage/breakdown")',
+            _function_source("loadStorageBreakdown"),
+        )
+        self.assertNotIn('api("api/storage/breakdown")', production)
         self.assertIn("View planned phrases", phrases)
         self.assertIn("buildPhraseReviewDrawer(job)", phrases)
         review_drawer = _function_source("buildReviewDrawer")
@@ -1269,6 +1278,7 @@ const context = {
   },
   card: (title) => new Element("section", "surface-card", title),
   node: (tag, className = "", text = "") => new Element(tag, className, text),
+  productionListLoading: (message) => new Element("section", "loading-card", message),
   button: (label, className, action, options = {}) => {
     const element = new Element("button", className, label);
     element.action = action;
@@ -1304,6 +1314,7 @@ const context = {
   },
   reviewActionFeedback: (_action, response) => response.summary,
   refreshReviewDrawerInPlace: () => {},
+  invalidateStorageBreakdown: () => {},
   renderProduction: () => {
     productionRenders += 1;
     app.replaceChildren();
@@ -2254,7 +2265,7 @@ vm.runInContext(__DOWNLOAD_LINK__, context);
             r"\bwindow\.(?:alert|confirm|prompt)\s*\(",
         )
         self.assertIn(
-            "if (!batchJobsLoaded && !batchJob) loadLatestBatchJob()",
+            "if (!batchJobsLoaded) loadLatestBatchJob()",
             render_batch,
         )
         self.assertIn('api("api/batch-production/latest")', load_latest)

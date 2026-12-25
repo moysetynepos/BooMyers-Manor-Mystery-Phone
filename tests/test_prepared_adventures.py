@@ -597,6 +597,121 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         selected = restarted_store.select(adventure_id="revision-test")
         self.assertEqual(selected["revision"], 1)
 
+    def test_import_prunes_original_masters_and_keeps_source_reimport_idempotent(self):
+        source = self.package(
+            "with-master-source.zip",
+            adventure_id="master-prune-test",
+        )
+        files = _read_package_files(source)
+        master_name = "masters/original.wav"
+        files[master_name] = b"legacy source master" * 256
+        adventure = json.loads(files["adventure.json"])
+        adventure["original_masters"] = [master_name]
+        files["adventure.json"] = json.dumps(
+            adventure, ensure_ascii=False, sort_keys=True, indent=2
+        ).encode("utf-8")
+        manifest = json.loads(files["manifest.json"])
+        manifest["files"] = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in sorted(files.items())
+            if name != "manifest.json"
+        }
+        files["manifest.json"] = json.dumps(
+            manifest, sort_keys=True, indent=2
+        ).encode("utf-8")
+        source = _write_package(self.root / "with-master.zip", files)
+        source_fingerprint = prepared_adventures._read_package(source)[3]
+
+        imported = self.store.import_packages([source])[0]
+
+        self.assertEqual(imported["import_operation_status"], "imported")
+        revision_root = (
+            self.store.root / "master-prune-test" / "revisions" / "1"
+        )
+        self.assertFalse((revision_root / "masters").exists())
+        installed_adventure = json.loads(
+            (revision_root / "adventure.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(installed_adventure["original_masters"], [])
+        installed_manifest = json.loads(
+            (revision_root / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertNotIn(master_name, installed_manifest["files"])
+        registry_revision = self.store._read_registry()["adventures"][
+            "master-prune-test"
+        ]["revisions"]["1"]
+        self.assertEqual(registry_revision["content_sha256"], source_fingerprint)
+        self.assertEqual(
+            registry_revision["installed_manifest_sha256"],
+            hashlib.sha256((revision_root / "manifest.json").read_bytes()).hexdigest(),
+        )
+        self.store._verify_installed_files(
+            revision_root,
+            registry_revision["file_hashes"],
+            "master-prune-test",
+            1,
+        )
+        playback = self.store.resolve_event("master-prune-test", 1, "opening")
+        self.assertTrue(playback.is_file())
+
+        repeated = self.store.import_packages([source])[0]
+
+        self.assertEqual(repeated["import_operation_status"], "already_available")
+        changed = _rewrite_adventure(
+            source,
+            self.root / "with-master-conflict.zip",
+            lambda value: value["metadata"].update(
+                description="Changed under the same immutable revision."
+            ),
+        )
+        conflict = self.store.import_packages([changed])[0]
+        self.assertEqual(self.failure_code(conflict), "revision_conflict")
+
+    def test_external_package_original_masters_limit_remains_128(self):
+        source = self.package(
+            "over-limit-master-source.zip",
+            adventure_id="over-limit-masters",
+        )
+        package = _rewrite_adventure(
+            source,
+            self.root / "over-limit-masters.zip",
+            lambda adventure: adventure.update({
+                "original_masters": ["masters/legacy.wav"] * 129,
+            }),
+        )
+
+        result = self.store.import_packages([package])[0]
+
+        self.assertEqual(
+            self.failure_code(result),
+            "original_masters_invalid",
+        )
+
+    def test_public_adventure_cache_is_reused_and_invalidated_on_import_and_delete(self):
+        package = self.package(
+            "catalog-cache.zip",
+            adventure_id="catalog-cache-test",
+        )
+        with patch.object(
+            self.store,
+            "_build_public_adventures",
+            wraps=self.store._build_public_adventures,
+        ) as build_catalog:
+            self.assertEqual(self.store.public_adventures(), [])
+            self.assertEqual(self.store.public_adventures(), [])
+            self.assertEqual(build_catalog.call_count, 1)
+
+            self.store.import_packages([package])
+            self.assertEqual(
+                [item["adventure_id"] for item in self.store.public_adventures()],
+                ["catalog-cache-test"],
+            )
+            self.assertEqual(build_catalog.call_count, 2)
+
+            self.store.delete_adventure("catalog-cache-test", confirm=True)
+            self.assertEqual(self.store.public_adventures(), [])
+            self.assertEqual(build_catalog.call_count, 3)
+
     def test_history_ledger_import_play_delete_and_remove_lifecycle(self):
         source = self.package(
             "history-lifecycle-source.zip",
@@ -798,11 +913,6 @@ class PreparedAdventurePackageTests(unittest.TestCase):
             adventure_id="special-test",
             event_kind="special",
         )
-        package_files = _read_package_files(special)
-        package_hashes = {
-            name: hashlib.sha256(content).hexdigest()
-            for name, content in package_files.items()
-        }
         result = self.store.import_packages([special])[0]
         registry = json.loads(self.store.registry_path.read_text("utf-8"))
         record = registry["adventures"]["special-test"]
@@ -844,15 +954,22 @@ class PreparedAdventurePackageTests(unittest.TestCase):
             / "revisions"
             / "1"
         )
+        revision_info = migrated_record["revisions"]["1"]
+        installed_hashes = {
+            path.relative_to(installed).as_posix():
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in installed.rglob("*")
+            if path.is_file()
+        }
         self.assertEqual(
-            {
-                path.relative_to(installed).as_posix():
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in installed.rglob("*")
-                if path.is_file()
-            },
-            package_hashes,
+            installed_hashes,
+            revision_info["file_hashes"],
         )
+        self.assertFalse((installed / "masters").exists())
+        installed_adventure = json.loads(
+            (installed / "adventure.json").read_text("utf-8")
+        )
+        self.assertEqual(installed_adventure.get("original_masters", []), [])
         self.store.delete_adventure("special-test", confirm=True)
         self.assertIsNone(self.store.public_adventure("special-test"))
 

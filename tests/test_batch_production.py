@@ -264,6 +264,25 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(replace.call_count, 6)
         self.assertEqual(sleep.call_count, 5)
 
+    def test_recent_job_summaries_are_cached_until_checkpoint_updates(self):
+        job_id = "b" * 32
+        with patch.object(
+            self.producer,
+            "_read_recent_story_jobs",
+            wraps=self.producer._read_recent_story_jobs,
+        ) as read_recent:
+            self.assertEqual(self.producer.recent_jobs(), [])
+            self.assertEqual(self.producer.recent_jobs(), [])
+            self.assertEqual(read_recent.call_count, 1)
+
+            self.producer._save_job({
+                "job_id": job_id,
+                "status": "paused",
+            })
+            jobs = self.producer.recent_jobs()
+            self.assertEqual([job["job_id"] for job in jobs], [job_id])
+            self.assertEqual(read_recent.call_count, 2)
+
     def test_job_progress_waits_for_checkpoint_replacement(self):
         job_id = "a" * 32
         self.producer._save_job({"job_id": job_id, "status": "queued"})
@@ -2022,7 +2041,8 @@ class BatchProducerTests(unittest.TestCase):
             self.assertEqual(len(adventure["playback_events"]), 27)
             self.assertNotIn("wrong_answer_event_contract", adventure)
             self.assertEqual(set(manifest["files"]), set(archive.namelist()) - {"manifest.json"})
-            self.assertEqual(adventure["original_masters"][0].split("/")[0], "masters")
+            self.assertEqual(adventure["original_masters"], [])
+            self.assertFalse(any(name.startswith("masters/") for name in archive.namelist()))
         for attempt_number in range(1, 5):
             recording = self.store.resolve_event(
                 "assignment26-batch-fixture",
@@ -4739,6 +4759,26 @@ class BatchProducerTests(unittest.TestCase):
             self.assertIsNone(json.loads(body)["job"])
             status, _ = request(
                 "api/prepared-adventures/history-export.json",
+                authenticated=False,
+            )
+            self.assertEqual(status, 403)
+            status, _ = request(
+                "api/storage/breakdown",
+                authenticated=False,
+            )
+            self.assertEqual(status, 403)
+            status, body = request("api/storage/breakdown")
+            self.assertEqual(status, 200)
+            storage = json.loads(body)
+            self.assertIn("total_bytes", storage)
+            self.assertEqual(len(storage["categories"]), 8)
+            status, _ = request(
+                "api/storage/cleanup",
+                "POST",
+                json.dumps({
+                    "action": "unused_masters",
+                    "expected_reclaimable_bytes": 0,
+                }).encode("utf-8"),
                 authenticated=False,
             )
             self.assertEqual(status, 403)

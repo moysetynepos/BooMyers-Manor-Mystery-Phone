@@ -1760,6 +1760,9 @@ class PreparedAdventureStore:
         self.history_ledger_path = self.root.parent / "adventure_history_ledger.json"
         self.shared_asset_resolver = shared_asset_resolver
         self._thread_lock = threading.RLock()
+        self._catalog_cache_lock = threading.RLock()
+        self._public_adventures_cache_signature = None
+        self._public_adventures_cache = None
 
     @contextmanager
     def _locked(self):
@@ -2312,11 +2315,16 @@ class PreparedAdventureStore:
             "enabled", "active_revision", "played_at", "played_revisions",
             "revisions",
         }
-        revision_fields = {
+        required_revision_fields = {
             "content_sha256", "file_hashes", "validation_status",
             "publication_status", "imported_at", "required_event_count",
             "enabled",
         }
+        optional_revision_fields = {
+            "source_manifest_sha256",
+            "installed_manifest_sha256",
+        }
+        revision_fields = required_revision_fields | optional_revision_fields
         registry = {
             "version": registry["version"],
             "adventures": {
@@ -2398,9 +2406,20 @@ class PreparedAdventureStore:
                     or str(int(key)) != key
                     or int(key) < 1
                     or not isinstance(info, dict)
-                    or not revision_fields.issubset(info)
+                    or not required_revision_fields.issubset(info)
                     or not isinstance(info.get("content_sha256"), str)
                     or not SHA256_PATTERN.fullmatch(info["content_sha256"])
+                    or any(
+                        field in info
+                        and (
+                            not isinstance(info[field], str)
+                            or not SHA256_PATTERN.fullmatch(info[field])
+                        )
+                        for field in (
+                            "source_manifest_sha256",
+                            "installed_manifest_sha256",
+                        )
+                    )
                     or not isinstance(info.get("file_hashes"), dict)
                     or not info["file_hashes"]
                     or info.get("validation_status") not in {"ready", "needs_review"}
@@ -2498,6 +2517,8 @@ class PreparedAdventureStore:
                                 "content_sha256", "file_hashes",
                                 "validation_status", "publication_status",
                                 "imported_at", "required_event_count", "enabled",
+                                "source_manifest_sha256",
+                                "installed_manifest_sha256",
                             }
                         }
                         for revision, revision_info in record["revisions"].items()
@@ -2510,6 +2531,9 @@ class PreparedAdventureStore:
             registry, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         _write_atomic(self.registry_path, serialized)
+        with self._catalog_cache_lock:
+            self._public_adventures_cache_signature = None
+            self._public_adventures_cache = None
 
     def migrate_legacy_specials(self):
         """Normalize saved special metadata without changing immutable package files."""
@@ -2571,6 +2595,393 @@ class PreparedAdventureStore:
                     retry_possible=False,
                     next_action="Restore the exact immutable revision from backup.",
                 )
+
+    def _verified_master_backup_files(self, registry):
+        backup_root = self.root / ".master-prune-backups"
+        if not backup_root.is_dir():
+            return []
+        grouped = {}
+        try:
+            for path in backup_root.rglob("*"):
+                if path.is_symlink():
+                    continue
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(backup_root)
+                if (
+                    len(relative.parts) < 5
+                    or not ID_PATTERN.fullmatch(relative.parts[0])
+                    or not relative.parts[1].isdecimal()
+                    or not re.fullmatch(r"[a-f0-9]{16}", relative.parts[2])
+                    or relative.parts[3] != "masters"
+                ):
+                    continue
+                grouped.setdefault(
+                    (relative.parts[0], relative.parts[1]), []
+                ).append(path)
+        except OSError:
+            return []
+        eligible = []
+        for (adventure_id, revision_text), paths in grouped.items():
+            revision_info = (
+                registry.get("adventures", {})
+                .get(adventure_id, {})
+                .get("revisions", {})
+                .get(revision_text)
+            )
+            if (
+                not isinstance(revision_info, dict)
+                or any(
+                    name.startswith("masters/")
+                    for name in revision_info.get("file_hashes", {})
+                )
+            ):
+                continue
+            try:
+                revision = int(revision_text)
+                revision_root, _manifest, _adventure = (
+                    self._read_installed_adventure(
+                        adventure_id,
+                        revision,
+                        revision_info,
+                    )
+                )
+                self._verify_installed_files(
+                    revision_root,
+                    revision_info["file_hashes"],
+                    adventure_id,
+                    revision,
+                )
+                eligible.extend((path, path.stat().st_size) for path in paths)
+            except (
+                PreparedAdventureError,
+                OSError,
+                TypeError,
+                ValueError,
+                KeyError,
+            ):
+                continue
+        return eligible
+
+    def prune_unused_masters(self, *, expected_bytes=None):
+        """Remove verified installed master copies while preserving playable bytes."""
+        summary = {
+            "status": "completed",
+            "revisions_pruned": 0,
+            "bytes_reclaimed": 0,
+            "bytes_available": 0,
+            "skipped": 0,
+            "warnings": [],
+        }
+        with self._locked():
+            registry = self._read_registry()
+            for adventure_id, record in registry["adventures"].items():
+                if not isinstance(record, dict):
+                    continue
+                revisions = record.get("revisions")
+                if not isinstance(revisions, dict):
+                    continue
+                for revision_text, revision_info in revisions.items():
+                    if not isinstance(revision_info, dict):
+                        continue
+                    revision_root = (
+                        self.root / adventure_id / "revisions" / revision_text
+                    )
+                    if not (revision_root / "masters").exists():
+                        continue
+                    try:
+                        revision = int(revision_text)
+                        revision_root, _manifest, _adventure = (
+                            self._read_installed_adventure(
+                                adventure_id,
+                                revision,
+                                revision_info,
+                            )
+                        )
+                        self._verify_installed_files(
+                            revision_root,
+                            revision_info["file_hashes"],
+                            adventure_id,
+                            revision,
+                        )
+                        summary["bytes_available"] += sum(
+                            (revision_root / name).stat().st_size
+                            for name in revision_info["file_hashes"]
+                            if name.startswith("masters/")
+                        )
+                    except (
+                        PreparedAdventureError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        KeyError,
+                    ):
+                        continue
+            backup_files = self._verified_master_backup_files(registry)
+            summary["bytes_available"] += sum(
+                size for _path, size in backup_files
+            )
+            if (
+                expected_bytes is not None
+                and summary["bytes_available"] != expected_bytes
+            ):
+                summary["status"] = "stale"
+                return summary
+            for adventure_id, record in registry["adventures"].items():
+                if not isinstance(record, dict):
+                    continue
+                revisions = record.get("revisions")
+                if not isinstance(revisions, dict):
+                    continue
+                for revision_text, revision_info in revisions.items():
+                    if not isinstance(revision_info, dict):
+                        continue
+                    try:
+                        revision = int(revision_text)
+                    except (TypeError, ValueError):
+                        continue
+                    revision_root = (
+                        self.root / adventure_id / "revisions" / revision_text
+                    )
+                    masters_root = revision_root / "masters"
+                    if not masters_root.exists():
+                        continue
+                    label = f"{adventure_id}@{revision}"
+                    try:
+                        revision_root, manifest, adventure = (
+                            self._read_installed_adventure(
+                                adventure_id,
+                                revision,
+                                revision_info,
+                            )
+                        )
+                        self._verify_installed_files(
+                            revision_root,
+                            revision_info["file_hashes"],
+                            adventure_id,
+                            revision,
+                        )
+                        old_adventure_bytes = (
+                            revision_root / "adventure.json"
+                        ).read_bytes()
+                        old_manifest_bytes = (
+                            revision_root / "manifest.json"
+                        ).read_bytes()
+                        masters = [
+                            name
+                            for name in revision_info["file_hashes"]
+                            if name.startswith("masters/")
+                        ]
+                        reclaimable_bytes = sum(
+                            (revision_root / name).stat().st_size
+                            for name in masters
+                        )
+                        installed_adventure = copy.deepcopy(adventure)
+                        installed_adventure["original_masters"] = []
+                        new_adventure_bytes = json.dumps(
+                            installed_adventure,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        new_file_hashes = {
+                            name: digest
+                            for name, digest in revision_info[
+                                "file_hashes"
+                            ].items()
+                            if not name.startswith("masters/")
+                            and name not in {"adventure.json", "manifest.json"}
+                        }
+                        new_file_hashes["adventure.json"] = hashlib.sha256(
+                            new_adventure_bytes
+                        ).hexdigest()
+                        new_manifest = {
+                            "package_schema_version": PACKAGE_SCHEMA_VERSION,
+                            "files": dict(sorted(new_file_hashes.items())),
+                        }
+                        new_manifest_bytes = json.dumps(
+                            new_manifest,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        new_file_hashes["manifest.json"] = hashlib.sha256(
+                            new_manifest_bytes
+                        ).hexdigest()
+                    except (
+                        PreparedAdventureError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        KeyError,
+                    ) as error:
+                        summary["skipped"] += 1
+                        summary["warnings"].append({
+                            "revision": label,
+                            "code": (
+                                error.code
+                                if isinstance(error, PreparedAdventureError)
+                                else "revision_preverification_failed"
+                            ),
+                            "stage": "revision_preverification",
+                        })
+                        continue
+
+                    operation_id = os.urandom(8).hex()
+                    staging_root = self.root / ".master-prune-staging" / operation_id
+                    backup_root = (
+                        self.root
+                        / ".master-prune-backups"
+                        / adventure_id
+                        / revision_text
+                        / operation_id
+                        / "masters"
+                    )
+                    staging_root.mkdir(parents=True, exist_ok=False)
+                    try:
+                        _write_atomic(
+                            staging_root / "adventure.json",
+                            new_adventure_bytes,
+                        )
+                        _write_atomic(
+                            staging_root / "manifest.json",
+                            new_manifest_bytes,
+                        )
+                    except OSError as error:
+                        shutil.rmtree(staging_root, ignore_errors=True)
+                        summary["skipped"] += 1
+                        summary["warnings"].append({
+                            "revision": label,
+                            "code": "revision_staging_failed",
+                            "stage": "revision_staging",
+                            "error_type": type(error).__name__,
+                        })
+                        continue
+
+                    old_revision_info = copy.deepcopy(revision_info)
+                    backup_moved = False
+                    adventure_replaced = False
+                    manifest_replaced = False
+                    metadata_updated = False
+                    try:
+                        backup_root.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(masters_root, backup_root)
+                        backup_moved = True
+                        os.replace(
+                            staging_root / "adventure.json",
+                            revision_root / "adventure.json",
+                        )
+                        adventure_replaced = True
+                        os.replace(
+                            staging_root / "manifest.json",
+                            revision_root / "manifest.json",
+                        )
+                        manifest_replaced = True
+                        revision_info["file_hashes"] = new_file_hashes
+                        revision_info["installed_manifest_sha256"] = (
+                            new_file_hashes["manifest.json"]
+                        )
+                        revision_info.setdefault(
+                            "source_manifest_sha256",
+                            hashlib.sha256(old_manifest_bytes).hexdigest(),
+                        )
+                        metadata_updated = True
+                        self._write_registry(registry)
+                        self._verify_installed_files(
+                            revision_root,
+                            new_file_hashes,
+                            adventure_id,
+                            revision,
+                        )
+                        self._read_installed_adventure(
+                            adventure_id,
+                            revision,
+                            revision_info,
+                        )
+                    except Exception as error:
+                        rollback_error = None
+                        try:
+                            if adventure_replaced:
+                                _write_atomic(
+                                    revision_root / "adventure.json",
+                                    old_adventure_bytes,
+                                )
+                            if manifest_replaced:
+                                _write_atomic(
+                                    revision_root / "manifest.json",
+                                    old_manifest_bytes,
+                                )
+                            if backup_moved and backup_root.exists():
+                                os.replace(backup_root, masters_root)
+                            if metadata_updated:
+                                revision_info.clear()
+                                revision_info.update(old_revision_info)
+                                self._write_registry(registry)
+                        except (OSError, RuntimeError, ValueError) as restore_error:
+                            rollback_error = restore_error
+                        if rollback_error is not None:
+                            raise PreparedAdventureError(
+                                "master_prune_rollback_failed",
+                                "Master-copy clean-up could not be rolled back safely; the revision and backup were preserved.",
+                                adventure_id=adventure_id,
+                                revision=revision,
+                                expected="the original installed revision and registry",
+                                actual=type(rollback_error).__name__,
+                                stage="cleanup_rollback",
+                                retry_possible=False,
+                                next_action="Do not remove the preserved master backup. Restore the revision and registry from the support report.",
+                            ) from error
+                        summary["skipped"] += 1
+                        summary["warnings"].append({
+                            "revision": label,
+                            "code": "revision_update_failed",
+                            "stage": "revision_update",
+                            "error_type": type(error).__name__,
+                        })
+                        continue
+                    finally:
+                        if staging_root.exists():
+                            shutil.rmtree(staging_root, ignore_errors=True)
+
+                    try:
+                        shutil.rmtree(backup_root)
+                    except OSError as error:
+                        summary["skipped"] += 1
+                        summary["warnings"].append({
+                            "revision": label,
+                            "code": "master_backup_cleanup_failed",
+                            "stage": "backup_cleanup",
+                            "error_type": type(error).__name__,
+                        })
+                    else:
+                        summary["revisions_pruned"] += 1
+                        summary["bytes_reclaimed"] += reclaimable_bytes
+            backup_root = self.root / ".master-prune-backups"
+            for path, size in backup_files:
+                try:
+                    path.unlink()
+                except OSError as error:
+                    summary["skipped"] += 1
+                    summary["warnings"].append({
+                        "revision": "master-backup",
+                        "code": "master_backup_cleanup_failed",
+                        "stage": "backup_cleanup",
+                        "error_type": type(error).__name__,
+                    })
+                    continue
+                summary["bytes_reclaimed"] += size
+                parent = path.parent
+                while parent != backup_root and backup_root in parent.parents:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+        if summary["skipped"]:
+            summary["status"] = (
+                "partial" if summary["revisions_pruned"] else "failed"
+            )
+        return summary
 
     def _validate(self, files, adventure, adventure_id, revision):
         _, _, metadata = _validate_metadata(adventure)
@@ -2696,6 +3107,38 @@ class PreparedAdventureStore:
             if review_report["outcome"] == "needs_review":
                 readiness_status = "needs_review"
 
+        source_manifest_sha256 = hashlib.sha256(files["manifest.json"]).hexdigest()
+        installed_files = dict(files)
+        for name in tuple(installed_files):
+            if name.startswith("masters/"):
+                del installed_files[name]
+        installed_adventure = copy.deepcopy(adventure)
+        if "original_masters" in installed_adventure:
+            installed_adventure["original_masters"] = []
+        installed_files["adventure.json"] = json.dumps(
+            installed_adventure,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        installed_manifest = {
+            "package_schema_version": PACKAGE_SCHEMA_VERSION,
+            "files": {
+                name: hashlib.sha256(content).hexdigest()
+                for name, content in sorted(installed_files.items())
+                if name != "manifest.json"
+            },
+        }
+        installed_files["manifest.json"] = json.dumps(
+            installed_manifest,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        installed_manifest_sha256 = hashlib.sha256(
+            installed_files["manifest.json"]
+        ).hexdigest()
+
         self.root.mkdir(parents=True, exist_ok=True)
         with self._locked():
             _validate_shared_assets(
@@ -2793,7 +3236,7 @@ class PreparedAdventureStore:
             )
             file_hashes = {
                 name: hashlib.sha256(content).hexdigest()
-                for name, content in sorted(files.items())
+                for name, content in sorted(installed_files.items())
             }
             orphan_revision = revision_root.exists()
             if orphan_revision:
@@ -2818,7 +3261,7 @@ class PreparedAdventureStore:
             stage_root = self.root / ".staging" / f"{adventure_id}-{revision}-{os.urandom(8).hex()}"
             try:
                 if not orphan_revision:
-                    for name, content in files.items():
+                    for name, content in installed_files.items():
                         destination = stage_root.joinpath(*PurePosixPath(name).parts)
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         with destination.open("xb") as output_file:
@@ -2842,6 +3285,8 @@ class PreparedAdventureStore:
                 revisions[str(revision)] = {
                     "content_sha256": fingerprint,
                     "file_hashes": file_hashes,
+                    "source_manifest_sha256": source_manifest_sha256,
+                    "installed_manifest_sha256": installed_manifest_sha256,
                     "validation_status": readiness_status,
                     "publication_status": publication_status,
                     "imported_at": _now_utc(),
@@ -3314,7 +3759,37 @@ class PreparedAdventureStore:
             for asset_id, usage in asset_usage.items()
         }
 
+    def _registry_file_signature(self):
+        try:
+            info = self.registry_path.stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return object()
+        return (
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_size,
+            getattr(info, "st_ino", None),
+        )
+
     def public_adventures(self):
+        """Return cached spoiler-safe metadata, invalidated by registry changes."""
+        with self._catalog_cache_lock:
+            signature = self._registry_file_signature()
+            if (
+                self._public_adventures_cache is not None
+                and signature == self._public_adventures_cache_signature
+            ):
+                return copy.deepcopy(self._public_adventures_cache)
+            result = self._build_public_adventures()
+            current_signature = self._registry_file_signature()
+            if signature == current_signature:
+                self._public_adventures_cache_signature = current_signature
+                self._public_adventures_cache = copy.deepcopy(result)
+            return result
+
+    def _build_public_adventures(self):
         """Return spoiler-safe metadata for every ready adventure revision."""
         registry = self._read_registry()
         try:

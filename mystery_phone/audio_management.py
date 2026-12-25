@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 if __package__:
     from . import creative_resources
     from . import mobile_interface
+    from . import storage_management
     from . import prepared_fixture
 
 
@@ -78,6 +79,7 @@ if __package__:
 else:
     import creative_resources
     import mobile_interface
+    import storage_management
     import prepared_fixture
 
 
@@ -1544,6 +1546,21 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
                 self.batch_producer.store.shared_asset_resolver = (
                     library.is_revision_available
                 )
+        self.storage_manager = None
+        if (
+            hasattr(engine, "BASE_DIR")
+            and isinstance(self.batch_producer, BatchProducer)
+            and isinstance(
+                self.batch_producer.store,
+                prepared_adventures.PreparedAdventureStore,
+            )
+        ):
+            self.storage_manager = storage_management.StorageManager(
+                Path(engine.BASE_DIR),
+                self.batch_producer.store,
+                self.batch_producer,
+                library,
+            )
         self.lyria_presets = LyriaPresetGenerationManager(
             library,
             options,
@@ -2691,6 +2708,42 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._send_json(200, self._options())
+        if path == "/api/storage/breakdown":
+            manager = self.server.storage_manager
+            if manager is None:
+                return self._send_error(
+                    503,
+                    "Storage & Clean-Up is unavailable in this installation.",
+                    code="storage_management_unavailable",
+                    stage="storage_breakdown",
+                    next_action="Keep existing files untouched and check the Production Office configuration.",
+                )
+            try:
+                return self._send_json(200, manager.breakdown())
+            except storage_management.StorageManagementError as error:
+                LOG.error(
+                    "Storage breakdown failed code=%s error_type=%s.",
+                    error.code,
+                    type(error).__name__,
+                )
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": "storage_breakdown",
+                    "next_action": error.next_action,
+                })
+            except Exception as error:
+                LOG.error(
+                    "Storage breakdown failed stage=storage_walk error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "BooMyers storage could not be measured safely.",
+                    code="storage_breakdown_failed",
+                    stage="storage_walk",
+                    next_action="No clean-up was attempted. Keep all files and refresh after local storage is healthy.",
+                )
         if path in {
             "/api/prepared-adventures/history-ledger",
             "/api/prepared-adventures/showrunner-brief",
@@ -2774,11 +2827,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if path == "/api/batch-production/latest":
             if self.server.batch_producer is None:
                 return self._send_error(503, "Batch production is unavailable.")
+            recent_jobs = self.server.batch_producer.recent_jobs(limit=10)
             return self._send_json(
                 200,
                 {
-                    "job": self.server.batch_producer.latest_job(),
-                    "recent_jobs": self.server.batch_producer.recent_jobs(limit=10),
+                    "job": recent_jobs[0] if recent_jobs else None,
+                    "recent_jobs": recent_jobs,
                 },
             )
         if path == "/api/batch-production/phrase-batches/jobs":
@@ -3292,6 +3346,69 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         path = self._path()
         if self._serve_boomyers_post(path) is not False:
             return
+        if path == "/api/storage/cleanup":
+            manager = self.server.storage_manager
+            if manager is None:
+                return self._send_error(
+                    503,
+                    "Storage & Clean-Up is unavailable in this installation.",
+                    code="storage_management_unavailable",
+                    stage="storage_cleanup",
+                    next_action="Keep existing files untouched and check the Production Office configuration.",
+                )
+            try:
+                body = self._json_body(maximum=2048)
+                if (
+                    not isinstance(body, dict)
+                    or set(body)
+                    != {"action", "expected_reclaimable_bytes"}
+                ):
+                    raise storage_management.StorageManagementError(
+                        "invalid_cleanup_request",
+                        "Choose a supported clean-up action and its confirmed exact size.",
+                        status=400,
+                    )
+                result = manager.cleanup(
+                    body["action"],
+                    body["expected_reclaimable_bytes"],
+                )
+            except storage_management.StorageManagementError as error:
+                LOG.warning(
+                    "Storage cleanup refused or incomplete code=%s error_type=%s.",
+                    error.code,
+                    type(error).__name__,
+                )
+                return self._send_json(error.status, {
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": "storage_cleanup",
+                    "next_action": error.next_action,
+                })
+            except (OSError, RuntimeError, TypeError, ValueError) as error:
+                LOG.error(
+                    "Storage cleanup failed stage=storage_cleanup error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Storage clean-up stopped before it could verify the result.",
+                    code="storage_cleanup_failed",
+                    stage="storage_cleanup",
+                    next_action="Keep remaining files untouched and refresh the storage breakdown before retrying.",
+                )
+            except Exception as error:
+                LOG.error(
+                    "Storage cleanup failed stage=storage_cleanup error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "Storage clean-up stopped before it could verify the result.",
+                    code="storage_cleanup_failed",
+                    stage="storage_cleanup",
+                    next_action="Keep remaining files untouched and refresh the storage breakdown before retrying.",
+                )
+            return self._send_json(200, result)
         if path == "/api/audio-library/generate-presets":
             return self._send_json(410, {
                 "error": (
