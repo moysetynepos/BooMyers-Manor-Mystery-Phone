@@ -235,6 +235,131 @@ class StorageManagementTests(unittest.TestCase):
             if item["id"] == category_id
         )
 
+    def test_import_cleanup_removes_only_its_package_and_unprotected_caches(self):
+        package = self._package("cleanup", "storage-import-cleanup")
+        self.store.import_packages([package])
+        playable_path, master_path = self._add_installed_master(
+            "storage-import-cleanup",
+            b"installed original master",
+        )
+        playable_before = playable_path.read_bytes()
+        master_before = master_path.read_bytes()
+        ledger_path = self.store.history_ledger_path
+        ledger_before = ledger_path.read_bytes()
+        archive_file = (
+            self.root
+            / "audio_library"
+            / "recordings"
+            / "kept-sound-archive.wav"
+        )
+        archive_file.parent.mkdir(parents=True)
+        archive_file.write_bytes(b"sound archive recording")
+
+        shared_key = "c" * 64
+        target_only_key = "d" * 64
+
+        def plan_for(*cache_keys):
+            return {
+                "speech_cache": {
+                    f"stage:1\0{index}": {
+                        "key_sha256": key,
+                        "master_sha256": "e" * 64,
+                        "telephone_sha256": "f" * 64,
+                    }
+                    for index, key in enumerate(cache_keys)
+                },
+                "music_cache_by_cue": {},
+                "reusable": {},
+                "tts_models": {},
+                "script": {},
+                "music": [],
+                "multi_speaker_groups": {},
+            }
+
+        target_id = "1" * 32
+        other_id = "2" * 32
+        target = self._save_story_plan(
+            target_id,
+            "completed",
+            plan_for(shared_key, target_only_key),
+            paths={"import_status": "ready"},
+        )
+        target["status"] = "completed"
+        self.producer._save_job(target)
+        other = self._save_story_plan(
+            other_id,
+            "paused",
+            plan_for(shared_key),
+        )
+        other["status"] = "paused"
+        self.producer._save_job(other)
+
+        for key in (shared_key, target_only_key):
+            for suffix in (".json", ".master.wav", ".telephone.wav"):
+                (
+                    self.producer.speech_cache_root
+                    / f"{key}{suffix}"
+                ).write_bytes(f"{key}{suffix}".encode("ascii"))
+        package_path = self.producer.packages_root / f"{target_id}.zip"
+        shutil.copyfile(package, package_path)
+        cache_files = {
+            path.name: path.read_bytes()
+            for path in self.producer.speech_cache_root.iterdir()
+        }
+
+        cleanup = self.manager.cleanup_imported_story_job(target_id)
+
+        self.assertTrue(cleanup["attempted"])
+        self.assertTrue(cleanup["zip_deleted"])
+        self.assertFalse(cleanup["caches_cleaned"])
+        self.assertGreater(cleanup["bytes_freed"], 0)
+        self.assertIn("another active or paused job", cleanup["deferred_reason"])
+        self.assertFalse(package_path.exists())
+        for suffix in (".json", ".master.wav", ".telephone.wav"):
+            self.assertTrue(
+                (
+                    self.producer.speech_cache_root
+                    / f"{shared_key}{suffix}"
+                ).is_file()
+            )
+            self.assertFalse(
+                (
+                    self.producer.speech_cache_root
+                    / f"{target_only_key}{suffix}"
+                ).exists()
+            )
+        self.assertEqual(playable_path.read_bytes(), playable_before)
+        self.assertEqual(master_path.read_bytes(), master_before)
+        self.assertEqual(archive_file.read_bytes(), b"sound archive recording")
+        self.assertEqual(ledger_path.read_bytes(), ledger_before)
+        self.assertTrue(all(
+            self.producer.speech_cache_root.joinpath(name).read_bytes() == content
+            for name, content in cache_files.items()
+            if name.startswith(shared_key)
+        ))
+
+    def test_import_cleanup_defers_when_install_status_is_not_ready(self):
+        package = self._package("cleanup-not-ready", "storage-not-ready")
+        self.store.import_packages([package])
+        job_id = "3" * 32
+        job = self._save_story_plan(
+            job_id,
+            "completed",
+            paths={"import_status": "revision_conflict"},
+        )
+        job["status"] = "completed"
+        self.producer._save_job(job)
+        package_path = self.producer.packages_root / f"{job_id}.zip"
+        shutil.copyfile(package, package_path)
+
+        cleanup = self.manager.cleanup_imported_story_job(job_id)
+
+        self.assertTrue(cleanup["attempted"])
+        self.assertFalse(cleanup["zip_deleted"])
+        self.assertFalse(cleanup["caches_cleaned"])
+        self.assertTrue(package_path.is_file())
+        self.assertIn("not confirmed", cleanup["deferred_reason"])
+
     def test_breakdown_classifies_files_and_warns_at_backup_thresholds(self):
         package = self._package("installed.zip", "storage-installed")
         installed_result = self.store.import_packages([package])[0]

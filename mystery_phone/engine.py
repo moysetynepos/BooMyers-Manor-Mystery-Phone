@@ -83,6 +83,7 @@ EASTER_EGG_THINKING_LEVEL = "high"
 EASTER_EGG_REQUEST_TIMEOUT_SECONDS = 30
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
+SUPPORTED_TTS_MODELS = frozenset({TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL})
 LOGGER = logging.getLogger(__name__)
 GAMEPLAY_STATE_LOCK = threading.RLock()
 MOBILE_ACTION_CONTEXT = threading.local()
@@ -4958,6 +4959,8 @@ def save_state(state):
             _prepared_store().mark_played(
                 state.get("prepared_adventure_id"),
                 state.get("prepared_revision"),
+                outcome=state.get("terminal_outcome"),
+                session_id=state.get("case_id"),
             )
         except prepared_adventures.PreparedAdventureError as error:
             LOGGER.error(
@@ -6909,6 +6912,8 @@ def validate_case_data(
                 or set(entry) not in (
                     {"speaker", "direction"},
                     {"speaker", "direction", "voice_effect"},
+                    {"speaker", "direction", "tts_model"},
+                    {"speaker", "direction", "voice_effect", "tts_model"},
                 )
                 or not _profile_string(entry.get("speaker"), 120)
                 or not _profile_string(entry.get("direction"), 2000)
@@ -6918,6 +6923,13 @@ def validate_case_data(
                         not isinstance(entry.get("voice_effect"), str)
                         or entry["voice_effect"]
                         not in {"none", "tannoy", "intercom", "radio"}
+                    )
+                )
+                or (
+                    "tts_model" in entry
+                    and (
+                        not isinstance(entry.get("tts_model"), str)
+                        or entry["tts_model"] not in SUPPORTED_TTS_MODELS
                     )
                 )
                 for entry in voice_directions
@@ -9942,6 +9954,21 @@ def _start_prepared_selection(
     except prepared_adventures.PreparedAdventureError as error:
         _write_prepared_failure_report(error, state)
         raise
+    try:
+        _prepared_store().mark_started(
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            state.get("started_at"),
+            state.get("case_id"),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        LOGGER.error(
+            "Prepared adventure started but its permanent play count could not be updated "
+            "adventure_id=%s revision=%s error_type=%s.",
+            state.get("prepared_adventure_id"),
+            state.get("prepared_revision"),
+            type(error).__name__,
+        )
     return True
 
 

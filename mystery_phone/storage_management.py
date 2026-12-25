@@ -517,6 +517,7 @@ class StorageManager:
         tts_models = plan.get("tts_models", {})
         scripts = plan.get("script")
         music = plan.get("music")
+        multi_speaker_groups = plan.get("multi_speaker_groups", {})
         if (
             not isinstance(speech_cache, dict)
             or not isinstance(music_cache_by_cue, dict)
@@ -524,6 +525,7 @@ class StorageManager:
             or not isinstance(tts_models, dict)
             or not isinstance(scripts, dict)
             or not isinstance(music, list)
+            or not isinstance(multi_speaker_groups, dict)
         ):
             raise ValueError("story plan cache references are incomplete")
 
@@ -620,6 +622,56 @@ class StorageManager:
                     turn["text"],
                     turn["voice_id"],
                     direction,
+                    None,
+                )
+
+        for event_id, groups in multi_speaker_groups.items():
+            turns = scripts.get(event_id)
+            if not isinstance(event_id, str) or not isinstance(turns, list) or not isinstance(groups, list):
+                raise ValueError("story multi-speaker cache references are invalid")
+            for group in groups:
+                indices = group.get("turn_indices") if isinstance(group, dict) else None
+                model = group.get("model") if isinstance(group, dict) else None
+                cache_key = group.get("cache_key_sha256") if isinstance(group, dict) else None
+                speaker_voices = group.get("speaker_voices") if isinstance(group, dict) else None
+                if (
+                    not isinstance(indices, list)
+                    or len(indices) < 2
+                    or any(type(index) is not int or not 0 <= index < len(turns) for index in indices)
+                    or indices != list(range(indices[0], indices[0] + len(indices)))
+                    or not isinstance(model, str)
+                    or not isinstance(cache_key, str)
+                    or not SHA256_PATTERN.fullmatch(cache_key)
+                    or not isinstance(speaker_voices, dict)
+                    or len(speaker_voices) != 2
+                    or any(not isinstance(key, str) or not isinstance(value, str) for key, value in speaker_voices.items())
+                ):
+                    raise ValueError("story multi-speaker cache references are invalid")
+                speech_keys.add(cache_key)
+                reference = group.get("speech_cache")
+                if reference is not None:
+                    if (
+                        not isinstance(reference, dict)
+                        or reference.get("key_sha256") != cache_key
+                        or not all(
+                            isinstance(reference.get(field), str)
+                            and SHA256_PATTERN.fullmatch(reference[field])
+                            for field in ("master_sha256", "telephone_sha256")
+                        )
+                    ):
+                        raise ValueError("story multi-speaker speech cache reference is invalid")
+                grouped_turns = [turns[index] for index in indices]
+                if any(not isinstance(turn, dict) for turn in grouped_turns):
+                    raise ValueError("story multi-speaker turns are invalid")
+                add_generated_cache_keys(
+                    (
+                        f"speech-batch:{event_id}:"
+                        f"{indices[0]}-{indices[-1]}"
+                    ),
+                    model,
+                    " ".join(turn["text"] for turn in grouped_turns),
+                    batch_producer._canonical_json(speaker_voices),
+                    "",
                     None,
                 )
 
@@ -1626,6 +1678,182 @@ class StorageManager:
                 ):
                     candidates.append((path, size))
             return candidates
+
+    def cleanup_imported_story_job(self, job_id):
+        result = {
+            "attempted": True,
+            "zip_deleted": False,
+            "caches_cleaned": False,
+            "bytes_freed": 0,
+            "deferred_reason": None,
+        }
+        if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
+            result["deferred_reason"] = "The saved job identifier could not be verified."
+            return result
+        with self._operation_lock:
+            with ExitStack() as stack:
+                for lock in self._producer_locks():
+                    stack.enter_context(lock)
+                worker = getattr(self.producer, "_worker", None)
+                if worker is not None and worker.is_alive():
+                    result["deferred_reason"] = (
+                        "Temporary files were kept while production is running."
+                    )
+                    return result
+                try:
+                    records = self._snapshot_jobs()
+                except StorageManagementError:
+                    result["deferred_reason"] = (
+                        "Saved job details could not be verified; temporary files were kept."
+                    )
+                    return result
+                target = next(
+                    (
+                        record for record in records
+                        if record["kind"] == "story"
+                        and record["job_id"] == job_id
+                    ),
+                    None,
+                )
+                if target is None:
+                    result["deferred_reason"] = (
+                        "The completed production job could not be verified."
+                    )
+                    return result
+                job = target["job"]
+                paths = job.get("paths", {})
+                if (
+                    target["protected"]
+                    or job.get("status") != "completed"
+                    or not isinstance(paths, dict)
+                    or paths.get("import_status") not in {
+                        "ready",
+                        "already_available",
+                        "published",
+                    }
+                ):
+                    result["deferred_reason"] = (
+                        "The package is not confirmed as safely installed; temporary files were kept."
+                    )
+                    return result
+
+                try:
+                    files = self._walk_files()
+                    files_by_relative = {
+                        relative.as_posix(): path
+                        for path, relative, _size in files
+                    }
+                    own_cache_paths = self._story_cache_files(
+                        target,
+                        files_by_relative,
+                    )
+                    protected_cache_paths = self._protected_cache_files(
+                        records,
+                        files,
+                    )
+                except (StorageManagementError, OSError, ValueError, TypeError):
+                    own_cache_paths = set()
+                    protected_cache_paths = set()
+                    result["deferred_reason"] = (
+                        "Some build caches could not be checked against saved jobs."
+                    )
+                    cache_scan_failed = True
+                else:
+                    cache_scan_failed = False
+
+                cache_root = (self.root / "batch_production").resolve()
+                eligible_cache_paths = set()
+                if not cache_scan_failed:
+                    for path in own_cache_paths:
+                        try:
+                            relative = path.relative_to(cache_root)
+                        except ValueError:
+                            continue
+                        if (
+                            len(relative.parts) >= 2
+                            and relative.parts[0] in FINISHED_CACHE_ROOTS
+                            and path not in protected_cache_paths
+                            and path in files_by_relative.values()
+                        ):
+                            eligible_cache_paths.add(path)
+
+                removed_cache_paths = set()
+                for path in eligible_cache_paths:
+                    signature = self._regular_file_signature(path)
+                    if signature is None:
+                        result["deferred_reason"] = (
+                            "A build cache changed during clean-up and was left in place."
+                        )
+                        continue
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        result["deferred_reason"] = (
+                            "Some build caches could not be removed."
+                        )
+                        continue
+                    result["bytes_freed"] += signature[0]
+                    removed_cache_paths.add(path)
+
+                protected_owned = own_cache_paths & protected_cache_paths
+                if (
+                    protected_owned
+                    and result["deferred_reason"] is None
+                ):
+                    result["deferred_reason"] = (
+                        "Some build caches are still referenced by another active or paused job."
+                    )
+                if not cache_scan_failed:
+                    result["caches_cleaned"] = not (
+                        protected_owned
+                        or eligible_cache_paths - removed_cache_paths
+                    )
+
+                package_path = self.producer.packages_root / f"{job_id}.zip"
+                try:
+                    package_relative = package_path.relative_to(
+                        self.root / "batch_production"
+                    )
+                    package_signature = self._regular_file_signature(package_path)
+                except ValueError:
+                    package_signature = None
+                    package_relative = None
+                if (
+                    package_relative
+                    != Path("packages") / f"{job_id}.zip"
+                    or package_signature is None
+                ):
+                    if result["deferred_reason"] is None:
+                        result["deferred_reason"] = (
+                            "The saved package could not be safely verified for clean-up."
+                        )
+                    return result
+                preserve_report = getattr(
+                    self.producer,
+                    "preserve_production_review_report",
+                    None,
+                )
+                if callable(preserve_report) and not preserve_report(job_id):
+                    result["deferred_reason"] = (
+                        "The review report could not be preserved, so the package ZIP was kept."
+                    )
+                    return result
+                try:
+                    package_path.unlink()
+                except OSError:
+                    if result["deferred_reason"] is None:
+                        result["deferred_reason"] = (
+                            "The package ZIP could not be removed."
+                        )
+                    return result
+                result["zip_deleted"] = True
+                result["bytes_freed"] += package_signature[0]
+                if result["deferred_reason"] is None:
+                    result["caches_cleaned"] = True
+                self.producer._invalidate_job_list_cache()
+                return result
 
     def _cleanup_finished_caches(self, expected_bytes):
         records = self._snapshot_jobs()

@@ -772,9 +772,37 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         self.assertNotIn("twist", entry["story_dna"])
         self.assertTrue(entry["story_dna"]["twist_hidden"])
 
-        self.store.mark_played("history-lifecycle", 1)
+        self.store.mark_started(
+            "history-lifecycle",
+            1,
+            "2026-12-01T12:00:00+00:00",
+            "a" * 32,
+        )
+        self.store.mark_started(
+            "history-lifecycle",
+            1,
+            "2026-12-01T12:00:01+00:00",
+            "a" * 32,
+        )
+        self.store.mark_played(
+            "history-lifecycle",
+            1,
+            outcome="success",
+            session_id="a" * 32,
+        )
+        self.store.mark_played(
+            "history-lifecycle",
+            1,
+            outcome="success",
+            session_id="a" * 32,
+        )
         played = self.store.history_ledger()[0]
         self.assertIsNotNone(played["played_at"])
+        self.assertEqual(played["play_count"], 1)
+        self.assertEqual(played["completed_count"], 1)
+        self.assertEqual(played["last_outcome"], "success")
+        self.assertEqual(played["rating"], None)
+        self.assertEqual(played["player_note"], None)
         brief = self.store.showrunner_brief()
         self.assertIn("The second message was sent earlier.", brief)
         self.assertNotIn("2846", brief)
@@ -839,6 +867,61 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
         self.assertEqual(ledger["dismissed_entries"], [])
 
+    def test_legacy_history_entry_migrates_and_feedback_survives_reimport(self):
+        package = self.package(
+            "legacy-history-entry.zip",
+            adventure_id="legacy-history-entry",
+        )
+        self.store.import_packages([package])
+        ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
+        legacy_fields = {
+            "adventure_id",
+            "revision",
+            "title",
+            "theme_id",
+            "difficulty",
+            "imported_at",
+            "played_at",
+            "removed_from_library",
+            "removed_at",
+            "voices",
+            "puzzle_mechanic_ids",
+            "puzzle_families",
+            "listening_stages",
+            "keypad_word_stages",
+            "codes_used",
+            "story_dna",
+        }
+        ledger["entries"]["legacy-history-entry"] = {
+            key: value
+            for key, value in ledger["entries"]["legacy-history-entry"].items()
+            if key in legacy_fields
+        }
+        self.store.history_ledger_path.write_text(
+            json.dumps(ledger),
+            encoding="utf-8",
+        )
+
+        migrated = self.store.history_ledger()[0]
+        self.assertGreater(migrated["stage_count"], 0)
+        self.assertIn("puzzle_styles", migrated)
+        self.assertEqual(migrated["rating"], None)
+        self.assertEqual(migrated["player_note"], None)
+
+        ledger = json.loads(self.store.history_ledger_path.read_text("utf-8"))
+        ledger["entries"]["legacy-history-entry"]["rating"] = 5
+        ledger["entries"]["legacy-history-entry"]["player_note"] = "A useful note."
+        self.store.history_ledger_path.write_text(
+            json.dumps(ledger),
+            encoding="utf-8",
+        )
+        imported = self.store.import_packages([package])[0]
+
+        self.assertEqual(imported["import_operation_status"], "already_available")
+        retained = self.store.history_ledger()[0]
+        self.assertEqual(retained["rating"], 5)
+        self.assertEqual(retained["player_note"], "A useful note.")
+
     def test_play_completion_survives_history_ledger_write_failure(self):
         package = self.package(
             "history-ledger-write-failure.zip",
@@ -848,10 +931,15 @@ class PreparedAdventurePackageTests(unittest.TestCase):
 
         with patch.object(
             self.store,
-            "_set_history_played_unlocked",
+            "_set_history_completed_unlocked",
             side_effect=OSError("simulated local ledger failure"),
         ):
-            self.store.mark_played("history-ledger-write-failure", 1)
+            self.store.mark_played(
+                "history-ledger-write-failure",
+                1,
+                outcome="failure",
+                session_id="b" * 32,
+            )
 
         registry = self.store._read_registry()
         self.assertIsNotNone(

@@ -82,6 +82,177 @@ def _story(
 
 
 class HistoryLedgerHelperTests(unittest.TestCase):
+    def test_extracts_flash_models_and_operator_exclusions_from_all_sources(self):
+        story = _story("model-history-story")
+        story["characters"][1]["tts_model"] = "gemini-3.8-flash-lite-tts"
+        story["case"]["character_voice_directions"] = [{
+            "speaker": "Mara Vale",
+            "tts_model": "gemini-3.8-flash-tts",
+            "voice_effect": "intercom",
+        }]
+        script = {
+            "events": {
+                "stage:1": [
+                    {
+                        "speaker_id": "caller",
+                        "tts_model": "gemini-3.8-flash-lite-tts",
+                        "voice_effect": "radio",
+                        "text": "A first turn.",
+                        "multi_speaker_batch": True,
+                        "multi_speaker_batch_id": "scene-one",
+                    },
+                    {
+                        "speaker_id": "caller",
+                        "text": "The direction model wins.",
+                    },
+                    {
+                        "speaker_id": "operator",
+                        "role": "operator",
+                        "voice_id": "Kore",
+                        "tts_model": "gemini-3.8-flash-lite-tts",
+                        "text": "Operator audio is model-tracked, not cast.",
+                    },
+                ]
+            }
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            audio_script=script,
+            production_metadata={"multi_speaker_diagnostics": [{}]},
+        )
+
+        self.assertEqual(
+            set(entry["tts_models_used"]),
+            {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"},
+        )
+        self.assertEqual(entry["tts_model_mix"]["flash_turns"], 1)
+        self.assertEqual(entry["tts_model_mix"]["flash_lite_turns"], 2)
+        self.assertEqual(entry["tts_model_mix"]["two_speaker_batched_calls"], 1)
+        self.assertEqual(entry["speaking_cast_count"], 1)
+        self.assertEqual(entry["voices_used"], ["Achernar"])
+        self.assertTrue(all(
+            row["voice_id"] != "Kore" and "character_name" not in row
+            for row in entry["voice_cast_profile"]
+        ))
+
+    def test_extracts_voice_and_model_mix_from_production_metadata(self):
+        story = _story("production-metadata-history")
+        production = {
+            "provider_models": {
+                "gemini-3.8-flash-tts": "gemini-3.8-flash-tts",
+                "gemini-3.8-flash-lite-tts":
+                    "gemini-3.8-flash-lite-tts",
+            },
+            "voice_cast_profile": [
+                {
+                    "voice_id": "Achird",
+                    "voice_effect": "radio",
+                    "tts_model": "gemini-3.8-flash-lite-tts",
+                },
+                {
+                    "voice_id": "Kore",
+                    "voice_effect": "none",
+                    "tts_model": "gemini-3.8-flash-tts",
+                },
+            ],
+            "speaking_cast_count": 2,
+            "tts_model_mix": {
+                "flash_turns": 5,
+                "flash_lite_turns": 3,
+                "flash_roles": 1,
+                "flash_lite_roles": 1,
+                "two_speaker_batched_calls": 2,
+            },
+            "multi_speaker_diagnostics": [
+                {
+                    "model": "gemini-3.8-flash-lite-tts",
+                    "speakers": [
+                        {
+                            "speaker_id": "caller",
+                            "voice_id": "Achird",
+                            "voice_effect": "radio",
+                        },
+                        {
+                            "speaker_id": "witness",
+                            "voice_id": "Orus",
+                            "voice_effect": "telephone",
+                        },
+                    ],
+                }
+            ],
+        }
+
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            production_metadata=production,
+        )
+
+        self.assertEqual(
+            set(entry["tts_models_used"]),
+            {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"},
+        )
+        self.assertEqual(entry["tts_model_mix"]["flash_turns"], 5)
+        self.assertEqual(entry["tts_model_mix"]["flash_lite_turns"], 3)
+        self.assertEqual(entry["tts_model_mix"]["two_speaker_batched_calls"], 2)
+        self.assertEqual(entry["speaking_cast_count"], 2)
+        self.assertEqual(
+            {row["voice_id"] for row in entry["voice_cast_profile"]},
+            {"Achernar", "Achird", "Orus"},
+        )
+        self.assertNotIn("Kore", entry["voices_used"])
+
+    def test_rollups_include_complete_rosters_and_guarded_code_counts(self):
+        story = _story(
+            "rollup-story",
+            families=tuple(range(1, 12)),
+            mechanics=(
+                "keypad_word", "listening_recall", "witness_contradiction",
+                "alibi_timeline", "spatial_reasoning", "object_relation_match",
+                "number_conversion", "cross_stage_deduction", "theme_special",
+                "survival_logic", "folklore_mystery_lore",
+            ),
+            codes=tuple(f"{index:04d}" for index in range(1, 12)),
+        )
+        for stage in story["case"]["stages"]:
+            stage["puzzle_style"] = history_ledger.PUZZLE_STYLES[
+                (stage["stage"] - 1) % len(history_ledger.PUZZLE_STYLES)
+            ]
+        entry = history_ledger.entry_from_adventure(
+            story,
+            "2026-11-30T00:00:00+00:00",
+            played_at="2026-11-30T00:00:00+00:00",
+        )
+        entry["play_count"] = 2
+        entry["completed_count"] = 1
+
+        summary = history_ledger.history_summary(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+        brief = history_ledger.build_showrunner_brief(
+            [entry],
+            theme_profiles=creative_resources.THEME_PROFILES,
+            now=NOW,
+        )
+
+        self.assertEqual(len(summary["voice_coverage"]["voices"]), 29)
+        self.assertTrue(summary["voice_coverage"]["untouched_voices"])
+        self.assertEqual(len(summary["theme_coverage"]["themes"]), 19)
+        self.assertTrue(summary["theme_coverage"]["untouched_active_themes"])
+        self.assertEqual(len(summary["puzzle_coverage"]["families"]), 11)
+        self.assertEqual(len(summary["puzzle_coverage"]["styles"]), 9)
+        self.assertEqual(
+            summary["puzzle_coverage"]["guarded_unique_code_count"],
+            11,
+        )
+        self.assertNotIn("0001", json.dumps(summary))
+        self.assertNotIn("0001", brief)
+        self.assertIn("least-used puzzle families", brief.lower())
+
     def test_extracts_voice_effect_pairings_families_codes_and_redaction(self):
         story = _story(
             "extract-story",

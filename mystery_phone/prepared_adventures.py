@@ -32,6 +32,10 @@ ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 EVENT_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9:_-]{0,95}\Z")
 VOICE_EFFECTS = ("none", "tannoy", "intercom", "radio")
+TTS_MODELS = (
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -709,6 +713,21 @@ def _validate_case(adventure, adventure_id, revision):
     ):
         if (
             isinstance(direction, dict)
+            and "tts_model" in direction
+            and direction["tts_model"] not in TTS_MODELS
+        ):
+            raise PreparedAdventureError(
+                "tts_model_invalid",
+                "A character voice direction uses an unsupported speech model.",
+                field=f"case.character_voice_directions.{index}.tts_model",
+                expected=", ".join(TTS_MODELS),
+                actual="unsupported speech model",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        if (
+            isinstance(direction, dict)
             and "voice_effect" in direction
             and (
                 not isinstance(direction["voice_effect"], str)
@@ -1194,6 +1213,21 @@ def _validate_characters(adventure, adventure_id, revision):
     for index, character in enumerate(characters):
         if (
             isinstance(character, dict)
+            and "tts_model" in character
+            and character["tts_model"] not in TTS_MODELS
+        ):
+            raise PreparedAdventureError(
+                "tts_model_invalid",
+                "A character uses an unsupported speech model.",
+                field=f"characters.{index + 1}.tts_model",
+                expected=", ".join(TTS_MODELS),
+                actual="unsupported speech model",
+                adventure_id=adventure_id,
+                revision=revision,
+                affected_file="adventure.json",
+            )
+        if (
+            isinstance(character, dict)
             and "voice_effect" in character
             and (
                 not isinstance(character["voice_effect"], str)
@@ -1217,7 +1251,7 @@ def _validate_characters(adventure, adventure_id, revision):
             not isinstance(character, dict)
             or set(character) - {
                 "id", "name", "role", "performance_direction", "voice_id",
-                "voice_effect",
+                "voice_effect", "tts_model",
             }
             or not {"id", "name", "role", "performance_direction"}.issubset(character)
             or not isinstance(character.get("id"), str)
@@ -1349,6 +1383,23 @@ def _validate_source_audio_script(files, adventure_id, revision):
                     field=f"{source_name}.events[].{index}.voice_effect",
                     expected="none, tannoy, intercom, or radio",
                     actual="unsupported voice effect",
+                    adventure_id=adventure_id,
+                    revision=revision,
+                    affected_file=source_name,
+                )
+            if (
+                "tts_model" in turn
+                and (
+                    not {"speaker", "text"}.issubset(turn)
+                    or turn["tts_model"] not in TTS_MODELS
+                )
+            ):
+                raise PreparedAdventureError(
+                    "tts_model_invalid",
+                    "A spoken turn uses an unsupported speech model.",
+                    field=f"{source_name}.events[].{index}.tts_model",
+                    expected=", ".join(TTS_MODELS),
+                    actual="unsupported speech model",
                     adventure_id=adventure_id,
                     revision=revision,
                     affected_file=source_name,
@@ -1897,6 +1948,7 @@ class PreparedAdventureStore:
                 retry_possible=False,
                 next_action="Preserve the file and support report; upgrade from a compatible ledger version.",
             )
+        self._history_ledger_requires_upgrade = False
         history = self._history_module()
         required_entry_fields = {
             "adventure_id",
@@ -1916,12 +1968,37 @@ class PreparedAdventureStore:
             "codes_used",
             "story_dna",
         }
+        optional_entry_fields = {
+            "stage_count",
+            "length_category",
+            "estimated_duration_minutes",
+            "play_count",
+            "completed_count",
+            "last_played_at",
+            "last_outcome",
+            "last_play_session_id",
+            "last_completed_session_id",
+            "voices_used",
+            "voice_cast_profile",
+            "tts_models_used",
+            "tts_model_mix",
+            "voice_effects_used",
+            "speaking_cast_count",
+            "uses_underscore_music",
+            "has_custom_operator_opening",
+            "puzzle_styles",
+            "code_hashes",
+            "rating",
+            "player_note",
+        }
+        allowed_entry_fields = required_entry_fields | optional_entry_fields
         for adventure_id, entry in ledger["entries"].items():
             if (
                 not isinstance(adventure_id, str)
                 or not ID_PATTERN.fullmatch(adventure_id)
                 or not isinstance(entry, dict)
-                or set(entry) != required_entry_fields
+                or not required_entry_fields.issubset(entry)
+                or not set(entry).issubset(allowed_entry_fields)
                 or entry.get("adventure_id") != adventure_id
                 or type(entry.get("revision")) is not int
                 or entry["revision"] < 1
@@ -1988,6 +2065,166 @@ class PreparedAdventureStore:
                     affected_file=self.history_ledger_path.name,
                     expected="typed, spoiler-safe ordinary adventure entries",
                     actual="invalid entry metadata",
+                    stage="history_ledger",
+                    retry_possible=False,
+                    next_action="Preserve the ledger and support report; restore valid metadata from a backup.",
+                )
+            legacy_fields = optional_entry_fields - set(entry)
+            if legacy_fields:
+                self._history_ledger_requires_upgrade = True
+            defaults = {
+                "stage_count": 0,
+                "length_category": "",
+                "estimated_duration_minutes": None,
+                "play_count": 1 if entry.get("played_at") else 0,
+                "completed_count": 1 if entry.get("played_at") else 0,
+                "last_played_at": entry.get("played_at"),
+                "last_outcome": None,
+                "last_play_session_id": None,
+                "last_completed_session_id": None,
+                "voices_used": sorted({
+                    voice["voice_id"]
+                    for voice in entry["voices"]
+                    if isinstance(voice, dict)
+                    and isinstance(voice.get("voice_id"), str)
+                }),
+                "voice_cast_profile": [
+                    {
+                        "voice_id": voice["voice_id"],
+                        "voice_effect": effect,
+                        "tts_model": "gemini-3.8-flash-tts",
+                    }
+                    for voice in entry["voices"]
+                    if isinstance(voice, dict)
+                    for effect in voice.get("voice_effects", [])
+                ],
+                "tts_models_used": [],
+                "tts_model_mix": {
+                    "flash_turns": 0,
+                    "flash_lite_turns": 0,
+                    "flash_roles": 0,
+                    "flash_lite_roles": 0,
+                    "two_speaker_batched_calls": 0,
+                },
+                "voice_effects_used": sorted({
+                    effect
+                    for voice in entry["voices"]
+                    if isinstance(voice, dict)
+                    for effect in voice.get("voice_effects", [])
+                    if effect != "none"
+                }),
+                "speaking_cast_count": len(entry["voices"]),
+                "uses_underscore_music": False,
+                "has_custom_operator_opening": False,
+                "puzzle_styles": [],
+                "code_hashes": sorted({
+                    hashlib.sha256(
+                        ("boo-history-code:" + code).encode("ascii")
+                    ).hexdigest()
+                    for code in entry["codes_used"]
+                    if isinstance(code, str)
+                }),
+                "rating": None,
+                "player_note": None,
+            }
+            for field in legacy_fields:
+                entry[field] = defaults[field]
+            model_mix = entry.get("tts_model_mix")
+            if (
+                type(entry.get("stage_count")) is not int
+                or entry["stage_count"] < 0
+                or not isinstance(entry.get("length_category"), str)
+                or (
+                    entry.get("estimated_duration_minutes") is not None
+                    and (
+                        type(entry["estimated_duration_minutes"]) is not int
+                        or entry["estimated_duration_minutes"] < 0
+                    )
+                )
+                or any(
+                    type(entry.get(field)) is not int or entry[field] < 0
+                    for field in ("play_count", "completed_count", "speaking_cast_count")
+                )
+                or (
+                    entry.get("last_played_at") is not None
+                    and not isinstance(entry["last_played_at"], str)
+                )
+                or entry.get("last_outcome") not in (None, "success", "failure")
+                or any(
+                    entry.get(field) is not None
+                    and not isinstance(entry[field], str)
+                    for field in (
+                        "last_play_session_id",
+                        "last_completed_session_id",
+                    )
+                )
+                or not isinstance(entry.get("voices_used"), list)
+                or any(
+                    not isinstance(value, str) or not value or value == "Kore"
+                    for value in entry["voices_used"]
+                )
+                or not isinstance(entry.get("voice_cast_profile"), list)
+                or any(
+                    not isinstance(value, dict)
+                    or set(value) != {"voice_id", "voice_effect", "tts_model"}
+                    or not isinstance(value.get("voice_id"), str)
+                    or not value["voice_id"]
+                    or value["voice_id"] == "Kore"
+                    or value.get("voice_effect") not in VOICE_EFFECTS
+                    or value.get("tts_model") not in history.TTS_MODELS
+                    for value in entry["voice_cast_profile"]
+                )
+                or not isinstance(entry.get("tts_models_used"), list)
+                or any(
+                    model not in history.TTS_MODELS
+                    for model in entry["tts_models_used"]
+                )
+                or not isinstance(model_mix, dict)
+                or set(model_mix) != {
+                    "flash_turns",
+                    "flash_lite_turns",
+                    "flash_roles",
+                    "flash_lite_roles",
+                    "two_speaker_batched_calls",
+                }
+                or any(type(value) is not int or value < 0 for value in model_mix.values())
+                or not isinstance(entry.get("voice_effects_used"), list)
+                or any(
+                    effect not in VOICE_EFFECTS or effect == "none"
+                    for effect in entry["voice_effects_used"]
+                )
+                or type(entry.get("uses_underscore_music")) is not bool
+                or type(entry.get("has_custom_operator_opening")) is not bool
+                or not isinstance(entry.get("puzzle_styles"), list)
+                or any(style not in history.PUZZLE_STYLES for style in entry["puzzle_styles"])
+                or not isinstance(entry.get("code_hashes"), list)
+                or any(
+                    not isinstance(value, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value)
+                    for value in entry["code_hashes"]
+                )
+                or (
+                    entry.get("rating") is not None
+                    and (
+                        type(entry["rating"]) is not int
+                        or not 1 <= entry["rating"] <= 5
+                    )
+                )
+                or (
+                    entry.get("player_note") is not None
+                    and (
+                        not isinstance(entry["player_note"], str)
+                        or len(entry["player_note"]) > 240
+                    )
+                )
+            ):
+                raise PreparedAdventureError(
+                    "history_ledger_corrupt",
+                    "The local history ledger contains invalid production or feedback metadata.",
+                    adventure_id=adventure_id,
+                    affected_file=self.history_ledger_path.name,
+                    expected="validated spoiler-free history metrics and bounded feedback",
+                    actual="invalid extended entry metadata",
                     stage="history_ledger",
                     retry_possible=False,
                     next_action="Preserve the ledger and support report; restore valid metadata from a backup.",
@@ -2067,6 +2304,38 @@ class PreparedAdventureStore:
             )
         return _strict_json(content, field=name)
 
+    def _installed_history_production(self, revision_root, manifest):
+        name = "sources/audio-production.json"
+        expected = manifest.get("files", {}).get(name)
+        if not isinstance(expected, str):
+            return None
+        try:
+            content = (revision_root / name).read_bytes()
+        except OSError as error:
+            raise PreparedAdventureError(
+                "history_source_unreadable",
+                "Installed production metadata could not be read for history.",
+                affected_file=name,
+                expected="readable validated production metadata",
+                actual=type(error).__name__,
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Preserve the package and report; restore its validated source file before retrying.",
+            ) from error
+        if not hmac.compare_digest(hashlib.sha256(content).hexdigest(), expected):
+            raise PreparedAdventureError(
+                "history_source_hash_mismatch",
+                "Installed production metadata no longer matches its package manifest.",
+                affected_file=name,
+                expected="registered SHA-256",
+                actual="hash mismatch",
+                stage="history_ledger",
+                retry_possible=False,
+                next_action="Restore the exact validated package source from backup.",
+            )
+        value = _strict_json(content, field=name)
+        return value if isinstance(value, dict) else None
+
     def _ensure_history_ledger_unlocked(self, registry=None):
         history = self._history_module()
         ledger = self._read_history_ledger()
@@ -2076,15 +2345,31 @@ class PreparedAdventureStore:
             (item["adventure_id"], item["revision"])
             for item in ledger["dismissed_entries"]
         }
-        changed = missing_file
+        changed = missing_file or getattr(
+            self,
+            "_history_ledger_requires_upgrade",
+            False,
+        )
         for adventure_id, record in registry["adventures"].items():
             if (
                 not isinstance(record, dict)
                 or record.get("event_kind") != "ordinary"
-                or adventure_id in ledger["entries"]
             ):
                 continue
-            revision = record.get("active_revision")
+            existing = ledger["entries"].get(adventure_id)
+            if existing is not None and (
+                not isinstance(existing, dict)
+                or (
+                    existing.get("stage_count", 0) > 0
+                    and "puzzle_styles" in existing
+                )
+            ):
+                continue
+            revision = (
+                existing.get("revision")
+                if isinstance(existing, dict)
+                else record.get("active_revision")
+            )
             if type(revision) is not int:
                 available_revisions = [
                     int(value)
@@ -2105,13 +2390,39 @@ class PreparedAdventureStore:
             if adventure.get("event_kind") != "ordinary":
                 continue
             audio_script = self._installed_history_script(revision_root, manifest)
+            production_metadata = self._installed_history_production(
+                revision_root,
+                manifest,
+            )
             entry = history.entry_from_adventure(
                 adventure,
                 revision_info.get("imported_at"),
-                record.get("played_at"),
+                (
+                    existing.get("played_at")
+                    if isinstance(existing, dict)
+                    else record.get("played_at")
+                ),
                 audio_script,
+                production_metadata,
             )
             if entry is not None:
+                if isinstance(existing, dict):
+                    for field in (
+                        "imported_at",
+                        "played_at",
+                        "play_count",
+                        "completed_count",
+                        "last_played_at",
+                        "last_outcome",
+                        "last_play_session_id",
+                        "last_completed_session_id",
+                        "rating",
+                        "player_note",
+                        "removed_from_library",
+                        "removed_at",
+                    ):
+                        if field in existing:
+                            entry[field] = existing[field]
                 ledger["entries"][adventure_id] = entry
                 changed = True
         if changed:
@@ -2119,7 +2430,12 @@ class PreparedAdventureStore:
         return ledger
 
     def _record_history_import_unlocked(
-        self, adventure, revision_info, registry_record, audio_script=None
+        self,
+        adventure,
+        revision_info,
+        registry_record,
+        audio_script=None,
+        production_metadata=None,
     ):
         if not isinstance(adventure, dict) or adventure.get("event_kind") != "ordinary":
             return "excluded"
@@ -2155,15 +2471,34 @@ class PreparedAdventureStore:
                 else registry_record.get("played_at")
             ),
             audio_script,
+            production_metadata,
         )
         if entry is None:
             return "excluded"
+        if isinstance(existing, dict):
+            for field in (
+                "play_count",
+                "completed_count",
+                "last_played_at",
+                "last_outcome",
+                "last_play_session_id",
+                "last_completed_session_id",
+                "rating",
+                "player_note",
+            ):
+                if field in existing:
+                    entry[field] = existing[field]
         ledger["entries"][adventure_id] = entry
         self._write_history_ledger(ledger)
         return "recorded"
 
     def _record_history_import_safely(
-        self, adventure, revision_info, registry_record, audio_script=None
+        self,
+        adventure,
+        revision_info,
+        registry_record,
+        audio_script=None,
+        production_metadata=None,
     ):
         try:
             return self._record_history_import_unlocked(
@@ -2171,6 +2506,7 @@ class PreparedAdventureStore:
                 revision_info,
                 registry_record,
                 audio_script,
+                production_metadata,
             ), None
         except (OSError, RuntimeError, ValueError) as error:
             LOGGER.error(
@@ -2186,9 +2522,77 @@ class PreparedAdventureStore:
         registry = self._read_registry()
         ledger = self._ensure_history_ledger_unlocked(registry)
         entry = ledger["entries"].get(adventure_id)
-        if not isinstance(entry, dict):
+        record = registry.get("adventures", {}).get(adventure_id)
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(record, dict)
+            or record.get("event_kind") != "ordinary"
+        ):
             return
         entry["played_at"] = played_at
+        self._write_history_ledger(ledger)
+
+    def mark_started(self, adventure_id, revision, started_at, session_id):
+        if (
+            not isinstance(adventure_id, str)
+            or not ID_PATTERN.fullmatch(adventure_id)
+            or type(revision) is not int
+            or revision < 1
+            or not isinstance(started_at, str)
+            or not isinstance(session_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+        ):
+            return
+        with self._locked():
+            registry = self._read_registry()
+            record = registry.get("adventures", {}).get(adventure_id)
+            if (
+                not isinstance(record, dict)
+                or record.get("event_kind") != "ordinary"
+                or str(revision) not in record.get("revisions", {})
+            ):
+                return
+            ledger = self._ensure_history_ledger_unlocked(registry)
+            entry = ledger["entries"].get(adventure_id)
+            if not isinstance(entry, dict):
+                return
+            if entry.get("last_play_session_id") != session_id:
+                entry["play_count"] += 1
+            entry["last_play_session_id"] = session_id
+            entry["last_played_at"] = started_at
+            self._write_history_ledger(ledger)
+
+    def _set_history_completed_unlocked(
+        self,
+        adventure_id,
+        revision,
+        completed_at,
+        outcome,
+        session_id,
+    ):
+        registry = self._read_registry()
+        record = registry.get("adventures", {}).get(adventure_id)
+        if (
+            not isinstance(record, dict)
+            or record.get("event_kind") != "ordinary"
+        ):
+            return
+        ledger = self._ensure_history_ledger_unlocked(registry)
+        entry = ledger["entries"].get(adventure_id)
+        if not isinstance(entry, dict):
+            return
+        if not isinstance(session_id, str) or not session_id:
+            session_id = f"completed:{revision}:{completed_at}"
+        if entry.get("last_completed_session_id") != session_id:
+            entry["completed_count"] += 1
+        if entry["play_count"] == 0:
+            entry["play_count"] = 1
+        entry["last_completed_session_id"] = session_id
+        entry["last_played_at"] = entry.get("last_played_at") or completed_at
+        entry["last_outcome"] = (
+            outcome if outcome in ("success", "failure") else None
+        )
+        entry["played_at"] = entry.get("played_at") or completed_at
         self._write_history_ledger(ledger)
 
     def history_ledger(self):
@@ -2208,6 +2612,19 @@ class PreparedAdventureStore:
         with self._locked():
             ledger = self._ensure_history_ledger_unlocked()
             return copy.deepcopy(list(ledger["entries"].values()))
+
+    def history_summary(self):
+        history = self._history_module()
+        try:
+            from . import creative_resources
+        except ImportError:
+            import creative_resources
+        with self._locked():
+            ledger = self._ensure_history_ledger_unlocked()
+            return history.history_summary(
+                list(ledger["entries"].values()),
+                theme_profiles=creative_resources.THEME_PROFILES,
+            )
 
     def showrunner_brief(self):
         history = self._history_module()
@@ -3055,6 +3472,14 @@ class PreparedAdventureStore:
                 files["sources/audio_script.json"],
                 field="sources/audio_script.json",
             )
+        history_production = None
+        if "sources/audio-production.json" in files:
+            parsed_production = _strict_json(
+                files["sources/audio-production.json"],
+                field="sources/audio-production.json",
+            )
+            if isinstance(parsed_production, dict):
+                history_production = parsed_production
 
         if validation_status == "incomplete":
             return {
@@ -3188,6 +3613,7 @@ class PreparedAdventureStore:
                                 old_revision,
                                 existing,
                                 history_script,
+                                history_production,
                             )
                         )
                         result = {
@@ -3329,6 +3755,7 @@ class PreparedAdventureStore:
                         revisions[str(revision)],
                         registry["adventures"][adventure_id],
                         history_script,
+                        history_production,
                     )
                 )
             except Exception:
@@ -4068,7 +4495,14 @@ class PreparedAdventureStore:
             "status": "updated",
         }
 
-    def mark_played(self, adventure_id, revision):
+    def mark_played(
+        self,
+        adventure_id,
+        revision,
+        *,
+        outcome=None,
+        session_id=None,
+    ):
         with self._locked():
             registry = self._read_registry()
             record = registry["adventures"].get(adventure_id)
@@ -4089,9 +4523,10 @@ class PreparedAdventureStore:
                 )
             from datetime import datetime, timezone
 
-            record["played_at"] = record.get("played_at") or datetime.now(
-                timezone.utc
-            ).isoformat(timespec="seconds")
+            completed_at = datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            )
+            record["played_at"] = record.get("played_at") or completed_at
             revisions = record.setdefault("played_revisions", [])
             if revision not in revisions:
                 revisions.append(revision)
@@ -4099,13 +4534,17 @@ class PreparedAdventureStore:
             self._write_registry(registry)
             if record.get("event_kind") == "ordinary":
                 try:
-                    self._set_history_played_unlocked(
-                        adventure_id, revision, record["played_at"]
+                    self._set_history_completed_unlocked(
+                        adventure_id,
+                        revision,
+                        completed_at,
+                        outcome,
+                        session_id,
                     )
-                except (OSError, RuntimeError, ValueError) as error:
+                except (OSError, RuntimeError, TypeError, ValueError) as error:
                     LOGGER.error(
                         "Prepared adventure completed but its history ledger "
-                        "play marker could not be updated adventure_id=%s "
+                        "completion counters could not be updated adventure_id=%s "
                         "revision=%s error_type=%s.",
                         adventure_id,
                         revision,

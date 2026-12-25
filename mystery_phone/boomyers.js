@@ -126,6 +126,7 @@
   let batchJob = null;
   let batchRecentJobs = [];
   let batchMode = "offline-assets";
+  let combineTwoSpeakerScenes = true;
   let voiceReuseMode = "mix";
   let batchError = "";
   let batchRestoreError = "";
@@ -786,6 +787,25 @@
         "body-copy",
         "This permanent local ledger contains ordinary adventures only. Removing an entry never deletes installed audio.",
       ));
+      const summary = result.summary || {};
+      const voiceRollup = summary.voice_coverage || {};
+      const themeRollup = summary.theme_coverage || {};
+      const puzzleRollup = summary.puzzle_coverage || {};
+      if (summary.story_scale) {
+        content.append(
+          node("h3", "section-heading", "Permanent Variety Rollup"),
+          node(
+            "p",
+            "body-copy",
+            `Built: ${summary.story_scale.built_count || 0} · Plays: ${summary.story_scale.total_plays || 0} · Completions: ${summary.story_scale.total_completions || 0}`,
+          ),
+          node(
+            "p",
+            "muted-copy",
+            `Untouched voices: ${(voiceRollup.untouched_voices || []).join(", ") || "none"} · Untouched active themes: ${(themeRollup.untouched_active_themes || []).join(", ") || "none"} · Untouched puzzle families: ${(puzzleRollup.untouched_families || []).join(", ") || "none"}`,
+          ),
+        );
+      }
       if (!entries.length) {
         content.append(node("p", "muted-copy", "No ordinary adventure history is recorded."));
       }
@@ -806,17 +826,32 @@
         const familySummary = (entry.puzzle_families || [])
           .map((family) => `Family ${family}`)
           .join(", ") || "None recorded";
+        const modelMix = entry.tts_model_mix || {};
+        const modelSummary = (entry.tts_models_used || [])
+          .map((model) => model.replace("gemini-3.8-", "").replace("-tts", ""))
+          .join(", ") || "unknown";
         const summaryLines = [
+          `Scale: ${entry.stage_count || 0} stages · ${entry.estimated_duration_minutes ?? "unknown"} minutes · ${entry.length_category || "length unknown"}`,
+          `Plays: ${entry.play_count || 0} · completed: ${entry.completed_count || 0} · last outcome: ${entry.last_outcome || "unknown"}`,
+          `Speech models: ${modelSummary} · Flash turns ${modelMix.flash_turns || 0} · Flash-Lite turns ${modelMix.flash_lite_turns || 0} · 2-speaker calls ${modelMix.two_speaker_batched_calls || 0}`,
           `Voices: ${voiceSummary}`,
+          `Voice effects: ${(entry.voice_effects_used || []).join(", ") || "none"}`,
           `Puzzle families: ${familySummary}`,
+          `Puzzle styles: ${(entry.puzzle_styles || []).join(", ") || "None recorded"}`,
           `Listening stages: ${(entry.listening_stages || []).join(", ") || "none"}`,
           `Keypad-word stages: ${(entry.keypad_word_stages || []).join(", ") || "none"}`,
         ];
-        if (typeof storyDna.story_format === "string" && storyDna.story_format) {
-          summaryLines.push(`Format: ${storyDna.story_format}`);
-        }
-        if (typeof storyDna.tone === "string" && storyDna.tone) {
-          summaryLines.push(`Tone: ${storyDna.tone}`);
+        for (const [label, field] of [
+          ["Format", "story_format"],
+          ["Opening hook", "opening_hook"],
+          ["Tone", "tone"],
+          ["Victory flavour", "victory_flavour"],
+          ["Failure flavour", "failure_flavour"],
+          ["Twist", "twist"],
+        ]) {
+          if (typeof storyDna[field] === "string" && storyDna[field]) {
+            summaryLines.push(`${label}: ${storyDna[field]}`);
+          }
         }
         row.append(
           node(
@@ -872,7 +907,7 @@
         );
         content.append(row);
       }
-      const serialized = JSON.stringify({ entries }, null, 2);
+      const serialized = JSON.stringify({ entries, summary }, null, 2);
       const report = node("pre", "report-viewer-text");
       report.textContent = serialized;
       report.tabIndex = 0;
@@ -3844,6 +3879,36 @@
         )]
         : []),
     );
+    const batchingLabel = node("label", "checkbox-row");
+    const batchingToggle = node("input");
+    batchingToggle.type = "checkbox";
+    batchingToggle.checked = pausedJobSelected
+      && typeof batchJob?.combine_two_speaker_scenes === "boolean"
+      ? batchJob.combine_two_speaker_scenes
+      : combineTwoSpeakerScenes;
+    batchingToggle.disabled = pausedJobSelected;
+    batchingToggle.setAttribute(
+        "aria-label",
+        "Combine 2-speaker banter into single calls",
+    );
+    batchingToggle.addEventListener("change", () => {
+        combineTwoSpeakerScenes = batchingToggle.checked;
+        batchPlan = null;
+        batchError = "";
+        renderProduction();
+    });
+    batchingLabel.append(
+        batchingToggle,
+        node("span", "", "Combine 2-speaker banter into single calls"),
+    );
+    panel.append(batchingLabel);
+    if (pausedJobSelected) {
+        panel.append(node(
+          "p",
+          "muted-copy picker-lock-note",
+          "Scene batching is locked to the choice saved with this paused job.",
+        ));
+    }
     panel.append(
       batchJsonPicker(
         "Story file (adventure.json)",
@@ -3912,9 +3977,47 @@
       );
     }
     if (batchPlan) {
+      const speechModels = batchPlan.speech_model_breakdown || {};
+      const flash = speechModels["gemini-3.8-flash-tts"] || {};
+      const flashLite = speechModels["gemini-3.8-flash-lite-tts"] || {};
+      const speechCosts = batchPlan.estimated_cost_usd?.speech_by_model_usd || {};
+      const musicRequests = Object.entries(batchPlan.model_counts || {})
+        .filter(([model]) => model.startsWith("lyria-"))
+        .reduce((total, [, values]) => total + (values.billable || 0), 0);
+      const speechRequests = (flash.billable || 0) + (flashLite.billable || 0);
       panel.append(
         statusRow("Playback events", String(batchPlan.event_count)),
         statusRow("Billable requests", String(batchPlan.request_count)),
+        statusRow(
+          "3.8 Flash",
+          `${flash.planned || 0} planned · ${flash.cached || 0} cached · ${flash.billable || 0} / 100 billable`,
+        ),
+        statusRow(
+          "3.8 Flash-Lite",
+          `${flashLite.planned || 0} planned · ${flashLite.cached || 0} cached · ${flashLite.billable || 0} / 100 billable`,
+        ),
+        statusRow(
+          "Estimated speech cost",
+          `Flash $${Number(speechCosts["gemini-3.8-flash-tts"] || 0).toFixed(4)} · Flash-Lite $${Number(speechCosts["gemini-3.8-flash-lite-tts"] || 0).toFixed(4)}`,
+        ),
+        statusRow("Speech requests", String(speechRequests)),
+        statusRow("Music requests", String(musicRequests)),
+        statusRow(
+          "Combined speech + music",
+          String(speechRequests + musicRequests),
+        ),
+        statusRow(
+          "Two-speaker calls",
+          `${batchPlan.planned_multi_speaker_calls || 0} planned (${batchPlan.multi_speaker_call_count || 0} including cache hits)`,
+        ),
+        statusRow(
+          "Single-speaker calls",
+          String(batchPlan.planned_single_speaker_calls || 0),
+        ),
+        statusRow(
+          "Requests saved by batching",
+          String(batchPlan.requests_saved_by_batching || 0),
+        ),
         statusRow(
           "Reused from cache",
           String(batchPlan.reusable_phrases?.length || 0),
@@ -4224,11 +4327,25 @@
         ));
       }
       if (batchJob.status === "paused") {
+        const modelStatuses = batchJob.tts_model_status || {};
+        for (const [model, label] of [
+          ["gemini-3.8-flash-tts", "3.8 Flash"],
+          ["gemini-3.8-flash-lite-tts", "3.8 Flash-Lite"],
+        ]) {
+          const status = modelStatuses[model];
+          if (status) {
+            panel.append(statusRow(
+              label,
+              `${status.status === "rate_limited" ? "daily limit reached" : "available"} · ${status.remaining_requests || 0} requests remaining`,
+            ));
+          }
+        }
         if (batchJob.stage === "rate_limited") {
           panel.append(node(
             "p",
             "availability-note",
-            "Google AI Studio has reached its current speech-request limit. No automatic retry was made. What to do next: wait until 8:00 AM UK time / midnight Pacific Time, then resume this saved plan. Completed clips remain cached and reuse costs £0.00; starting a fresh plan also reuses matching cached clips.",
+            batchJob.next_action
+              || "One speech model reached its limit. The other model's eligible work and music have finished; no automatic retry was made. Resume this saved plan after the affected model's limit resets.",
           ));
         }
         panel.append(node(
@@ -4266,7 +4383,7 @@
           ),
         );
       }
-      if (batchJob.package_available) {
+      if (batchJob.package_available || batchJob.review_report_endpoint) {
         const reviewReportPath = batchJob.review_report_endpoint
           || `api/batch-production/jobs/${batchJob.job_id}/production-review-report`;
         panel.append(reportActionRow(
@@ -4288,9 +4405,18 @@
           `prepared-adventure-${batchJob.job_id}.zip`,
         ));
       } else if (batchJob.package_cleanup_status === "imported_zip_cleared") {
-        panel.append(statusRow(
-          "Saved package",
-          "Imported successfully; the ZIP has been cleared from storage.",
+        panel.append(node(
+          "p",
+          "availability-note",
+          batchJob.auto_cleanup?.caches_cleaned
+            ? "Installed in Adventure Library (build files cleaned)"
+            : "Installed in Adventure Library; some temporary files were kept for another saved job.",
+        ));
+      } else if (batchJob.import_status === "ready") {
+        panel.append(node(
+          "p",
+          "availability-note",
+          "Installed in Adventure Library.",
         ));
       }
     }
@@ -5987,6 +6113,22 @@
         { method: "POST" },
       );
       rememberBatchJob(response.job);
+      const cleanup = response.job?.auto_cleanup;
+      if (cleanup?.zip_deleted && cleanup?.caches_cleaned) {
+        showCopySuccessToast(
+          `Story imported and ready to play — freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.`,
+        );
+      } else if (cleanup?.deferred_reason) {
+        showCopySuccessToast(
+          "Story imported and ready to play — temporary caches were kept while another job is paused.",
+        );
+      } else if (cleanup?.attempted) {
+        showCopySuccessToast(
+          "Story imported and ready to play — some temporary files could not be removed.",
+        );
+      } else {
+        showCopySuccessToast("Story imported and ready to play.");
+      }
     } catch (error) {
       batchError = formatErrorForDisplay(
         error,
@@ -6052,6 +6194,7 @@
       production.character_tts_model ||= "gemini-3.8-flash-tts";
       production.operator_tts_model ||= "gemini-3.8-flash-tts";
       production.voice_reuse_mode = voiceReuseMode || "mix";
+      production.combine_two_speaker_scenes = combineTwoSpeakerScenes;
       if (batchAudioScriptFile) {
         if (production.audio_script) {
           throw new Error("Provide the authored audio script in one file only.");

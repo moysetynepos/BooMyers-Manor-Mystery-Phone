@@ -152,6 +152,17 @@ class AudioProviderClient:
             self._record_provider_error(error)
             raise
 
+    def synthesize_multi_speaker_speech(self, *args, **kwargs):
+        self._before_send()
+        try:
+            return self.provider.synthesize_multi_speaker_speech(
+                *args,
+                **kwargs,
+            )
+        except ProviderAudioError as error:
+            self._record_provider_error(error)
+            raise
+
     def generate_music(self, *args, **kwargs):
         self._before_send()
         try:
@@ -415,6 +426,19 @@ class MockAudioProvider:
             }]
         })
 
+    def synthesize_multi_speaker_speech(self, turns, speaker_voices, model):
+        text = " ".join(turn["text"] for turn in turns)
+        direction = "\n".join(turn.get("direction", "") for turn in turns)
+        voices = "\0".join(speaker_voices.values())
+        duration = max(1.2, min(30.0, len(text.split()) / 2.5))
+        return _mock_pcm(
+            text,
+            voices,
+            direction,
+            model,
+            duration=duration,
+        )
+
     def generate_music(self, prompt, model, duration_seconds):
         if model not in LYRIA_MODELS:
             raise ProviderAudioError("unsupported_model", "The selected music model is unsupported.")
@@ -493,6 +517,102 @@ class GeminiAudioProvider:
         if not pcm or len(pcm) % 2:
             raise BillingUncertainTimeoutError(
                 "The provider response contained incomplete speech audio.",
+            )
+        return pcm
+
+    def synthesize_multi_speaker_speech(self, turns, speaker_voices, model):
+        if model not in TTS_MODELS:
+            raise ProviderAudioError(
+                "unsupported_model",
+                "The selected speech model is unsupported.",
+            )
+        if (
+            not isinstance(turns, list)
+            or not 2 <= len(turns) <= 6
+            or not isinstance(speaker_voices, dict)
+            or len(speaker_voices) != 2
+        ):
+            raise ProviderAudioError(
+                "invalid_multi_speaker_request",
+                "A multi-speaker speech request needs two speakers and two to six turns.",
+            )
+        if any(
+            not isinstance(speaker_id, str)
+            or not speaker_id
+            or not isinstance(voice, str)
+            or not voice.strip()
+            or len(voice) > 120
+            for speaker_id, voice in speaker_voices.items()
+        ):
+            raise ProviderAudioError(
+                "invalid_multi_speaker_request",
+                "The multi-speaker voice mapping is invalid.",
+            )
+        labels = {
+            speaker_id: f"Speaker{index}"
+            for index, speaker_id in enumerate(speaker_voices, start=1)
+        }
+        parts = []
+        for turn in turns:
+            if (
+                not isinstance(turn, dict)
+                or turn.get("speaker_id") not in labels
+                or not isinstance(turn.get("text"), str)
+                or not turn["text"].strip()
+                or len(turn["text"]) > 4000
+                or not isinstance(turn.get("direction", ""), str)
+                or len(turn.get("direction", ""))
+                > MAX_RENDERED_TTS_DIRECTION_CHARS
+            ):
+                raise ProviderAudioError(
+                    "invalid_multi_speaker_request",
+                    "A multi-speaker dialogue turn is invalid.",
+                )
+            prompt = render_tts_prompt(
+                turn["text"],
+                turn.get("direction", ""),
+            )
+            parts.append({
+                "text": prompt["spoken_text"],
+                "speechMetadata": {
+                    "speaker": labels[turn["speaker_id"]],
+                    "style": prompt["style"],
+                },
+            })
+        speaker_voice_configs = [
+            {
+                "speaker": labels[speaker_id],
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice}
+                },
+            }
+            for speaker_id, voice in speaker_voices.items()
+        ]
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "multiSpeakerVoiceConfig": {
+                        "speakerVoiceConfigs": speaker_voice_configs,
+                    }
+                },
+            },
+        }
+        response = self._post_json(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            payload,
+        )
+        try:
+            pcm = engine._tts_pcm_from_response(response)
+        except Exception:
+            raise BillingUncertainTimeoutError(
+                "The provider response did not contain complete usable multi-speaker audio.",
+                code="incomplete_stream",
+            ) from None
+        if not pcm or len(pcm) % 2:
+            raise BillingUncertainTimeoutError(
+                "The provider response contained incomplete multi-speaker audio.",
             )
         return pcm
 

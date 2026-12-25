@@ -4079,6 +4079,52 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             if job is None:
                 return self._send_error(404, "Batch production job not found.")
+            if job.get("import_status") == "ready":
+                cleanup = {
+                    "attempted": True,
+                    "zip_deleted": False,
+                    "caches_cleaned": False,
+                    "bytes_freed": 0,
+                    "deferred_reason": (
+                        "Automatic clean-up could not verify the protected storage manager."
+                    ),
+                }
+                manager = getattr(self.server, "storage_manager", None)
+                if callable(
+                    getattr(manager, "cleanup_imported_story_job", None)
+                ):
+                    try:
+                        cleanup = manager.cleanup_imported_story_job(job_id)
+                    except (
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        storage_management.StorageManagementError,
+                    ) as error:
+                        logging.getLogger("boomyers_audio_management").warning(
+                            "Post-import clean-up was deferred job_id=%s error_type=%s.",
+                            job_id,
+                            type(error).__name__,
+                        )
+                        cleanup["deferred_reason"] = (
+                            "Automatic clean-up could not safely verify all protected files."
+                        )
+                try:
+                    recorded = self.server.batch_producer.record_auto_cleanup(
+                        job_id,
+                        cleanup,
+                    )
+                except (OSError, TypeError, ValueError) as error:
+                    logging.getLogger("boomyers_audio_management").warning(
+                        "Post-import clean-up result could not be saved job_id=%s error_type=%s.",
+                        job_id,
+                        type(error).__name__,
+                    )
+                    recorded = None
+                if recorded is not None:
+                    job = recorded
+                else:
+                    job["auto_cleanup"] = cleanup
             return self._send_json(200, {"job": job})
         audition_cancel = re.fullmatch(
             r"/api/batch-production/operator-auditions/"
