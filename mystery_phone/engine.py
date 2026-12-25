@@ -61,8 +61,6 @@ else:
 BASE_DIR = os.environ.get("MYSTERY_BASE_DIR", "/config/mystery_phone")
 STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
-CHRISTMAS_PREPARED_FILE = os.path.join(BASE_DIR, "christmas_prepared.json")
-CHRISTMAS_STATUS_FILE = os.path.join(BASE_DIR, "christmas_status.json")
 ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
 MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
 SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
@@ -86,12 +84,9 @@ EASTER_EGG_REQUEST_TIMEOUT_SECONDS = 30
 TTS_PRIMARY_MODEL = "gemini-3.8-flash-tts"
 TTS_FALLBACK_MODEL = "gemini-3.8-flash-lite-tts"
 LOGGER = logging.getLogger(__name__)
-CHRISTMAS_STATUS_LOCK = threading.Lock()
 GAMEPLAY_STATE_LOCK = threading.RLock()
 MOBILE_ACTION_CONTEXT = threading.local()
-CHRISTMAS_READINESS_OPTIONS = {}
 GEMINI_REQUEST_SLOT = threading.BoundedSemaphore(1)
-MAX_CHRISTMAS_PREPARATION_ATTEMPTS = 3
 MAX_HISTORY_ENTRIES = 100
 MAX_NOTIFICATION_RECOVERY_REPLAYS = 1
 DEFAULT_PREPARATION_DEADLINE_SECONDS = 1800
@@ -4529,16 +4524,6 @@ def _render_case_stage(
     write_fallback=True, opening_turns=None, audio_cues=None,
     sound_puzzle_recipe=None, mix_settings=None, mix_diagnostics=None
 ):
-    if state.get("game_mode") == "christmas":
-        prepared = load_christmas_prepared()
-        stage_path = prepared["assets"].get(f"stage_{state['current_stage'] + 1}")
-        if not stage_path:
-            raise RuntimeError("Prepared Christmas stage audio is missing.")
-        copy_audio(stage_path, output_wav)
-        if update_latest and output_wav != OUTPUT_WAV:
-            copy_audio(output_wav, OUTPUT_WAV)
-        return
-
     case = state["case"]
     stage_index = state["current_stage"]
     stage = case["stages"][stage_index]
@@ -4794,69 +4779,8 @@ def _atomic_write_json(path, value):
     os.replace(temporary_path, path)
 
 
-def load_christmas_status():
-    try:
-        with open(CHRISTMAS_STATUS_FILE, "r", encoding="utf-8") as status_file:
-            status = json.load(status_file)
-        if isinstance(status, dict):
-            return status
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        pass
-    return {
-        "status": "not_prepared",
-        "attempts": 0,
-        "updated": _utc_now(),
-        "diagnostic": None,
-        "job_id": None,
-        "rehearsal_status": "idle",
-        "rehearsal_job_id": None,
-        "scheduled_started": False,
-        "call_attempt_active": False,
-        "call_attempt_job_id": None,
-        "call_attempt_rehearsal": False,
-    }
 
 
-def set_christmas_status(
-    status, diagnostic=None, job_id=None, rehearsal_status=None, attempts=None,
-    rehearsal_job_id=None, scheduled_started=None, call_attempt_active=None,
-    call_attempt_job_id=None, call_attempt_rehearsal=None,
-):
-    with CHRISTMAS_STATUS_LOCK:
-        previous = load_christmas_status()
-        updated = {
-            "status": status,
-            "attempts": previous.get("attempts", 0) if attempts is None else attempts,
-            "updated": _utc_now(),
-            "diagnostic": diagnostic,
-            "job_id": job_id if job_id is not None else previous.get("job_id"),
-            "rehearsal_status": (
-                previous.get("rehearsal_status", "idle")
-                if rehearsal_status is None else rehearsal_status
-            ),
-            "rehearsal_job_id": (
-                previous.get("rehearsal_job_id")
-                if rehearsal_job_id is None else rehearsal_job_id
-            ),
-            "scheduled_started": (
-                previous.get("scheduled_started", False)
-                if scheduled_started is None else scheduled_started
-            ),
-            "call_attempt_active": (
-                previous.get("call_attempt_active", False)
-                if call_attempt_active is None else call_attempt_active
-            ),
-            "call_attempt_job_id": (
-                previous.get("call_attempt_job_id")
-                if call_attempt_job_id is None else call_attempt_job_id
-            ),
-            "call_attempt_rehearsal": (
-                previous.get("call_attempt_rehearsal", False)
-                if call_attempt_rehearsal is None else call_attempt_rehearsal
-            ),
-        }
-        _atomic_write_json(CHRISTMAS_STATUS_FILE, updated)
-    return updated
 
 
 def _validate_asterisk_wav(path):
@@ -4872,61 +4796,8 @@ def _validate_asterisk_wav(path):
         return False
 
 
-def load_christmas_prepared():
-    with open(CHRISTMAS_PREPARED_FILE, "r", encoding="utf-8") as prepared_file:
-        prepared = json.load(prepared_file)
-    if not isinstance(prepared, dict) or not re.fullmatch(
-        r"[0-9a-f]{32}", str(prepared.get("id", ""))
-    ):
-        raise RuntimeError("The prepared Christmas case is invalid.")
-    state = prepared.get("state")
-    if (
-        not isinstance(state, dict)
-        or state.get("theme_code") != "11"
-        or state.get("difficulty") != 1
-        or state.get("stage_count") != 5
-    ):
-        raise RuntimeError("The prepared Christmas case is invalid.")
-    validate_case_data(
-        state.get("case"),
-        max_lives=DIFFICULTY_PROFILES[1]["lives"],
-        expected_stage_count=5,
-        require_speaker_dialogue=True,
-        min_dialogue_words=50,
-        max_dialogue_words=80,
-        minimum_distinct_styles=4,
-        difficulty=state["difficulty"],
-        christmas=True,
-    )
-    asset_root = os.path.join(MEDIA_DIR, f"christmas-{prepared['id']}")
-    assets = prepared.get("assets")
-    required_assets = [
-        *(f"stage_{index}" for index in range(1, 6)),
-        *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
-        *(f"recap_{stage}" for stage in range(1, 6)),
-        *(f"wrong_{lives}" for lives in range(1, DIFFICULTY_PROFILES[1]["lives"])),
-        "success",
-        *(f"failure_{stage}" for stage in range(1, 6)),
-        "pause",
-        "directory",
-        "holiday_egg",
-    ]
-    if not isinstance(assets, dict) or not all(
-        isinstance(assets.get(key), str)
-        and os.path.realpath(assets[key])
-        == os.path.realpath(os.path.join(asset_root, f"{key}.wav"))
-        and _validate_asterisk_wav(assets[key])
-        for key in required_assets
-    ):
-        raise RuntimeError("Prepared Christmas audio is missing or invalid.")
-    return prepared
 
 
-def _christmas_asset(state, name):
-    prepared = load_christmas_prepared()
-    if prepared["state"].get("case_id") != state.get("case_id"):
-        raise RuntimeError("Prepared Christmas audio does not match the active case.")
-    return prepared["assets"][name]
 
 
 def _ensure_case_metadata(state):
@@ -5100,11 +4971,8 @@ def save_state(state):
 
 
 def clear_state():
-    state = load_state()
     if os.path.exists(STATE_FILE):
         os.remove(STATE_FILE)
-    if state and state.get("game_mode") == "christmas":
-        set_christmas_status("completed")
 
 
 def _gameplay_recording_path(filename):
@@ -5965,23 +5833,6 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         committed["current_stage_recording_file"] = pending["recording_file"]
     save_state(committed)
     _cleanup_gameplay_transition_audio(committed)
-    if (
-        committed.get("private_rehearsal") is True
-        and committed.get("terminal_outcome") in {"success", "failure"}
-        and committed.get("terminal_reason") != "abandoned"
-    ):
-        try:
-            _prepared_store().mark_christmas_rehearsed(
-                committed.get("prepared_adventure_id"),
-                committed.get("prepared_revision"),
-            )
-        except prepared_adventures.PreparedAdventureError as error:
-            LOGGER.error(
-                "Completed private rehearsal could not be recorded "
-                "category=%s; gameplay state was preserved.",
-                error.code,
-            )
-            _write_prepared_failure_report(error, committed)
     LOGGER.info(
         "Gameplay transition committed transition_id=%s action=%s case_id=%s "
         "stage=%s recording=retained notification=pending",
@@ -6819,7 +6670,7 @@ def validate_case_data(
     case_data, max_lives, expected_stage_count=None, require_speaker_dialogue=False,
     min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
     max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
-    minimum_distinct_styles=0, difficulty=None, christmas=False,
+    minimum_distinct_styles=0, difficulty=None,
     require_puzzle_metadata=False, max_dialogue_turns=MAX_DIALOGUE_TURNS,
     require_character_voice_directions=False, prepared=False,
 ):
@@ -7126,7 +6977,6 @@ def validate_case_data(
         difficulty=difficulty,
         reserved_codes=RESERVED_CODES,
         minimum_distinct_styles=minimum_distinct_styles,
-        christmas=christmas,
         require_dependencies=require_puzzle_metadata,
         require_reasoning_patterns=require_puzzle_metadata,
         check_variety=not (prepared and len(stages) < 4),
@@ -7150,27 +7000,21 @@ def validate_case_data(
     return case_data
 
 
-def validate_puzzle_review(review, case_data, difficulty=1, christmas=False):
+def validate_puzzle_review(review, case_data, difficulty=1):
     diagnostics = puzzle_quality.review_diagnostics(
-        review, case_data, difficulty=difficulty, christmas=christmas
+        review, case_data, difficulty=difficulty
     )
     if diagnostics:
         raise ValueError(diagnostics[0])
 
 
-def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
+def _case_review_prompt(case_data, difficulty, rng=None):
     rng = rng or random
     solve_inputs = []
     post_solve_audits = []
     for index, stage in enumerate(case_data["stages"], start=1):
         player_visible_clues = _stage_puzzle_clues(stage)
-        target_levels = (
-            (1, 2)
-            if christmas and index == len(case_data["stages"])
-            else (1,)
-            if christmas
-            else (difficulty,)
-        )
+        target_levels = (difficulty,)
         solve_inputs.append({
             "stage": stage["stage"],
             "player_visible_clues": player_visible_clues,
@@ -7183,13 +7027,7 @@ def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
                 }
                 for earlier in case_data["stages"][: index - 1]
             ],
-            "target_difficulty": (
-                "Level 1 or Level 2 at most"
-                if christmas and index == len(case_data["stages"])
-                else "Level 1"
-                if christmas
-                else puzzle_quality.DIFFICULTY_STANDARDS[difficulty]["name"]
-            ),
+            "target_difficulty": puzzle_quality.DIFFICULTY_STANDARDS[difficulty]["name"],
             "target_difficulty_standards": [
                 puzzle_quality.DIFFICULTY_STANDARDS[level]
                 for level in target_levels
@@ -7206,13 +7044,7 @@ def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
                 "earlier_clue_dependencies", []
             ),
             "hints": stage["hints"],
-            "final_climax_requirement": (
-                "Assess whether this is a satisfying, fair final challenge for the story's climax."
-                if christmas and index == len(case_data["stages"])
-                else None
-            ),
         })
-    calibration_levels = (1, 2) if christmas else range(1, 6)
     calibration = puzzle_calibration.prompt_calibration_block(
         difficulty,
         rng,
@@ -7220,7 +7052,7 @@ def _case_review_prompt(case_data, difficulty, christmas=False, rng=None):
             stage["answer"] for stage in case_data["stages"]
         ],
         for_review=True,
-        allowed_levels=calibration_levels,
+        allowed_levels=range(1, 6),
     )
     return f"""
 You are an independent adult-puzzle editor. The intended answers and generated
@@ -7266,9 +7098,6 @@ The hints and audit metadata are present in the same request and could influence
 the independent solve despite the instruction to solve first. Do not claim a
 technical blindfold. Calibration examples are separate and have their answer and
 proof fields removed; never use them as evidence about a candidate's answer.
-For the Christmas final stage, also assess whether the puzzle is a satisfying,
-fair challenge appropriate to the climax.
-
 Difficulty standards: Level 1 is accessible to adults and still requires a
 meaningful observation, recognition, or inference; Level 2 uses straightforward
 deduction and may connect two reasoning operations; Level 3 combines several
@@ -7334,7 +7163,6 @@ def _case_validation_failure_category(error):
     message = str(error).casefold()
     safe_puzzle_categories = {
         "case_difficulty_invalid",
-        "christmas_difficulty_invalid",
         "stage_answer_format_invalid",
         "stage_answer_reserved",
         "stage_answer_duplicate",
@@ -7913,11 +7741,7 @@ def _history_context(history=None):
     return "\n".join(rows) if rows else "No previous cases are recorded."
 
 
-def _configured_generation_path(generation_path, christmas):
-    if christmas:
-        if generation_path not in (None, "production"):
-            raise ValueError("Christmas preparation only supports production generation.")
-        return "production"
+def _configured_generation_path(generation_path):
     selected = generation_path
     if selected is None:
         selected = os.environ.get("MYSTERY_GENERATION_PIPELINE", "production")
@@ -8339,7 +8163,7 @@ def _validate_comparison_creative_context(theme_code, context):
 
 def generate_full_case(
     theme_code, difficulty, api_key, stage_count=None, persist_active=True,
-    christmas=False, generation_path=None, creative_context=None,
+    generation_path=None, creative_context=None,
     private_profile=None, max_text_requests=None, generation_budget_state=None,
     additional_request_limit=None,
 ):
@@ -8355,7 +8179,7 @@ def generate_full_case(
         )
     theme = THEMES[theme_code]
     diff = DIFFICULTY_PROFILES[difficulty]
-    generation_path = _configured_generation_path(generation_path, christmas)
+    generation_path = _configured_generation_path(generation_path)
     if generation_path == "modular_experimental":
         if stage_count is not None and (
             type(stage_count) is not int
@@ -8463,9 +8287,8 @@ def generate_full_case(
         )
     max_lives = diff["lives"]
     style_inspiration = ", ".join(random.sample(PUZZLE_STYLES, k=6))
-    calibration_levels = (1, 2) if christmas else range(1, 6)
     calibration_prompt = puzzle_calibration.prompt_calibration_block(
-        difficulty, random, allowed_levels=calibration_levels
+        difficulty, random
     )
     private_context = _profile_prompt_context(private_profile, theme_code)
     creative_prompt_context = creative_resources.serialize_generation_context(
@@ -8512,29 +8335,10 @@ def generate_full_case(
         "exposition; preserve meaningful character interactions and every spoken "
         "clue needed for unique solvability. Count only words in dialogue_turns "
         "text values, not speaker labels, recaps, hints, or transitions."
-        if not christmas
-        else "Each Christmas investigation must contain 50 to 80 spoken words. "
-        "Count only words in dialogue_turns text values, not speaker labels, "
-        "recaps, hints, or transitions."
     )
-    christmas_guidance = """
-This is preparation guidance for the Christmas Eve Save Santa adventure, not permission
-to make elementary or answer-revealing puzzles. Every stage must meet the adult Level 1
-standard. The final puzzle may reach Level 2, but no puzzle may exceed Level 2. Make the
-final challenge satisfying for the story's climax while keeping all deductions fair,
-spoken, and solvable from information already available. Hints must progress from a
-subtle nudge to a mechanism cue to the strongest permitted guidance. Even the third
-hint must leave the player one meaningful final inference or action; it must not state
-the answer or provide values or ordering that uniquely determine it. Earlier-stage
-answers may be recalled to recover a clue, but the current answer must remain unsaid.
-Use only permitted resident details from the private profile; do not require cats
-or invent household names or details. Do not penalise anyone for requesting hints.
-""" if christmas else ""
     prompt = f"""
 You are designing a complete, atmospheric, {stage_count}-stage interactive audio mystery played over a vintage
     rotary telephone by the players, using only private personalization details supplied below.
-{christmas_guidance}
-
 THEME: {theme['name']}
 SETTING & CHARACTERS: {theme['setting']}
 SELECTED LOCAL CREATIVE RESOURCES (one interpretation and continuity for this entire adventure):
@@ -8779,15 +8583,10 @@ each failure ending is dramatic and faithful to the theme.
             max_lives,
             expected_stage_count=stage_count,
             require_speaker_dialogue=True,
-            min_dialogue_words=(
-                50 if christmas else PRODUCTION_DIALOGUE_MIN_WORDS
-            ),
-            max_dialogue_words=(
-                80 if christmas else PRODUCTION_DIALOGUE_MAX_WORDS
-            ),
-            minimum_distinct_styles=4 if christmas else 0,
+            min_dialogue_words=PRODUCTION_DIALOGUE_MIN_WORDS,
+            max_dialogue_words=PRODUCTION_DIALOGUE_MAX_WORDS,
+            minimum_distinct_styles=0,
             difficulty=difficulty,
-            christmas=christmas,
             require_puzzle_metadata=True,
             require_character_voice_directions=True,
         )
@@ -8905,9 +8704,7 @@ each failure ending is dramatic and faithful to the theme.
                 )
         case_data = enrich_generated_case(case_data)
 
-        review_prompt = _case_review_prompt(
-            case_data, difficulty, christmas=christmas
-        )
+        review_prompt = _case_review_prompt(case_data, difficulty)
         try:
             review = request_budget.request(
                 review_prompt, api_key, "puzzle_review"
@@ -8926,9 +8723,7 @@ each failure ending is dramatic and faithful to the theme.
                 recovery=True,
             )
         try:
-            validate_puzzle_review(
-                review, case_data, difficulty=difficulty, christmas=christmas
-            )
+            validate_puzzle_review(review, case_data, difficulty=difficulty)
         except (
             AttributeError,
             KeyError,
@@ -8971,18 +8766,14 @@ each failure ending is dramatic and faithful to the theme.
                     recovery_attempted=request_budget.recovery_count > 0,
                     report_reference=request_budget.report_reference,
                 ) from None
-            review_prompt = _case_review_prompt(
-                case_data, difficulty, christmas=christmas
-            )
+            review_prompt = _case_review_prompt(case_data, difficulty)
             review = request_budget.request(
                 review_prompt,
                 api_key,
                 "puzzle_review",
                 recovery=True,
             )
-            validate_puzzle_review(
-                review, case_data, difficulty=difficulty, christmas=christmas
-            )
+            validate_puzzle_review(review, case_data, difficulty=difficulty)
     except GeminiGenerationError as error:
         LOGGER.warning(
             "Generated case failed validation category=%s stage=%s "
@@ -9073,232 +8864,10 @@ each failure ending is dramatic and faithful to the theme.
     return state
 
 
-def christmas_opening_text():
-    profile = load_private_profile()
-    residents = (
-        []
-        if profile == DEFAULT_PRIVATE_PROFILE
-        else profile["residents"]
-    )
-    if len(residents) >= 2:
-        resident_greeting = (
-            f"{residents[0]['name']}? Yes, {residents[0]['name']} first, please. "
-            f"And {residents[1]['name']}, do come to the telephone."
-        )
-    elif residents:
-        resident_greeting = (
-            f"{residents[0]['name']}? Yes, do come to the telephone. "
-            "Any fellow player is welcome too."
-        )
-    else:
-        resident_greeting = "Players, if you please, come to the telephone together."
-    return (
-        f"{resident_greeting} This is no ordinary wrong number: Santa has somehow "
-        "established a Christmas connection through sheer magic, and he urgently "
-        "needs your help. The line has been disconnected since you moved in, you "
-        "say? Quite. I shall pretend that is not my concern. You will have five "
-        "clues and five chances on each; hints "
-        "are always free. Get comfortable, and listen carefully. Operator here, "
-        "connecting the North Pole now."
-    )
 
 
-def prepare_christmas_case(api_key=None, force=False):
-    previous_status = load_christmas_status()
-    if previous_status.get("status") in {"answered", "completed", "cancelled"} or (
-        previous_status.get("scheduled_started")
-    ):
-        raise RuntimeError("The one-time Christmas call is no longer available.")
-
-    try:
-        prepared = load_christmas_prepared()
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError, ValueError):
-        prepared = None
-    if prepared is not None and not force:
-        set_christmas_status("ready", attempts=previous_status.get("attempts", 0))
-        return prepared
-
-    attempts = int(previous_status.get("attempts", 0)) + 1
-    if attempts > MAX_CHRISTMAS_PREPARATION_ATTEMPTS:
-        set_christmas_status(
-            "failed",
-            diagnostic="preparation_attempt_limit",
-            attempts=previous_status.get("attempts", 0),
-        )
-        raise RuntimeError("The Christmas preparation attempt limit has been reached.")
-
-    set_christmas_status("preparing", attempts=attempts)
-    temporary_directory = None
-    try:
-        api_key = api_key if api_key is not None else get_api_key()
-        state = generate_full_case(
-            "11", 1, api_key, stage_count=5, persist_active=False, christmas=True
-        )
-        theme = THEMES["11"]
-        prepared_id = uuid.uuid4().hex
-        os.makedirs(MEDIA_DIR, exist_ok=True)
-        temporary_directory = tempfile.mkdtemp(
-            prefix=".christmas-preparing-", dir=MEDIA_DIR
-        )
-        asset_names = [
-            *(f"stage_{index}" for index in range(1, 6)),
-            *(f"hint_{stage}_{hint}" for stage in range(1, 6) for hint in range(1, 4)),
-            *(f"recap_{stage}" for stage in range(1, 6)),
-            *(f"wrong_{lives}" for lives in range(1, state["max_lives"])),
-            "success",
-            *(f"failure_{stage}" for stage in range(1, 6)),
-            "pause",
-            "directory",
-            "holiday_egg",
-        ]
-        assets = {}
-
-        for stage_index, stage in enumerate(state["case"]["stages"]):
-            state["current_stage"] = stage_index
-            operator_line = (
-                christmas_opening_text()
-                if stage_index == 0
-                else f"Clue {stage_index + 1} of five. Listen carefully, and take your time."
-            )
-            path = os.path.join(temporary_directory, f"stage_{stage_index + 1}.wav")
-            _render_case_stage(
-                state, api_key, operator_line, theme, path,
-                update_latest=False, write_fallback=False,
-            )
-            assets[f"stage_{stage_index + 1}"] = path
-
-            for hint_index, hint in enumerate(stage["hints"], start=1):
-                key = f"hint_{stage_index + 1}_{hint_index}"
-                hint_path = os.path.join(temporary_directory, f"{key}.wav")
-                render_call(
-                    api_key,
-                    op_text=f"Hint {hint_index}. {hint}",
-                    output_wav=hint_path,
-                    update_latest=False,
-                    write_fallback=False,
-                )
-                assets[key] = hint_path
-
-            recap_key = f"recap_{stage_index + 1}"
-            recap_path = os.path.join(temporary_directory, f"{recap_key}.wav")
-            render_call(
-                api_key,
-                op_text=(
-                    f"Clue {stage_index + 1} recap. "
-                    f"{stage.get('recap') or _stage_spoken_text(stage)}"
-                ),
-                output_wav=recap_path,
-                update_latest=False,
-                write_fallback=False,
-            )
-            assets[recap_key] = recap_path
-
-            failure_key = f"failure_{stage_index + 1}"
-            failure_path = os.path.join(temporary_directory, f"{failure_key}.wav")
-            render_call(
-                api_key,
-                op_text=(
-                    f"The case is closed. The answer was "
-                    f"{', '.join(stage['answer'])}. The line has been seized."
-                ),
-                caller_text=state["case"]["failure_endings"][0],
-                caller_voice=theme["villain_voice"],
-                caller_style=theme["villain_style"],
-                sfx_tag=theme["sfx_tag"],
-                output_wav=failure_path,
-                update_latest=False,
-                write_fallback=False,
-            )
-            assets[failure_key] = failure_path
-
-        reusable_responses = {
-            **{
-                f"wrong_{lives}": (
-                    f"Not quite; that line did not connect. You have {lives} "
-                    f"{'chance' if lives == 1 else 'chances'} left on this clue. "
-                    "Hints are free; dial zero-one-zero-one whenever you need one."
-                )
-                for lives in range(1, state["max_lives"])
-            },
-            "pause": (
-                "Certainly. Your Christmas case is safely paused. "
-                "Dial zero-five-zero-five whenever you are ready to resume."
-            ),
-            "directory": (
-                "The Christmas case is paused. Dial zero-five-zero-five to continue, "
-                "zero-one-zero-one for a hint, zero-three-zero-three for a recap, "
-                "or zero-two-zero-two to repeat the latest recording."
-            ),
-            "holiday_egg": (
-                "A little Christmas mystery, perhaps. The North Pole requests that "
-                "this special number wait until your current clue is finished. "
-                "Your case and chances are unchanged."
-            ),
-        }
-        for key, text in reusable_responses.items():
-            path = os.path.join(temporary_directory, f"{key}.wav")
-            render_call(
-                api_key,
-                op_text=text,
-                output_wav=path,
-                update_latest=False,
-                write_fallback=False,
-            )
-            assets[key] = path
-
-        success_path = os.path.join(temporary_directory, "success.wav")
-        render_call(
-            api_key,
-            op_text=state["case"]["victory_operator"],
-            caller_text=state["case"]["victory_caller"],
-            caller_voice=theme["voice"],
-            caller_style=theme["voice_style"],
-            sfx_tag=theme["sfx_tag"],
-            output_wav=success_path,
-            update_latest=False,
-            write_fallback=False,
-        )
-        assets["success"] = success_path
-
-        if not all(_validate_asterisk_wav(path) for path in assets.values()):
-            raise RuntimeError("Prepared Christmas audio failed WAV validation.")
-
-        state["current_stage"] = 0
-        final_directory = os.path.join(MEDIA_DIR, f"christmas-{prepared_id}")
-        os.replace(temporary_directory, final_directory)
-        temporary_directory = None
-        final_assets = {
-            key: os.path.join(final_directory, f"{key}.wav") for key in asset_names
-        }
-        prepared = {
-            "id": prepared_id,
-            "prepared_at": _utc_now(),
-            "state": state,
-            "assets": final_assets,
-        }
-        _atomic_write_json(CHRISTMAS_PREPARED_FILE, prepared)
-        set_christmas_status("ready", attempts=attempts)
-        return prepared
-    except Exception as error:
-        if temporary_directory and os.path.isdir(temporary_directory):
-            shutil.rmtree(temporary_directory)
-        failure_category = (
-            error.category
-            if isinstance(error, (GeminiRequestError, GeminiGenerationError))
-            else type(error).__name__
-        )
-        LOGGER.error(
-            "Christmas preparation failed (category=%s).", failure_category
-        )
-        set_christmas_status(
-            "failed", diagnostic=failure_category, attempts=attempts
-        )
-        raise
 
 
-def copy_christmas_opening(output_wav):
-    prepared = load_christmas_prepared()
-    copy_audio(prepared["assets"]["stage_1"], output_wav)
 
 
 def failure_ending_for_case(state):
@@ -9408,11 +8977,6 @@ def _handle_dial_experimental(raw_code, output_wav=None):
     def render_response(*args, **kwargs):
         return render_call(*args, output_wav=output_wav, **kwargs)
 
-    def play_prepared_christmas(state, asset_name):
-        copy_audio(_christmas_asset(state, asset_name), output_wav)
-        if output_wav != OUTPUT_WAV:
-            copy_audio(output_wav, OUTPUT_WAV)
-
     code = str(raw_code).strip().upper()
 
     # First physical test: play the bundled recording without internet or an API key.
@@ -9422,29 +8986,12 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             copy_audio(output_wav, OUTPUT_WAV)
         return
 
-    if code == "SURPRISE_CHRISTMAS":
-        prepared = load_christmas_prepared()
-        state = copy.deepcopy(prepared["state"])
-        state["active"] = True
-        state["game_mode"] = "christmas"
-        state["current_stage"] = 0
-        state["hint_index"] = 0
-        save_state(state)
-        copy_audio(prepared["assets"]["stage_1"], output_wav)
-        if output_wav != OUTPUT_WAV:
-            copy_audio(output_wav, OUTPUT_WAV)
-        return
-
     state = load_state()
-    christmas_game = bool(
-        state and state.get("game_mode") == "christmas"
-    )
-
-    if not christmas_game and isinstance(state, dict):
+    if isinstance(state, dict):
         state = _restore_archived_answer_transition(state, code)
 
     pending = state.get("pending_transition") if isinstance(state, dict) else None
-    if not christmas_game and isinstance(pending, dict):
+    if isinstance(pending, dict):
         pending_code = pending.get("action_code")
         transition_id = pending.get("transition_id")
         recording_path = _gameplay_recording_path(pending.get("recording_file"))
@@ -9527,26 +9074,19 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 _prepare_delivery_recovery_guidance(output_wav)
                 return
 
-    if not christmas_game and _replay_unnotified_transition(
+    if _replay_unnotified_transition(
         state, code, output_wav
     ):
         return
 
-    if not christmas_game and code not in {"0202", "0505"} and _replay_duplicate_gameplay_action(
+    if code not in {"0202", "0505"} and _replay_duplicate_gameplay_action(
         state, code, output_wav
     ):
         return
 
     # 1. INSTANT REPLAY (0202) — Zero API calls when retained audio is available.
     if code == "0202":
-        if christmas_game:
-            if _validate_asterisk_wav(OUTPUT_WAV):
-                copy_audio(OUTPUT_WAV, output_wav)
-            else:
-                play_prepared_christmas(
-                    state, f"stage_{state['current_stage'] + 1}"
-                )
-        elif _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
+        if _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
             OUTPUT_WAV
         ):
             copy_audio(OUTPUT_WAV, output_wav)
@@ -9588,9 +9128,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
 
     # 2. SECRET EASTER EGG CALLS (Never disturb an active case!)
     if code in EASTER_EGGS:
-        if christmas_game:
-            play_prepared_christmas(state, "holiday_egg")
-            return
+
         api_key = get_api_key()
         egg = EASTER_EGGS[code]
         speech = gemini_text_plain(egg["prompt"], api_key)
@@ -9604,15 +9142,11 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         )
         return
 
-    api_key = None if christmas_game else get_api_key()
+    api_key = get_api_key()
 
     # 4. SWITCHBOARD DIRECTORY / NEW GAME MENU (0000)
     if code == "0000":
-        if christmas_game:
-            state["active"] = False
-            save_state(state)
-            play_prepared_christmas(state, "directory")
-            return
+
         menu_text = (
             "Good evening. The private exchange is at your service. "
             "Have your printed Switchboard Directory and a pen and notepad handy! "
@@ -9647,12 +9181,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         return
 
     if code == "0404":
-        if christmas_game:
-            if state.get("active"):
-                state["active"] = False
-                save_state(state)
-            play_prepared_christmas(state, "pause")
-            return
+
         if state and state.get("active"):
             message = "Your case is safely paused. Dial zero, five, zero, five whenever you are ready to resume."
             _begin_gameplay_transition(
@@ -9669,14 +9198,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         return
 
     if code == "0505":
-        if christmas_game:
-            if not state.get("active"):
-                state["active"] = True
-                save_state(state)
-            play_prepared_christmas(
-                state, f"stage_{state['current_stage'] + 1}"
-            )
-            return
+
         if state and state.get("terminal_outcome") in {"success", "failure"}:
             render_response(
                 api_key,
@@ -9716,8 +9238,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
     # 5. START A NEW GAME BY THEME + DIFFICULTY CODE (TT0D)
     m_start = re.match(r"^(\d{2})0([1-5])$", code)
     if (
-        not christmas_game
-        and m_start
+        m_start
         and (m_start.group(1) in THEMES or m_start.group(1) == "50")
         and not _is_active_case_answer(state, code)
     ):
@@ -9760,9 +9281,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
 
     # Load active case for all in-game commands
     if not state or not state.get("active"):
-        if christmas_game:
-            play_prepared_christmas(state, "pause")
-            return
+
         render_response(
             api_key,
             op_text=(
@@ -9783,24 +9302,17 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         h_idx = min(state["hint_index"], max(0, len(hints) - 1))
         hint_msg = hints[h_idx] if hints else "Check the exact numbers or four-letter words mentioned in your notes."
         op_line = f"Switchboard Hint Line, hint number {h_idx + 1}. {hint_msg}"
-        if state.get("game_mode") == "christmas":
-            state["hint_index"] = min(
-                state["hint_index"] + 1, max(0, len(hints) - 1)
-            )
-            save_state(state)
-            play_prepared_christmas(state, f"hint_{idx + 1}_{h_idx + 1}")
-        else:
-            next_hint_index = min(
-                state["hint_index"] + 1, max(0, len(hints) - 1)
-            )
-            _begin_gameplay_transition(
-                state,
-                "hint",
-                code,
-                {"hint_index": next_hint_index},
-                {"kind": "operator", "operator_text": op_line},
-                output_wav,
-            )
+        next_hint_index = min(
+            state["hint_index"] + 1, max(0, len(hints) - 1)
+        )
+        _begin_gameplay_transition(
+            state,
+            "hint",
+            code,
+            {"hint_index": next_hint_index},
+            {"kind": "operator", "operator_text": op_line},
+            output_wav,
+        )
         return
 
     # 7. CASE RECAP (0303)
@@ -9811,10 +9323,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             f"{state['case'].get('case_title', state['theme_name'])}, with {state['lives_left']} "
             f"chances remaining on this clue. {recap}"
         )
-        if state.get("game_mode") == "christmas":
-            play_prepared_christmas(state, f"recap_{idx + 1}")
-        else:
-            render_response(api_key, op_text=op_line)
+        render_response(api_key, op_text=op_line)
         return
 
     # 8. GIVE UP (9999) -> Reveal answer + Theme-Specific Villain Bad Ending
@@ -9825,34 +9334,29 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             f"was {ans_spoken}. Brace yourselves, someone else has just seized the line!"
         )
         bad_speech = failure_ending_for_case(state)
-        if christmas_game:
-            _record_case_history_best_effort(state, "failure", _utc_now())
-            play_prepared_christmas(state, f"failure_{idx + 1}")
-            clear_state()
-        else:
-            _begin_gameplay_transition(
-                state,
-                "give_up",
-                code,
-                {
-                    "active": False,
-                    "terminal_outcome": "failure",
-                    "terminal_reason": "abandoned",
-                    "terminal_completed_at": _utc_now(),
-                },
-                {
-                    "kind": "call",
-                    "operator_text": op_line,
-                    "caller_text": bad_speech,
-                    "caller_voice": theme["villain_voice"],
-                    "caller_style": theme["villain_style"],
-                    "sfx_tag": theme["sfx_tag"],
-                    **_terminal_ending_dialogue_options(
-                        state, "failure", bad_speech
-                    ),
-                },
-                output_wav,
-            )
+        _begin_gameplay_transition(
+            state,
+            "give_up",
+            code,
+            {
+                "active": False,
+                "terminal_outcome": "failure",
+                "terminal_reason": "abandoned",
+                "terminal_completed_at": _utc_now(),
+            },
+            {
+                "kind": "call",
+                "operator_text": op_line,
+                "caller_text": bad_speech,
+                "caller_voice": theme["villain_voice"],
+                "caller_style": theme["villain_style"],
+                "sfx_tag": theme["sfx_tag"],
+                **_terminal_ending_dialogue_options(
+                    state, "failure", bad_speech
+                ),
+            },
+            output_wav,
+        )
         return
 
     # 9. CHECK 4-DIGIT ANSWER GUESS
@@ -9866,68 +9370,53 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             caller_win = state["case"].get("victory_caller") or (
                 "Magnificent deduction! You solved every single clue and saved the day!"
             )
-            if christmas_game:
-                _record_case_history_best_effort(state, "success", _utc_now())
-                play_prepared_christmas(state, "success")
-                clear_state()
-            else:
-                _begin_gameplay_transition(
-                    state,
-                    "correct_answer",
-                    code,
-                    {
-                        "active": False,
-                        "terminal_outcome": "success",
-                        "terminal_completed_at": _utc_now(),
-                    },
-                    {
-                        "kind": "call",
-                        "operator_text": op_win,
-                        "caller_text": caller_win,
-                        "caller_voice": theme["voice"],
-                        "caller_style": theme["voice_style"],
-                        "sfx_tag": theme["sfx_tag"],
-                        **_terminal_ending_dialogue_options(
-                            state, "success", caller_win
-                        ),
-                    },
-                    output_wav,
-                )
+            _begin_gameplay_transition(
+                state,
+                "correct_answer",
+                code,
+                {
+                    "active": False,
+                    "terminal_outcome": "success",
+                    "terminal_completed_at": _utc_now(),
+                },
+                {
+                    "kind": "call",
+                    "operator_text": op_win,
+                    "caller_text": caller_win,
+                    "caller_voice": theme["voice"],
+                    "caller_style": theme["voice_style"],
+                    "sfx_tag": theme["sfx_tag"],
+                    **_terminal_ending_dialogue_options(
+                        state, "success", caller_win
+                    ),
+                },
+                output_wav,
+            )
         else:
             modular_case = (
-                not christmas_game
-                and state["case"].get("creative_contract_version")
+                state["case"].get("creative_contract_version")
                 == modular_generation.ADVENTURE_CONTRACT_VERSION
             )
             op_ok = ""
-            if christmas_game:
-                state["current_stage"] = next_idx
-                state["lives_left"] = state["max_lives"]
-                state["hint_index"] = 0
-                save_state(state)
-                play_prepared_christmas(
-                    state, f"stage_{next_idx + 1}"
-                )
-            else:
-                stage_audio = {
-                    "kind": "stage",
-                    "operator_text": op_ok,
-                }
-                if modular_case:
-                    stage_audio["operator_text"] = None
-                    stage_audio["include_success_transition"] = True
-                _begin_gameplay_transition(
-                    state,
-                    "correct_answer",
-                    code,
-                    {
-                        "current_stage": next_idx,
-                        "lives_left": state["max_lives"],
-                        "hint_index": 0,
-                    },
-                    stage_audio,
-                    output_wav,
-                )
+            stage_audio = {
+                "kind": "stage",
+                "operator_text": op_ok,
+            }
+            if modular_case:
+                stage_audio["operator_text"] = None
+                stage_audio["include_success_transition"] = True
+            _begin_gameplay_transition(
+                state,
+                "correct_answer",
+                code,
+                {
+                    "current_stage": next_idx,
+                    "lives_left": state["max_lives"],
+                    "hint_index": 0,
+                },
+                stage_audio,
+                output_wav,
+            )
     else:
         next_lives = state["lives_left"] - 1
         strikes_used = state["max_lives"] - next_lives
@@ -9938,35 +9427,29 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 f"The right exchange was {ans_spoken}. Hold on—the line has been hijacked!"
             )
             bad_speech = failure_ending_for_case(state)
-            if christmas_game:
-                state["lives_left"] = next_lives
-                _record_case_history_best_effort(state, "failure", _utc_now())
-                play_prepared_christmas(state, f"failure_{idx + 1}")
-                clear_state()
-            else:
-                _begin_gameplay_transition(
-                    state,
-                    "incorrect_answer",
-                    code,
-                    {
-                        "lives_left": next_lives,
-                        "active": False,
-                        "terminal_outcome": "failure",
-                        "terminal_completed_at": _utc_now(),
-                    },
-                    {
-                        "kind": "call",
-                        "operator_text": op_fail,
-                        "caller_text": bad_speech,
-                        "caller_voice": theme["villain_voice"],
-                        "caller_style": theme["villain_style"],
-                        "sfx_tag": theme["sfx_tag"],
-                        **_terminal_ending_dialogue_options(
-                            state, "failure", bad_speech
-                        ),
-                    },
-                    output_wav,
-                )
+            _begin_gameplay_transition(
+                state,
+                "incorrect_answer",
+                code,
+                {
+                    "lives_left": next_lives,
+                    "active": False,
+                    "terminal_outcome": "failure",
+                    "terminal_completed_at": _utc_now(),
+                },
+                {
+                    "kind": "call",
+                    "operator_text": op_fail,
+                    "caller_text": bad_speech,
+                    "caller_voice": theme["villain_voice"],
+                    "caller_style": theme["villain_style"],
+                    "sfx_tag": theme["sfx_tag"],
+                    **_terminal_ending_dialogue_options(
+                        state, "failure", bad_speech
+                    ),
+                },
+                output_wav,
+            )
         else:
             reactions = stage.get("wrong_reactions", [])
             r_idx = min(strikes_used - 1, max(0, len(reactions) - 1))
@@ -9978,28 +9461,21 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                 f"Not quite—that line didn't connect. You have {next_lives} "
                 f"{chance_word} left on this clue, or dial zero-one-zero-one for a hint. Wait—listen to the line!"
             )
-            if christmas_game:
-                state["lives_left"] = next_lives
-                save_state(state)
-                play_prepared_christmas(
-                    state, f"wrong_{next_lives}"
-                )
-            else:
-                _begin_gameplay_transition(
-                    state,
-                    "incorrect_answer",
-                    code,
-                    {"lives_left": next_lives},
-                    {
-                        "kind": "call",
-                        "operator_text": op_warn,
-                        "caller_text": tension,
-                        "caller_voice": theme["villain_voice"],
-                        "caller_style": theme["villain_style"],
-                        "sfx_tag": theme["sfx_tag"],
-                    },
-                    output_wav,
-                )
+            _begin_gameplay_transition(
+                state,
+                "incorrect_answer",
+                code,
+                {"lives_left": next_lives},
+                {
+                    "kind": "call",
+                    "operator_text": op_warn,
+                    "caller_text": tension,
+                    "caller_voice": theme["villain_voice"],
+                    "caller_style": theme["villain_style"],
+                    "sfx_tag": theme["sfx_tag"],
+                },
+                output_wav,
+            )
 
 
 def _prepared_store(shared_asset_resolver=None):
@@ -10009,177 +9485,20 @@ def _prepared_store(shared_asset_resolver=None):
     )
 
 
-def configure_christmas_readiness(options):
-    """Set only the local transport settings used by the fail-closed gate."""
-    global CHRISTMAS_READINESS_OPTIONS
-    CHRISTMAS_READINESS_OPTIONS = {
-        key: options.get(key)
-        for key in (
-            "handset_safety_delay_seconds",
-            "physical_telephone_extension",
-            "dashboard_telephone_delivery_enabled",
-        )
-    } if isinstance(options, dict) else {}
-    return inspect_christmas_readiness()
 
 
-def inspect_christmas_readiness(
-    adventure_id=None, revision=None, *, options=None, gameplay_state=None
-):
-    if gameplay_state is None:
-        gameplay_state = load_state()
-    return _prepared_store().inspect_christmas_readiness(
-        adventure_id,
-        revision,
-        options=(
-            options if isinstance(options, dict) else CHRISTMAS_READINESS_OPTIONS
-        ),
-        gameplay_state=gameplay_state,
-    )
 
 
-def christmas_soundcheck_identity(adventure_id, revision):
-    return _prepared_store().christmas_soundcheck_identity(
-        adventure_id, revision
-    )
 
 
-def mark_christmas_soundcheck_complete(
-    adventure_id, revision, expected_content_sha256
-):
-    return _prepared_store().mark_christmas_soundcheck_complete(
-        adventure_id, revision, expected_content_sha256
-    )
 
 
-def christmas_schedule_window(now=None):
-    """Return whether the requested instant is within the 2026 UK call window."""
-    try:
-        from zoneinfo import ZoneInfo
-
-        london = ZoneInfo("Europe/London")
-    except (ImportError, KeyError, OSError):
-        return False
-    if now is None:
-        local_now = datetime.now(london)
-    elif not isinstance(now, datetime):
-        return False
-    elif now.tzinfo is None:
-        local_now = now.replace(tzinfo=timezone.utc).astimezone(london)
-    else:
-        local_now = now.astimezone(london)
-    return (
-        local_now.year == 2026
-        and local_now.month == 12
-        and local_now.day == 24
-        and local_now.hour == 20
-    )
 
 
-def christmas_schedule_authorized(now=None, *, options=None):
-    if not christmas_schedule_window(now):
-        return False
-    try:
-        readiness = inspect_christmas_readiness(options=options)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return readiness.get("ready") is True and readiness.get("armed") is True
 
 
-def start_private_christmas_rehearsal(
-    adventure_id, revision, *, output_wav=None, action_id=None
-):
-    """Start an explicitly selected published special through the shared engine."""
-    output_wav = output_wav or OUTPUT_WAV
-    if action_id is not None and (
-        not isinstance(action_id, str)
-        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
-    ):
-        raise ValueError("A valid rehearsal action identity is required.")
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        if action_id is not None and _mobile_action_was_committed(state, action_id):
-            return True
-        if isinstance(state, dict) and state.get("terminal_outcome") not in {
-            "success",
-            "failure",
-        }:
-            raise prepared_adventures.PreparedAdventureError(
-                "active_adventure_conflict",
-                "Another adventure is active or paused.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_rehearsal",
-                next_action="Complete or explicitly end the current adventure before starting a private rehearsal.",
-            )
-        readiness = inspect_christmas_readiness(adventure_id, revision)
-        if not all(
-            readiness["checks"][name]
-            for name in (
-                "package_present",
-                "integrity_valid",
-                "audio_ready",
-                "reviews_approved",
-                "published_enabled",
-            )
-        ):
-            raise prepared_adventures.PreparedAdventureError(
-                "special_rehearsal_unavailable",
-                "The selected special is not published and technically ready for rehearsal.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_rehearsal",
-                next_action="Publish the exact validated special revision before starting rehearsal.",
-            )
-        selection = _prepared_store().select(
-            adventure_id=adventure_id,
-            allow_played=True,
-            allow_special=True,
-        )
-        if not isinstance(selection, dict) or selection.get("revision") != revision:
-            raise prepared_adventures.PreparedAdventureError(
-                "special_revision_not_active",
-                "The selected special revision is no longer the enabled published revision.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_rehearsal",
-                next_action="Refresh readiness and select the currently published revision.",
-            )
-        private_state = _prepared_state(selection)
-        private_state["private_rehearsal"] = True
-        previous_action_id = getattr(MOBILE_ACTION_CONTEXT, "action_id", None)
-        if action_id is not None:
-            MOBILE_ACTION_CONTEXT.action_id = action_id
-        try:
-            _begin_gameplay_transition(
-                private_state,
-                "case_opening",
-                "PRIVATE_REHEARSAL",
-                {"active": True},
-                {"kind": "prepared", "event_id": "opening"},
-                output_wav,
-            )
-        finally:
-            if action_id is not None:
-                if previous_action_id is None:
-                    try:
-                        del MOBILE_ACTION_CONTEXT.action_id
-                    except AttributeError:
-                        pass
-                else:
-                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
-        return True
 
 
-def start_scheduled_christmas(output_wav=None, *, now=None, options=None):
-    """Keep scheduled delivery unavailable until a separate phase authorizes it."""
-    raise prepared_adventures.PreparedAdventureError(
-        "scheduled_delivery_disabled",
-        "Scheduled special delivery is disabled in this release.",
-        stage="scheduled_delivery",
-        retry_possible=False,
-        next_action="No call or gameplay state was changed. Use the private owner rehearsal workflow.",
-    )
 
 
 def _prepared_failure_result(error, state=None):
@@ -10544,7 +9863,7 @@ def select_prepared_adventure(
     random_surprise=False,
     allow_played=False,
 ):
-    """Select a validated, published ordinary adventure without provider access."""
+    """Select a validated, published adventure without provider access."""
     selection = _prepared_store().select(
         adventure_id=adventure_id,
         theme_id=theme_id,
@@ -10555,7 +9874,10 @@ def select_prepared_adventure(
     if selection is None:
         return None
     profile = creative_resources.THEME_PROFILES.get(selection["theme_id"])
-    if not isinstance(profile, dict) or not profile.get("selectable"):
+    if not isinstance(profile, dict) or (
+        not profile.get("selectable")
+        and selection.get("event_kind") != "special"
+    ):
         return None
     return selection
 
@@ -10752,214 +10074,10 @@ def start_prepared_adventure(
                     MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
-def start_published_christmas_adventure(
-    adventure_id,
-    revision=None,
-    *,
-    output_wav=None,
-    action_id=None,
-    store=None,
-):
-    """Start an explicitly published Christmas package through prepared gameplay."""
-    output_wav = output_wav or OUTPUT_WAV
-    if action_id is not None and (
-        not isinstance(action_id, str)
-        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
-    ):
-        raise ValueError("A valid mobile action identity is required.")
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        if action_id is not None and _mobile_action_was_committed(state, action_id):
-            return True
-        if isinstance(state, dict) and state.get("terminal_outcome") not in {
-            "success", "failure"
-        }:
-            raise prepared_adventures.PreparedAdventureError(
-                "active_adventure_conflict",
-                "Another adventure is active or paused.",
-                adventure_id=state.get("prepared_adventure_id"),
-                revision=state.get("prepared_revision"),
-                stage="christmas_direct_start",
-                next_action="Resume or deliberately end the existing adventure before starting the published Christmas special.",
-            )
-        selected_store = store or _prepared_store()
-        selection = selected_store.published_christmas_selection(
-            adventure_id, revision
-        )
-        previous_action_id = getattr(
-            MOBILE_ACTION_CONTEXT, "action_id", None
-        )
-        if action_id is not None:
-            MOBILE_ACTION_CONTEXT.action_id = action_id
-        try:
-            profile = creative_resources.THEME_PROFILES.get(
-                selection["theme_id"]
-            )
-            if not isinstance(profile, dict) or not profile.get("selectable"):
-                raise prepared_adventures.PreparedAdventureError(
-                    "selection_metadata_invalid",
-                    "The selected Christmas package does not map to a supported gameplay identity.",
-                    adventure_id=selection["adventure_id"],
-                    revision=selection["revision"],
-                    stage="gameplay_selection",
-                    next_action="Preserve the package and restore a supported theme profile before starting it.",
-                )
-            return _start_prepared_selection(
-                selection,
-                f"{profile['dial_code']}0{selection['difficulty']}",
-                output_wav,
-            )
-        finally:
-            if action_id is not None:
-                if previous_action_id is None:
-                    try:
-                        del MOBILE_ACTION_CONTEXT.action_id
-                    except AttributeError:
-                        pass
-                else:
-                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
-def start_prepared_special_adventure(
-    adventure_id,
-    revision,
-    *,
-    output_wav=None,
-    action_id=None,
-    chained_next_adventure=None,
-    chained_handoff_from=None,
-):
-    """Start an explicitly active special revision without normal-menu selection."""
-    output_wav = output_wav or OUTPUT_WAV
-    if action_id is not None and (
-        not isinstance(action_id, str)
-        or not re.fullmatch(r"[0-9a-f]{32}", action_id)
-    ):
-        raise ValueError("A valid mobile action identity is required.")
-    if chained_next_adventure is not None:
-        if (
-            not isinstance(chained_next_adventure, dict)
-            or set(chained_next_adventure) != {"adventure_id", "revision"}
-            or not isinstance(chained_next_adventure["adventure_id"], str)
-            or type(chained_next_adventure["revision"]) is not int
-        ):
-            raise ValueError("The chained special revision is invalid.")
-    if chained_handoff_from is not None and (
-        not isinstance(chained_handoff_from, dict)
-        or set(chained_handoff_from) != {"adventure_id", "revision", "case_id"}
-        or not isinstance(chained_handoff_from["adventure_id"], str)
-        or type(chained_handoff_from["revision"]) is not int
-        or not isinstance(chained_handoff_from["case_id"], str)
-    ):
-        raise ValueError("The special handoff identity is invalid.")
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        if action_id is not None and _mobile_action_was_committed(state, action_id):
-            return True
-        if isinstance(state, dict) and state.get("terminal_outcome") not in {
-            "success", "failure"
-        }:
-            raise prepared_adventures.PreparedAdventureError(
-                "active_adventure_conflict",
-                "Another adventure is active or paused.",
-                adventure_id=state.get("prepared_adventure_id"),
-                revision=state.get("prepared_revision"),
-                stage="special_dispatch",
-                next_action="Resume or deliberately end the existing call before dispatching a special call.",
-            )
-        selection = _prepared_store().active_special_selection(
-            adventure_id, revision
-        )
-        if selection is None:
-            raise prepared_adventures.PreparedAdventureError(
-                "special_adventure_unavailable",
-                "The selected special revision is not explicitly active and ready.",
-                adventure_id=adventure_id,
-                revision=revision,
-                stage="special_dispatch",
-                next_action="Keep the special event inactive until its separate readiness phase is approved.",
-            )
-        if chained_next_adventure is not None and _prepared_store().active_special_selection(
-            chained_next_adventure["adventure_id"],
-            chained_next_adventure["revision"],
-        ) is None:
-            raise prepared_adventures.PreparedAdventureError(
-                "chained_special_unavailable",
-                "The lead-in is ready, but the selected next special revision is not active.",
-                adventure_id=chained_next_adventure["adventure_id"],
-                revision=chained_next_adventure["revision"],
-                stage="special_handoff",
-                next_action="Keep the next special inactive until its separate readiness phase is approved.",
-            )
-        profile = creative_resources.THEME_PROFILES[selection["theme_id"]]
-        overrides = {
-            "special_event_session": True,
-            "special_session_started_at": _utc_now(),
-        }
-        if chained_next_adventure is not None:
-            overrides["chained_next_adventure"] = copy.deepcopy(
-                chained_next_adventure
-            )
-        if chained_handoff_from is not None:
-            overrides["chained_handoff_from"] = copy.deepcopy(
-                chained_handoff_from
-            )
-        previous_action_id = getattr(
-            MOBILE_ACTION_CONTEXT, "action_id", None
-        )
-        if action_id is not None:
-            MOBILE_ACTION_CONTEXT.action_id = action_id
-        try:
-            return _start_prepared_selection(
-                selection,
-                f"{profile['dial_code']}0{selection['difficulty']}",
-                output_wav,
-                state_overrides=overrides,
-            )
-        finally:
-            if action_id is not None:
-                if previous_action_id is None:
-                    try:
-                        del MOBILE_ACTION_CONTEXT.action_id
-                    except AttributeError:
-                        pass
-                else:
-                    MOBILE_ACTION_CONTEXT.action_id = previous_action_id
 
 
-def handoff_chained_special_adventure(*, output_wav=None):
-    """Atomically replace a completed special tutorial with its pinned next call."""
-    output_wav = output_wav or OUTPUT_WAV
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        chain = state.get("chained_next_adventure") if isinstance(state, dict) else None
-        transition = state.get("last_transition") if isinstance(state, dict) else None
-        event_id = transition.get("event_id") if isinstance(transition, dict) else None
-        terminal_outcome = (
-            state.get("terminal_outcome")
-            if isinstance(state, dict)
-            else None
-        )
-        terminal_ending = bool(
-            terminal_outcome == "success"
-            and event_id == "ending:success"
-            or terminal_outcome == "failure"
-            and isinstance(event_id, str)
-            and event_id.startswith("ending:failure")
-        )
-        if not isinstance(chain, dict) or not terminal_ending:
-            return False
-        return start_prepared_special_adventure(
-            chain["adventure_id"],
-            chain["revision"],
-            output_wav=output_wav,
-            action_id=uuid.uuid4().hex,
-            chained_handoff_from={
-                "adventure_id": state.get("prepared_adventure_id"),
-                "revision": state.get("prepared_revision"),
-                "case_id": state.get("case_id"),
-            },
-        )
 
 
 def reconcile_prepared_played_history():
@@ -10982,22 +10100,6 @@ def reconcile_prepared_played_history():
                 error.code,
             )
             _write_prepared_failure_report(error, state)
-        if (
-            state.get("private_rehearsal") is True
-            and state.get("terminal_reason") != "abandoned"
-        ):
-            try:
-                _prepared_store().mark_christmas_rehearsed(
-                    state.get("prepared_adventure_id"),
-                    state.get("prepared_revision"),
-                )
-            except prepared_adventures.PreparedAdventureError as error:
-                LOGGER.error(
-                    "Could not reconcile completed private rehearsal "
-                    "category=%s; saved game state was preserved.",
-                    error.code,
-                )
-                _write_prepared_failure_report(error, state)
 
 
 def _prepared_selection_for_dial(theme_code, difficulty):
@@ -11054,21 +10156,6 @@ def _handle_prepared_dial(raw_code, output_wav):
         return True
 
     state = load_state()
-    if code == "SURPRISE_CHRISTMAS":
-        return start_scheduled_christmas(output_wav)
-    if isinstance(state, dict) and state.get("game_mode") == "christmas":
-        return _prepared_unavailable(
-            output_wav,
-            code="legacy_special_event_unavailable",
-            field="gameplay_state",
-            expected="a prepared ordinary adventure",
-            actual="a legacy Christmas session is saved",
-            next_action=(
-                "The saved Christmas state was preserved. Do not start or resume "
-                "special delivery until its dedicated readiness review."
-            ),
-            state=state,
-        )
     if (
         isinstance(state, dict)
         and state.get("game_mode") != "prepared"

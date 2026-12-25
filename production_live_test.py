@@ -1074,12 +1074,6 @@ def run_confirmed_live_test(
             "BASE_DIR": str(runtime_directory),
             "STATE_FILE": str(runtime_directory / "case_state.json"),
             "HISTORY_FILE": str(runtime_directory / "case_history.json"),
-            "CHRISTMAS_PREPARED_FILE": str(
-                runtime_directory / "christmas_prepared.json"
-            ),
-            "CHRISTMAS_STATUS_FILE": str(
-                runtime_directory / "christmas_status.json"
-            ),
             "ASTERISK_MEDIA_DIR": str(isolated_media_directory),
             "MEDIA_DIR": str(isolated_media_directory),
             "SFX_DIR": str(isolated_media_directory / "sfx"),

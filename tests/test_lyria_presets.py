@@ -172,34 +172,12 @@ class OfflineFoleyTests(unittest.TestCase):
             return 0.0
         return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
 
-    def test_ringtone_endpoint_serves_unclipped_physical_model_wav_without_library_lookup(self):
-        with patch.object(self.library, "get_asset") as get_asset:
-            status, content, headers = self._request(
-                "GET",
-                "/api/boomyers/ringtone.wav",
-            )
-        self.assertEqual(status, 200)
-        self.assertEqual(headers.get("Content-Type"), "audio/wav")
-        self.assertEqual(headers.get("Cache-Control"), "no-store")
-        get_asset.assert_not_called()
-        parameters, samples = self._read_wav(content)
-        self.assertEqual(parameters.nchannels, 1)
-        self.assertEqual(parameters.sampwidth, 2)
-        self.assertEqual(parameters.framerate, 8000)
-        self.assertEqual(parameters.comptype, "NONE")
-        self.assertEqual(parameters.nframes, 24000)
-        self.assertNotEqual(content, _wav(8000, 3.0))
-        self.assertEqual(samples[0], 0)
-        self.assertEqual(samples[-1], 0)
-        self.assertLess(max(abs(sample) for sample in samples), 32767)
-        self.assertGreater(
-            self._rms(samples[:3200]),
-            self._rms(samples[3200:4800]),
+    def test_retired_local_browser_ringtone_endpoint_is_not_served(self):
+        status, _, _ = self._request(
+            "GET",
+            "/api/boomyers/ringtone.wav",
         )
-        self.assertGreater(
-            self._rms(samples[4800:8000]),
-            self._rms(samples[8000:]),
-        )
+        self.assertEqual(status, 404)
 
     def test_all_32_offline_foley_variants_are_valid_and_fade_cleanly(self):
         variants = audio_library.OFFLINE_FOLEY_VARIANTS

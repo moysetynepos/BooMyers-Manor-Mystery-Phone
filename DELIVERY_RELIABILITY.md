@@ -1,7 +1,7 @@
 # Assignment 18: ordinary call delivery reliability
 
 This document describes ordinary-game call delivery in add-on version `0.1.7`.
-It does not change or enable the separate Christmas calling workflow.
+It covers only ordinary prepared-adventure delivery.
 Assignment 25B adds dashboard-originated destinations; for its current
 owner-only installation and acceptance instructions, use `INSTALLATION.md`.
 
@@ -78,9 +78,7 @@ origin timeout is the fail-closed fallback. The response body preserves the
 12-digit job ID as text, so leading zeroes are not lost. Identifiers and event
 order are validated; unknown and superseded attempts are rejected. Duplicate
 events are idempotent and terminal outcomes cannot regress. Gameplay state is
-updated only if the transition and attempt are still current. The Christmas
-claim and answer endpoints retain their separate existing single-use
-safeguards.
+updated only if the transition and attempt are still current.
 
 ## Asterisk and Home Assistant integration verification
 
@@ -89,8 +87,7 @@ The add-on writes each numbered recording to
 `/media/asterisk/mystery_phone/<12-digit-job-id>.wav`. Asterisk's ordinary
 playback path must therefore be
 `Playback(/media/asterisk/mystery_phone/${MYSTERY_JOB})`. Asterisk adds the
-audio format extension when resolving `Playback`; the existing Christmas path
-remains `Playback(/media/asterisk/mystery_phone/${EXTEN})`.
+audio format extension when resolving `Playback`.
 
 The Home Assistant AMI `Originate` action first creates
 `Local/<job_id>@mystery-callback/n`. The `Local` channel executes the single
@@ -226,26 +223,6 @@ include whether generation recovery was attempted and a local progress-report
 reference; the message does not include story content, answers, or provider
 response bodies.
 
-An optional Home Assistant Companion App route is also available and defaults
-off. The owner must first identify the actual `notify.mobile_app_*` service
-created by their Companion App device and enter that exact service in the
-add-on's `owner_mobile_notification_service` option; an optional owner-chosen
-target can be entered in `owner_mobile_notification_target`. Do not guess or
-copy a service name from another Home Assistant installation. Enabling
-`owner_mobile_notifications_enabled` also requires the persistent failure
-handoff to be enabled. The automation sends the same spoiler-free outcome,
-uses a stable notification tag for deduplication, and marks notification
-actions `continue_on_error` so a mobile-service failure cannot block the
-callback action or alter gameplay. Both routes remain disabled until the owner
-reviews and approves the deployment configuration.
-
-If Home Assistant is unavailable, the handoff itself can fail; the delivery
-journal retains the audio-preparation or webhook-failure outcome, but a
-Home-Assistant notification cannot be guaranteed while that service is
-unreachable. Keep the option disabled unless the matching automation has been
-reviewed and the owner has approved deployment. This feature was tested only
-with a mocked webhook and was not enabled or exercised against Home Assistant.
-
 Legacy Asterisk dial requests without `origin_channel_id` now fail closed with
 HTTP 409. Do not upgrade the add-on alone while leaving the old dialplan or
 Home Assistant script in place: the callback will be withheld, rather than
@@ -270,26 +247,24 @@ approving the pull request:
    options (valid range: 5–120 seconds). Leave
    `owner_failure_notifications_enabled: false` unless the owner separately
    approves the persistent Home Assistant notification handoff and its matching
-   automation. Keep `owner_mobile_notifications_enabled: false` unless the
-   owner has also configured and verified their own Companion App service and
-   optional target.
+   automation.
 3. Merge the `mystery_phone_delivery_claim` and
    `mystery_phone_delivery_event` REST commands from
    `configuration_snippet.yaml` into Home Assistant's existing
    `rest_command:` section, using the existing HA LAN address and
-   `!secret mystery_phone_authorization`. Preserve other REST commands and all
-   Christmas entries.
+   `!secret mystery_phone_authorization`. Preserve other existing REST commands
+   and unrelated integrations.
 4. Update the ordinary `mystery_phone_automation.yaml` and
    `ring_mystery_phone.yaml` using Home Assistant's YAML editors. The ordinary
    branch must pass job, attempt, and transition IDs; claim before Originate;
    record `origination_requested`; and originate only after a successful
    claim. Preserve `Context: mystery-callback-post-answer` so AMI cannot
    re-enter callback routing. Keep the configured webhook ID and `local_only:
-   true`. Do not change the Christmas automation or ring scripts.
+   true`.
 5. Merge the ordinary contexts from this repository's `extensions.conf`:
    `[mystery-dial]`, `[mystery-callback]`,
    `[mystery-callback-post-answer]`, `[mystery-callback-play]`, and
-   `[mystery-callback-hangup]`. Keep unrelated and Christmas contexts. Set
+   `[mystery-callback-hangup]`. Keep unrelated contexts. Set
    the existing phone endpoint to context `mystery-dial`, keep its registered
    destination at `PJSIP/8000`, and ensure Asterisk's `CURL()` function is
    available. Leave `MYSTERY_PHONE_TOKEN` equal to the existing add-on request
@@ -302,8 +277,8 @@ approving the pull request:
    restart it. Confirm the add-on's `/health` endpoint and logs without
    submitting `/dial`, running Originate, or placing a test call.
 7. Re-enable the ordinary webhook automation only after the coordinated
-   configuration is verified. Keep both Christmas schedules disabled. Any
-   private live telephone rehearsal is a separate owner-approved activity.
+   configuration is verified. Any private live telephone rehearsal is a
+   separate owner-approved activity.
 
 ### Rollback
 
@@ -313,7 +288,7 @@ Home Assistant REST commands/scripts/automation, and then the previously
 approved add-on version as a coordinated set. Restart/reload the services
 needed to apply those backups. Preserve the add-on data directory and
 `/media/asterisk` recordings; do not uninstall the add-on, delete game saves,
-or enable Christmas schedules. The old add-on and old dialplan must be restored
+or reset persistent state. The old add-on and old dialplan must be restored
 together because their webhook payload and origin-tracking expectations differ.
 
 ## Private mobile playtesting

@@ -608,7 +608,6 @@ byId("archive-open-navigation").addEventListener("click", () => {
     ["library", "Adventure Library", "library"],
     ["sound-archive", "The Sound Archive", "waveform"],
     ["production", "The Production Office", "package"],
-    ["christmas", "Christmas Eve", "gift"],
     ["control-room", "The Control Room", "settings"],
   ]) {
     const link = document.createElement("a");

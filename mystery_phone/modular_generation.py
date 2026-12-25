@@ -2739,7 +2739,6 @@ def generate_modular_case(
             max_dialogue_words=MAX_INVESTIGATION_WORDS,
             max_dialogue_turns=MAX_DIALOGUE_TURNS,
             difficulty=difficulty,
-            christmas=False,
             require_puzzle_metadata=True,
         )
         return candidate
@@ -2948,7 +2947,6 @@ def generate_modular_case(
             max_dialogue_words=MAX_INVESTIGATION_WORDS,
             max_dialogue_turns=MAX_DIALOGUE_TURNS,
             difficulty=difficulty,
-            christmas=False,
             require_puzzle_metadata=True,
         )
         return script, script_case
@@ -3024,12 +3022,12 @@ def generate_modular_case(
         review = review_output.get("review")
     else:
         review = request(
-            case_review_prompt(case, difficulty, christmas=False),
+            case_review_prompt(case, difficulty),
             REQUEST_SEQUENCE[3],
             reserve_after=1,
         )
     review_diagnostics = puzzle_quality.review_diagnostics(
-        review, case, difficulty=difficulty, christmas=False
+        review, case, difficulty=difficulty
     )
     if review_diagnostics:
         if REQUEST_SEQUENCE[3] in accepted_stages:
@@ -3077,7 +3075,7 @@ def generate_modular_case(
             )
             correction_outcome_recorded = True
             review = request(
-                case_review_prompt(case, difficulty, christmas=False),
+                case_review_prompt(case, difficulty),
                 REQUEST_SEQUENCE[3],
                 reserve_after=1,
                 recovery=True,
@@ -3085,7 +3083,7 @@ def generate_modular_case(
             )
             review_request_number = generation_request_budget.request_count
             review_diagnostics = puzzle_quality.review_diagnostics(
-                review, case, difficulty=difficulty, christmas=False
+                review, case, difficulty=difficulty
             )
             generation_request_budget.record_recovery_result(
                 review_request_number,

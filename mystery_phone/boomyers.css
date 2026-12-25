@@ -413,47 +413,6 @@ a { color: var(--brass-highlight); }
 .state-pill.warning { border-color: #8c643e; color: var(--warning); }
 .state-pill.danger { border-color: #87504a; background: var(--danger-bg); color: var(--danger); }
 
-.christmas-readiness-list {
-  display: grid;
-  gap: 8px;
-  margin-block: 14px;
-}
-.christmas-readiness-check {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  min-height: 58px;
-  padding: 11px 13px;
-  border: 1px solid #e9dfc944;
-  border-radius: 18px;
-  color: #fffaf0;
-}
-.christmas-readiness-check.is-ready { background: #648b76; }
-.christmas-readiness-check.is-blocked { background: #873d3d; }
-.christmas-readiness-check strong { font-size: 12px; text-transform: uppercase; }
-.christmas-package-choices,
-.christmas-transport-selector {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-block: 10px;
-}
-.christmas-package-choice,
-.christmas-transport-choice {
-  min-height: 48px;
-  border-radius: 18px;
-  overflow-wrap: anywhere;
-}
-.christmas-package-choice.is-selected,
-.christmas-transport-choice.is-selected {
-  border-color: var(--brass-highlight);
-  background: var(--card-highlight);
-  box-shadow: inset 0 0 0 1px #c8a56a33;
-}
-.christmas-package-choices + .christmas-readiness-list { margin-top: 12px; }
-
 .summary-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -742,13 +701,6 @@ a { color: var(--brass-highlight); }
   text-align: center;
   white-space: nowrap;
 }
-.incoming-call-panel { display: grid; width: min(100%, 560px); gap: 10px; margin-inline: auto; text-align: center; }
-.incoming-call-mark { display: grid; width: 76px; height: 76px; place-items: center; margin-inline: auto; border: 1px solid var(--brass); border-radius: 50%; background: #332719; color: var(--brass-highlight); }
-.incoming-call-emblem { width: 74px; height: 74px; border-radius: 50%; object-fit: cover; }
-.incoming-call-title { margin: 0; font: 700 25px/1.2 Georgia, "Times New Roman", serif; }
-.ringtone-status { min-height: 24px; margin: 0; color: var(--text-secondary); font-size: 13px; }
-.incoming-call-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
-.incoming-call-actions .button { min-height: 56px; height: 56px; }
 .delivery-status-copy { padding: 10px 12px; border-left: 2px solid var(--brass); background: #15110e; }
 .delivery-warning { margin: 8px 0; padding: 10px 12px; border: 1px solid #8c643e; border-radius: 11px; color: var(--warning); font-size: 13px; overflow-wrap: anywhere; }
 .availability-note {
@@ -1229,34 +1181,6 @@ a { color: var(--brass-highlight); }
 .report-actions { display: flex; gap: 8px; align-items: stretch; }
 .report-actions > .button { flex: 1 1 0; min-width: 0; }
 .report-actions > .button-wide { width: auto; }
-.guest-lock-actions {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-}
-.guest-lock-actions > .button {
-  width: 100%;
-  min-width: 0;
-  overflow-wrap: normal;
-  word-break: normal;
-}
-.mobile-service-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: stretch;
-  gap: 8px;
-}
-.mobile-service-actions > .button {
-  flex: 1 1 145px;
-  min-width: 0;
-}
-.mobile-service-actions > .button-compact {
-  min-height: 40px;
-  padding: 8px 10px;
-  font-size: 13px;
-  overflow-wrap: normal;
-  word-break: normal;
-}
 .production-failure-summary {
   margin: 12px 0;
   padding: 12px 14px;

@@ -432,16 +432,6 @@ def _verify_fixture_rendering(state, temp_root):
         patch.object(engine, "BASE_DIR", str(data_directory)),
         patch.object(engine, "STATE_FILE", str(data_directory / "case_state.json")),
         patch.object(engine, "HISTORY_FILE", str(data_directory / "case_history.json")),
-        patch.object(
-            engine,
-            "CHRISTMAS_PREPARED_FILE",
-            str(data_directory / "christmas_prepared.json"),
-        ),
-        patch.object(
-            engine,
-            "CHRISTMAS_STATUS_FILE",
-            str(data_directory / "christmas_status.json"),
-        ),
         patch.object(engine, "MEDIA_DIR", str(media_directory)),
         patch.object(engine, "SFX_DIR", str(media_directory / "sfx")),
         patch.object(engine, "OUTPUT_WAV", str(media_directory / "last_call.wav")),

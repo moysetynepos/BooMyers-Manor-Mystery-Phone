@@ -12,7 +12,7 @@ installation assumptions are in
 - `mystery_phone/`: Home Assistant add-on, existing transactional game engine,
   local prepared-adventure registry, and Asterisk/telephone delivery.
 - `mystery_phone/boomyers.html`, `boomyers.css`, and `boomyers.js`: responsive
-  authenticated ingress interface for mobile gameplay and seven dashboard
+  authenticated ingress interface for mobile gameplay and six dashboard
   areas.
 - `mystery_phone/mobile_interface.py`: spoiler-safe catalog, pinned-session
   actions, local audio access, prepared-package import, and support reports.
@@ -44,17 +44,6 @@ context; [`MODULAR_RADIO_DRAMA.md`](MODULAR_RADIO_DRAMA.md) labels their scope.
 The local Sound Archive and audio production tools are likewise not required
 for gameplay.
 
-## Owner controls in 0.1.18
-
-Christmas readiness can be rehearsed with generic local switchboard test audio;
-the soundcheck does not open or play the selected special package. The Control
-Room also offers an offline twin-bell browser ringtone and a per-browser
-**Ring on** preference. Optional partner notifications use the
-`partner_mobile_notification_service` add-on option with a validated
-`notify.mobile_app_*` service name; the option defaults to blank. The Adventure
-Library supports themed confirmation before deletion, blocks removal of active,
-paused, or armed adventures, and preserves shared Audio Library assets.
-
 ## Provider-free owner acceptance
 
 On Windows, run `Run-Assignment24-PreparedAcceptance.bat` for the prepared
@@ -79,7 +68,7 @@ py -3 -m unittest discover -s tests -q
 py -3 -m compileall -q .
 ```
 
-CI runs the offline suite on Linux and Windows. CI, fixture playback, local
+CI runs the offline suite on Linux only. CI, fixture playback, local
 browser review, and repository tests are not proof of creative quality, human
 listening, Windows owner acceptance, Home Assistant Supervisor ingress, Android
 Companion App playback, or physical telephone acceptance. Assignment 24 owner
@@ -101,7 +90,7 @@ prepared-only gameplay architecture:
 - [`INSTALLATION.md`](INSTALLATION.md): read-only preflight and provider-free
   Assignment 24/25 acceptance instructions; it does not authorize deployment.
 - [`FRONTEND_CONTROL_INVENTORY.md`](FRONTEND_CONTROL_INVENTORY.md): visible
-  control actions and verification boundaries for the seven dashboard areas.
+  control actions and verification boundaries for the six dashboard areas.
 - [`docs/assignment25/visual-review/INDEX.md`](docs/assignment25/visual-review/INDEX.md):
   rendered Assignment 25 mobile and desktop screenshots, plus a downloadable
   collection.

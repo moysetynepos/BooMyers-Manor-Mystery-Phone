@@ -54,9 +54,6 @@ jobs:
       - name: Check Sound Archive JavaScript syntax
         run: node --check mystery_phone/audio_library.js
 
-      - name: Check Guest Call JavaScript syntax
-        run: node --check mystery_phone/special-guest.js
-
       - name: Check patch whitespace
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then

@@ -48,7 +48,7 @@ an owner installation. The following distinctions apply to that baseline:
 | Import and registry | Staged, bounded, hash-checked import; idempotent reimport; conflict rejection; publication, rollback, readiness states, and reports. |
 | Ordinary play | Prepared-only playback through the existing transactional engine. Provider generation remains separate experimental/advance-production tooling and is never a gameplay fallback. |
 | Progress and delivery | Existing pending-transition recovery, persistence, Asterisk integration, DeliveryJournal, and telephone safeguards are reused. |
-| Mobile interface | Authenticated ingress application with responsive seven-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
+| Mobile interface | Authenticated ingress application with responsive six-area navigation, spoiler-safe library and details, local audio, keypad, hints, replay, pause/resume, completion/abandonment, package import, and support reports. |
 | Sound Archive | Assignment 25 links into the existing authenticated local audio library. Its existing preparation features remain distinct from ordinary gameplay and require their established explicit safeguards. |
 | Delivery methods | Assignment 25B adds three separately selected transports over the same prepared-adventure engine: Home Assistant visual playback, an independently configured Linphone SIP endpoint, and the existing physical telephone endpoint. The original Assignment 25/25A baseline had no dashboard-originated telephone path. |
 | Themes | Existing canonical identities and dial-code assignments remain. Classic Pirates (21), Christmas Murder Mystery (12), The League of Gentlemen / Psychoville (24), Haunted Seaside Pier (26), and Murder on the Midnight Crossing (35) are retired from normal selection and Random Surprise; their codes are not reassigned. |
@@ -252,7 +252,7 @@ reviewed, and integrated into a satisfying story. Technical validity is not
 creative approval. British Father Christmas remains appropriate for other
 stories; the separate Christmas special uses traditional American Santa Claus.
 
-### Assignment 25 — mobile player and seven-area dashboard
+### Assignment 25 — mobile player and six-area dashboard
 
 The responsive BooMyers interface is served through the existing authenticated
 Home Assistant Supervisor ingress. The mobile browser client uses the
@@ -275,8 +275,8 @@ incoming-call behavior; deliberate user-gesture playback is acceptable. All
 transports use the same engine and active-session transaction boundary.
 
 The shared antique responsive shell includes Main Dashboard, The Telephone,
-Adventure Library, The Sound Archive, The Production Office, Christmas Eve,
-and The Control Room. The Sound Archive reuses the existing authenticated
+Adventure Library, The Sound Archive, The Production Office, and The Control
+Room. The Sound Archive reuses the existing authenticated
 audio-library frontend; the Production Office imports prepared packages; and
 the Control Room exports spoiler-safe diagnostics. Unimplemented management
 categories are presented as unavailable, not simulated as working.
@@ -295,8 +295,7 @@ The future navigation areas are:
 3. Adventure Library
 4. The Sound Archive
 5. The Production Office
-6. Christmas Eve
-7. The Control Room
+6. The Control Room
 
 Use black and near-black, dark walnut, antique brass, aged ivory, and muted
 green/oxblood for meaningful states; vintage telephone-exchange and antique
@@ -322,7 +321,7 @@ discovery remain deferred.
 All future dashboard and player work must reuse the existing responsive shell
 and custom interaction components. Preserve the antique brass, dark walnut,
 aged ivory, muted green/oxblood palette, dark appearance, serif headings,
-seven-area navigation, existing artwork fallback, and accepted gameplay and
+six-area navigation, existing artwork fallback, and accepted gameplay and
 keypad action order. Do not redesign the application or introduce external
 icon dependencies.
 
@@ -370,10 +369,11 @@ icon dependencies.
   redundant nonfunctional controls and internal assignment/developer labels.
   Never imply that a disabled or informational element performs an action.
 
-Christmas Eve remains unavailable and inactive. No new prepared-architecture
-special has been produced or validated. Do not show fictional readiness or
-enable start, schedule, rehearsal, or delivery controls. No Christmas story
-material is exposed by the mobile interface or its support reports.
+The reserved Christmas Eve 2026 special remains unpublished and disabled, with
+`initial_state: false`, until it is separately rehearsed and owner-approved.
+There is no separate Christmas dashboard, readiness, soundcheck, arming,
+scheduling, or delivery flow. Do not expose its story material in the mobile
+interface, Adventure Library, support reports, or test fixtures.
 
 ### Assignment 25B — independent delivery methods
 
@@ -550,33 +550,23 @@ validation remains mandatory. Ordinary adventures may publish automatically
 only after all required checks pass. No autonomous paid replenishment is
 allowed.
 
-### Later Christmas readiness phase
+### Reserved unpublished seasonal content
 
-The Christmas Eve adventure will be authored, independently reviewed,
-technically validated, and prepared offline after the platform and rehearsal
-workflow are proven. Preserve meaningful player participation, magical
-atmosphere, personalization safeguards, and satisfying alternative endings;
-Christmas is saved in both approved outcome paths. Do not include plot, villain,
-answers, or special recordings in repository docs or test fixtures.
-
-Manual start is preferred, with optional scheduled delivery. Manual start must
-prevent duplicate scheduled delivery. Future support includes reschedule,
-cancel, mobile delivery, and physical telephone delivery. The architectural
-audit confirmed that an unreadable Christmas status file can currently be
-mistaken for a fresh default with scheduling not started. Do not copy this
-fail-open pattern to new state. Until the dedicated Christmas correction and
-tests are complete, do not activate special delivery schedules. Assignment 24
-does not prepare the special or activate automation.
+Keep the reserved Christmas Eve 2026 package awaiting explicit publication,
+disabled, and at `initial_state: false` until separately rehearsed and
+owner-approved. Do not add special-call, readiness, arming, schedule, or
+delivery controls. Do not include its plot, villain, answers, or recordings in
+repository docs, logs, reports, or test fixtures.
 
 ## 6. Phasing and explicitly deferred work
 
 | Phase | Approved scope |
 | --- | --- |
 | Assignment 24 | Package/registry foundation, prepared-only ordinary gameplay, provider isolation, diagnostics, fixture, and owner acceptance workflow. |
-| Assignment 25 | Authenticated responsive mobile player and seven-area dashboard foundation; owner Home Assistant and Android acceptance remain separate. |
+| Assignment 25 | Authenticated responsive mobile player and six-area dashboard foundation; owner Home Assistant and Android acceptance remain separate. |
 | Assignment 25C-A | Source support for opt-in Companion App notification handoff, one-use ingress references, fixture/hash-bound Silent Test Mode, production-container download regressions, persistent-state coverage, and secret-safe diagnostics; owner notification/device/ingress acceptance and safe Asterisk update management remain incomplete. |
 | Assignment 26 | Reviewed authored-script preparation and bounded audio production workflow. |
-| Later readiness | Proven end-to-end rehearsal, dedicated fail-closed Christmas state correction, independently reviewed special, then separately approved delivery readiness. |
+| Reserved content | Keep Christmas Eve 2026 unpublished, disabled, and offline until a separately approved owner rehearsal and publication. |
 | Future enhancements | 56–80 adventure catalogue, seasons, archive/deletion UX, ratings/feedback analysis, automated artwork, and additional production conveniences. |
 
 Assignment 25 does not implement a native Android application, authored-script

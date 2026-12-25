@@ -1,4 +1,0 @@
-alias: Rehearse Prepared Christmas Call
-mode: single
-sequence:
-  - action: rest_command.mystery_phone_rehearse

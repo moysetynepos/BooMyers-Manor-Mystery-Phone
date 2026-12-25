@@ -792,37 +792,69 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         )
         self.assertEqual(replay["revision"], 2)
 
-    def test_special_events_and_retired_themes_are_not_automatically_playable(self):
+    def test_legacy_special_package_is_a_normal_explicit_library_entry(self):
         special = self.package(
             "special.zip",
             adventure_id="special-test",
             event_kind="special",
         )
+        package_files = _read_package_files(special)
+        package_hashes = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in package_files.items()
+        }
         result = self.store.import_packages([special])[0]
-        self.assertEqual(
-            result["publication_status"], "awaiting_explicit_publication"
+        registry = json.loads(self.store.registry_path.read_text("utf-8"))
+        record = registry["adventures"]["special-test"]
+        record["obsolete_special_call"] = {"locked": True}
+        record["revisions"]["1"]["soundcheck_content_sha256"] = "retired"
+        record["revisions"]["1"]["notification_target"] = "retired"
+        self.store.registry_path.write_text(
+            json.dumps(registry), encoding="utf-8"
         )
-        self.assertIsNone(
-            self.store.select(adventure_id="special-test", allow_special=True)
-        )
-        with self.assertRaises(prepared_adventures.PreparedAdventureError):
-            self.store.publish_special("special-test", 1)
-        published = self.store.publish_special(
-            "special-test", 1, confirm=True
-        )
-        self.assertEqual(published["publication_status"], "published")
-        self.assertFalse(published["enabled"])
-        self.assertIsNone(self.store.active_special_selection("special-test"))
-        self.assertIsNone(
-            self.store.select(adventure_id="special-test", allow_special=True)
-        )
+        self.store.migrate_legacy_specials()
 
-        self.store.activate_special("special-test", 1, confirm=True)
-        self.assertIsNotNone(self.store.active_special_selection("special-test"))
-        self.assertNotIn(
+        selected = self.store.select(adventure_id="special-test")
+        self.assertEqual(result["import_operation_status"], "imported")
+        self.assertEqual(result["publication_status"], "published")
+        self.assertEqual(selected["event_kind"], "special")
+        self.assertIn(
             "special-test",
             {item["adventure_id"] for item in self.store.public_adventures()},
         )
+        self.assertEqual(self.store.history_ledger(), [])
+        self.assertNotIn("special-test", self.store.showrunner_brief())
+        migrated_registry = json.loads(
+            self.store.registry_path.read_text("utf-8")
+        )
+        migrated_record = migrated_registry["adventures"]["special-test"]
+        self.assertNotIn("obsolete_special_call", migrated_record)
+        self.assertNotIn(
+            "soundcheck_content_sha256",
+            migrated_record["revisions"]["1"],
+        )
+        self.assertNotIn(
+            "notification_target",
+            migrated_record["revisions"]["1"],
+        )
+
+        installed = (
+            self.store.root
+            / "special-test"
+            / "revisions"
+            / "1"
+        )
+        self.assertEqual(
+            {
+                path.relative_to(installed).as_posix():
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in installed.rglob("*")
+                if path.is_file()
+            },
+            package_hashes,
+        )
+        self.store.delete_adventure("special-test", confirm=True)
+        self.assertIsNone(self.store.public_adventure("special-test"))
 
         retired = self.package("retired.zip", adventure_id="retired-test")
         retired = _rewrite_adventure(
@@ -835,7 +867,37 @@ class PreparedAdventurePackageTests(unittest.TestCase):
         retired_result = self.store.import_packages([retired])[0]
         self.assertEqual(self.failure_code(retired_result), "theme_not_selectable")
 
-    def test_random_surprise_excludes_disabled_special_and_played_entries(self):
+    def test_legacy_special_awaiting_publication_stays_disabled(self):
+        special = self.package(
+            "awaiting-special.zip",
+            adventure_id="awaiting-special",
+            event_kind="special",
+        )
+        self.store.import_packages([special])
+        registry = json.loads(self.store.registry_path.read_text("utf-8"))
+        record = registry["adventures"]["awaiting-special"]
+        record["enabled"] = False
+        record["revisions"]["1"]["publication_status"] = (
+            "awaiting_explicit_publication"
+        )
+        record["revisions"]["1"]["enabled"] = False
+        self.store.registry_path.write_text(
+            json.dumps(registry), encoding="utf-8"
+        )
+
+        self.store.migrate_legacy_specials()
+
+        migrated = json.loads(self.store.registry_path.read_text("utf-8"))
+        revision = migrated["adventures"]["awaiting-special"]["revisions"]["1"]
+        self.assertEqual(
+            revision["publication_status"],
+            "awaiting_explicit_publication",
+        )
+        self.assertFalse(revision["enabled"])
+        self.assertIsNone(self.store.public_adventure("awaiting-special"))
+        self.assertIsNone(self.store.select(adventure_id="awaiting-special"))
+
+    def test_random_surprise_excludes_legacy_special_and_played_entries(self):
         ordinary = self.package("ordinary.zip", adventure_id="ordinary-ready")
         special = self.package(
             "special-random.zip",
@@ -884,7 +946,7 @@ class PreparedAdventurePackageTests(unittest.TestCase):
                 os.environ["MYSTERY_EXPERIMENTAL_GENERATION_ENABLED"], "false"
             )
 
-    def test_delete_adventure_blocks_active_paused_and_armed_and_preserves_shared_assets(self):
+    def test_delete_adventure_blocks_active_paused_and_preserves_shared_assets(self):
         self.store.import_packages([self.package()])
         adventure_directory = self.store.root / FIXTURE_ID
         state_path = self.store.root.parent / "case_state.json"
@@ -914,23 +976,6 @@ class PreparedAdventurePackageTests(unittest.TestCase):
                 self.assertTrue(adventure_directory.is_dir())
 
         state_path.unlink()
-        readiness = self.store._read_christmas_state()
-        readiness["armed_adventure_id"] = FIXTURE_ID
-        readiness["armed_revision"] = 1
-        self.store._write_christmas_state(readiness)
-        with self.assertRaisesRegex(
-            prepared_adventures.PreparedAdventureError,
-            "currently armed",
-        ) as armed:
-            self.store.delete_adventure(FIXTURE_ID, confirm=True)
-        self.assertEqual(
-            armed.exception.code, "armed_adventure_cannot_be_deleted"
-        )
-        self.assertTrue(adventure_directory.is_dir())
-
-        self.store._write_christmas_state(
-            self.store._empty_christmas_state()
-        )
         deleted = self.store.delete_adventure(FIXTURE_ID, confirm=True)
         self.assertEqual(deleted["status"], "deleted")
         self.assertFalse(adventure_directory.exists())

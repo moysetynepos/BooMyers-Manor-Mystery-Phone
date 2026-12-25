@@ -405,9 +405,9 @@ class ModularGenerationTests(unittest.TestCase):
             request_json=request_json,
             validate_case_data=engine.validate_case_data,
             case_validation_category=engine._case_validation_failure_category,
-            case_review_prompt=lambda data, level, christmas=False: (
+            case_review_prompt=lambda data, level: (
                 engine._case_review_prompt(
-                    data, level, christmas=christmas, rng=random.Random(93)
+                    data, level, rng=random.Random(93)
                 )
             ),
             request_timeout_seconds=120,
@@ -491,9 +491,9 @@ class ModularGenerationTests(unittest.TestCase):
             "api_key": "offline-test-key",
             "validate_case_data": engine.validate_case_data,
             "case_validation_category": engine._case_validation_failure_category,
-            "case_review_prompt": lambda data, level, christmas=False: (
+            "case_review_prompt": lambda data, level: (
                 engine._case_review_prompt(
-                    data, level, christmas=christmas, rng=random.Random(93)
+                    data, level, rng=random.Random(93)
                 )
             ),
             "request_timeout_seconds": 120,
@@ -567,9 +567,9 @@ class ModularGenerationTests(unittest.TestCase):
             "api_key": "offline-test-key",
             "validate_case_data": engine.validate_case_data,
             "case_validation_category": engine._case_validation_failure_category,
-            "case_review_prompt": lambda data, level, christmas=False: (
+            "case_review_prompt": lambda data, level: (
                 engine._case_review_prompt(
-                    data, level, christmas=christmas, rng=random.Random(93)
+                    data, level, rng=random.Random(93)
                 )
             ),
             "request_timeout_seconds": 120,
@@ -715,11 +715,10 @@ class ModularGenerationTests(unittest.TestCase):
                     request_json=response_json,
                     validate_case_data=engine.validate_case_data,
                     case_validation_category=engine._case_validation_failure_category,
-                    case_review_prompt=lambda data, level, christmas=False: (
+                    case_review_prompt=lambda data, level: (
                         engine._case_review_prompt(
                             data,
                             level,
-                            christmas=christmas,
                             rng=random.Random(93),
                         )
                     ),

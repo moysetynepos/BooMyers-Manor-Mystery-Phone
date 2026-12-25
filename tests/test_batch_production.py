@@ -1343,15 +1343,22 @@ class BatchProducerTests(unittest.TestCase):
             "Editorial and puzzle review records must identify different reviewers.",
         )
 
-    def test_all_retired_themes_are_rejected_for_special_production(self):
-        for theme_id in creative_resources.RETIRED_THEME_IDS:
-            with self.subTest(theme_id=theme_id):
-                adventure = json.loads(json.dumps(self.adventure))
-                adventure["event_kind"] = "special"
-                adventure["metadata"]["theme_id"] = theme_id
-                with self.assertRaises(BatchProductionError) as raised:
-                    self.producer.create_plan(adventure)
-                self.assertEqual(raised.exception.code, "theme_not_selectable")
+    def test_new_special_story_plan_is_rejected_with_retirement_guidance(self):
+        adventure = json.loads(json.dumps(self.adventure))
+        adventure["event_kind"] = "special"
+
+        with self.assertRaises(BatchProductionError) as raised:
+            self.producer.create_plan(adventure)
+
+        self.assertEqual(raised.exception.code, "special_calls_retired")
+        self.assertEqual(
+            str(raised.exception),
+            "Special Calls have been retired. Set event_kind to 'ordinary' for all new stories.",
+        )
+        self.assertEqual(
+            raised.exception.next_action,
+            "Change event_kind to 'ordinary' and run Check Story (Free) again.",
+        )
 
     def test_execute_needs_plan_hash_explicit_approval_and_hard_limit(self):
         plan = self.producer.create_plan(self.adventure)
@@ -1526,7 +1533,6 @@ class BatchProducerTests(unittest.TestCase):
 
     def test_seasonal_music_guidance_accepts_theme_but_blocks_secret_and_panpipes(self):
         adventure = json.loads(json.dumps(self.adventure))
-        adventure["event_kind"] = "special"
         adventure["metadata"]["theme_id"] = "christmas_ghost_story"
         production = {
             "music_cues": [{
@@ -1538,7 +1544,7 @@ class BatchProducerTests(unittest.TestCase):
             }]
         }
         plan = self.producer.create_plan(adventure, production)
-        self.assertTrue(plan["special_event"])
+        self.assertNotIn("special_event", plan)
         descriptor = json.loads(
             (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
                 encoding="utf-8"
@@ -3820,6 +3826,39 @@ class BatchProducerTests(unittest.TestCase):
             recent[1],
         )
 
+    def test_legacy_special_job_and_report_remain_available_in_recent_jobs(self):
+        job_id = "3" * 32
+        self._write_recent_job(
+            self.producer,
+            job_id=job_id,
+            status="completed",
+            updated_at=time.time(),
+            completed_items=41,
+        )
+        job_path = self.producer.jobs_root / f"{job_id}.json"
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        job.update({
+            "event_kind": "special",
+            "special_call_mode": "retired",
+            "mobile_notification_result": "accepted",
+        })
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+        report_path = self.producer.reports_root / f"{job_id}.txt"
+        report_path.write_text(
+            "Legacy special-call preparation report.\n",
+            encoding="utf-8",
+        )
+
+        recent = self.producer.recent_jobs(limit=10)
+
+        self.assertEqual([item["job_id"] for item in recent], [job_id])
+        self.assertEqual(recent[0]["status"], "completed")
+        self.assertTrue(recent[0]["report_available"])
+        self.assertEqual(
+            recent[0]["report_endpoint"],
+            f"api/batch-production/jobs/{job_id}/report",
+        )
+
     def test_import_exception_saves_spoiler_safe_summary_and_report(self):
         plan = self.producer.create_plan(self.adventure)
         with patch.object(
@@ -4608,198 +4647,7 @@ class BatchProducerTests(unittest.TestCase):
         self.assertEqual(alias.plan_hash, "b" * 64)
         self.assertEqual(alias.max_requests, 9)
 
-    def test_special_import_remains_inactive(self):
-        special_package = self.root / "special.zip"
-        build_fixture_package(
-            special_package,
-            adventure_id="assignment26-special-fixture",
-            event_kind="special",
-        )
-        adventure = _read_adventure(special_package)
-        plan = self.producer.create_plan(adventure)
-        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
-        job = self._wait(queued["job_id"])
-        self.assertEqual(job["status"], "completed")
-        entry = self.store._read_registry()["adventures"]["assignment26-special-fixture"]
-        self.assertFalse(entry["enabled"])
-        self.assertIsNone(entry["active_revision"])
-        self.assertEqual(
-            entry["revisions"]["1"]["publication_status"],
-            "awaiting_explicit_publication",
-        )
 
-    def test_christmas_special_story_production_and_import_are_spoiler_free(self):
-        adventure = json.loads(json.dumps(self.adventure))
-        adventure_id = "assignment26-christmas-plot-2846"
-        adventure["adventure_id"] = adventure_id
-        adventure["event_kind"] = "special"
-        adventure["metadata"]["title"] = "Private plot summary sentinel"
-        adventure["metadata"]["description"] = (
-            "Save Santa plot summary sentinel."
-        )
-        adventure["metadata"]["theme_id"] = "save_santa"
-        adventure["case"]["case_summary"] = "Private plot summary sentinel."
-        adventure["case"]["stages"][0]["caller_speech"] += (
-            " Private dialogue sentinel."
-        )
-        adventure["case"]["stages"][0]["hints"][0] = "Private clue sentinel."
-        production = {
-            "music_cues": [{
-                "event_id": "opening",
-                "cue_type": "opening_signature",
-                "start_seconds": 0,
-                "duration_seconds": 4,
-                "prompt": (
-                    "A warm original Christmas opening cue with restrained bells."
-                ),
-            }]
-        }
-        spoilers = (
-            "Private plot summary sentinel",
-            "Private dialogue sentinel",
-            "Private clue sentinel",
-            "Save Santa plot summary sentinel",
-            adventure_id,
-            "2846",
-            "7319",
-        )
-
-        def assert_spoiler_free(content):
-            text = content.decode("utf-8") if isinstance(content, bytes) else content
-            for spoiler in spoilers:
-                self.assertNotIn(spoiler, text)
-
-        with patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("network call"),
-        ):
-            free_check = self.producer.create_plan(adventure)
-            plan = self.producer.create_plan(adventure, production)
-        self.assertTrue(free_check["special_event"])
-        self.assertFalse(free_check["initial_state"])
-        self.assertTrue(plan["special_event"])
-        self.assertFalse(plan["initial_state"])
-        assert_spoiler_free(json.dumps(free_check))
-        assert_spoiler_free(json.dumps(plan))
-        descriptor = json.loads(
-            (self.producer.plans_root / f"{plan['plan_hash']}.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        self.assertIn("Christmas", descriptor["music"][0]["prompt"])
-        self.assertIn("celesta", descriptor["music"][0]["prompt"])
-        plan_report = self.producer.get_plan_report(plan["plan_hash"])
-        self.assertIsNotNone(plan_report)
-        assert_spoiler_free(plan_report)
-        free_check_report = self.producer.get_plan_report(free_check["plan_hash"])
-        self.assertIsNotNone(free_check_report)
-        assert_spoiler_free(free_check_report)
-
-        failure_reports_before = set(
-            self.producer.reports_root.glob("plan-failure-*.txt")
-        )
-        answer_revealing_production = {
-            "music_cues": [{
-                **production["music_cues"][0],
-                "prompt": "The original cue reveals 2846.",
-            }]
-        }
-        with self.assertRaises(BatchProductionError) as raised:
-            self.producer.create_plan(adventure, answer_revealing_production)
-        self.assertEqual(raised.exception.code, "music_prompt_contains_answer")
-        failure_reports = (
-            set(self.producer.reports_root.glob("plan-failure-*.txt"))
-            - failure_reports_before
-        )
-        self.assertEqual(len(failure_reports), 1)
-        assert_spoiler_free(next(iter(failure_reports)).read_bytes())
-
-        queued = self.producer.start_job(plan["plan_hash"], mode="mock")
-        self.assertEqual(queued["adventure_title"], "Prepared special")
-        self.assertNotIn("adventure_id", queued)
-        self.assertNotIn("package_id", queued)
-        assert_spoiler_free(json.dumps(queued))
-        job = self._wait(queued["job_id"])
-        self.assertEqual(job["status"], "completed")
-        self.assertEqual(job["adventure_title"], "Prepared special")
-        self.assertNotIn("adventure_id", job)
-        self.assertNotIn("package_id", job)
-        assert_spoiler_free(json.dumps(job))
-        assert_spoiler_free(self.producer.get_report(job["job_id"]))
-        review_report = self.producer.get_production_review_report(job["job_id"])
-        self.assertIsNotNone(review_report)
-        assert_spoiler_free(review_report)
-
-        saved_job = self.producer._load_job(job["job_id"])
-        failure_job = dict(saved_job)
-        failure_job.update({
-            "job_id": "d" * 32,
-            "status": "failed",
-            "stage": "provider_request",
-            "outcome": "recoverable",
-            "failures": [{
-                "code": "provider_error",
-                "stage": "provider_request",
-                "message": "Private clue sentinel; answer 2846.",
-            }],
-            "paths": {},
-        })
-        self.producer._save_job(failure_job)
-        self.assertEqual(
-            self.producer._load_job(failure_job["job_id"])["failures"][0][
-                "message"
-            ],
-            "Failure detail omitted for spoiler safety.",
-        )
-        self.producer._write_report(failure_job, descriptor)
-        assert_spoiler_free(self.producer.get_report(failure_job["job_id"]))
-        assert_spoiler_free(
-            json.dumps(self.producer.describe_job(failure_job["job_id"]))
-        )
-
-        imported = self.producer.import_saved_package(job["job_id"])
-        self.assertEqual(imported["status"], "completed")
-        assert_spoiler_free(json.dumps(imported))
-        import_report = self.producer.get_import_report(job["job_id"])
-        self.assertIsNotNone(import_report)
-        self.assertIn(b"Publication: awaiting_explicit_publication", import_report)
-        assert_spoiler_free(import_report)
-        with patch.object(
-            self.producer,
-            "_load_plan",
-            side_effect=BatchProductionError(
-                "plan_missing",
-                "The production plan is unavailable.",
-            ),
-        ):
-            self.producer._write_import_report(
-                saved_job,
-                {
-                    **imported,
-                    "package_id": adventure_id,
-                    "adventure_id": adventure_id,
-                },
-            )
-        assert_spoiler_free(
-            self.producer.get_import_report(job["job_id"])
-        )
-
-        record = self.store._read_registry()["adventures"][adventure_id]
-        self.assertFalse(record["enabled"])
-        self.assertIsNone(record["active_revision"])
-        self.assertEqual(
-            record["revisions"]["1"]["publication_status"],
-            "awaiting_explicit_publication",
-        )
-        self.assertFalse(record["revisions"]["1"]["enabled"])
-        readiness = self.store.inspect_christmas_readiness(adventure_id, 1)
-        self.assertFalse(readiness["checks"]["published_enabled"])
-        self.assertFalse(readiness["checks"]["rehearsal_complete"])
-        self.assertFalse(readiness["armed"])
-        self.assertEqual(self.store.public_adventures(), [])
-        self.assertEqual(self.store.special_event_packages(), [])
-        self.assertEqual(self.store.active_special_adventures(), [])
-        self.assertIsNone(self.store.active_special_selection(adventure_id, 1))
 
     def test_authenticated_management_hooks_plan_job_progress_and_reports(self):
         server_root = self.root / "management"
