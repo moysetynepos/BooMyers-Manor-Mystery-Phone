@@ -44,7 +44,7 @@ class ProductionTtsLiveTestTests(unittest.TestCase):
             self.assertEqual(report["status"], "passed")
             self.assertEqual(report["actual_request_count"], 1)
             self.assertEqual(report["maximum_request_count"], 1)
-            self.assertTrue(engine._validate_asterisk_wav(str(output_path)))
+            self.assertTrue(engine._validate_wav(str(output_path)))
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], engine.TTS_PRIMARY_MODEL)
             self.assertEqual(calls[0][3], live_tts.REQUEST_TIMEOUT_SECONDS)

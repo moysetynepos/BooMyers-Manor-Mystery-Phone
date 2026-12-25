@@ -44,7 +44,12 @@ SHA256_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
 PACKAGE_FILENAME_PATTERN = re.compile(
     r"(?=.{5,254}\Z)[^/\\\x00-\x1f\x7f]+\.zip\Z"
 )
-ACTION_IDS = {"unused_masters", "imported_packages", "finished_caches"}
+ACTION_IDS = {
+    "unused_masters",
+    "imported_packages",
+    "finished_caches",
+    "cancelled_jobs",
+}
 
 
 class StorageManagementError(ValueError):
@@ -466,11 +471,7 @@ class StorageManager:
         if not stat.S_ISREG(plan_info.st_mode):
             raise ValueError("story plan is not a regular file")
         plan = _strict_json(plan_path.read_text(encoding="utf-8"))
-        if (
-            not isinstance(plan, dict)
-            or batch_producer._sha256(batch_producer._canonical_json(plan))
-            != plan_hash
-        ):
+        if not batch_producer._plan_descriptor_matches_hash(plan, plan_hash):
             raise ValueError("story plan could not be validated")
 
         job_items = job.get("items", {})
@@ -1171,9 +1172,119 @@ class StorageManager:
                 }
         return eligible, uncertain
 
+    def _cancelled_job_files(self, records, files):
+        file_paths = {path for path, _relative, _size in files}
+        cancelled = []
+        cancelled_ids = set()
+        for record in records:
+            job = record["job"]
+            status = job.get("status")
+            if (
+                record["kind"] != "story"
+                or status in {"running", "paused", "completed"}
+                or not (
+                    status == "cancelled"
+                    or job.get("dismissed_by_owner") is True
+                )
+                or record["protected"]
+                or self._worker_activity(record) is not False
+            ):
+                continue
+            path = record["path"]
+            if path not in file_paths:
+                continue
+            cancelled.append(record)
+            cancelled_ids.add(record["job_id"])
+
+        candidates = {
+            record["path"]
+            for record in cancelled
+        }
+        if not cancelled:
+            return candidates
+
+        expected_reports_root = self.root / "batch_production" / "reports"
+        reports_root = Path(
+            getattr(self.producer, "reports_root", expected_reports_root)
+        )
+        if reports_root.resolve() != expected_reports_root.resolve():
+            raise StorageManagementError(
+                "storage_root_unsafe",
+                "The story-job reports are outside their protected BooMyers storage directory.",
+            )
+        for path, relative, _size in files:
+            if (
+                len(relative.parts) == 3
+                and relative.parts[:2] == ("batch_production", "reports")
+                and any(job_id in path.name for job_id in cancelled_ids)
+            ):
+                candidates.add(path)
+
+        remaining_plan_hashes = {
+            record["job"].get("plan_hash")
+            for record in records
+            if record["job_id"] not in cancelled_ids
+        }
+        expected_plans_root = self.root / "batch_production" / "plans"
+        plans_root = Path(
+            getattr(self.producer, "plans_root", expected_plans_root)
+        )
+        if plans_root.resolve() != expected_plans_root.resolve():
+            raise StorageManagementError(
+                "storage_root_unsafe",
+                "The story-job plans are outside their protected BooMyers storage directory.",
+            )
+        plans_root = expected_plans_root
+        for record in cancelled:
+            plan_hash = record["job"].get("plan_hash")
+            if (
+                not isinstance(plan_hash, str)
+                or not SHA256_PATTERN.fullmatch(plan_hash)
+                or plan_hash in remaining_plan_hashes
+            ):
+                continue
+            plan_path = plans_root / f"{plan_hash}.json"
+            if plan_path not in file_paths:
+                continue
+            try:
+                plan = _strict_json(plan_path.read_text(encoding="utf-8"))
+                if not batch_producer._plan_descriptor_matches_hash(plan, plan_hash):
+                    continue
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as error:
+                LOGGER.warning(
+                    "Cancelled job cleanup preserved an unverified plan error_type=%s.",
+                    type(error).__name__,
+                )
+                continue
+            candidates.add(plan_path)
+        return candidates
+
+    def _production_worker_running(self):
+        for name in (
+            "_worker",
+            "_phrase_batch_worker",
+            "_sfx_batch_worker",
+            "_audition_worker",
+        ):
+            worker = getattr(self.producer, name, None)
+            if worker is None:
+                continue
+            try:
+                if worker.is_alive():
+                    return True
+            except Exception as error:
+                raise StorageManagementError(
+                    "worker_status_unavailable",
+                    "A production worker's status could not be verified, so cancelled-job cleanup was refused.",
+                    status=409,
+                    next_action="Wait for production activity to finish, then refresh Storage & Clean-Up.",
+                ) from error
+        return False
+
     def _breakdown(self):
         records = self._snapshot_jobs()
         files = self._walk_files()
+        cancelled_job_candidates = self._cancelled_job_files(records, files)
         protected_records = [
             record for record in records if self._is_protected_job(record)
         ]
@@ -1291,6 +1402,8 @@ class StorageManager:
                     category = "installed_audio"
                 else:
                     category = "core_state"
+            elif parts[0] == "media":
+                category = "core_state"
             elif parts[0] == "audio_library":
                 category = "sound_archive"
             elif parts[0] in {
@@ -1350,6 +1463,10 @@ class StorageManager:
             for path, _relative, size in files
             if path in reclaimable_cache_artifacts
         )
+        reclaimable_cancelled_jobs = sum(
+            size for path, _relative, size in files
+            if path in cancelled_job_candidates
+        )
         categories = [
             ("installed_audio", "Installed Stories (Playable Audio)", "Protected",
              "Installed story files other than unused master copies."),
@@ -1368,12 +1485,13 @@ class StorageManager:
             ("job_history", "Job History, Plans & Reports", "Protected",
              "Production records, plans, and reports are retained and are not included in clean-up totals."),
             ("core_state", "History Ledger & Core App State", "Protected",
-             "Includes the permanent History Ledger and protected application state."),
+             "Includes the permanent History Ledger, protected application state, and local gameplay audio."),
         ]
         candidate_sizes = {
             "unused_masters": reclaimable_masters,
             "imported_packages": reclaimable_packages,
             "finished_caches": reclaimable_caches,
+            "cancelled_jobs": reclaimable_cancelled_jobs,
         }
         categories_result = []
         for key, title, protection, description in categories:
@@ -2087,6 +2205,89 @@ class StorageManager:
         with self._operation_lock:
             return self._cleanup(action, expected_reclaimable_bytes)
 
+    def _cleanup_cancelled_jobs(self, expected_reclaimable_bytes):
+        with ExitStack() as stack:
+            for lock in self._producer_locks():
+                stack.enter_context(lock)
+            if self._production_worker_running():
+                raise StorageManagementError(
+                    "production_worker_running",
+                    "Cancelled-job cleanup was refused because a production worker is still running.",
+                    status=409,
+                    next_action="Wait for the production worker to finish, then refresh Storage & Clean-Up.",
+                )
+            preview = self._breakdown()
+            expected = preview["cleanup_actions"]["cancelled_jobs"][
+                "reclaimable_bytes"
+            ]
+            if expected != expected_reclaimable_bytes:
+                raise StorageManagementError(
+                    "storage_changed",
+                    "The cancelled-job clean-up amount changed after confirmation.",
+                    status=409,
+                    next_action="Refresh Storage & Clean-Up and confirm the new amount.",
+                )
+            if expected == 0:
+                return {
+                    "status": "nothing_to_remove",
+                    "bytes_reclaimed": 0,
+                    "summary": "No verified cancelled story job files are eligible for clean-up.",
+                    "breakdown": preview,
+                }
+
+            records = self._snapshot_jobs()
+            files = self._walk_files()
+            candidates = self._cancelled_job_files(records, files)
+            sizes = {
+                path: size for path, _relative, size in files
+                if path in candidates
+            }
+            signatures = {
+                path: self._regular_file_signature(path)
+                for path in candidates
+            }
+            if (
+                sum(sizes.values()) != expected
+                or any(
+                    signatures[path] is None
+                    or signatures[path][0] != sizes[path]
+                    for path in candidates
+                )
+            ):
+                raise StorageManagementError(
+                    "storage_changed",
+                    "Cancelled-job files changed while clean-up was being prepared; nothing was removed.",
+                    status=409,
+                    next_action="Refresh Storage & Clean-Up and confirm the new amount.",
+                )
+            removed = 0
+            failures = 0
+            for path in sorted(candidates):
+                if self._regular_file_signature(path) != signatures[path]:
+                    failures += 1
+                    continue
+                try:
+                    path.unlink()
+                except OSError:
+                    failures += 1
+                    continue
+                removed += sizes[path]
+            self.producer._invalidate_job_list_cache()
+            breakdown = self._breakdown()
+        status = "completed" if failures == 0 and removed == expected else "partial"
+        return {
+            "status": status,
+            "bytes_reclaimed": removed,
+            "reclaimed_size": _display_size(removed),
+            "summary": (
+                f"Removed {_display_size(removed)} of the {_display_size(expected)} "
+                "confirmed cancelled-job files."
+                if status == "partial"
+                else "Cancelled job records were removed. Active and paused jobs, installed audio, The Sound Archive, and the History Ledger were left untouched."
+            ),
+            "breakdown": breakdown,
+        }
+
     def _cleanup(self, action, expected_reclaimable_bytes):
         if (
             action not in ACTION_IDS
@@ -2099,6 +2300,8 @@ class StorageManager:
                 "Choose a supported clean-up action and refresh its exact size.",
                 status=400,
             )
+        if action == "cancelled_jobs":
+            return self._cleanup_cancelled_jobs(expected_reclaimable_bytes)
         preview = self._breakdown()
         expected = preview["cleanup_actions"][action]["reclaimable_bytes"]
         if expected != expected_reclaimable_bytes:

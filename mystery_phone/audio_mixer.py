@@ -586,7 +586,7 @@ def _validate_final_wav(content):
                 or wav_file.getnframes() <= 0
                 or wav_file.getnframes() > SAMPLE_RATE * MAX_MIX_DURATION_SECONDS
             ):
-                raise AudioMixError("The final recording is not Asterisk-compatible WAV.")
+                raise AudioMixError("The final recording is not valid telephone-player WAV.")
             frames = array("h", wav_file.readframes(wav_file.getnframes()))
     except (OSError, wave.Error) as error:
         raise AudioMixError("The final recording is not a valid WAV.") from error

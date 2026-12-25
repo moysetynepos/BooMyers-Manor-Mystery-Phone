@@ -1055,9 +1055,9 @@ def history_summary(entries, *, theme_profiles=None, now=None):
                 for entry in records
             ),
             "total_completions": sum(
-                (
-                    entry.get("completed_count", 0) > 0
-                    or entry.get("played_at") is not None
+                entry.get(
+                    "completed_count",
+                    1 if entry.get("played_at") else 0,
                 )
                 for entry in records
             ),
@@ -1216,6 +1216,14 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
             f"keypad slots={entry.get('keypad_word_stages', [])}; "
             f"mechanics={_redact_answer_text(entry.get('puzzle_mechanic_ids', []), codes)}"
         )
+        if entry.get("rating") is not None or entry.get("player_note"):
+            rating = entry.get("rating")
+            note = _redact_answer_text(entry.get("player_note"), codes)
+            lines.append(
+                "  player feedback: "
+                f"rating={rating if rating is not None else 'not rated'}; "
+                f"note={note or 'none'}"
+            )
         if not protected:
             recent_code_count += len(entry.get("codes_used", []))
     lines.append(
@@ -1318,6 +1326,17 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
                 f"failure={dna.get('failure_flavour', 'unspecified')} | "
                 f"twist={twist}"
             )
+            if entry.get("rating") is not None or entry.get("player_note"):
+                rating = entry.get("rating")
+                note = _redact_answer_text(
+                    entry.get("player_note"),
+                    entry.get("codes_used", []),
+                )
+                lines.append(
+                    "    player feedback: "
+                    f"rating={rating if rating is not None else 'not rated'}; "
+                    f"note={note or 'none'}"
+                )
     if not by_theme:
         lines.append("- No active-theme stories are recorded.")
 
@@ -1398,15 +1417,10 @@ def build_showrunner_brief(entries, *, theme_profiles=None, now=None):
         "- Least-used puzzle families: "
         + (
             ", ".join(
-                str(item["family"])
-                for item in puzzle_coverage["families"]
-                if item["count"]
-                == min(
-                    (family["count"] for family in puzzle_coverage["families"]),
-                    default=0,
-                )
+                str(family)
+                for family in puzzle_coverage["least_used_families"]
             )
-            or "none"
+            or "none used"
         )
     )
     lines.append(

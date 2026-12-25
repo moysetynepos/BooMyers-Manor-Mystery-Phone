@@ -34,7 +34,6 @@ class AudioReadinessTests(unittest.TestCase):
         self.assertEqual(report["stage_count"], 5)
         self.assertEqual(report["live_gemini_requests"], 0)
         self.assertEqual(report["home_assistant_requests"], 0)
-        self.assertEqual(report["asterisk_requests"], 0)
         self.assertTrue(
             report["production_tts_configuration"]["fallback_model_verified"]
         )

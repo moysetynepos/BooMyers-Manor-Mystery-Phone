@@ -355,6 +355,23 @@ def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _plan_descriptor_matches_hash(descriptor, plan_hash):
+    if not isinstance(descriptor, dict):
+        return False
+    embedded_hash = descriptor.get("plan_hash")
+    if embedded_hash is None:
+        return _sha256(_canonical_json(descriptor)) == plan_hash
+    payload = {
+        key: value
+        for key, value in descriptor.items()
+        if key != "plan_hash"
+    }
+    return (
+        embedded_hash == plan_hash
+        and _sha256(_canonical_json(payload)) == plan_hash
+    )
+
+
 def _atomic_replace(source, destination):
     if os.name != "nt":
         os.replace(source, destination)
@@ -3566,8 +3583,28 @@ class BatchProducer:
         }
         plan_hash = _sha256(_canonical_json(descriptor))
         plan_path = self.plans_root / f"{plan_hash}.json"
-        if not plan_path.exists():
-            _atomic_write(plan_path, _canonical_json(descriptor))
+        persisted_descriptor = {**descriptor, "plan_hash": plan_hash}
+        if plan_path.exists():
+            try:
+                existing_descriptor = json.loads(
+                    plan_path.read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise BatchProductionError(
+                    "plan_hash_mismatch",
+                    "The existing local plan descriptor could not be verified.",
+                    stage="plan",
+                ) from error
+            if not _plan_descriptor_matches_hash(existing_descriptor, plan_hash):
+                raise BatchProductionError(
+                    "plan_hash_mismatch",
+                    "The existing local plan descriptor does not match its approved hash.",
+                    stage="plan",
+                )
+            if existing_descriptor.get("plan_hash") != plan_hash:
+                _atomic_write(plan_path, _canonical_json(persisted_descriptor))
+        else:
+            _atomic_write(plan_path, _canonical_json(persisted_descriptor))
         public = {
             "status": "plan",
             "plan_hash": plan_hash,
@@ -7224,7 +7261,7 @@ class BatchProducer:
                 "plan_unavailable",
                 "The approved local batch plan is unavailable; create a new plan.",
             ) from None
-        if _sha256(_canonical_json(descriptor)) != plan_hash:
+        if not _plan_descriptor_matches_hash(descriptor, plan_hash):
             raise BatchProductionError(
                 "plan_hash_mismatch",
                 "The persisted plan no longer matches its approved hash.",
@@ -7779,6 +7816,11 @@ class BatchProducer:
             return []
         jobs = []
         for _updated, job_id, job in self._recent_job_records():
+            if (
+                job.get("status") == "cancelled"
+                or job.get("dismissed_by_owner") is True
+            ):
+                continue
             summary = self.describe_job(job_id, job)
             if summary is not None:
                 jobs.append(summary)
@@ -8917,7 +8959,7 @@ class BatchProducer:
             descriptor = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raise BatchProductionError("plan_unavailable", "The batch plan is unavailable.") from None
-        if _sha256(_canonical_json(descriptor)) != plan_hash:
+        if not _plan_descriptor_matches_hash(descriptor, plan_hash):
             raise BatchProductionError("plan_hash_mismatch", "The batch plan integrity check failed.")
         return descriptor
 

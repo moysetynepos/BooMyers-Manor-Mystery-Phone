@@ -368,9 +368,9 @@ def _verify_wav_and_missing_audio_checks(temp_root):
     missing_path = temp_root / "missing.wav"
     invalid_path = temp_root / "invalid.wav"
     invalid_path.write_bytes(b"not a wav")
-    if engine._validate_asterisk_wav(str(missing_path)):
+    if engine._validate_wav(str(missing_path)):
         raise AudioReadinessError("missing_audio_check_failed")
-    if engine._validate_asterisk_wav(str(invalid_path)):
+    if engine._validate_wav(str(invalid_path)):
         raise AudioReadinessError("invalid_audio_check_failed")
 
 
@@ -465,7 +465,7 @@ def _verify_fixture_rendering(state, temp_root):
                 str(output_path),
                 write_fallback=False,
             )
-            if not engine._validate_asterisk_wav(str(output_path)):
+            if not engine._validate_wav(str(output_path)):
                 raise AudioReadinessError("converted_wav_invalid")
             with wave.open(str(output_path), "rb") as audio_file:
                 if (
@@ -512,7 +512,7 @@ def _verify_fixture_rendering(state, temp_root):
             tts_call_count != calls_before_cache_reuse
             or replay_path.read_bytes()
             != (media_directory / "last_call.wav").read_bytes()
-            or not engine._validate_asterisk_wav(str(replay_path))
+            or not engine._validate_wav(str(replay_path))
         ):
             raise AudioReadinessError("replay_check_failed")
 
@@ -581,7 +581,6 @@ def run_offline_checks(case_state_path=None):
         "saved_fixture_unchanged": source_fixture is not None,
         "live_gemini_requests": 0,
         "home_assistant_requests": 0,
-        "asterisk_requests": 0,
     }
 
 
@@ -589,7 +588,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
             "Run isolated offline production-audio checks with synthetic speech. "
-            "No Gemini, Home Assistant, or Asterisk requests are made."
+            "No Gemini or Home Assistant requests are made."
         )
     )
     parser.add_argument(
@@ -610,7 +609,6 @@ def main(argv=None):
             "error_category": error.category,
             "live_gemini_requests": 0,
             "home_assistant_requests": 0,
-            "asterisk_requests": 0,
         }
     except Exception:
         report = {
@@ -619,7 +617,6 @@ def main(argv=None):
             "error_category": "unexpected_offline_test_error",
             "live_gemini_requests": 0,
             "home_assistant_requests": 0,
-            "asterisk_requests": 0,
         }
 
     try:

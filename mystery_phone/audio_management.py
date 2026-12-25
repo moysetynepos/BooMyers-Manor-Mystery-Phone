@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import wave
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if __package__:
@@ -1497,10 +1498,7 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         max_upload_bytes=MAX_UPLOAD_BYTES,
         trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
         preparation_manager=None,
-        delivery_journal=None,
-        delivery_dispatcher=None,
         silent_test_lock=None,
-        silent_test_delivery_active=None,
         batch_producer=None,
     ):
         super().__init__(address, handler_class)
@@ -1510,7 +1508,6 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.max_upload_bytes = max_upload_bytes
         self.trusted_proxy_ip = trusted_proxy_ip
         self.enabled = options.get("audio_library_management_enabled", True)
-        self.delivery_dispatcher = delivery_dispatcher
         self.preparation = preparation_manager or AudioPreparationManager(
             library, engine
         )
@@ -1571,11 +1568,8 @@ class AudioLibraryManagementServer(ThreadingHTTPServer):
         self.mobile_application = (
             BooMyersApplication(
                 engine,
-                delivery_journal,
                 options=options,
-                delivery_dispatcher=delivery_dispatcher,
                 silent_test_lock=silent_test_lock,
-                silent_test_delivery_active=silent_test_delivery_active,
                 shared_asset_resolver=library.is_revision_available,
             )
             if hasattr(engine, "BASE_DIR")
@@ -2057,6 +2051,86 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             json.dumps(catalogue, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
 
+    def _studio_pack(self):
+        application = self.server.mobile_application
+        if application is None:
+            return None
+        brief_data = application.showrunner_brief()
+        showrunner_brief = brief_data["brief"]
+        history_summary = brief_data["summary"]
+        enabled_sound_archive = []
+        for asset in self.server.library.list_assets(include_disabled=True):
+            if asset.get("enabled") is not True:
+                continue
+            technical = asset.get("technical_metadata", {})
+            validation_status = technical.get(
+                "validation_status",
+                asset.get("technical_validation_status", "unknown"),
+            )
+            if (
+                validation_status != "valid"
+                or self.server.library.recording_file_health(asset).get("status")
+                != "available"
+            ):
+                continue
+            recording = {
+                "asset_id": asset["id"],
+                "revision": asset["revision"],
+                "title": asset["display_name"],
+                "category": asset["category"],
+                "duration_seconds": technical.get("duration_seconds"),
+                "validation_status": validation_status,
+            }
+            for field in (
+                "theme_scope",
+                "role",
+                "phrase_slot",
+                "character_id",
+                "voice_id",
+            ):
+                if field in asset:
+                    recording[field] = asset[field]
+            enabled_sound_archive.append(recording)
+        enabled_sound_archive.sort(key=lambda item: item["asset_id"])
+        archive_lines = []
+        for item in enabled_sound_archive:
+            duration = item.get("duration_seconds")
+            duration_label = (
+                f"{duration:g}s"
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                else "duration unavailable"
+            )
+            details = [
+                item["category"],
+                duration_label,
+                item["validation_status"],
+                f"theme_scope={item.get('theme_scope', 'unspecified')}",
+            ]
+            for field in ("role", "phrase_slot"):
+                if item.get(field) not in (None, ""):
+                    details.append(f"{field}={item[field]}")
+            archive_lines.append(
+                f"- {item['title']} [{item['asset_id']}@{item['revision']}], "
+                + ", ".join(details)
+            )
+        studio_pack_text = (
+            "SHOWRUNNER BRIEF\n"
+            f"{showrunner_brief}\n\n"
+            "ENABLED SOUND ARCHIVE\n"
+            + ("\n".join(archive_lines) if archive_lines else "- None")
+        )
+        return {
+            "schema_version": 1,
+            "application_version": APPLICATION_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            ),
+            "showrunner_brief": showrunner_brief,
+            "history_summary": history_summary,
+            "enabled_sound_archive": enabled_sound_archive,
+            "studio_pack_text": studio_pack_text,
+        }
+
     def _options(self):
         library = self.server.library
         categories = sorted({asset["category"] for asset in library.list_assets()})
@@ -2093,39 +2167,6 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if diagnostic_warning:
             body["diagnostic_warning"] = diagnostic_warning
         self._send_json(getattr(error, "status", 400), body)
-
-    def _save_delivery_report(self, application, failure=None):
-        try:
-            application.record_report(failure=failure)
-        except (OSError, RuntimeError, ValueError) as error:
-            LOG.error(
-                "Delivery diagnostic report save failed stage=dashboard_delivery "
-                "error_type=%s.",
-                type(error).__name__,
-            )
-            return False
-        return True
-
-    def _delivery_response(self, application, operation, *, persist_success=True):
-        try:
-            result = operation()
-        except MobileInterfaceError as error:
-            saved = self._save_delivery_report(application, error)
-            warning = (
-                None
-                if saved
-                else "Automatic diagnostics could not be saved; use Export Delivery Report."
-            )
-            return self._mobile_error(error, diagnostic_warning=warning)
-        except (OSError, RuntimeError, ValueError) as error:
-            self._save_delivery_report(application, error)
-            raise
-        if persist_success and not self._save_delivery_report(application):
-            result["diagnostic_warning"] = (
-                "The delivery operation succeeded, but its automatic report "
-                "could not be saved. Export a support report."
-            )
-        return self._send_json(200, result)
 
     def _read_prepared_uploads(self):
         content_type = self.headers.get("Content-Type", "")
@@ -2317,10 +2358,10 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if len(content) != length:
                 return self._send_error(
                     503,
-                    "The local recording changed during playback delivery.",
+                    "The local recording changed during playback.",
                 )
         except (OSError, RuntimeError, ValueError):
-            LOG.warning("Mobile recording delivery failed stage=local_audio.")
+            LOG.warning("Mobile recording playback failed stage=local_audio.")
             return self._send_error(
                 503,
                 "The prepared local recording could not be served.",
@@ -2540,7 +2581,13 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         return False
 
     def _serve_boomyers_post(self, path):
-        if not path.startswith("/api/boomyers/"):
+        if (
+            not path.startswith("/api/boomyers/")
+            and path not in {
+                "/api/prepared-adventures/history/remove",
+                "/api/prepared-adventures/history/feedback",
+            }
+        ):
             return False
         if self.headers.get("X-BooMyers-Request") != "same-origin":
             return self._send_error(
@@ -2554,34 +2601,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
             if path == "/api/boomyers/actions":
                 body = self._json_body()
                 return self._send_json(200, application.act(body))
-            if path == "/api/boomyers/deliveries":
-                body = self._json_body()
-                return self._delivery_response(
-                    application,
-                    lambda: application.initiate_telephone_delivery(body),
-                )
             if path == "/api/boomyers/silent-test":
                 body = self._json_body()
                 return self._send_json(
                     200,
                     application.set_silent_test_mode(body),
                 )
-            if path == "/api/boomyers/deliveries/status":
-                body = self._json_body()
-                return self._delivery_response(
-                    application,
-                    lambda: application.delivery_status(body),
-                    persist_success=False,
-                )
-            if path == "/api/boomyers/deliveries/cancel":
-                body = self._json_body()
-                return self._delivery_response(
-                    application,
-                    lambda: application.cancel_telephone_delivery(body),
-                )
-            if path == "/api/boomyers/test-dial":
-                body = self._json_body()
-                return self._send_json(200, application.direct_dial(body))
             if path == "/api/boomyers/import":
                 uploads = self._read_prepared_uploads()
                 return self._send_json(200, application.import_packages(uploads))
@@ -2596,6 +2621,12 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     200,
                     application.remove_history_entry(body),
+                )
+            if path == "/api/prepared-adventures/history/feedback":
+                body = self._json_body()
+                return self._send_json(
+                    200,
+                    application.save_history_feedback(body),
                 )
             if path == "/api/boomyers/playback-event":
                 body = self._json_body()
@@ -2704,6 +2735,29 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
         path = self._path()
+        if path == "/api/production/studio-pack":
+            try:
+                pack = self._studio_pack()
+                if pack is not None:
+                    return self._send_json(200, pack)
+            except Exception as error:
+                LOG.error(
+                    "Studio pack generation failed stage=studio_pack error_type=%s.",
+                    type(error).__name__,
+                )
+                return self._send_error(
+                    503,
+                    "The Studio Pack could not verify local history and enabled archive recordings.",
+                    code="studio_pack_unavailable",
+                    stage="studio_pack",
+                    next_action="Keep existing files unchanged and retry after local storage is healthy.",
+                )
+            return self._send_error(
+                503,
+                "The Studio Pack is unavailable.",
+                code="studio_pack_unavailable",
+                stage="studio_pack",
+            )
         if self._serve_boomyers_get(path) is not False:
             return
         if path == "/api/options":
@@ -5100,10 +5154,7 @@ def create_server(
     max_upload_bytes=MAX_UPLOAD_BYTES,
     trusted_proxy_ip=SUPERVISOR_INGRESS_IP,
     preparation_manager=None,
-    delivery_journal=None,
-    delivery_dispatcher=None,
     silent_test_lock=None,
-    silent_test_delivery_active=None,
     batch_producer=None,
 ):
     return AudioLibraryManagementServer(
@@ -5115,10 +5166,7 @@ def create_server(
         max_upload_bytes=max_upload_bytes,
         trusted_proxy_ip=trusted_proxy_ip,
         preparation_manager=preparation_manager,
-        delivery_journal=delivery_journal,
-        delivery_dispatcher=delivery_dispatcher,
         silent_test_lock=silent_test_lock,
-        silent_test_delivery_active=silent_test_delivery_active,
         batch_producer=batch_producer,
     )
 

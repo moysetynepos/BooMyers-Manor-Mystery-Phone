@@ -18,6 +18,8 @@ from urllib.request import Request, urlopen
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import mobile_interface_preview
+
 from mystery_phone import (
     audio_library,
     audio_management,
@@ -27,7 +29,6 @@ from mystery_phone import (
 )
 from mystery_phone.mobile_interface import BooMyersApplication, MobileInterfaceError
 from mystery_phone.prepared_fixture import FIXTURE_ID, build_fixture_package
-from mystery_phone.delivery import DeliveryJournal
 from mystery_phone.batch_producer import BatchProducer, _batch_next_action
 
 
@@ -53,6 +54,21 @@ class MobilePublicAccessTests(unittest.TestCase):
         result = self.store.import_packages([package])[0]
         self.assertEqual(result["import_operation_status"], "imported")
         self.revision = result["revision"]
+
+    def test_local_preview_is_a_loopback_only_player_simulation(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            .joinpath("mobile_interface_preview.py")
+            .read_text(encoding="utf-8")
+        )
+        self.assertTrue(callable(mobile_interface_preview.main))
+        self.assertIn('("127.0.0.1", 0)', source)
+        self.assertIn("player preview (SIMULATION)", source)
+        self.assertIn("calls are disabled", source)
+        self.assertNotIn("delivery_journal", source)
+        self.assertNotIn("delivery_dispatcher", source)
+        self.assertNotIn("--physical-state", source)
+        self.assertNotIn("--linphone-state", source)
 
     def test_legacy_special_adventure_uses_the_standard_library_path(self):
         source = build_fixture_package(
@@ -601,7 +617,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.addCleanup(self.temporary_directory.cleanup)
         self.root = Path(self.temporary_directory.name)
         self.media = self.root / "media"
-        self.output = self.media / "mobile-delivery.wav"
+        self.output = self.media / "mobile-playback.wav"
         for name, value in {
             "BASE_DIR": str(self.root),
             "STATE_FILE": str(self.root / "case_state.json"),
@@ -757,140 +773,13 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertTrue(disabled["elevenlabs_api_key_configured"])
         self.assertFalse(disabled["sfx_provider_execution_enabled"])
 
-    def configure_delivery(self, options=None):
-        journal = DeliveryJournal(self.root / "delivery_attempts.json")
-        dispatched = []
-
-        def dispatcher(attempt):
-            dispatched.append(attempt)
-            journal.record_event(
-                attempt["job_id"],
-                attempt["attempt_id"],
-                attempt["transition_id"],
-                "ready_webhook_accepted",
-            )
-
-        self.application.delivery_journal = journal
-        self.application.options = {
-            "dashboard_telephone_delivery_enabled": True,
-            "physical_telephone_extension": "8000",
-            "linphone_extension": "8002",
-            "silent_test_mode": False,
-            **(options or {}),
-        }
-        self.application.delivery_dispatcher = dispatcher
-        return journal, dispatched
 
 
-    def test_dashboard_delivery_selects_configured_endpoint_without_external_call(self):
-        journal, dispatched = self.configure_delivery()
-        before = self.application.state()
-        result = self.application.initiate_telephone_delivery({
-            "action": "start",
-            "action_id": "a" * 32,
-            "state_version": before["state_version"],
-            "destination": "linphone",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-            "allow_replay": False,
-        })
 
-        self.assertEqual(result["status"], "requested")
-        self.assertEqual(result["delivery"]["destination"], "linphone")
-        self.assertEqual(dispatched[0]["destination_extension"], "8002")
-        self.assertEqual(dispatched[0]["initiation_type"], "dashboard_originated")
-        self.assertIsNone(dispatched[0]["origin_channel_id"])
-        self.assertEqual(journal.get(result["delivery"]["delivery_id"])["status"], "ready_webhook_accepted")
-        self.assertEqual(self.provider_calls, [])
 
-    def test_dashboard_physical_delivery_uses_configured_allowlisted_endpoint(self):
-        _, dispatched = self.configure_delivery()
-        before = self.application.state()
-        request = {
-            "action": "start",
-            "action_id": "9" * 32,
-            "state_version": before["state_version"],
-            "destination": "physical_telephone",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-        }
 
-        result = self.application.initiate_telephone_delivery(request)
 
-        self.assertEqual(result["delivery"]["destination"], "physical_telephone")
-        self.assertEqual(dispatched[0]["destination_extension"], "8000")
-        self.assertIsNone(dispatched[0]["origin_channel_id"])
-        self.assertEqual(self.provider_calls, [])
-
-    def test_dashboard_duplicate_request_reuses_original_delivery_attempt(self):
-        journal, dispatched = self.configure_delivery()
-        before = self.application.state()
-        request = {
-            "action": "start",
-            "action_id": "8" * 32,
-            "state_version": before["state_version"],
-            "destination": "linphone",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-        }
-
-        first = self.application.initiate_telephone_delivery(request)
-        duplicate = self.application.initiate_telephone_delivery(request)
-
-        self.assertEqual(first["status"], "requested")
-        self.assertEqual(duplicate["status"], "duplicate")
-        self.assertEqual(
-            duplicate["delivery"]["delivery_id"],
-            first["delivery"]["delivery_id"],
-        )
-        self.assertEqual(len(dispatched), 1)
-        self.assertEqual(len(journal.all_attempts()), 1)
-        self.assertEqual(self.provider_calls, [])
-
-    def test_invalid_or_disabled_destination_is_rejected_without_dispatch(self):
-        _, dispatched = self.configure_delivery({
-            "dashboard_telephone_delivery_enabled": False,
-        })
-        before = self.application.state()
-        with self.assertRaises(MobileInterfaceError) as disabled:
-            self.application.initiate_telephone_delivery({
-                "action": "start",
-                "action_id": "b" * 32,
-                "state_version": before["state_version"],
-                "destination": "physical_telephone",
-                "adventure_id": FIXTURE_ID,
-            })
-        self.assertEqual(disabled.exception.code, "destination_not_configured")
-        with self.assertRaises(MobileInterfaceError) as invalid:
-            self.application.initiate_telephone_delivery({
-                "action": "start",
-                "action_id": "c" * 32,
-                "state_version": before["state_version"],
-                "destination": "sip:attacker@example.invalid",
-                "adventure_id": FIXTURE_ID,
-            })
-        self.assertEqual(invalid.exception.code, "invalid_destination")
-        self.assertEqual(
-            invalid.exception.details["rejection_reason"],
-            "destination_not_allowlisted",
-        )
-        self.assertTrue(
-            invalid.exception.details["requested_value_redacted"]
-        )
-        with self.assertRaises(MobileInterfaceError) as local_delivery:
-            self.application.initiate_telephone_delivery({
-                "action": "start",
-                "action_id": "d" * 32,
-                "state_version": before["state_version"],
-                "destination": "home_assistant",
-                "adventure_id": FIXTURE_ID,
-            })
-        self.assertEqual(local_delivery.exception.code, "invalid_destination")
-        self.assertEqual(dispatched, [])
-        self.assertEqual(self.provider_calls, [])
-
-    def test_local_playback_starts_directly_without_creating_delivery(self):
-        journal, dispatched = self.configure_delivery()
+    def test_local_playback_starts_directly_in_the_telephone_player(self):
         before = self.application.state()
         started = self.application.act({
             "action": "start",
@@ -907,20 +796,9 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             FIXTURE_ID,
         )
         self.assertTrue(started["audio_url"].startswith("api/boomyers/audio/"))
-        self.assertEqual(journal.all_attempts(), [])
-        self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
-    def test_silent_test_mode_starts_only_fixture_directly_and_blocks_calls(self):
-        journal, dispatched = self.configure_delivery()
-        self.application._silent_test_delivery_active = lambda: True
-        with self.assertRaises(MobileInterfaceError) as busy:
-            self.application.set_silent_test_mode({
-                "enabled": True,
-                "expected_enabled": False,
-            })
-        self.assertEqual(busy.exception.code, "delivery_in_progress")
-        self.application._silent_test_delivery_active = lambda: False
+    def test_silent_test_mode_starts_only_verified_fixture_locally(self):
         enabled = self.application.set_silent_test_mode({
             "enabled": True,
             "expected_enabled": False,
@@ -948,20 +826,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertEqual(random.exception.code, "silent_test_fixture_required")
 
-        with self.assertRaises(MobileInterfaceError) as telephone:
-            self.application.initiate_telephone_delivery({
-                "action": "start",
-                "action_id": "f" * 32,
-                "state_version": enabled["state"]["state_version"],
-                "destination": "physical_telephone",
-                "adventure_id": FIXTURE_ID,
-                "revision": self.revision,
-            })
-        self.assertEqual(
-            telephone.exception.code,
-            "silent_test_mode_active",
-        )
-
         started = self.application.act({
             "action": "start",
             "action_id": "1" * 32,
@@ -976,16 +840,12 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(started["state"]["active_adventure"]["revision"], 1)
         self.assertIsNone(started["audio_url"])
-        self.assertEqual(journal.all_attempts(), [])
-        self.assertEqual(dispatched, [])
 
         disabled = self.application.set_silent_test_mode({
             "enabled": False,
             "expected_enabled": True,
         })
         self.assertFalse(disabled["state"]["silent_test_mode"])
-        self.assertEqual(journal.all_attempts(), [])
-        self.assertEqual(dispatched, [])
         self.assertEqual(self.provider_calls, [])
 
     def test_silent_test_mode_cannot_take_over_an_existing_test_fixture_session(self):
@@ -1028,7 +888,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
 
     def test_silent_test_requires_the_verified_fixture_content_hash(self):
-        journal, _ = self.configure_delivery()
         entry = self.store._read_registry()["adventures"][FIXTURE_ID]
         entry["revisions"]["1"]["content_sha256"] = "0" * 64
         registry = self.store._read_registry()
@@ -1042,10 +901,8 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             })
         self.assertEqual(invalid.exception.code, "silent_test_fixture_unavailable")
         self.assertFalse(self.application.options["silent_test_mode"])
-        self.assertEqual(journal.all_attempts(), [])
 
     def test_support_report_redacts_configured_secrets(self):
-        self.configure_delivery()
         self.application.options.update({
             "request_token": "R" * 48,
             "webhook_id": "W" * 48,
@@ -1061,7 +918,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
 
 
     def test_reopened_stores_preserve_adventure_revisions_art_audio_and_paused_state(self):
-        journal, _ = self.configure_delivery()
         budget = engine.GenerationRequestBudget(
             "production",
             maximum_requests=4,
@@ -1179,24 +1035,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
                 "intended_use": "Verify shared audio survives re-opening.",
             },
         )
-        delivery_id = "123456789014"
-        Path(journal.path).write_text(
-            json.dumps({
-                "version": 1,
-                "attempts": {
-                    delivery_id: {
-                        "job_id": delivery_id,
-                        "attempt_id": "a" * 32,
-                        "destination": "home_assistant",
-                        "status": "visual_pending",
-                        "events": [],
-                    },
-                },
-                "pending_origin_hangups": {},
-            }),
-            encoding="utf-8",
-        )
-
         newer = build_fixture_package(
             self.root / "fixture-v2.zip",
             adventure_id=FIXTURE_ID,
@@ -1212,11 +1050,7 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         )
 
         settings_path = self.root / "protected_options.json"
-        settings = {
-            "request_token": "T" * 48,
-            "webhook_id": "W" * 48,
-            "physical_telephone_extension": "8000",
-        }
+        settings = {"owner_ha_usernames": ["owner"]}
         settings_path.write_text(json.dumps(settings), encoding="utf-8")
 
         reopened_store = prepared_adventures.PreparedAdventureStore(
@@ -1227,15 +1061,12 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             seed=False,
             low_space_min_bytes=0,
         )
-        reopened_journal = DeliveryJournal(journal.path)
-        recovered = reopened_journal.recover_after_restart()
         with patch.object(
             engine, "_prepared_store", return_value=reopened_store
         ):
             reopened_app = BooMyersApplication(
                 engine,
-                reopened_journal,
-                options={"dashboard_telephone_delivery_enabled": True},
+                options={},
             )
             restored = reopened_app.state()["active_adventure"]
             restored_history = engine.load_case_history()
@@ -1275,11 +1106,6 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
             item.get("terminal_reason") == "abandoned"
             for item in restored_history
         ))
-        self.assertEqual(
-            reopened_journal.get(delivery_id)["status"],
-            "cancelled",
-        )
-        self.assertTrue(recovered)
         resumed_budget = engine.GenerationRequestBudget(
             "production",
             maximum_requests=4,
@@ -1294,53 +1120,9 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(resumed_budget.maximum_requests, 4)
         self.assertEqual(self.provider_calls, [])
 
-    def test_paused_local_adventure_hands_off_to_independent_linphone_destination(self):
-        journal, dispatched = self.configure_delivery()
-        before = self.application.state()
-        started = self.application.act({
-            "action": "start",
-            "action_id": "1" * 32,
-            "state_version": before["state_version"],
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-            "allow_replay": False,
-        })
-        active = started["state"]["active_adventure"]
-        self.assertEqual(journal.all_attempts(), [])
-        paused = self.application.act({
-            "action": "pause",
-            "action_id": "2" * 32,
-            "state_version": started["state"]["state_version"],
-        })
-        handoff = self.application.initiate_telephone_delivery({
-            "action": "resume",
-            "action_id": "3" * 32,
-            "state_version": paused["state"]["state_version"],
-            "destination": "linphone",
-        })
-
-        self.assertEqual(handoff["delivery"]["destination"], "linphone")
-        self.assertEqual(dispatched[-1]["destination_extension"], "8002")
-        self.assertEqual(
-            len(journal.all_attempts()),
-            1,
-        )
-        self.assertEqual(journal.all_attempts()[0]["destination"], "linphone")
-        resumed = handoff["state"]["active_adventure"]
-        self.assertEqual(resumed["adventure_id"], active["adventure_id"])
-        self.assertEqual(resumed["revision"], active["revision"])
-        self.assertEqual(resumed["lives_left"], active["lives_left"])
-        self.assertEqual(resumed["status"], "active")
-        self.assertEqual(self.provider_calls, [])
 
     def test_mobile_actions_share_engine_and_preserve_duplicate_and_stale_guards(self):
         before = self.application.state()
-        with self.assertRaisesRegex(ValueError, "changed before this action"):
-            self.application.direct_dial({
-                "code": "2701",
-                "action_id": "0" * 32,
-                "state_version": "0" * 32,
-            })
         action_id = "1" * 32
         start = self.application.act({
             "action": "start",
@@ -1692,178 +1474,44 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(empty_catalog["adventures"], [])
         self.assertEqual(empty_catalog["filters"]["theme"], empty_themes[0]["id"])
 
-    def test_mobile_state_reports_telephone_delivery_disabled_until_preflight(self):
+    def test_mobile_state_is_home_assistant_only_without_destination_payloads(self):
         state = self.application.state()
 
-        self.assertFalse(state["physical_telephone"]["available"])
-        self.assertIn(
-            "disabled until the Home Assistant and Asterisk preflight",
-            state["physical_telephone"]["reason"],
-        )
-        self.assertTrue(state["delivery_destinations"]["home_assistant"]["available"])
+        self.assertEqual(state["transport"], "home_assistant")
+        self.assertFalse({
+            "physical_telephone",
+            "delivery_destinations",
+            "delivery_simulation",
+            "current_delivery",
+        } & state.keys())
 
 
-    def test_preview_endpoint_states_are_independent_of_home_assistant(self):
-        cases = (
-            ({"physical_telephone": "unavailable", "linphone": "available"},
-             "unavailable", "available"),
-            ({"physical_telephone": "available", "linphone": "unavailable"},
-             "available", "unavailable"),
-            ({"physical_telephone": "unavailable", "linphone": "unavailable"},
-             "unavailable", "unavailable"),
-        )
-        for simulated, physical, linphone in cases:
-            with self.subTest(simulated=simulated):
-                application = BooMyersApplication(
-                    engine,
-                    options={
-                        "dashboard_telephone_delivery_enabled": True,
-                        "physical_telephone_extension": "8000",
-                        "linphone_extension": "8002",
-                        "delivery_simulation_enabled": True,
-                        "delivery_simulated_availability": simulated,
-                    },
-                )
-                destinations = application.state()["delivery_destinations"]
-                self.assertEqual(
-                    destinations["physical_telephone"]["availability"],
-                    physical,
-                )
-                self.assertEqual(
-                    destinations["linphone"]["availability"],
-                    linphone,
-                )
-                self.assertTrue(destinations["home_assistant"]["available"])
-                self.assertEqual(
-                    destinations["physical_telephone"]["enabled"],
-                    physical != "unavailable",
-                )
-                self.assertEqual(
-                    destinations["linphone"]["enabled"],
-                    linphone != "unavailable",
-                )
-        self.assertEqual(self.provider_calls, [])
-
-    def test_safe_direct_dial_starts_pinned_fixture_once_without_provider_fallback(self):
-        before = self.application.state()
-        request = {
-            "code": "2701",
-            "action_id": "a" * 32,
-            "state_version": before["state_version"],
-        }
-
-        result = self.application.direct_dial(request)
-
-        self.assertEqual(result["status"], "completed")
-        active = result["state"]["active_adventure"]
-        self.assertEqual(active["adventure_id"], FIXTURE_ID)
-        self.assertEqual(active["revision"], 1)
-        self.assertEqual(active["lives_left"], 5)
-        self.assertTrue(result["audio_url"].startswith("api/boomyers/audio/"))
-        audio_token = result["audio_url"].rsplit("/", 1)[-1]
-        self.assertIsNotNone(self.application.audio_for_token(audio_token))
-
-        duplicate = self.application.direct_dial(request)
-        self.assertEqual(duplicate["status"], "duplicate")
-        self.assertEqual(
-            duplicate["state"]["active_adventure"]["lives_left"], 5
-        )
-        with self.assertRaisesRegex(ValueError, "not available"):
-            self.application.direct_dial({
-                **request,
-                "code": "9999",
-                "action_id": "b" * 32,
-                "state_version": duplicate["state"]["state_version"],
-            })
-        self.assertEqual(self.provider_calls, [])
-
-    def test_direct_dial_remains_blocked_during_silent_test_mode(self):
-        before = self.application.state()
-        self.application.options["silent_test_mode"] = True
-
-        with self.assertRaises(MobileInterfaceError) as blocked:
-            self.application.direct_dial({
-                "code": "2701",
-                "action_id": "c" * 32,
-                "state_version": before["state_version"],
-            })
-
-        self.assertEqual(blocked.exception.code, "silent_test_dial_blocked")
-        self.assertEqual(
-            self.application.state()["active_adventure"],
-            before["active_adventure"],
-        )
-        self.assertEqual(self.provider_calls, [])
-
-    def test_physical_delivery_in_flight_blocks_mobile_resume_without_state_change(self):
-        before = self.application.state()
-        started = self.application.act({
-            "action": "start",
-            "action_id": "c" * 32,
-            "state_version": before["state_version"],
-            "adventure_id": FIXTURE_ID,
-            "allow_replay": False,
-        })
-        paused = self.application.act({
-            "action": "pause",
-            "action_id": "d" * 32,
-            "state_version": started["state"]["state_version"],
-        })
-        saved = self.application.engine.load_state()
-        preserved = (
-            saved["prepared_adventure_id"],
-            saved["prepared_revision"],
-            saved["current_stage"],
-            saved["lives_left"],
-        )
-        state_with_delivery = {
-            **saved,
-            "last_transition": {
-                **saved["last_transition"],
-                "delivery_attempt_job_id": "123456789012",
+    def test_retired_endpoint_preview_options_do_not_change_local_player_state(self):
+        application = BooMyersApplication(
+            engine,
+            options={
+                "dashboard_telephone_delivery_enabled": True,
+                "physical_telephone_extension": "8000",
+                "linphone_extension": "8002",
+                "delivery_simulation_enabled": True,
+                "delivery_simulated_availability": {
+                    "physical_telephone": "available",
+                    "linphone": "unavailable",
+                },
             },
-        }
+        )
+        state = application.state()
 
-        class InFlightJournal:
-            def get(self, job_id):
-                if job_id != "123456789012":
-                    raise AssertionError("Unexpected physical delivery identity.")
-                return {"job_id": job_id, "status": "queued"}
-
-            def all_attempts(self):
-                return [{"job_id": "123456789012", "status": "queued"}]
-
-        self.application.delivery_journal = InFlightJournal()
-        with patch.object(
-            self.application.engine,
-            "load_state",
-            return_value=state_with_delivery,
-        ):
-            transport_state = self.application.state()
-            self.assertEqual(
-                transport_state["transport"], "physical_in_flight"
-            )
-            with self.assertRaises(MobileInterfaceError) as raised:
-                self.application.act({
-                    "action": "resume",
-                    "action_id": "e" * 32,
-                    "state_version": transport_state["state_version"],
-                })
-            self.assertEqual(
-                raised.exception.code, "physical_delivery_in_flight"
-            )
-            self.assertEqual(
-                (
-                    state_with_delivery["prepared_adventure_id"],
-                    state_with_delivery["prepared_revision"],
-                    state_with_delivery["current_stage"],
-                    state_with_delivery["lives_left"],
-                ),
-                preserved,
-            )
-
-        self.assertEqual(self.application.engine.load_state(), saved)
+        self.assertEqual(state["transport"], "home_assistant")
+        self.assertFalse({
+            "physical_telephone",
+            "delivery_destinations",
+            "delivery_simulation",
+        } & state.keys())
         self.assertEqual(self.provider_calls, [])
+
+
+
 
     def test_ingress_rejects_unauthorised_and_cross_site_actions_and_serves_ranges(self):
         library = audio_library.AudioLibrary(self.root / "audio_library", seed=False)
@@ -2053,115 +1701,325 @@ class MobileGameplayIntegrationTests(unittest.TestCase):
         self.assertEqual(invalid_range.exception.code, 416)
         self.assertEqual(self.provider_calls, [])
 
-    def test_delivery_requests_persist_success_and_failure_support_reports(self):
-        journal, dispatched = self.configure_delivery()
+    def _start_mobile_ingress(self):
         library = audio_library.AudioLibrary(
-            self.root / "audio_library", seed=False
+            self.root / "audio_library",
+            seed=False,
+            low_space_min_bytes=0,
         )
-        options = {
-            "audio_library_management_enabled": True,
-            "dashboard_telephone_delivery_enabled": True,
-            "physical_telephone_extension": "8000",
-            "linphone_extension": "8002",
-        }
+        producer = BatchProducer(library, self.root, store=self.store)
         server = audio_management.AudioLibraryManagementServer(
             ("127.0.0.1", 0),
             audio_management.AudioLibraryManagementHandler,
             library,
             engine,
-            options,
+            {"audio_library_management_enabled": True},
             trusted_proxy_ip="127.0.0.1",
-            delivery_journal=journal,
-            delivery_dispatcher=lambda attempt: (
-                dispatched.append(attempt),
-                journal.record_event(
-                    attempt["job_id"],
-                    attempt["attempt_id"],
-                    attempt["transition_id"],
-                    "ready_webhook_accepted",
-                ),
-            ),
+            batch_producer=producer,
         )
+        server.mobile_application = self.application
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
-        self.addCleanup(thread.join, 2)
+        self.addCleanup(thread.join, 3)
         self.addCleanup(server.shutdown)
-
-        base_url = (
-            f"http://127.0.0.1:{server.server_port}"
-            "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX"
-        )
         ingress_path = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        base_url = f"http://127.0.0.1:{server.server_port}" + ingress_path[:-1]
+        return server, base_url, ingress_path
+
+    @staticmethod
+    def _request_mobile_ingress(base_url, ingress_path, method, path, body=None):
         headers = {
             "X-Ingress-Path": ingress_path,
             "X-BooMyers-Request": "same-origin",
-            "Content-Type": "application/json",
         }
-        with urlopen(
-            Request(f"{base_url}/api/boomyers/state", headers={
-                "X-Ingress-Path": ingress_path,
-            }),
-            timeout=5,
-        ) as response:
-            before = json.loads(response.read())
-        request_body = {
-            "action": "start",
-            "action_id": "c" * 32,
-            "state_version": before["state_version"],
-            "destination": "linphone",
-            "adventure_id": FIXTURE_ID,
-            "revision": self.revision,
-        }
-        with urlopen(
-            Request(
-                f"{base_url}/api/boomyers/deliveries",
-                data=json.dumps(request_body).encode(),
-                headers=headers,
-                method="POST",
-            ),
-            timeout=10,
-        ) as response:
-            requested = json.loads(response.read())
-        self.assertEqual(requested["delivery"]["destination"], "linphone")
-        self.assertTrue(dispatched)
-        report_path = self.root / "boomyers-support-report.txt"
-        report = report_path.read_text(encoding="utf-8")
-        self.assertIn("dashboard_originated", report)
-        self.assertIn("linphone", report)
-        self.assertIn("ready_webhook_accepted", report)
-        self.assertIn("Generated local:", report)
-        self.assertIn("Generated UTC (technical):", report)
-        self.assertIn(
-            "Acknowledgement meaning: Home Assistant accepted the handoff; "
-            "endpoint ringing and playback remain unconfirmed.",
-            report,
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        request = Request(
+            base_url + path,
+            data=data,
+            headers=headers,
+            method=method,
         )
-        self.assertIn(
-            "Playback events are transport acknowledgements, not proof of human listening.",
-            report,
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def test_history_feedback_ingress_redacts_and_survives_adventure_deletion(self):
+        self._complete_ordinary_adventure(self.application)
+        raw_entry = self.store._read_history_ledger()["entries"][FIXTURE_ID]
+        answer = raw_entry["codes_used"][0]
+        server, base_url, ingress_path = self._start_mobile_ingress()
+        request = self._request_mobile_ingress
+        feedback_path = "/api/prepared-adventures/history/feedback"
+        status, saved = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "rating": 5,
+                "player_note": f"  Answer {answer} was an obvious clue  ",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["entry"]["rating"], 5)
+        self.assertEqual(
+            saved["entry"]["player_note"],
+            "Answer [answer withheld] was an obvious clue",
+        )
+        self.assertNotIn(answer, json.dumps(saved))
+        status, rating_only = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "rating": 5,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            rating_only["entry"]["player_note"],
+            "Answer [answer withheld] was an obvious clue",
+        )
+        status, normalized_note = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "rating": 5,
+                "player_note": f"Answer {answer}\r\n clue\tfor later",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            normalized_note["entry"]["player_note"],
+            "Answer [answer withheld] clue for later",
         )
 
-        invalid = {
-            **request_body,
-            "action_id": "d" * 32,
-            "destination": "sip:arbitrary@example.invalid",
+        for invalid in (
+            {"rating": True, "player_note": None},
+            {"rating": 6, "player_note": None},
+            {"rating": None, "player_note": "x" * 241},
+            {"rating": None, "player_note": 1},
+            {"rating": None, "player_note": "Unsafe\x01note"},
+            {"rating": 4, "player_note": None, "revision": True},
+        ):
+            body = {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision,
+                "rating": 4,
+                "player_note": None,
+                **invalid,
+            }
+            with self.subTest(payload=invalid):
+                error_status, _error = request(
+                    base_url,
+                    ingress_path,
+                    "POST",
+                    feedback_path,
+                    body,
+                )
+                self.assertNotEqual(error_status, 200)
+
+        status, missing_entry = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": "unknown-story",
+                "revision": self.revision,
+                "rating": 4,
+                "player_note": None,
+            },
+        )
+        self.assertEqual(status, 404, missing_entry)
+        status, missing_revision = request(
+            base_url,
+            ingress_path,
+            "POST",
+            feedback_path,
+            {
+                "adventure_id": FIXTURE_ID,
+                "revision": self.revision + 1,
+                "rating": 4,
+                "player_note": None,
+            },
+        )
+        self.assertEqual(status, 404, missing_revision)
+
+        _, brief_response = request(
+            base_url,
+            ingress_path,
+            "GET",
+            "/api/prepared-adventures/showrunner-brief",
+        )
+        self.assertIn("rating=5", brief_response["brief"])
+        self.assertIn("[answer withheld]", brief_response["brief"])
+        self.assertNotIn(answer, brief_response["brief"])
+
+        self.store.delete_adventure(FIXTURE_ID, confirm=True)
+        _, ledger_response = request(
+            base_url,
+            ingress_path,
+            "GET",
+            "/api/prepared-adventures/history-ledger",
+        )
+        persisted = next(
+            entry for entry in ledger_response["entries"]
+            if entry["adventure_id"] == FIXTURE_ID
+        )
+        self.assertEqual(persisted["rating"], 5)
+        self.assertNotIn(answer, persisted["player_note"])
+        self.assertIsNotNone(server.mobile_application)
+
+    def test_studio_pack_ingress_includes_only_verified_enabled_recordings(self):
+        server, base_url, ingress_path = self._start_mobile_ingress()
+        valid_asset = {
+            "id": "enabled-recording",
+            "revision": 2,
+            "display_name": "A quiet door knock",
+            "category": "foley",
+            "enabled": True,
+            "technical_metadata": {
+                "validation_status": "valid",
+                "duration_seconds": 1.25,
+            },
+            "theme_scope": ["psychoville"],
+            "role": "narrator",
+            "phrase_slot": "opening",
+            "character_id": "mara",
+            "voice_id": "Orus",
+            "binary_data": "must never be exported",
         }
-        with self.assertRaises(HTTPError) as rejected:
-            urlopen(
-                Request(
-                    f"{base_url}/api/boomyers/deliveries",
-                    data=json.dumps(invalid).encode(),
-                    headers=headers,
-                    method="POST",
+        assets = [
+            valid_asset,
+            {
+                **valid_asset,
+                "id": "no-duration-recording",
+                "theme_scope": ["gothic_haunted_mansion"],
+                "role": "character",
+                "phrase_slot": "farewell",
+                "voice_id": "Orus",
+                "technical_metadata": {"validation_status": "valid"},
+            },
+            {
+                **valid_asset,
+                "id": "disabled-recording",
+                "enabled": False,
+            },
+            {
+                **valid_asset,
+                "id": "invalid-recording",
+                "technical_metadata": {
+                    "validation_status": "invalid",
+                    "duration_seconds": 2,
+                },
+            },
+            {
+                **valid_asset,
+                "id": "unavailable-recording",
+            },
+        ]
+
+        def file_health(asset):
+            return {
+                "status": (
+                    "missing"
+                    if asset["id"] == "unavailable-recording"
+                    else "available"
                 ),
-                timeout=5,
+            }
+
+        with (
+            patch.object(server.library, "list_assets", return_value=assets),
+            patch.object(
+                server.library,
+                "recording_file_health",
+                side_effect=file_health,
+            ),
+        ):
+            status, pack = self._request_mobile_ingress(
+                base_url,
+                ingress_path,
+                "GET",
+                "/api/production/studio-pack",
             )
-        self.assertEqual(rejected.exception.code, 400)
-        report = report_path.read_text(encoding="utf-8")
-        self.assertIn("Most recent delivery operation failure", report)
-        self.assertIn("invalid_destination", report)
-        self.assertIn("Component: dashboard delivery request", report)
-        self.assertIn("Rejection reason: destination_not_allowlisted", report)
-        self.assertNotIn("arbitrary@example.invalid", report)
-        self.assertEqual(self.provider_calls, [])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(pack["schema_version"], 1)
+        self.assertEqual(pack["application_version"], "0.1.60")
+        self.assertIsInstance(pack["generated_at"], str)
+        self.assertIsInstance(pack["showrunner_brief"], str)
+        self.assertIsInstance(pack["history_summary"], dict)
+        self.assertEqual(
+            pack["enabled_sound_archive"],
+            [
+                {
+                    "asset_id": "enabled-recording",
+                    "revision": 2,
+                    "title": "A quiet door knock",
+                    "category": "foley",
+                    "duration_seconds": 1.25,
+                    "validation_status": "valid",
+                    "theme_scope": ["psychoville"],
+                    "role": "narrator",
+                    "phrase_slot": "opening",
+                    "character_id": "mara",
+                    "voice_id": "Orus",
+                },
+                {
+                    "asset_id": "no-duration-recording",
+                    "revision": 2,
+                    "title": "A quiet door knock",
+                    "category": "foley",
+                    "duration_seconds": None,
+                    "validation_status": "valid",
+                    "theme_scope": ["gothic_haunted_mansion"],
+                    "role": "character",
+                    "phrase_slot": "farewell",
+                    "character_id": "mara",
+                    "voice_id": "Orus",
+                },
+            ],
+        )
+        self.assertIn(pack["showrunner_brief"], pack["studio_pack_text"])
+        self.assertIn("A quiet door knock", pack["studio_pack_text"])
+        self.assertIn("theme_scope=['psychoville']", pack["studio_pack_text"])
+        self.assertIn("role=narrator", pack["studio_pack_text"])
+        self.assertIn("phrase_slot=opening", pack["studio_pack_text"])
+        self.assertIn("voice_id", json.dumps(pack["enabled_sound_archive"]))
+        self.assertIn("duration unavailable", pack["studio_pack_text"])
+        self.assertNotIn("Nones", pack["studio_pack_text"])
+        self.assertNotIn("disabled-recording", json.dumps(pack))
+        self.assertNotIn("invalid-recording", json.dumps(pack))
+        self.assertNotIn("unavailable-recording", json.dumps(pack))
+        self.assertNotIn("binary_data", json.dumps(pack))
+        self.assertIsNotNone(server.mobile_application)
+
+    def test_studio_pack_returns_503_when_mobile_application_is_unavailable(self):
+        server, base_url, ingress_path = self._start_mobile_ingress()
+        server.mobile_application = None
+
+        status, response = self._request_mobile_ingress(
+            base_url,
+            ingress_path,
+            "GET",
+            "/api/production/studio-pack",
+        )
+
+        self.assertEqual(status, 503)
+        self.assertEqual(response["code"], "studio_pack_unavailable")

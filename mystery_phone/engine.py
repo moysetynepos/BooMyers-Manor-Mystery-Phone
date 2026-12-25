@@ -61,9 +61,10 @@ else:
 BASE_DIR = os.environ.get("MYSTERY_BASE_DIR", "/config/mystery_phone")
 STATE_FILE = os.path.join(BASE_DIR, "case_state.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "case_history.json")
-ASTERISK_MEDIA_DIR = os.environ.get("MYSTERY_ASTERISK_MEDIA_DIR", "/media/asterisk")
-MEDIA_DIR = os.path.join(ASTERISK_MEDIA_DIR, "mystery_phone")
-SFX_DIR = os.path.join(ASTERISK_MEDIA_DIR, "sfx")
+MEDIA_DIR = os.environ.get(
+    "MYSTERY_MEDIA_DIR", os.path.join(BASE_DIR, "media")
+)
+SFX_DIR = os.path.join(BASE_DIR, "sound_effects")
 OUTPUT_WAV = os.path.join(MEDIA_DIR, "last_call.wav")
 LAST_NOTIFICATION_WAV = os.path.join(MEDIA_DIR, "last_notification.wav")
 FALLBACK_TXT = os.path.join(MEDIA_DIR, "last_fallback.txt")
@@ -4013,7 +4014,7 @@ def _apply_local_audio_mix(
             os.remove(temporary_path)
         except FileNotFoundError:
             pass
-    if not _validate_asterisk_wav(output_wav):
+    if not _validate_wav(output_wav):
         raise RuntimeError("Locally mixed telephone audio failed WAV validation.")
     return True
 
@@ -4232,7 +4233,7 @@ def render_call(api_key, op_text=None, caller_text=None, caller_voice="Gacrux",
                     "cues": [],
                 })
         if update_latest:
-            if not _validate_asterisk_wav(render_path):
+            if not _validate_wav(render_path):
                 raise RuntimeError("Prepared telephone audio failed WAV validation.")
             if render_path != OUTPUT_WAV:
                 copy_audio(render_path, OUTPUT_WAV)
@@ -4784,7 +4785,7 @@ def _atomic_write_json(path, value):
 
 
 
-def _validate_asterisk_wav(path):
+def _validate_wav(path):
     try:
         with wave.open(path, "rb") as audio_file:
             return (
@@ -5089,7 +5090,7 @@ def _archive_recovery_transition(state, transition, reason):
     state["recovery_archive"] = archive
     retained_path = _gameplay_recording_path(recording_file)
     retained = bool(
-        retained_path and _validate_asterisk_wav(retained_path)
+        retained_path and _validate_wav(retained_path)
     )
     LOGGER.info(
         "Gameplay recovery transition archived transition_id=%s action=%s "
@@ -5125,7 +5126,7 @@ def _archive_pending_gameplay_transition(state, reason):
         reason,
         "retained"
         if _gameplay_recording_path(pending.get("recording_file"))
-        and _validate_asterisk_wav(
+        and _validate_wav(
             _gameplay_recording_path(pending.get("recording_file"))
         )
         else "unavailable",
@@ -5180,22 +5181,22 @@ def _is_unavailable_recording(path):
 
 
 def _publish_gameplay_recording(recording_path, output_wav=None):
-    if not _validate_asterisk_wav(recording_path):
+    if not _validate_wav(recording_path):
         raise RuntimeError("Retained gameplay recording is missing or invalid.")
     if output_wav and os.path.abspath(output_wav) != os.path.abspath(OUTPUT_WAV):
         copy_audio(recording_path, output_wav)
-        if not _validate_asterisk_wav(output_wav):
+        if not _validate_wav(output_wav):
             raise RuntimeError("Prepared job recording failed WAV validation.")
     if os.path.abspath(recording_path) != os.path.abspath(OUTPUT_WAV):
         copy_audio(recording_path, OUTPUT_WAV)
-    if not _validate_asterisk_wav(OUTPUT_WAV):
+    if not _validate_wav(OUTPUT_WAV):
         raise RuntimeError("Latest gameplay recording failed WAV validation.")
 
 
 def _current_stage_recording_path(state):
     filename = state.get("current_stage_recording_file")
     recording_path = _gameplay_recording_path(filename)
-    if recording_path and _validate_asterisk_wav(recording_path):
+    if recording_path and _validate_wav(recording_path):
         return recording_path
 
     current_stage = state.get("current_stage")
@@ -5213,7 +5214,7 @@ def _current_stage_recording_path(state):
                 recording_path = _gameplay_recording_path(
                     accepted.get("recording_file")
                 )
-                if recording_path and _validate_asterisk_wav(recording_path):
+                if recording_path and _validate_wav(recording_path):
                     state["current_stage_recording_file"] = accepted[
                         "recording_file"
                     ]
@@ -5230,7 +5231,7 @@ def _current_stage_recording_path(state):
         recording_path = _gameplay_recording_path(
             transition.get("recording_file")
         )
-        if recording_path and _validate_asterisk_wav(recording_path):
+        if recording_path and _validate_wav(recording_path):
             state["current_stage_recording_file"] = transition["recording_file"]
             save_state(state)
             return recording_path
@@ -5266,7 +5267,7 @@ def _replay_current_stage(state, output_wav):
             update_latest=False,
             write_fallback=False,
         )
-        if not _validate_asterisk_wav(temporary_path):
+        if not _validate_wav(temporary_path):
             raise RuntimeError("Current-stage recording failed WAV validation.")
         os.replace(temporary_path, recording_path)
     except Exception:
@@ -5289,25 +5290,17 @@ def _replay_current_stage(state, output_wav):
     return True
 
 
-def _prepare_delivery_recovery_guidance(output_wav):
-    guidance_path = os.path.join(MEDIA_DIR, "delivery-recovery.wav")
-    if not _validate_asterisk_wav(guidance_path):
-        os.makedirs(MEDIA_DIR, exist_ok=True)
-        render_call(
-            get_api_key(),
-            op_text=(
-                "Switchboard here. Your last accepted request is still being "
-                "restored. Nothing has been lost and no life was used. Repeat "
-                "that code, dial zero-two-zero-two to replay, or zero-five-zero-five "
-                "for the current stage."
-            ),
-            output_wav=guidance_path,
-            update_latest=False,
-            write_fallback=False,
+def _prepare_local_recovery_audio(output_wav):
+    if not _validate_wav(UNAVAILABLE_AUDIO):
+        raise RuntimeError(
+            "The bundled local recovery response is missing or invalid; "
+            "prepared gameplay did not call an external provider."
         )
-        if not _validate_asterisk_wav(guidance_path):
-            raise RuntimeError("Delivery recovery guidance failed WAV validation.")
-    copy_audio(guidance_path, output_wav)
+    copy_audio(UNAVAILABLE_AUDIO, output_wav)
+    if not _validate_wav(output_wav):
+        raise RuntimeError(
+            "The local recovery response failed output WAV validation."
+        )
 
 
 def _apply_transition_updates(state, updates):
@@ -5553,7 +5546,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
                 audio.get("event_id"),
             )
             copy_audio(os.fspath(recording_path), os.fspath(output_path))
-            if not _validate_asterisk_wav(output_path):
+            if not _validate_wav(output_path):
                 raise RuntimeError("Prepared adventure recording failed WAV validation.")
         else:
             recording_path = _prepared_store().resolve_event(
@@ -5562,7 +5555,7 @@ def _render_pending_gameplay_audio(state, pending, output_path):
                 audio.get("event_id"),
             )
             copy_audio(os.fspath(recording_path), os.fspath(output_path))
-            if not _validate_asterisk_wav(output_path):
+            if not _validate_wav(output_path):
                 raise RuntimeError("Prepared adventure recording failed WAV validation.")
         return
     if kind == "stage":
@@ -5694,7 +5687,7 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
     if not isinstance(pending, dict):
         return state
     recording_path = _gameplay_recording_path(pending.get("recording_file"))
-    if not recording_path or not _validate_asterisk_wav(recording_path):
+    if not recording_path or not _validate_wav(recording_path):
         raise RuntimeError("Pending gameplay recording is missing or invalid.")
 
     action = pending.get("action")
@@ -5743,7 +5736,7 @@ def _commit_pending_gameplay_transition(state, output_wav=None):
         accepted_path = _gameplay_recording_path(accepted_name)
         os.makedirs(MEDIA_DIR, exist_ok=True)
         copy_audio(recording_path, accepted_path)
-        if not _validate_asterisk_wav(accepted_path):
+        if not _validate_wav(accepted_path):
             raise RuntimeError("Accepted-answer recording failed WAV validation.")
         accepted_answers = committed.get("accepted_answers")
         if not isinstance(accepted_answers, list):
@@ -5861,7 +5854,7 @@ def _finish_pending_gameplay_transition(state, output_wav=None):
         pending["job_id"] = job_id
         save_state(state)
 
-    recording_is_valid = _validate_asterisk_wav(recording_path)
+    recording_is_valid = _validate_wav(recording_path)
     if state.get("game_mode") == "prepared":
         event_id = pending["audio"]["event_id"]
         source_path = _prepared_store().resolve_event(
@@ -5890,7 +5883,7 @@ def _finish_pending_gameplay_transition(state, output_wav=None):
                 pass
         try:
             _render_pending_gameplay_audio(state, pending, temporary_path)
-            if not _validate_asterisk_wav(temporary_path):
+            if not _validate_wav(temporary_path):
                 raise RuntimeError("Prepared gameplay recording failed WAV validation.")
             os.replace(temporary_path, recording_path)
         except Exception as error:
@@ -6034,7 +6027,7 @@ def recover_pending_gameplay_transition():
         recording_path = _gameplay_recording_path(
             pending.get("recording_file")
         )
-        if not recording_path or not _validate_asterisk_wav(recording_path):
+        if not recording_path or not _validate_wav(recording_path):
             LOGGER.warning(
                 "Gameplay transition awaits retry transition_id=%s action=%s "
                 "case_id=%s stage=%s recording=unavailable",
@@ -6131,244 +6124,14 @@ def record_gameplay_notification(job_id, outcome, used_fallback=False):
         return True
 
 
-def gameplay_delivery_context(job_id, dial_code):
-    """Return sanitized source metadata for one prepared telephone recording."""
-    state = load_state()
-    if not isinstance(state, dict) or state.get("game_mode") == "christmas":
-        return {
-            "transition_id": None,
-            "case_id": None,
-            "source_stage": None,
-            "action": None,
-            "current_transition_id": None,
-            "current_stage": None,
-        }
-
-    pending = state.get("pending_transition")
-    latest = state.get("last_transition")
-    transition = None
-    if isinstance(pending, dict) and pending.get("job_id") == job_id:
-        transition = pending
-    elif (
-        isinstance(latest, dict)
-        and latest.get("notification_job_id") == job_id
-    ):
-        transition = latest
-    elif dial_code in {"0202", "0505"} and isinstance(latest, dict):
-        transition = latest
-
-    current_transition_id = (
-        latest.get("transition_id") if isinstance(latest, dict) else None
-    )
-    if transition:
-        return {
-            "transition_id": transition.get("transition_id"),
-            "case_id": transition.get("case_id"),
-            "source_stage": transition.get("source_stage"),
-            "action": transition.get("action"),
-            "terminal_outcome": state.get("terminal_outcome"),
-            "current_transition_id": current_transition_id,
-            "current_stage": state.get("current_stage"),
-        }
-    return {
-        "transition_id": None,
-        "case_id": state.get("case_id"),
-        "source_stage": state.get("current_stage"),
-        "action": None,
-        "terminal_outcome": state.get("terminal_outcome"),
-        "current_transition_id": current_transition_id,
-        "current_stage": state.get("current_stage"),
-    }
 
 
-def gameplay_delivery_is_current(attempt):
-    """Reject callbacks whose source case or transition has been superseded."""
-    if not isinstance(attempt, dict):
-        return False
-    state = load_state()
-    if not isinstance(state, dict) or state.get("game_mode") == "christmas":
-        return (
-            attempt.get("case_id") is None
-            and attempt.get("transition_id") is None
-            and state is None
-        )
-    if state.get("case_id") != attempt.get("case_id"):
-        return False
-    transition_id = attempt.get("transition_id")
-    if transition_id:
-        pending = state.get("pending_transition")
-        latest = state.get("last_transition")
-        return bool(
-            (isinstance(pending, dict) and pending.get("transition_id") == transition_id)
-            or (isinstance(latest, dict) and latest.get("transition_id") == transition_id)
-        )
-    latest = state.get("last_transition")
-    current_transition_id = (
-        latest.get("transition_id") if isinstance(latest, dict) else None
-    )
-    return (
-        current_transition_id == attempt.get("current_transition_id")
-        and state.get("current_stage") == attempt.get("current_stage")
-    )
 
 
-def gameplay_delivery_attempt_is_current(job_id, transition_id):
-    state = load_state()
-    if not isinstance(state, dict):
-        return False
-    for transition in (
-        state.get("pending_transition"),
-        state.get("last_transition"),
-    ):
-        if (
-            isinstance(transition, dict)
-            and transition.get("transition_id") == transition_id
-            and transition.get("delivery_attempt_job_id") == job_id
-        ):
-            return True
-    return False
 
 
-def register_gameplay_delivery_attempt(job_id, transition_id, outcome="audio_prepared"):
-    """Bind the latest ordinary call attempt to its current gameplay transition."""
-    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
-        return False
-    if not isinstance(transition_id, str) or not re.fullmatch(
-        r"[0-9a-f]{32}", transition_id
-    ):
-        return False
-    if outcome != "audio_prepared":
-        raise ValueError("Invalid initial gameplay delivery outcome.")
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        if not isinstance(state, dict):
-            return False
-        pending = state.get("pending_transition")
-        if isinstance(pending, dict) and pending.get("transition_id") == transition_id:
-            transition = pending
-        else:
-            transition = state.get("last_transition")
-            if (
-                not isinstance(transition, dict)
-                or transition.get("transition_id") != transition_id
-            ):
-                return False
-        transition["delivery_attempt_job_id"] = job_id
-        transition["delivery_status"] = outcome
-        transition["delivery_updated_at"] = _utc_now()
-        accepted_answers = state.get("accepted_answers")
-        if isinstance(accepted_answers, list):
-            for accepted in accepted_answers:
-                if (
-                    isinstance(accepted, dict)
-                    and accepted.get("transition_id") == transition_id
-                ):
-                    accepted["delivery_attempt_job_id"] = job_id
-                    accepted["delivery_status"] = outcome
-        _atomic_write_json(STATE_FILE, state)
-        return True
 
 
-def record_gameplay_delivery(job_id, transition_id, outcome):
-    """Persist an authenticated delivery state only for the current attempt."""
-    valid_outcomes = {
-        "ready_webhook_accepted",
-        "origination_claimed",
-        "origination_requested",
-        "ringing",
-        "answered",
-        "playback_started",
-        "playback_completed",
-        "playback_failed",
-        "playback_interrupted",
-        "busy",
-        "unanswered",
-        "declined",
-        "unavailable",
-        "origination_failed",
-        "ready_webhook_failed",
-        "cancelled",
-        "expired",
-    }
-    if outcome not in valid_outcomes:
-        raise ValueError("Invalid gameplay delivery outcome.")
-    if not isinstance(job_id, str) or not re.fullmatch(r"\d{12}", job_id):
-        return False
-    if not isinstance(transition_id, str) or not re.fullmatch(
-        r"[0-9a-f]{32}", transition_id
-    ):
-        return False
-
-    terminal = {
-        "playback_completed",
-        "playback_failed",
-        "playback_interrupted",
-        "busy",
-        "unanswered",
-        "declined",
-        "unavailable",
-        "origination_failed",
-        "ready_webhook_failed",
-        "cancelled",
-        "expired",
-    }
-    rank = {
-        "audio_prepared": 0,
-        "ready_webhook_dispatching": 1,
-        "ready_webhook_accepted": 2,
-        "origination_claimed": 3,
-        "origination_requested": 4,
-        "ringing": 5,
-        "answered": 6,
-        "playback_started": 7,
-        "playback_completed": 8,
-    }
-    with GAMEPLAY_STATE_LOCK:
-        state = load_state()
-        if not isinstance(state, dict):
-            return False
-        pending = state.get("pending_transition")
-        if isinstance(pending, dict) and pending.get("transition_id") == transition_id:
-            transition = pending
-        else:
-            transition = state.get("last_transition")
-            if (
-                not isinstance(transition, dict)
-                or transition.get("transition_id") != transition_id
-            ):
-                return False
-        if transition.get("delivery_attempt_job_id") != job_id:
-            return False
-        current = transition.get("delivery_status")
-        if current in terminal:
-            return current == outcome
-        if current in rank and outcome in rank and rank[outcome] < rank[current]:
-            return False
-        if current in rank and outcome in terminal and outcome not in {
-            "ready_webhook_failed",
-            "cancelled",
-            "expired",
-        }:
-            minimum_rank = (
-                3 if outcome == "origination_failed"
-                else 4 if outcome in {"busy", "unanswered", "declined", "unavailable"}
-                else 7
-            )
-            if rank[current] < minimum_rank:
-                return False
-        transition["delivery_status"] = outcome
-        transition["delivery_updated_at"] = _utc_now()
-        accepted_answers = state.get("accepted_answers")
-        if isinstance(accepted_answers, list):
-            for accepted in accepted_answers:
-                if (
-                    isinstance(accepted, dict)
-                    and accepted.get("transition_id") == transition_id
-                ):
-                    accepted["delivery_attempt_job_id"] = job_id
-                    accepted["delivery_status"] = outcome
-        _atomic_write_json(STATE_FILE, state)
-        return True
 
 
 def _replay_duplicate_gameplay_action(state, code, output_wav):
@@ -6416,7 +6179,7 @@ def _replay_duplicate_gameplay_action(state, code, output_wav):
     recording_path = _gameplay_recording_path(
         transition.get("recording_file")
     )
-    if not recording_path or not _validate_asterisk_wav(recording_path):
+    if not recording_path or not _validate_wav(recording_path):
         raise RuntimeError("Committed gameplay recording is unavailable.")
     _publish_gameplay_recording(recording_path, output_wav)
     job_id = _job_id_from_output(output_wav)
@@ -6465,7 +6228,7 @@ def _replay_unnotified_transition(state, code, output_wav):
     recording_path = _gameplay_recording_path(
         transition.get("recording_file")
     )
-    if not recording_path or not _validate_asterisk_wav(recording_path):
+    if not recording_path or not _validate_wav(recording_path):
         raise RuntimeError("Unnotified gameplay recording is unavailable.")
     _publish_gameplay_recording(recording_path, output_wav)
     job_id = _job_id_from_output(output_wav)
@@ -7119,7 +6882,7 @@ and fair lateral thinking. Do not call a puzzle harder because of larger
 numbers, longer arithmetic, obscure trivia, or verbose wording. Solving times
 are creative targets, not timers or guarantees.
 
-Telephone conventions available to the player: the physical telephone enters
+Telephone conventions available to the player: the in-app keypad enters
 four digits and preserves leading zeroes. The printed Switchboard Directory
 and spoken directory give the traditional dial-letter mapping:
 {json.dumps(puzzle_quality.TELEPHONE_LETTER_MAPPING, ensure_ascii=False)}.
@@ -9008,7 +8771,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
         transition_id = pending.get("transition_id")
         recording_path = _gameplay_recording_path(pending.get("recording_file"))
         audio_is_prepared = bool(
-            recording_path and _validate_asterisk_wav(recording_path)
+            recording_path and _validate_wav(recording_path)
         )
         failures = pending.get("preparation_failures", 0)
         failures = failures if isinstance(failures, int) and failures >= 0 else 0
@@ -9074,7 +8837,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                     transition_id,
                     pending.get("action"),
                 )
-                _prepare_delivery_recovery_guidance(output_wav)
+                _prepare_local_recovery_audio(output_wav)
                 return
             else:
                 LOGGER.info(
@@ -9083,7 +8846,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
                     transition_id,
                     pending.get("action"),
                 )
-                _prepare_delivery_recovery_guidance(output_wav)
+                _prepare_local_recovery_audio(output_wav)
                 return
 
     if _replay_unnotified_transition(
@@ -9098,7 +8861,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
 
     # 1. INSTANT REPLAY (0202) — Zero API calls when retained audio is available.
     if code == "0202":
-        if _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
+        if _validate_wav(OUTPUT_WAV) and not _is_unavailable_recording(
             OUTPUT_WAV
         ):
             copy_audio(OUTPUT_WAV, output_wav)
@@ -9110,7 +8873,7 @@ def _handle_dial_experimental(raw_code, output_wav=None):
             recording_path = _gameplay_recording_path(
                 state["last_transition"].get("recording_file")
             )
-            if recording_path and _validate_asterisk_wav(recording_path):
+            if recording_path and _validate_wav(recording_path):
                 _publish_gameplay_recording(recording_path, output_wav)
                 LOGGER.info(
                     "Replay recording available transition_id=%s case_id=%s",
@@ -9578,13 +9341,13 @@ def _prepared_unavailable(
             stage="gameplay_selection",
         )
     _write_prepared_failure_report(error, state)
-    if not _validate_asterisk_wav(UNAVAILABLE_AUDIO):
+    if not _validate_wav(UNAVAILABLE_AUDIO):
         raise RuntimeError(
             "The bundled local unavailable response is missing or invalid; "
             "prepared gameplay did not call an external provider."
         )
     copy_audio(UNAVAILABLE_AUDIO, output_wav)
-    if not _validate_asterisk_wav(output_wav):
+    if not _validate_wav(output_wav):
         raise RuntimeError(
             "The local unavailable response failed output WAV validation."
         )
@@ -9601,7 +9364,7 @@ def _play_prepared_event(state, event_id, output_wav):
             event_id,
         )
         copy_audio(os.fspath(recording_path), output_wav)
-        if not _validate_asterisk_wav(output_wav):
+        if not _validate_wav(output_wav):
             raise RuntimeError("output WAV validation failed")
         if output_wav != OUTPUT_WAV:
             copy_audio(output_wav, OUTPUT_WAV)
@@ -9698,7 +9461,7 @@ def _render_prepared_event_sequence(state, event_ids, output_wav):
                 output.writeframes(pcm)
                 if index + 1 < len(recordings):
                     output.writeframes(silence)
-        if not _validate_asterisk_wav(temporary_path):
+        if not _validate_wav(temporary_path):
             raise RuntimeError(
                 "The prepared event sequence failed telephone WAV validation."
             )
@@ -10166,7 +9929,7 @@ def _prepared_selection_for_dial(theme_code, difficulty):
 def _handle_prepared_dial(raw_code, output_wav):
     code = str(raw_code).strip().upper()
     if code == "0001":
-        if not _validate_asterisk_wav(DEMO_AUDIO):
+        if not _validate_wav(DEMO_AUDIO):
             return _prepared_unavailable(
                 output_wav,
                 code="demo_recording_invalid",
@@ -10176,7 +9939,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                 next_action="Restore the bundled demo recording and retry.",
             )
         copy_audio(DEMO_AUDIO, output_wav)
-        if not _validate_asterisk_wav(output_wav):
+        if not _validate_wav(output_wav):
             raise RuntimeError("The bundled demo output failed WAV validation.")
         if output_wav != OUTPUT_WAV:
             copy_audio(output_wav, OUTPUT_WAV)
@@ -10275,7 +10038,7 @@ def _handle_prepared_dial(raw_code, output_wav):
                     state=state,
                     error=error,
                 )
-        if _validate_asterisk_wav(OUTPUT_WAV) and not _is_unavailable_recording(
+        if _validate_wav(OUTPUT_WAV) and not _is_unavailable_recording(
             OUTPUT_WAV
         ):
             copy_audio(OUTPUT_WAV, output_wav)

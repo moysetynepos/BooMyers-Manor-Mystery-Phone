@@ -98,6 +98,40 @@
     ["production", "The Production Office", "package"],
     ["control-room", "The Control Room", "settings"],
   ];
+  const VISIBLE_RECENT_JOB_STATUSES = new Set([
+    "queued",
+    "running",
+    "pause_requested",
+    "paused",
+    "billing_uncertain",
+    "in_progress",
+    "completed",
+    "failed",
+    "needs_review",
+    "permanent_failure",
+  ]);
+  const THEME_EMBLEMS = Object.freeze({
+    save_santa: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M20 48h24l-3-8H23zM24 40c-2-7 3-14 8-17 5 3 10 10 8 17M29 19c-2-6 3-11 8-13-1 6-3 10-8 13ZM17 50h30M22 55h20"/><circle cx="43" cy="17" r="3"/></svg>',
+    christmas_ghost_story: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M14 51V30a18 18 0 0 1 36 0v21l-7-5-7 5-7-5-7 5zM23 29h.1M41 29h.1M27 39c3 3 7 3 10 0M12 15l4 4m32-4-4 4M32 7v6"/><circle cx="16" cy="17" r="2"/><circle cx="48" cy="17" r="2"/></svg>',
+    ghost_ship_pirates_the_fog: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M11 43h42l-7 9H19zM19 40V17l13 10 13-13v26M32 27v13M8 56c7-3 12 3 19 0s12 3 19 0 8 0 10 1M21 17h23M29 12h8"/><circle cx="32" cy="21" r="2"/></svg>',
+    stephen_king_horror: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M11 50 21 22l11 15 10-24 11 37zM18 45h28M29 31l3 6 4-8M10 16c5-4 9-4 14 0m16 0c5-4 9-4 14 0"/><circle cx="32" cy="18" r="3"/></svg>',
+    gothic_haunted_mansion: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M9 52V30l9-8 7 8V18l8-10 8 10v12l7-8 7 8v22zM15 52V37h8v15M28 52V36h8v16M44 37h6v7h-6zM29 24h7M32 8V4M8 56h48"/><path d="M31 16h2"/></svg>',
+    victorian_sherlock_holmes: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M18 21c0-9 6-15 14-15s14 6 14 15M14 22h36l-4 8H18zM25 31v5l-6 5v10h26V41l-6-5v-5M26 42h12M29 47h6M19 57h26"/><circle cx="32" cy="20" r="4"/></svg>',
+    agatha_christie_whodunnit: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M13 51h38M19 48V22h26v26M24 22v-8h16v8M24 31h16M24 37h8M24 43h12M12 14l4 4m32-4-4 4M30 8h4"/><circle cx="32" cy="32" r="2"/></svg>',
+    boomyers_manor_cat_caper: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="m17 24 2-13 11 8h4l11-8 2 13c5 5 7 11 5 18-2 8-9 13-20 13s-18-5-20-13c-2-7 0-13 5-18ZM23 34h.1M41 34h.1M27 43c3 2 7 2 10 0M14 39l-8-2m8 7-8 1m44-6 8-2m-8 7 8 1"/><path d="M27 38h10"/></svg>',
+    wartime_coastal_wireless_1940s: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M12 50h40M17 44h30V25H17zM22 25l10-9 10 9M32 15V8M29 10l3-3 3 3M22 31h8M22 36h8M22 41h8M41 31h2M41 37h2M41 43h2M9 17c5-5 10-5 15 0m16 0c5-5 10-5 15 0"/><circle cx="32" cy="14" r="2"/></svg>',
+    haunted_hotel_1930s: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M16 54V10h32v44M12 54h40M23 18h6v7h-6zM35 18h6v7h-6zM23 31h6v7h-6zM35 31h6v7h-6zM28 54V43h8v11M20 14h24"/><path d="M30 8h4M32 5v3"/></svg>',
+    hammer_horror: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="m16 51 24-26M26 13l7-7 17 17-7 7zM22 17l7-7M13 54h38M18 48h28M31 27l6 6M37 21l6 6"/><circle cx="17" cy="17" r="4"/></svg>',
+    daft_british_village_caper: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M8 51h48M12 51V32l10-8 10 8v19M32 51V29l11-9 9 9v22M18 51V38h8v13M39 35h8M39 41h8M18 32h8M10 18h10m24-7 7 7M27 14l5-5 5 5"/><circle cx="22" cy="33" r="2"/></svg>',
+    village_that_vanished: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M9 52h46M13 51V32l9-8 9 8v19M34 51V26l9-9 9 9v25M19 34h6M39 30h8M39 37h8M17 51V41h8v10M39 51V43h8v8M8 15h10m28-4 8 8M27 12l5-7 5 7"/><path d="M11 57c6-3 11 3 17 0s11 3 17 0 8 0 10 1"/></svg>',
+    the_house_is_calling: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M12 30 32 12l20 18v23H12zM25 53V36h14v17M18 31h28M29 23h6M5 18c4-4 8-4 12 0m30 0c4-4 8-4 12 0M8 11c6-6 12-6 18 0m12 0c6-6 12-6 18 0"/><circle cx="32" cy="29" r="2"/></svg>',
+    great_british_cat_conspiracy: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="m18 25 2-12 11 8h3l10-8 2 12c5 5 7 11 4 18-3 7-10 11-19 11s-16-4-19-11c-3-7-1-13 5-18ZM24 34h.1M40 34h.1M27 42c3-2 7-2 10 0M14 39H5m9 5H5m45-5h9m-9 5h9"/><path d="M25 16h14M32 21v6"/></svg>',
+    silent_hill: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M8 52h48M10 47l13-17 8 10 9-19 14 26M26 33l5-3 4 6M19 52V41h9v11M39 52V42h9v10M16 17h32M22 11l-6 6 6 6m20-12 6 6-6 6"/><path d="M28 17h8"/></svg>',
+    resident_evil: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M32 8c6 0 9 6 6 11l-3 5 8-1c6-1 10 5 7 10-2 4-7 5-11 2l-6-4-3 8c-2 6-9 7-12 2-2-4 0-9 4-11l7-4-7-4c-5-3-4-10 1-13 4-2 8 0 9 4zM32 26v12M27 30l-7 5m17-5 7 5"/><circle cx="32" cy="30" r="3"/></svg>',
+    the_last_shift: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M14 52V17h36v35M10 52h44M21 24h22v14H21zM25 29h14M25 34h9M24 43h16M27 52V44h10v8M32 17V8M27 10h10M32 5v3"/><circle cx="43" cy="46" r="2"/></svg>',
+    midnight_conservatory: '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M32 54V33M32 41c-11 0-16-6-15-15 9-1 15 4 15 15ZM32 36c0-12 7-20 18-20 1 11-6 20-18 20ZM32 54c-8 0-14 3-19 6m19-6c8 0 14 3 19 6M13 12l4 4m30-4-4 4M30 7v6M8 51h48"/><circle cx="32" cy="31" r="3"/></svg>',
+  });
+  const FALLBACK_THEME_EMBLEM = '<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M12 49V29l20-17 20 17v20M20 49V34h24v15M25 34c0-7 3-12 7-12s7 5 7 12M8 54h48M27 40h10M32 37v10"/><circle cx="32" cy="30" r="2"/></svg>';
   const filters = {
     status: "unplayed",
     theme: "",
@@ -111,12 +145,13 @@
   let showrunnerBriefRequest = null;
   let showrunnerBriefCacheGeneration = 0;
   let showrunnerBriefPreloadAttempted = false;
+  const historyFeedbackCache = new Map();
+  let studioPackCache = null;
+  let studioPackCacheGeneration = 0;
+  let studioPackRequest = null;
   let notificationTimeout = null;
   let selectedAdventure = null;
   let keypadDraft = "";
-  let directDialDraft = "";
-  let directDialActionId = "";
-  let directDialRecoveryRequired = false;
   let selectedPackages = [];
   let importReportAvailable = false;
   let batchAdventureFile = null;
@@ -167,7 +202,7 @@
   let sfxReviewActionMessage = "";
   let busy = false;
   let currentPage = "dashboard";
-  let randomChoices = { theme: "", difficulty: "", destination: "home_assistant" };
+  let randomChoices = { theme: "", difficulty: "" };
   let currentAudioUrl = "";
   let libraryRequestId = 0;
   let librarySearchTimer = null;
@@ -177,10 +212,6 @@
   let playbackMessage = "";
   let playbackErrorMessage = "";
   let playbackSeeked = false;
-  let pendingDelivery = null;
-  let deliveryAvailability = "unknown";
-  let deliveryPollTimer = null;
-  let deliveryPollCount = 0;
   let storyWakeLock = null;
   let storyWakeLockRequest = null;
   let storyWakeLockGeneration = 0;
@@ -210,9 +241,25 @@
       for (const [key, value] of Object.entries(attributes)) {
         shape.setAttribute(key, value);
       }
+
       svg.append(shape);
     }
     return svg;
+  }
+
+  function updateRewindButton() {
+    const rewind = document.getElementById("rewind-15");
+    if (rewind) {
+      rewind.disabled = audio.dataset.clipLoaded !== "true"
+        || rewind.dataset.blocked === "true";
+    }
+  }
+
+  function themeEmblem(themeId, className = "theme-emblem") {
+    const emblem = node("span", className);
+    emblem.setAttribute("aria-hidden", "true");
+    emblem.innerHTML = THEME_EMBLEMS[themeId] || FALLBACK_THEME_EMBLEM;
+    return emblem;
   }
 
   function button(label, className, action, options = {}) {
@@ -831,6 +878,8 @@
           .map((model) => model.replace("gemini-3.8-", "").replace("-tts", ""))
           .join(", ") || "unknown";
         const summaryLines = [
+          `Player rating: ${entry.rating === null || entry.rating === undefined ? "not rated" : `${entry.rating} of 5`}`,
+          `Player note: ${entry.player_note || "none"}`,
           `Scale: ${entry.stage_count || 0} stages · ${entry.estimated_duration_minutes ?? "unknown"} minutes · ${entry.length_category || "length unknown"}`,
           `Plays: ${entry.play_count || 0} · completed: ${entry.completed_count || 0} · last outcome: ${entry.last_outcome || "unknown"}`,
           `Speech models: ${modelSummary} · Flash turns ${modelMix.flash_turns || 0} · Flash-Lite turns ${modelMix.flash_lite_turns || 0} · 2-speaker calls ${modelMix.two_speaker_batched_calls || 0}`,
@@ -870,6 +919,13 @@
         for (const line of summaryLines) {
           row.append(node("p", "body-copy", line));
         }
+        row.append(
+          button(
+            "Rate / Note",
+            "button-secondary button-wide",
+            () => openHistoryFeedbackDialog(entry),
+          ),
+        );
         row.append(
           button(
             "Remove from history",
@@ -952,6 +1008,148 @@
     }
   }
 
+  function historyFeedbackKey(adventureId, revision) {
+    return `${adventureId}@${revision}`;
+  }
+
+  async function loadHistoryFeedback(adventureId, revision) {
+    const key = historyFeedbackKey(adventureId, revision);
+    if (historyFeedbackCache.has(key)) return historyFeedbackCache.get(key);
+    const result = await api("api/prepared-adventures/history-ledger");
+    const entry = result.entries?.find(
+      (item) => item.adventure_id === adventureId && item.revision === revision,
+    );
+    if (!entry) return null;
+    historyFeedbackCache.set(key, entry);
+    return entry;
+  }
+
+  function createFeedbackControls(adventure, existing = null, onSaved = null) {
+    let rating = existing?.rating ?? null;
+    let note = existing?.player_note || "";
+    let originalDisplayNote = note;
+    let touched = existing !== null;
+    const panel = node("section", "feedback-card");
+    panel.append(
+      node("h3", "feedback-heading", "How was this mystery?"),
+      node("p", "muted-copy", "Your optional rating and one-line note stay in the permanent spoiler-free History Ledger."),
+    );
+    const ratingButtons = node("div", "feedback-rating-buttons");
+    ratingButtons.setAttribute("role", "group");
+    ratingButtons.setAttribute("aria-label", "Rate this mystery from 1 to 5");
+    const drawRatings = () => {
+      ratingButtons.replaceChildren();
+      for (let value = 1; value <= 5; value += 1) {
+        const control = button(
+          `★ ${value}`,
+          `feedback-rating${rating === value ? " is-selected" : ""}`,
+          () => {
+            touched = true;
+            rating = rating === value ? null : value;
+            drawRatings();
+          },
+        );
+        control.setAttribute("aria-label", `${value} out of 5 stars`);
+        control.setAttribute("aria-pressed", String(rating === value));
+        ratingButtons.append(control);
+      }
+    };
+    drawRatings();
+    const noteInput = node("input", "feedback-note");
+    noteInput.type = "text";
+    noteInput.maxLength = 240;
+    noteInput.placeholder = "Quick note for future stories (optional)";
+    noteInput.value = note;
+    noteInput.setAttribute("aria-label", "Quick note for future stories (optional)");
+    noteInput.addEventListener("input", () => {
+      touched = true;
+      note = noteInput.value;
+    });
+    const save = button("Save Feedback", "button-primary button-wide", async () => {
+      save.disabled = true;
+      try {
+        const feedback = {
+          adventure_id: adventure.adventure_id,
+          revision: adventure.revision,
+          rating,
+        };
+        if (noteInput.value !== originalDisplayNote) {
+          feedback.player_note = noteInput.value.trim() || null;
+        }
+        const response = await api("api/prepared-adventures/history/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(feedback),
+        });
+        historyFeedbackCache.set(
+          historyFeedbackKey(adventure.adventure_id, adventure.revision),
+          response.entry,
+        );
+        rating = response.entry.rating;
+        note = response.entry.player_note || "";
+        originalDisplayNote = note;
+        noteInput.value = note;
+        drawRatings();
+        invalidateShowrunnerBriefCache();
+        notify("Feedback saved in the permanent History Ledger.", "success", true);
+        if (onSaved) onSaved(response.entry);
+      } catch (error) {
+        notify(
+          formatErrorForDisplay(error, "Your feedback could not be saved."),
+          "error",
+          true,
+        );
+      } finally {
+        save.disabled = false;
+      }
+    });
+    panel.append(ratingButtons, noteInput, save);
+    if (!existing) {
+      void loadHistoryFeedback(adventure.adventure_id, adventure.revision)
+        .then((saved) => {
+          if (!saved) {
+            panel.remove();
+            return;
+          }
+          if (!touched) {
+            rating = saved.rating;
+            note = saved.player_note || "";
+            originalDisplayNote = note;
+            noteInput.value = note;
+            drawRatings();
+          }
+        })
+        .catch((error) => {
+          if (!panel.isConnected) return;
+          notify(
+            formatErrorForDisplay(error, "Saved feedback could not be loaded."),
+            "warning",
+            true,
+          );
+        });
+    }
+    return panel;
+  }
+
+  function openHistoryFeedbackDialog(entry) {
+    const content = node("div", "history-feedback-dialog");
+    content.append(
+      node("p", "muted-copy", `${entry.title || "Untitled adventure"} · revision ${entry.revision}`),
+      createFeedbackControls(entry, entry, () => {
+        if (dialog.open) dialog.close();
+        window.setTimeout(() => { void viewHistoryLedger(); }, 0);
+      }),
+    );
+    setDialog({
+      icon: "document",
+      title: "Rate / Note",
+      content,
+      actions: [
+        { label: "Close", className: "button-quiet", onClick: () => dialog.close() },
+      ],
+    });
+  }
+
   async function loadShowrunnerBrief() {
     if (showrunnerBriefCache !== null) return showrunnerBriefCache;
     if (showrunnerBriefRequest) return showrunnerBriefRequest;
@@ -991,12 +1189,82 @@
     });
   }
 
+  async function loadStudioPack() {
+    if (studioPackCache !== null) return studioPackCache;
+    if (studioPackRequest) return studioPackRequest;
+    const generation = studioPackCacheGeneration;
+    const request = (async () => {
+      const pack = await api("api/production/studio-pack");
+      if (
+        pack?.schema_version !== 1
+        || typeof pack.showrunner_brief !== "string"
+        || typeof pack.studio_pack_text !== "string"
+        || !Array.isArray(pack.enabled_sound_archive)
+        || !pack.history_summary
+      ) {
+        throw new Error("The spoiler-free Studio Pack response was incomplete.");
+      }
+      if (generation === studioPackCacheGeneration) {
+        studioPackCache = pack;
+      }
+      return pack;
+    })();
+    studioPackRequest = request;
+    try {
+      return await request;
+    } finally {
+      if (studioPackRequest === request) studioPackRequest = null;
+    }
+  }
+
+  function preloadStudioPack() {
+    const copyButton = document.getElementById("copy-studio-pack");
+    const status = document.getElementById("studio-pack-status");
+    if (!copyButton || !status) return;
+    if (studioPackCache) {
+      copyButton.disabled = false;
+      status.textContent = "Spoiler-free story context and verified enabled archive recordings are ready.";
+      return;
+    }
+    copyButton.disabled = true;
+    status.textContent = "Preparing the spoiler-free Studio Pack…";
+    void loadStudioPack().then(() => {
+      if (!copyButton.isConnected || !status.isConnected) return;
+      copyButton.disabled = false;
+      status.textContent = "Ready to download or copy.";
+    }).catch((error) => {
+      if (!status.isConnected) return;
+      status.textContent = formatErrorForDisplay(
+        error,
+        "The Studio Pack could not be prepared.",
+      );
+    });
+  }
+
+  async function showStudioPack() {
+    try {
+      const pack = await loadStudioPack();
+      showReportDialog(pack.studio_pack_text, "View / Copy Studio Pack");
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The Studio Pack could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
   function invalidateShowrunnerBriefCache() {
     showrunnerBriefCacheGeneration += 1;
+    historyFeedbackCache.clear();
     showrunnerBriefCache = null;
     showrunnerBriefRequest = null;
     showrunnerBriefPreloadAttempted = false;
-    if (currentPage === "production") preloadShowrunnerBrief();
+    clearStudioPackCache();
+    if (currentPage === "production") {
+      preloadShowrunnerBrief();
+      preloadStudioPack();
+    }
   }
 
   function copyTextSynchronously(text) {
@@ -1132,10 +1400,13 @@
   }
 
   function goto(page, options = {}) {
-    if (currentPage === "player" && page !== "player" && page !== "keypad") {
+    if (isPlayerPage(currentPage) && !isPlayerPage(page) && page !== "keypad") {
       pauseForNavigation();
     }
-    if (page !== "player" && page !== "keypad") releaseStoryWakeLock();
+    if (page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
+    if (!isPlayerPage(page) && page !== "keypad") releaseStoryWakeLock();
     currentPage = page;
     if (page !== "adventure") selectedAdventure = options.adventure || selectedAdventure;
     const hash = page === "adventure" && selectedAdventure
@@ -1147,6 +1418,16 @@
     render();
   }
 
+  function isPlayerPage(page = currentPage) {
+    return page === "player" || page === "telephone";
+  }
+
+  function clearStudioPackCache() {
+    studioPackCacheGeneration += 1;
+    studioPackCache = null;
+    studioPackRequest = null;
+  }
+
   function currentPageFromHash() {
     const value = window.location.hash.slice(1);
     if (value.startsWith("adventure:")) {
@@ -1156,7 +1437,7 @@
       return { page: "theme", id: value.slice("theme:".length) };
     }
     return { page: sections.some(([id]) => id === value) || [
-      "archives", "player", "keypad", "dial-keypad", "delivery",
+      "archives", "player", "keypad",
     ].includes(value) ? value : "dashboard" };
   }
 
@@ -1191,77 +1472,7 @@
 
   async function loadState() {
     state = await api("api/boomyers/state");
-    pendingDelivery = state.current_delivery || null;
     return state;
-  }
-
-  function destinationStatus(destination) {
-    if (
-      state?.delivery_simulation === true
-      && ["linphone", "physical_telephone"].includes(destination?.destination)
-    ) {
-      if (destination.availability === "unavailable") {
-        return "Preview only · simulated unavailable";
-      }
-      if (destination.availability === "available") {
-        return "Preview only · simulated available";
-      }
-      return "Preview only · availability unknown";
-    }
-    if (!destination?.enabled) {
-      return destination?.reason || "Not configured";
-    }
-    if (destination.availability === "unknown") {
-      return "Configured · availability unknown";
-    }
-    return destination.availability === "available"
-      ? "Available on this local interface"
-      : destination.availability;
-  }
-
-  function destinationCards(action, extra = {}, selected = "home_assistant", compact = false) {
-    const destinations = state?.delivery_destinations || {};
-    const choices = [
-      destinations.home_assistant,
-      destinations.linphone,
-      destinations.physical_telephone,
-    ].filter(Boolean);
-    const grid = node("div", `destination-grid${compact ? " destination-grid-compact" : ""}`);
-    for (const destination of choices) {
-      const usable = destination.enabled === true;
-      const control = button(
-        "",
-        `destination-card${selected === destination.destination ? " destination-selected" : ""}`,
-        () => {
-          if (compact) {
-            randomChoices.destination = destination.destination;
-            drawRandomDialog();
-          } else if (destination.destination === "home_assistant") {
-            void performAction(action, extra, { closeDialog: true });
-          } else {
-            void requestDelivery(destination.destination, action, extra);
-          }
-        },
-        { disabled: !usable },
-      );
-      control.setAttribute("aria-pressed", selected === destination.destination ? "true" : "false");
-      const heading = node("span", "destination-card-heading");
-      heading.append(
-        svgIcon(destination.icon || "phone", 25),
-        node("strong", "", destination.title),
-      );
-      control.append(
-        heading,
-        node("span", "destination-card-copy", destination.subtitle),
-        node(
-          "span",
-          `destination-state ${destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-muted"}`,
-          destinationStatus(destination),
-        ),
-      );
-      grid.append(control);
-    }
-    return grid;
   }
 
   function releaseStoryWakeLock() {
@@ -1334,136 +1545,15 @@
     }
   }
 
-  function stopDeliveryPolling() {
-    if (deliveryPollTimer !== null) {
-      window.clearTimeout(deliveryPollTimer);
-      deliveryPollTimer = null;
-    }
-  }
-
-  function isDeliveryTerminal(status) {
-    return [
-      "audio_preparation_failed",
-      "playback_completed",
-      "playback_failed",
-      "playback_interrupted",
-      "busy",
-      "unanswered",
-      "declined",
-      "unavailable",
-      "origination_failed",
-      "ready_webhook_failed",
-      "cancelled",
-      "expired",
-    ].includes(status);
-  }
-
-  function scheduleDeliveryPoll() {
-    stopDeliveryPolling();
-    if (!pendingDelivery || isDeliveryTerminal(pendingDelivery.status) || deliveryPollCount >= 120) {
-      return;
-    }
-    deliveryPollTimer = window.setTimeout(async () => {
-      deliveryPollTimer = null;
-      deliveryPollCount += 1;
-      try {
-        const result = await api("api/boomyers/deliveries/status", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            delivery_id: pendingDelivery.delivery_id,
-            attempt_id: pendingDelivery.attempt_id,
-          }),
-        });
-        pendingDelivery = result.delivery;
-        deliveryAvailability = result.availability || "unknown";
-        if (result.state) updateApplicationState(result.state);
-        render();
-      } catch (error) {
-        notify(`Delivery status could not be refreshed: ${error.message}`, "error", true);
-      }
-      scheduleDeliveryPoll();
-    }, 2500);
-  }
-
-  async function requestDelivery(destination, action, extra = {}) {
-    if (destination === "home_assistant") {
-      return performAction(action, extra, { closeDialog: true });
-    }
-    if (busy) return null;
-    stopDeliveryPolling();
-    busy = true;
-    notify("Preparing the selected local delivery…", "processing", true);
-    try {
-      if (!state) await loadState();
-      const result = await api("api/boomyers/deliveries", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          action_id: createActionId(),
-          state_version: state.state_version,
-          destination,
-          ...extra,
-        }),
-      });
-      updateApplicationState(result.state);
-      pendingDelivery = result.delivery;
-      deliveryAvailability = result.availability || "unknown";
-      deliveryPollCount = 0;
-      currentPage = "delivery";
-      window.history.pushState({ page: "delivery" }, "", "#delivery");
-      if (dialog.open) dialog.close();
-      clearProcessingToast();
-      render();
-      scheduleDeliveryPoll();
-      return result;
-    } catch (error) {
-      const reason = formatErrorForDisplay(error);
-      if (dialog.open) showDialogError(reason);
-      else notify(reason, "error", true);
-      if (error.code === "replay_confirmation_required" && extra.adventure_id) {
-        confirmAction({
-          icon: "replay",
-          title: "Replay this adventure?",
-          message: "A deliberate replay starts the same selected revision as a new game. No destination is called until you confirm.",
-          confirm: "Continue to Destination",
-          onConfirm: () => requestDelivery(
-            destination,
-            action,
-            { ...extra, allow_replay: true },
-          ),
-        });
-      }
-      return null;
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
-  function openDestinationDialog(action, extra = {}, title = "Choose how to play") {
-    const content = node("div");
-    content.append(
-      node("p", "body-copy", "Choose one delivery method. Telephone reachability is not observed; an unavailable destination is never redirected automatically."),
-      destinationCards(action, extra),
-    );
-    setDialog({
-      icon: "phone",
-      title,
-      content,
-      actions: [
-        { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
-      ],
-    });
-  }
 
   function setAudioSource(url) {
     if (state?.silent_test_mode) {
       if (!audio.paused) audio.pause();
       if (audio.src) audio.removeAttribute("src");
       currentAudioUrl = "";
+      audio.dataset.clipLoaded = "false";
       audio.load();
+      updateRewindButton();
       playbackMessage = "Silent Test Mode is active; prepared audio is suppressed.";
       return;
     }
@@ -1471,7 +1561,9 @@
       if (!audio.paused) audio.pause();
       if (audio.src) audio.removeAttribute("src");
       currentAudioUrl = "";
+      audio.dataset.clipLoaded = "false";
       audio.load();
+      updateRewindButton();
       return;
     }
     if (url !== currentAudioUrl) {
@@ -1480,8 +1572,10 @@
       playbackMessage = "";
       playbackErrorMessage = "";
       playbackSeeked = false;
+      audio.dataset.clipLoaded = "false";
       audio.src = url;
       audio.load();
+      updateRewindButton();
     }
   }
 
@@ -1576,6 +1670,8 @@
     recordPlaybackEvent(playbackSeeked ? "interrupted" : "completed");
   });
   audio.addEventListener("error", () => {
+    audio.dataset.clipLoaded = "false";
+    updateRewindButton();
     releaseStoryWakeLock();
     try {
       if (navigator.mediaSession) navigator.mediaSession.playbackState = "none";
@@ -1594,7 +1690,20 @@
     recordPlaybackEvent("failed");
   });
   audio.addEventListener("timeupdate", updatePlaybackPosition);
-  audio.addEventListener("loadedmetadata", updatePlaybackPosition);
+  audio.addEventListener("seeked", updatePlaybackPosition);
+  audio.addEventListener("loadedmetadata", () => {
+    audio.dataset.clipLoaded = "true";
+    updateRewindButton();
+    updatePlaybackPosition();
+  });
+  audio.addEventListener("canplay", () => {
+    audio.dataset.clipLoaded = "true";
+    updateRewindButton();
+  });
+  audio.addEventListener("emptied", () => {
+    audio.dataset.clipLoaded = "false";
+    updateRewindButton();
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && !audio.paused && !audio.ended) {
@@ -1606,6 +1715,7 @@
   window.addEventListener("pagehide", releaseStoryWakeLock);
 
   function updatePlaybackPosition() {
+    updateRewindButton();
     const slider = document.getElementById("playback-position");
     const elapsed = document.getElementById("playback-elapsed");
     const total = document.getElementById("playback-total");
@@ -1626,6 +1736,12 @@
     return `${minutes}:${remainder}`;
   }
 
+  function rewindAudio(audio) {
+    if (audio.dataset.clipLoaded !== "true") return false;
+    audio.currentTime = Math.max(0, (audio.currentTime || 0) - 15);
+    return true;
+  }
+
   function pauseForNavigation() {
     if (!audio.paused && !audio.ended) {
       audio.dataset.interrupted = "true";
@@ -1636,7 +1752,6 @@
   async function render() {
     app.replaceChildren();
     const page = currentPageFromHash();
-    if (page.page !== "delivery") stopDeliveryPolling();
     if (page.page === "adventure") {
       currentPage = "adventure";
       await renderAdventureDetail(page.id);
@@ -1661,8 +1776,6 @@
     }
     const renderers = {
       dashboard: renderDashboard,
-      telephone: renderTelephone,
-      "dial-keypad": renderDirectDialKeypad,
       library: renderLibrary,
       theme: () => renderTheme(page.id),
       "sound-archive": renderSoundArchive,
@@ -1670,8 +1783,8 @@
       "control-room": renderControlRoom,
       archives: renderArchives,
       player: renderPlayer,
+      telephone: renderPlayer,
       keypad: renderAnswerKeypad,
-      delivery: renderDelivery,
     };
     (renderers[currentPage] || renderDashboard)();
   }
@@ -1690,72 +1803,96 @@
     app.append(hero);
 
     const active = state.active_adventure;
-    const nav = node("div", "navigation-grid");
-    const tiles = [
-      {
-        page: "library",
-        title: "Adventure Library",
-        subtitle: "Browse ready stories.",
-        icon: "library",
-        status: `${state.library.unplayed} unplayed · ${state.library.ready} ready`,
-      },
-      {
-        page: "telephone",
-        title: "The Telephone",
-        subtitle: "Continue your game.",
-        icon: "phone",
-        status: active?.adventure_id ? `${active.title} · ${active.status}` : "No active adventure",
-      },
-      {
-        page: "random",
-        title: "Random Surprise",
-        subtitle: "Choose an unplayed mystery.",
-        icon: "shuffle",
-        status: state.library.unplayed ? `${state.library.unplayed} eligible` : "No eligible adventures",
-        disabled: state.library.unplayed === 0,
-      },
-      {
-        page: "resume",
-        title: "Resume Adventure",
-        subtitle: active?.can_resume ? active.title : "Return to a paused game.",
-        icon: "playCircle",
-        status: active?.can_resume ? "Paused and ready" : "No paused adventure",
-        disabled: !active?.can_resume,
-      },
-      {
-        page: "archives",
-        title: "The Archives",
-        subtitle: "Sound archive and tools.",
-        icon: "archive",
-        status: "Management",
-      },
-    ];
-    for (const tile of tiles) {
-      const item = button("", "navigation-tile", () => {
-        if (tile.disabled) return;
-        if (tile.page === "random") {
-          openRandomDialog();
-        } else if (tile.page === "resume") {
-          void performAction("resume");
-        } else {
-          goto(tile.page);
-        }
-      }, { disabled: tile.disabled });
-      item.append(
-        tileIcon(tile.icon),
-        node("span", "tile-title", tile.title),
-        node("span", "tile-subtitle", tile.subtitle),
-        node("span", "tile-status", tile.status),
+    const playTonight = node("section", "dashboard-group dashboard-play-group");
+    playTonight.append(
+      node("h2", "dashboard-group-title", "Play Tonight"),
+      node("p", "muted-copy", "Your next mystery is always ready in The Telephone."),
+    );
+    if (active?.status === "paused" && active.can_resume) {
+      const resume = button(
+        "",
+        "continue-story-card",
+        () => performAction("resume"),
       );
-      if (tile.page === "resume" && tile.disabled) {
-        item.setAttribute("aria-disabled", "true");
-      }
-      if (tile.page === "random" && tile.disabled) {
-        item.setAttribute("aria-disabled", "true");
-      }
-      nav.append(item);
+      const copy = node("span", "continue-story-copy");
+      copy.append(
+        node("strong", "", "Continue Paused Story"),
+        node("span", "", active.title || "Your saved adventure"),
+        node("span", "tile-status", "Resume in The Telephone"),
+      );
+      resume.append(
+        themeEmblem(active.theme_id, "theme-emblem continue-story-emblem"),
+        copy,
+        svgIcon("chevronRight", 22),
+      );
+      playTonight.append(resume);
+    } else if (active?.status === "active") {
+      const resume = button(
+        "",
+        "continue-story-card",
+        () => goto("telephone"),
+      );
+      const copy = node("span", "continue-story-copy");
+      copy.append(
+        node("strong", "", "Continue Story"),
+        node("span", "", active.title || "Your active adventure"),
+        node("span", "tile-status", "Open The Telephone"),
+      );
+      resume.append(
+        themeEmblem(active.theme_id, "theme-emblem continue-story-emblem"),
+        copy,
+        svgIcon("chevronRight", 22),
+      );
+      playTonight.append(resume);
     }
-    app.append(nav);
+    const playActions = node("div", "dashboard-play-actions");
+    const libraryAction = button("", "play-action-card", () => goto("library"));
+    libraryAction.append(
+      tileIcon("library"),
+      node("span", "tile-title", "Adventure Library"),
+      node("span", "tile-subtitle", `${state.library.unplayed} unplayed mysteries`),
+    );
+    const randomAction = button(
+      "",
+      "play-action-card",
+      () => performAction("random"),
+      { disabled: state.library.unplayed === 0 },
+    );
+    randomAction.append(
+      tileIcon("shuffle"),
+      node("span", "tile-title", "Random Surprise"),
+      node(
+        "span",
+        "tile-subtitle",
+        state.library.unplayed
+          ? "Start a ready mystery in The Telephone."
+          : "No unplayed adventures are ready.",
+      ),
+    );
+    playActions.append(libraryAction, randomAction);
+    playTonight.append(playActions);
+    app.append(playTonight);
+
+    const studioTools = node("section", "dashboard-group dashboard-tools-group");
+    studioTools.append(
+      node("h2", "dashboard-group-title", "Studio & Tools"),
+    );
+    const tools = node("div", "management-grid");
+    for (const [page, title, subtitle, icon] of [
+      ["production", "The Production Office", "Prepare and import authored stories.", "package"],
+      ["sound-archive", "The Sound Archive", "Review local recordings.", "waveform"],
+      ["control-room", "The Control Room", "Silent Test Mode and diagnostics.", "settings"],
+    ]) {
+      const item = button("", "navigation-tile studio-tool-tile", () => goto(page));
+      item.append(
+        tileIcon(icon),
+        node("span", "tile-title", title),
+        node("span", "tile-subtitle", subtitle),
+      );
+      tools.append(item);
+    }
+    studioTools.append(tools);
+    app.append(studioTools);
   }
 
   async function loadLibrary() {
@@ -2088,7 +2225,7 @@
     });
     item.setAttribute("aria-label", `${adventure.title}, ${adventure.theme_name}, difficulty ${adventure.difficulty}, ${adventure.estimated_duration_minutes} minutes, ${adventure.played ? "played" : "unplayed"}`);
     const cover = node("span", "cover-fallback");
-    cover.append(svgIcon("library", 30));
+    cover.append(themeEmblem(adventure.theme_id, "theme-emblem cover-theme-emblem"));
     if (adventure.cover_available) {
       const image = node("img");
       image.alt = "";
@@ -2098,9 +2235,14 @@
       cover.replaceChildren(image);
     }
     const copy = node("span", "adventure-card-copy");
+    const themeLine = node("p", "adventure-meta adventure-theme-meta");
+    themeLine.append(
+      themeEmblem(adventure.theme_id, "theme-emblem theme-emblem-small"),
+      document.createTextNode(`${adventure.theme_name} · Level ${adventure.difficulty}`),
+    );
     copy.append(
       node("h3", "", adventure.title),
-      node("p", "adventure-meta", `${adventure.theme_name} · Level ${adventure.difficulty}`),
+      themeLine,
       node("p", "adventure-meta", `${adventure.estimated_duration_minutes} minutes · ${adventure.length_category.replace("_", " ")}`),
       node("p", `adventure-state ${adventure.played ? "" : "state-positive"}`, adventure.played ? "Played" : "Unplayed"),
     );
@@ -2144,11 +2286,11 @@
       image.alt = `Cover artwork for ${adventure.title}`;
       image.src = `api/boomyers/adventures/${encodeURIComponent(adventure.adventure_id)}/cover?revision=${adventure.revision}`;
       image.onerror = () => {
-        cover.replaceChildren(svgIcon("library", 38));
+        cover.replaceChildren(themeEmblem(adventure.theme_id, "theme-emblem detail-theme-emblem"));
       };
       cover.append(image);
     } else {
-      cover.append(svgIcon("library", 38));
+      cover.append(themeEmblem(adventure.theme_id, "theme-emblem detail-theme-emblem"));
     }
     const metadata = node("div", "detail-meta");
     metadata.append(
@@ -2157,15 +2299,36 @@
       node("span", `state-pill ${adventure.played ? "" : "positive"}`, adventure.played ? "Played" : "Unplayed"),
     );
     const description = node("p", "detail-description", adventure.description);
-    const destinations = card("Choose a delivery method", null);
-    destinations.append(
-      node("p", "muted-copy", "Telephone reachability is not observed. Choose one destination explicitly; a failed call will not be redirected."),
-      destinationCards("start", {
-        adventure_id: adventure.adventure_id,
-        revision: adventure.revision,
-        allow_replay: false,
-      }),
-    );
+    const actions = node("div", "detail-actions");
+    if (!adventure.played) {
+      const start = button(
+        "Start Adventure",
+        "button-primary button-wide",
+        () => performAction("start", {
+          adventure_id: adventure.adventure_id,
+          revision: adventure.revision,
+          allow_replay: false,
+        }),
+      );
+      prependIcon(start, "play", 20);
+      actions.append(start);
+    } else {
+      actions.append(button(
+        "Play Again",
+        "button-primary button-wide",
+        () => confirmAction({
+          icon: "replay",
+          title: "Play this adventure again?",
+          message: "This starts the same prepared revision again. Your permanent History Ledger entry is kept.",
+          confirm: "Start Again",
+          onConfirm: () => performAction("start", {
+            adventure_id: adventure.adventure_id,
+            revision: adventure.revision,
+            allow_replay: true,
+          }),
+        }),
+      ));
+    }
     const statusButton = button(
       adventure.played ? "Mark as Unplayed" : "Mark as Played",
       "button-quiet button-wide",
@@ -2178,23 +2341,19 @@
       node("h2", "detail-title", adventure.title),
       metadata,
       description,
-      node("div", "detail-actions"),
+      actions,
     );
     if (adventure.played) {
-      const replay = button("Play Again", "button-quiet button-wide", () => openDestinationDialog("start", {
-        adventure_id: adventure.adventure_id,
-        revision: adventure.revision,
-        allow_replay: true,
-      }, "Play Again"));
-      prependIcon(replay, "replay", 20);
-      detail.querySelector(".detail-actions").append(replay);
+      // Replaying remains an explicit owner action; no transport is selected here.
+      const replayIcon = actions.querySelector("button");
+      if (replayIcon) prependIcon(replayIcon, "replay", 20);
     }
     const deleteButton = button(
       "Delete Adventure",
       "button-danger button-wide",
       () => confirmDeleteAdventure(adventure),
     );
-    detail.append(destinations, node("hr"), statusButton, node("hr"), deleteButton);
+    detail.append(statusButton, node("hr"), deleteButton);
     app.replaceChildren(sectionHeading("library", "Adventure Information", "Prepared, local and spoiler-free."), detail);
   }
 
@@ -2277,12 +2436,17 @@
         title: "Replay this adventure?",
         message: "This adventure is already marked Played. A deliberate replay will keep its played status.",
         confirm: "Play Again",
-        onConfirm: () => performAction("start", { adventure_id: adventure.adventure_id, allow_replay: true }, { throwOnError: true }),
+        onConfirm: () => performAction("start", {
+          adventure_id: adventure.adventure_id,
+          revision: adventure.revision,
+          allow_replay: true,
+        }, { throwOnError: true }),
       });
       return;
     }
     performAction("start", {
       adventure_id: adventure.adventure_id,
+      revision: adventure.revision,
       allow_replay: allowReplay,
     });
   }
@@ -2368,11 +2532,6 @@
       },
     ));
     content.append(themeSelector, difficultySelector);
-    content.append(node("h3", "section-heading destination-choice-heading", "Delivery method"));
-    content.append(destinationCards("random", {
-      theme_id: randomChoices.theme || null,
-      difficulty: randomChoices.difficulty ? Number(randomChoices.difficulty) : null,
-    }, randomChoices.destination, true));
     const name = themeChoices.find((item) => item.id === randomChoices.theme)?.name || "Any eligible theme";
     const level = randomChoices.difficulty ? `Level ${randomChoices.difficulty}` : "Any available level";
     themeSelector.querySelector(".filter-current").textContent = name;
@@ -2387,11 +2546,7 @@
       actions: [
         { label: "Cancel", className: "button-quiet", onClick: () => dialog.close() },
         {
-          label: randomChoices.destination === "home_assistant"
-            ? "Open The Telephone"
-            : randomChoices.destination === "linphone"
-              ? "Call My Mobile"
-              : "Ring the Landline",
+          label: "Open The Telephone",
           className: "button-primary",
           disabled: !randomCatalog?.adventures?.length,
           id: "random-play-button",
@@ -2402,15 +2557,7 @@
                 ? Number(randomChoices.difficulty)
                 : null,
             };
-            if (randomChoices.destination === "home_assistant") {
-              void performAction("random", selection, { closeDialog: true });
-            } else {
-              void requestDelivery(
-                randomChoices.destination,
-                "random",
-                selection,
-              );
-            }
+            void performAction("random", selection, { closeDialog: true });
           },
         },
       ],
@@ -2465,14 +2612,14 @@
       if (action === "start" || action === "random") {
         selectedAdventure = state.active_adventure;
         keypadDraft = "";
-        currentPage = "player";
-        window.history.pushState({ page: "player" }, "", "#player");
+        currentPage = "telephone";
+        window.history.pushState({ page: "telephone" }, "", "#telephone");
       } else if (action === "answer" || action === "hint" || action === "replay" ||
           action === "replay_hint" || action === "recap" || action === "pause" ||
           action === "resume" || action === "end") {
         if (action === "answer") keypadDraft = "";
-        currentPage = "player";
-        window.history.replaceState({ page: "player" }, "", "#player");
+        currentPage = "telephone";
+        window.history.replaceState({ page: "telephone" }, "", "#telephone");
       }
       render();
       return result;
@@ -2524,7 +2671,7 @@
           onClick: async () => {
             dialog.close();
             if (existing?.status === "paused") await performAction("resume");
-            else goto("player");
+            else goto("telephone");
           },
         },
         {
@@ -2564,107 +2711,6 @@
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
-  function deliveryStatusText(status, destination) {
-    if (["origination_requested", "ringing"].includes(status)) {
-      const target = destination === "linphone"
-        ? "your mobile endpoint"
-        : destination === "physical_telephone"
-          ? "the physical telephone"
-          : "the selected destination";
-      return `Calling ${target}; a ring has not been confirmed.`;
-    }
-    return ({
-      queued: "Saved; delivery has not been dispatched.",
-      audio_prepared: "Recording ready.",
-      ready_webhook_dispatching: "Sending the request to Home Assistant.",
-      ready_webhook_accepted: "Home Assistant accepted the request; ringing is not confirmed.",
-      origination_claimed: "Preparing the selected call.",
-      answered: "The endpoint answered; playback has not yet been confirmed.",
-      playback_started: "Prepared audio playback started.",
-      playback_completed: "The transport completed playback; this does not prove a person heard it.",
-      playback_failed: "Prepared audio playback failed.",
-      playback_interrupted: "The call ended before prepared playback completed.",
-      busy: "The selected endpoint reported busy.",
-      unanswered: "The selected endpoint did not answer.",
-      declined: "The selected endpoint declined the call.",
-      unavailable: "The selected endpoint is unreachable.",
-      unregistered: "The selected SIP endpoint is not registered.",
-      unreachable: "The selected endpoint cannot be reached.",
-      origination_failed: "Asterisk could not start the call.",
-      ready_webhook_failed: "Home Assistant did not accept the delivery request.",
-      audio_preparation_failed: "The local recording could not be prepared for this delivery.",
-      cancelled: "Call cancelled.",
-      expired: "The delivery expired.",
-    })[status] || "Delivery status is unavailable; export a support report for details.";
-  }
-
-  function initiationTypeText(source) {
-    return ({
-      telephone_originated: "Started by the physical telephone",
-      linphone_originated: "Started by Linphone",
-      dashboard_originated: "Started from the dashboard",
-      scheduled_authorized: "Scheduled delivery (disabled)",
-    })[source] || "Initiation source unavailable";
-  }
-
-  async function startTransportOnDestination(destination) {
-    try {
-      await loadState();
-      if (state.active_adventure?.status === "active") {
-        const paused = await performAction("pause");
-        if (!paused) return;
-      }
-      if (state.active_adventure?.status !== "paused") {
-        notify("There is no safely paused adventure to switch. Its current state is unchanged.", "error", true);
-        return;
-      }
-      await requestDelivery(destination, "resume");
-    } catch (error) {
-      notify(`The transport switch could not start: ${error.message}`, "error", true);
-    }
-  }
-
-  async function openAlternativeDestinations() {
-    try {
-      await loadState();
-      if (state.active_adventure?.status === "active") {
-        const paused = await performAction("pause");
-        if (!paused) return;
-      }
-      if (state.active_adventure?.status !== "paused") {
-        notify("A transport switch requires a safely paused adventure.", "warning", true);
-        return;
-      }
-      openDestinationDialog("resume", {}, "Choose another destination");
-    } catch (error) {
-      notify(`The saved adventure could not be refreshed: ${error.message}`, "error", true);
-    }
-  }
-
-  async function cancelCurrentDelivery() {
-    if (busy || !pendingDelivery) return;
-    busy = true;
-    try {
-      const result = await api("api/boomyers/deliveries/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          delivery_id: pendingDelivery.delivery_id,
-          attempt_id: pendingDelivery.attempt_id,
-        }),
-      });
-      pendingDelivery = result.delivery;
-      updateApplicationState(result.state);
-      notify(result.message, result.delivery.call_may_still_ring ? "warning" : "success", true);
-      render();
-    } catch (error) {
-      notify(`${error.message} The delivery state was not assumed cancelled.`, "error", true);
-    } finally {
-      busy = false;
-      render();
-    }
-  }
-
   async function changeSilentTestMode(enabled) {
     const result = await api("api/boomyers/silent-test", {
       method: "POST",
@@ -2677,8 +2723,8 @@
     updateApplicationState(result.state);
     notify(
       enabled
-        ? "Silent Test Mode is active. Telephone origination is blocked; the test fixture opens silently in The Telephone."
-        : "Silent Test Mode is off. Normal delivery behavior is restored.",
+        ? "Silent Test Mode is active. The verified test fixture opens silently in The Telephone."
+        : "Silent Test Mode is off. Normal local playback is restored.",
       "success",
       true,
     );
@@ -2690,8 +2736,8 @@
       icon: enabled ? "warning" : "check",
       title: enabled ? "Enable Silent Test Mode?" : "Leave Silent Test Mode?",
       message: enabled
-        ? "This blocks telephone origination and audible prepared playback. Only the verified deterministic non-spoiler fixture can be opened in The Telephone."
-        : "Normal gameplay and delivery behavior will resume. Android notification sound remains controlled by Companion App and Android settings.",
+        ? "This suppresses browser audio and opens only the verified deterministic non-spoiler fixture in The Telephone."
+        : "Normal prepared local playback will resume.",
       confirm: enabled ? "Enable Silent Test Mode" : "Leave Silent Test Mode",
       destructive: enabled,
       onConfirm: () => changeSilentTestMode(enabled),
@@ -2708,73 +2754,6 @@
     });
   }
 
-  function renderDelivery() {
-    const destination = state?.delivery_destinations?.[pendingDelivery?.destination];
-    const title = destination?.title || "Telephone delivery";
-    app.append(sectionHeading(
-      "phone",
-      title,
-      "Delivery status and explicit recovery controls.",
-    ));
-    const panel = card("Current delivery", null);
-    if (state?.delivery_simulation === true) {
-      panel.append(node(
-        "p",
-        "delivery-warning",
-        "SIMULATED PREVIEW: no SIP request, telephone call, or endpoint registration is real.",
-      ));
-    }
-    panel.append(
-      statusRow("Destination", title),
-      statusRow("Endpoint availability", deliveryAvailability === "unknown"
-        ? "Unknown — this endpoint is not monitored"
-        : deliveryAvailability),
-      statusRow("Initiation", initiationTypeText(
-        pendingDelivery?.initiation_type || "dashboard_originated",
-      )),
-      statusRow("Delivery state", deliveryStatusText(
-        pendingDelivery?.status,
-        pendingDelivery?.destination,
-      )),
-      node("p", "body-copy delivery-status-copy", deliveryStatusText(
-        pendingDelivery?.status,
-        pendingDelivery?.destination,
-      )),
-    );
-    if (pendingDelivery?.call_may_still_ring) {
-      panel.append(node("p", "delivery-warning", "Cancellation prevents playback authorization but cannot retract a call already accepted by Asterisk."));
-    }
-    if (pendingDelivery?.failure_condition) {
-      panel.append(node("p", "delivery-warning", `Failure: ${pendingDelivery.failure_condition}`));
-    }
-    if (pendingDelivery?.status === "playback_completed") {
-      panel.append(node("p", "muted-copy", "No Home Assistant call was played automatically; the shared gameplay state is preserved."));
-    }
-    const activeStatus = pendingDelivery?.status;
-    if (!isDeliveryTerminal(activeStatus)) {
-      panel.append(button("Cancel delivery", "button-danger button-wide", cancelCurrentDelivery, {
-        disabled: busy || activeStatus === "playback_started",
-      }));
-      panel.append(node("p", "muted-copy", "No alternate destination is called automatically. Cancel first if the outcome is uncertain."));
-    } else {
-      panel.append(
-        button("Choose another destination", "button-primary button-wide", openAlternativeDestinations, {
-          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
-        }),
-        button("Try this destination again", "button-secondary button-wide", () => {
-          void startTransportOnDestination(pendingDelivery.destination);
-        }, {
-          disabled: busy || !["active", "paused"].includes(state?.active_adventure?.status),
-        }),
-        button("Open Home Assistant Player", "button-quiet button-wide", () => goto("player"), {
-          disabled: !state?.active_adventure,
-        }),
-      );
-    }
-    panel.append(button("Export delivery report", "button-quiet button-wide", exportSupportReport));
-    app.append(panel);
-  }
-
   function renderPlayer() {
     const adventure = state?.active_adventure;
     if (!adventure || !["active", "paused", "completed", "failed", "abandoned"].includes(adventure.status)) {
@@ -2787,9 +2766,9 @@
       app.append(sectionHeading("phone", "The Telephone", "The dedicated mobile adventure player."), empty);
       return;
     }
-    app.append(sectionHeading("phone", "BooMyers Mystery Phone", "Prepared adventure player."));
+    app.append(sectionHeading("phone", "The Telephone", "Your prepared mystery player."));
     const playerLocked = Boolean(
-      adventure.pending_action || state.transport === "physical_in_flight",
+      adventure.pending_action,
     );
     const player = node("div", "player-shell");
     const statusCard = node("section", "surface-card player-status-card");
@@ -2886,7 +2865,28 @@
     playbackError.textContent = playbackErrorMessage;
     playbackError.id = "playback-error";
     playbackError.setAttribute("role", "status");
-    audioPanel.append(transmissionHeading, audioStatus, playButton, position, playbackError);
+    const playbackControls = node("div", "playback-control-row");
+    const rewindButton = button(
+      "↺ 15s",
+      "button-secondary rewind-button",
+      () => {
+        if (!rewindAudio(audio)) return;
+        playbackSeeked = true;
+        updatePlaybackPosition();
+      },
+      { disabled: audio.dataset.clipLoaded !== "true" || silentAudio || playerLocked },
+    );
+    rewindButton.id = "rewind-15";
+    rewindButton.dataset.blocked = String(silentAudio || playerLocked);
+    rewindButton.setAttribute("aria-label", "Rewind 15 seconds");
+    playbackControls.append(playButton, rewindButton);
+    audioPanel.append(
+      transmissionHeading,
+      audioStatus,
+      playbackControls,
+      position,
+      playbackError,
+    );
     player.append(audioPanel);
 
     const answer = button(
@@ -2958,12 +2958,10 @@
     end.dataset.gameAction = "end";
     actions.append(hint, replay, replayHint, pauseResume, end);
     player.append(actions);
-
-    if (state.transport_message) {
-      const transportNote = node("section", "surface-card");
-      transportNote.append(node("p", "body-copy", state.transport_message));
-      player.append(transportNote);
+    if (shouldShowHistoryFeedback(adventure, state)) {
+      player.append(createFeedbackControls(adventure));
     }
+
     app.append(player);
     setAudioSource(state.current_audio_url);
     updatePlaybackPosition();
@@ -2978,6 +2976,15 @@
       failed: "Adventure ended after all lives were used",
       abandoned: "Adventure deliberately abandoned",
     })[status] || "Adventure state";
+  }
+
+  function shouldShowHistoryFeedback(adventure, currentState) {
+    return (
+      ["completed", "failed"].includes(adventure?.status)
+      && adventure?.event_kind === "ordinary"
+      && adventure.adventure_id !== currentState?.silent_test_fixture?.adventure_id
+      && currentState?.silent_test_mode !== true
+    );
   }
 
   function appendTelephoneLetters(control, key, ariaLabel) {
@@ -3010,19 +3017,19 @@
       info.append(
         node("h2", "", "Answer entry is unavailable"),
         node("p", "", "Resume an active adventure before entering an answer."),
-        button("Back to Adventure", "button-primary", () => goto("player")),
+        button("Back to Adventure", "button-primary", () => goto("telephone")),
       );
       app.append(sectionHeading("keypad", "Enter Answer", "Four digits are evaluated only after Submit."), info);
       return;
     }
     const submissionLocked = Boolean(
-      adventure.pending_action || state.transport === "physical_in_flight",
+      adventure.pending_action,
     );
     app.append(sectionHeading("keypad", "Enter Answer", "Use the telephone-style keypad. Nothing is evaluated until you submit."));
     const panel = node("section", "surface-card keypad-shell");
     panel.append(node("p", "eyebrow", "Current adventure"));
     panel.append(node("p", "body-copy", adventure.title));
-    const back = button("Back to Adventure", "button-quiet button-wide", () => goto("player"));
+    const back = button("Back to Adventure", "button-quiet button-wide", () => goto("telephone"));
     prependIcon(back, "chevronLeft", 18);
     panel.append(back);
     const display = node("div", `answer-display ${keypadDraft ? "" : "answer-placeholder"}`, keypadDraft || "----");
@@ -3068,7 +3075,7 @@
       if (!/^\d{4}$/.test(keypadDraft) || busy) return;
       const answerValue = keypadDraft;
       performAction("answer", { answer: answerValue }).catch(() => {
-        if (currentPage === "player") keypadDraft = answerValue;
+        if (isPlayerPage()) keypadDraft = answerValue;
       });
       prependIcon(submit, "check", 20);
     }, { disabled: !/^\d{4}$/.test(keypadDraft) || busy || submissionLocked });
@@ -3078,217 +3085,6 @@
       ? "The answer is preserved. Wait for the current transport or transaction to finish before submitting."
       : "Leading zeroes are preserved. Editing and returning do not use a life."));
     app.append(panel);
-  }
-
-  async function submitDirectDialCode() {
-    if (busy || !/^\d{4}$/.test(directDialDraft)) return;
-    busy = true;
-    notify("Checking the local test code…", "processing", true);
-    const control = document.getElementById("direct-dial-submit");
-    const wasDisabled = control?.disabled ?? false;
-    if (control) {
-      control.disabled = true;
-      control.setAttribute("aria-busy", "true");
-    }
-    try {
-      if (!state) await loadState();
-      if (!directDialActionId) directDialActionId = createActionId();
-      const result = await api("api/boomyers/test-dial", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          code: directDialDraft,
-          action_id: directDialActionId,
-          state_version: state.state_version,
-        }),
-      });
-      updateApplicationState(result.state);
-      setAudioSource(result.audio_url || state.current_audio_url);
-      directDialDraft = "";
-      directDialActionId = "";
-      directDialRecoveryRequired = false;
-      selectedAdventure = state.active_adventure || null;
-      currentPage = "player";
-      window.history.pushState({ page: currentPage }, "", `#${currentPage}`);
-      clearProcessingToast();
-      render();
-    } catch (error) {
-      if (error.code === "stale_action") {
-        directDialActionId = "";
-        directDialRecoveryRequired = false;
-        try {
-          state = await loadState();
-        } catch {
-          // Keep the draft and surface the original stale-action outcome.
-        }
-      } else if (!error.status || error.status >= 500) {
-        directDialRecoveryRequired = true;
-      } else {
-        directDialActionId = "";
-        directDialRecoveryRequired = false;
-      }
-      notify(formatErrorForDisplay(error), "error", true);
-    } finally {
-      busy = false;
-      if (control?.isConnected) {
-        control.disabled = wasDisabled;
-        control.removeAttribute("aria-busy");
-      }
-      if (currentPage === "dial-keypad") renderDirectDialKeypad();
-    }
-  }
-
-  function renderDirectDialKeypad() {
-    app.replaceChildren(sectionHeading(
-      "keypad",
-      "Direct Dial Code",
-      "Enter a safe local theme and difficulty code. No telephone call is placed.",
-    ));
-    const active = state?.active_adventure;
-    if (["active", "paused"].includes(active?.status)) {
-      const message = node("section", "empty-state");
-      message.append(
-        node("h2", "", "An adventure is in progress"),
-        node("p", "", "Direct test dialling is unavailable while an adventure is active or paused. Return to the Mobile Player without changing its state."),
-        button(
-          "Return to Mobile Player",
-          "button-primary",
-          () => goto("player"),
-        ),
-      );
-      app.append(message);
-      return;
-    }
-
-    const panel = node("section", "surface-card telephone-keypad");
-    panel.append(node("p", "eyebrow", "Local brass keypad"));
-    const back = button("Back to Telephone", "button-quiet button-wide", () => goto("telephone"));
-    prependIcon(back, "chevronLeft", 18);
-    panel.append(back);
-    const display = node(
-      "div",
-      `answer-display telephone-code-display ${directDialDraft ? "" : "answer-placeholder"}`,
-      directDialDraft || "----",
-    );
-    display.setAttribute("aria-live", "polite");
-    display.setAttribute(
-      "aria-label",
-      directDialDraft ? `Entered dial code ${directDialDraft}` : "No dial code entered",
-    );
-    panel.append(display);
-
-    const grid = node("div", "keypad-grid telephone-grid");
-    grid.setAttribute("aria-label", "Direct dial code keypad");
-    for (const key of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]) {
-      const supported = /^\d$/.test(key);
-      const control = button(key, "keypad-key", () => {
-        if (!supported || directDialRecoveryRequired || directDialDraft.length >= 4) return;
-        directDialDraft += key;
-        directDialActionId = "";
-        renderDirectDialKeypad();
-      }, {
-        disabled: !supported || directDialDraft.length >= 4 || directDialRecoveryRequired || busy,
-      });
-      appendTelephoneLetters(
-        control,
-        key,
-        supported
-          ? `Enter ${key}${({
-            "2": ", ABC", "3": ", DEF", "4": ", GHI", "5": ", JKL",
-            "6": ", MNO", "7": ", PQRS", "8": ", TUV", "9": ", WXYZ",
-          })[key] || ""}`
-          : `${key === "*" ? "Star" : "Hash"} not used for test codes`,
-      );
-      grid.append(control);
-    }
-    panel.append(grid);
-
-    const edit = node("div", "keypad-edit-actions");
-    edit.append(
-      button("Backspace", "button-secondary", () => {
-        directDialDraft = directDialDraft.slice(0, -1);
-        directDialActionId = "";
-        renderDirectDialKeypad();
-      }, { disabled: directDialDraft.length === 0 || directDialRecoveryRequired || busy }),
-      button("Clear", "button-quiet", () => {
-        directDialDraft = "";
-        directDialActionId = "";
-        renderDirectDialKeypad();
-      }, { disabled: directDialDraft.length === 0 || directDialRecoveryRequired || busy }),
-    );
-    prependIcon(edit.children[0], "delete", 20);
-    prependIcon(edit.children[1], "close", 20);
-    panel.append(edit);
-    const dialButton = button(
-      directDialRecoveryRequired ? "Retry Same Code" : "Dial Code",
-      "button-primary keypad-submit",
-      submitDirectDialCode,
-      {
-        id: "direct-dial-submit",
-        disabled: !/^\d{4}$/.test(directDialDraft) || busy,
-      },
-    );
-    prependIcon(dialButton, "phone", 20);
-    panel.append(dialButton);
-    panel.append(node(
-      "p",
-      "keypad-note",
-      directDialRecoveryRequired
-        ? "The first request may still be recovering. Retry the same code to safely resolve it."
-        : "Only server-approved non-destructive test codes are accepted. Star and hash are not used.",
-    ));
-    app.append(panel);
-  }
-
-  function renderTelephone() {
-    app.replaceChildren();
-    app.append(sectionHeading("phone", "The Telephone", "Your saved adventure and available transports."));
-    const active = state.active_adventure;
-    const hasAdventure = active && ["active", "paused", "completed", "failed", "abandoned"].includes(active.status);
-    const panel = card(hasAdventure ? "Current adventure" : "Ready when you are", null);
-    if (hasAdventure) {
-      panel.append(
-        statusRow("Adventure", active.title),
-        statusRow("Status", playerStatusLabel(active.status)),
-        statusRow("Lives remaining", `${active.lives_left} of ${active.maximum_lives}`),
-        button("Open Mobile Player", "button-primary button-wide", () => goto("player")),
-      );
-    } else {
-      panel.append(
-        node("p", "body-copy", "Choose a prepared adventure to begin on this mobile device. Your game uses the same pinned revision and transactional rules as the physical telephone."),
-        button("Browse Adventure Library", "button-primary button-wide", () => goto("library")),
-      );
-    }
-    panel.append(button(
-      "Open Direct Dial Keypad",
-      "button-secondary button-wide",
-      () => goto("dial-keypad"),
-    ));
-    app.append(panel);
-    const transports = card("Independent delivery methods", null);
-    transports.append(
-      node(
-        "p",
-        "muted-copy",
-        state.delivery_simulation
-          ? "Home Assistant playback is local and independent. Telephone availability labels below are simulations, not real endpoint observations."
-          : "Home Assistant playback is local and does not depend on either SIP endpoint. Telephone reachability remains unknown unless an endpoint reports an outcome.",
-      ),
-    );
-    for (const destination of Object.values(state.delivery_destinations || {})) {
-      transports.append(
-        statusRow(destination.title, destinationStatus(destination),
-          destination.availability === "unknown" ? "state-warning" : destination.enabled ? "state-positive" : "state-warning"),
-      );
-    }
-    if (active?.status === "paused") {
-      transports.append(button(
-        "Choose destination to resume",
-        "button-primary button-wide",
-        () => openDestinationDialog("resume", {}, "Resume Adventure"),
-      ));
-    }
-    app.append(transports);
   }
 
   function renderSoundArchive() {
@@ -3348,6 +3144,48 @@
     };
     app.replaceChildren();
     app.append(sectionHeading("package", "The Production Office", "Make story recordings and manage prepared story packages."));
+    const studioPack = card("Studio Pack", null);
+    studioPack.classList.add("studio-pack-bar");
+    studioPack.append(
+      node(
+        "p",
+        "muted-copy",
+        "Share the spoiler-free Showrunner Brief, history rollup, and verified enabled Sound Archive list.",
+      ),
+    );
+    const studioPackStatus = node("p", "report-copy-status", "Preparing the spoiler-free Studio Pack…");
+    studioPackStatus.id = "studio-pack-status";
+    studioPackStatus.setAttribute("role", "status");
+    studioPackStatus.setAttribute("aria-live", "polite");
+    const studioPackActions = node("div", "studio-pack-actions");
+    studioPackActions.append(
+      button(
+        "Download Studio Pack",
+        "button-primary",
+        () => { void downloadFile("api/production/studio-pack", "boomyers-studio-pack.json"); },
+      ),
+      button(
+        "Copy Studio Pack",
+        "button-secondary",
+        () => {
+          if (!studioPackCache) return;
+          if (copyTextSynchronously(studioPackCache.studio_pack_text)) {
+            showCopySuccessToast("Studio Pack copied.");
+          } else {
+            showReportDialog(studioPackCache.studio_pack_text, "View / Copy Studio Pack");
+          }
+        },
+        { id: "copy-studio-pack", disabled: true },
+      ),
+      button(
+        "View / Copy Studio Pack",
+        "button-quiet",
+        () => { void showStudioPack(); },
+      ),
+    );
+    studioPack.append(studioPackStatus, studioPackActions);
+    app.append(studioPack);
+    preloadStudioPack();
     renderBatchProduction();
     renderReusableVoicePhraseCard();
     renderSoundEffectsCard();
@@ -3529,6 +3367,8 @@
         "Only exact source ZIPs for already-installed and verified revisions are removed. Unimported ZIPs, active or uncertain jobs, installed stories, the Sound Archive, active gameplay, and the permanent History Ledger stay untouched.",
       finished_caches:
         "Only finished cache files and duplicate clips already verified in the Sound Archive are removed. Every queued, active, paused, or billing-uncertain job and its resume files, playable stories, the Sound Archive, active gameplay, and the permanent History Ledger stay untouched.",
+      cancelled_jobs:
+        "Only cancelled or owner-dismissed story job metadata, matching reports, and plans no remaining non-cancelled job references are removed. Cleanup is refused while any production worker is running. Active, paused, and completed jobs, playable audio, The Sound Archive, and the permanent History Ledger stay untouched.",
     }[action];
     confirmAction({
       icon: "warning",
@@ -3574,6 +3414,9 @@
       storageBreakdown = result.breakdown;
       storageBreakdownLoaded = true;
       storageBreakdownStale = false;
+      if (body?.action === "cancelled_jobs") {
+        await loadLatestBatchJob();
+      }
       notify(result.summary || successMessage, "success", true);
     } catch (error) {
       storageBreakdownStale = storageBreakdownLoaded;
@@ -3744,6 +3587,7 @@
         ["unused_masters", "Remove Unused Master Copies"],
         ["imported_packages", "Delete Already-Imported Story ZIPs"],
         ["finished_caches", "Clear Finished Job Caches & Temporary Artefacts"],
+        ["cancelled_jobs", "Clear Cancelled Story Job Records"],
       ];
       const actionList = node("div", "storage-action-list");
       for (const [action, label] of cleanupActions) {
@@ -3859,7 +3703,7 @@
       "body-copy",
       "Choose a reviewed story, then add optional music or dialogue files. Checking is free; story playback uses prepared recordings.",
     ));
-    panel.append(node("p", "muted-copy voice-quality-note", "Voice quality: 3.8 Flash"));
+    panel.append(node("p", "muted-copy voice-quality-note", "Voice quality: 3.8 Flash (supports per-role Flash-Lite split)"));
     panel.append(
       voiceReuseModePicker(
         voiceReuseMode,
@@ -6340,6 +6184,16 @@
       batchJob = job;
       return;
     }
+    if (
+      job.dismissed_by_owner === true
+      || !VISIBLE_RECENT_JOB_STATUSES.has(job.status)
+    ) {
+      batchRecentJobs = batchRecentJobs.filter(
+        (saved) => saved.job_id !== job.job_id,
+      );
+      if (batchJob?.job_id === job.job_id) batchJob = null;
+      return;
+    }
     invalidateStorageBreakdown();
     const savedJob = batchRecentJobs.find((saved) => saved.job_id === job.job_id);
     batchJob = { ...(savedJob || {}), ...job };
@@ -6363,10 +6217,47 @@
       }
       batchRecentJobs = Array.isArray(response.recent_jobs)
         ? response.recent_jobs.filter(
-          (job) => job && typeof job === "object" && typeof job.job_id === "string",
-        )
+          (job) => job
+            && typeof job === "object"
+            && typeof job.job_id === "string"
+            && job.dismissed_by_owner !== true,
+        ).filter((job) => VISIBLE_RECENT_JOB_STATUSES.has(job.status))
         : [];
-      if (!batchJob && response.job) rememberBatchJob(response.job);
+      const activeStatuses = new Set([
+        "queued",
+        "running",
+        "pause_requested",
+        "paused",
+        "billing_uncertain",
+        "in_progress",
+      ]);
+      if (
+        batchJob
+        && (
+          batchJob.status === "cancelled"
+          || batchJob.dismissed_by_owner === true
+          || (
+            !activeStatuses.has(batchJob.status)
+            && !batchRecentJobs.some((job) => job.job_id === batchJob.job_id)
+          )
+        )
+      ) {
+        batchJob = null;
+      }
+      const latest = response.job;
+      if (
+        !batchJob
+        && latest
+        && latest.dismissed_by_owner !== true
+        && latest.status !== "cancelled"
+        && VISIBLE_RECENT_JOB_STATUSES.has(latest.status)
+        && (
+          activeStatuses.has(latest.status)
+          || batchRecentJobs.some((job) => job.job_id === latest.job_id)
+        )
+      ) {
+        rememberBatchJob(latest);
+      }
     } catch (error) {
       batchRestoreError = formatErrorForDisplay(
         error,
@@ -6539,33 +6430,14 @@
 
   function renderControlRoom() {
     app.append(sectionHeading("settings", "The Control Room", "Operational status and owner-friendly diagnostics."));
-    const readiness = card("System readiness and integration compatibility", null);
+    const readiness = card("System readiness", null);
     readiness.append(
       statusRow("Application version", state.application_version || "Unavailable"),
       statusRow("Prepared adventures ready", String(state.library.ready)),
       statusRow("Unplayed adventures", String(state.library.unplayed)),
       statusRow("Local gameplay", state.system_status || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
       statusRow("Local audio", state.local_playback || "Unavailable", state.library.ready ? "state-positive" : "state-warning"),
-      statusRow(
-        "Asterisk compatibility",
-        "Unknown — this add-on cannot inspect a separate Asterisk add-on's configuration.",
-        "state-warning",
-      ),
     );
-    const destinationStatusCard = card("Delivery destinations", null);
-    for (const destination of Object.values(state.delivery_destinations || {})) {
-      destinationStatusCard.append(
-        statusRow(
-          destination.title,
-          destinationStatus(destination),
-          destination.availability === "unknown"
-            ? "state-warning"
-            : destination.enabled
-              ? "state-positive"
-              : "state-warning",
-        ),
-      );
-    }
     const active = state.active_adventure;
     if (active?.adventure_id) {
       readiness.append(
@@ -6577,7 +6449,7 @@
     } else {
       readiness.append(statusRow("Current adventure", "None"));
     }
-    app.append(readiness, destinationStatusCard);
+    app.append(readiness);
 
     const silent = card("Silent Test Mode", null);
     const silentMode = state.silent_test_mode === true;
@@ -6586,7 +6458,6 @@
         node("span", "state-pill warning", "SILENT TEST MODE IS ON"),
         statusRow("Test fixture", "Opens directly in The Telephone"),
         statusRow("Prepared audio", "Suppressed while Silent Test Mode is on"),
-        statusRow("Telephone origination", "Blocked"),
       );
     } else {
       silent.append(
@@ -6594,7 +6465,7 @@
         node(
           "p",
           "body-copy",
-          "Enable this mode before testing. It blocks telephone origination and plays only the deterministic fixture silently in The Telephone.",
+          "Enable this mode before testing. It plays only the deterministic fixture silently in The Telephone.",
         ),
       );
     }
@@ -6627,46 +6498,15 @@
         node(
           "p",
           "muted-copy",
-          "The test uses only the verified deterministic fixture revision. It never selects another adventure or originates a telephone call.",
+          "The test uses only the verified deterministic fixture revision and never selects another adventure.",
         ),
       );
     }
     app.append(silent);
 
-    if (state.current_delivery) {
-      const current = card("Current delivery", null);
-      current.append(
-        statusRow("Destination", state.current_delivery.destination || "unknown"),
-        statusRow("Initiation", initiationTypeText(
-          state.current_delivery.initiation_type,
-        )),
-        statusRow("State", deliveryStatusText(
-          state.current_delivery.status,
-          state.current_delivery.destination,
-        )),
-      );
-      app.append(current);
-    }
-
-    const installation = card("Installation and update management", null);
-    installation.append(
-      statusRow("BooMyers dialplan include", "Not installed or verifiable from this add-on", "state-warning"),
-      node(
-        "p",
-        "body-copy",
-        "Home Assistant isolates add-ons. BooMyers has no supported access to the Asterisk add-on's custom configuration, so automatic compatibility checks, backup, conflict detection, validation and rollback cannot be performed safely here.",
-      ),
-      node(
-        "p",
-        "muted-copy",
-        "No Asterisk file is changed by this interface. The managed include/update workflow remains blocked pending an approved cross-add-on integration path.",
-      ),
-    );
-    app.append(installation);
-
     const recovery = card("Diagnostics, reports and recovery", null);
     recovery.append(
-      node("p", "body-copy", "Export the local support report for readable timestamps, delivery state and actionable recovery context."),
+      node("p", "body-copy", "Export a spoiler-free local support report with actionable recovery context."),
     );
     recovery.append(reportActionRow(
       button(
@@ -6730,6 +6570,9 @@
 
   window.addEventListener("popstate", () => {
     const target = currentPageFromHash();
+    if (target.page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
     if (target.page === "adventure") {
       currentPage = "adventure";
       render();
@@ -6740,6 +6583,9 @@
   });
   window.addEventListener("hashchange", () => {
     const target = currentPageFromHash();
+    if (target.page === "production" && currentPage !== "production") {
+      clearStudioPackCache();
+    }
     currentPage = target.page;
     render();
   });
@@ -6750,7 +6596,6 @@
       const wasSilentTestMode = state?.silent_test_mode === true;
       const oldVersion = state?.state_version;
       const oldLibrary = JSON.stringify(state?.library);
-      const oldDelivery = JSON.stringify(state?.current_delivery);
       await loadState();
       if (!wasSilentTestMode && state.silent_test_mode) {
         audio.pause();
@@ -6764,12 +6609,11 @@
         && (
           state.state_version !== oldVersion
           || JSON.stringify(state.library) !== oldLibrary
-          || JSON.stringify(state.current_delivery) !== oldDelivery
         )
       ) {
         const scrollY = window.scrollY;
         randomCatalog = null;
-        if (currentPage === "player") {
+        if (isPlayerPage()) {
           notify("The adventure changed in another open session. Server state is current.", "warning", true);
         }
         render();
