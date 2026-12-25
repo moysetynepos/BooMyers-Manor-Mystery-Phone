@@ -269,4 +269,3 @@ class UpgradeResilienceTests(unittest.TestCase):
 
                 self.assertEqual(state_path.read_bytes(), paused_bytes)
                 self.assertIsNone(store.public_adventure("legacy-special"))
-
