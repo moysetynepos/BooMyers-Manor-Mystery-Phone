@@ -697,13 +697,26 @@ for (const source of [
             "production.combine_two_speaker_scenes = combineTwoSpeakerScenes",
             _function_source("createBatchPlan"),
         )
-        self.assertIn("auto_cleanup?.caches_cleaned", story)
+        self.assertIn("cleanup?.caches_cleaned", story)
+        self.assertIn("cleanup?.deferred_reason", story)
         self.assertIn(
             "Installed in Adventure Library (build files cleaned)",
             story,
         )
         self.assertIn(
+            "the saved package ZIP has been cleared from storage.",
+            story,
+        )
+        self.assertIn(
             "Story imported and ready to play",
+            _function_source("importSavedPackage"),
+        )
+        self.assertIn(
+            "cleanup?.deferred_reason",
+            _function_source("importSavedPackage"),
+        )
+        self.assertIn(
+            "freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.",
             _function_source("importSavedPackage"),
         )
         self.assertIn('"Voice quality: 3.8 Flash"', phrases)

@@ -4079,7 +4079,11 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 )
             if job is None:
                 return self._send_error(404, "Batch production job not found.")
-            if job.get("import_status") == "ready":
+            if job.get("import_status") in {
+                "ready",
+                "already_available",
+                "published",
+            }:
                 cleanup = {
                     "attempted": True,
                     "zip_deleted": False,

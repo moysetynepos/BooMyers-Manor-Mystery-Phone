@@ -4405,12 +4405,18 @@
           `prepared-adventure-${batchJob.job_id}.zip`,
         ));
       } else if (batchJob.package_cleanup_status === "imported_zip_cleared") {
+        const cleanup = batchJob.auto_cleanup;
+        const installedNote = cleanup?.caches_cleaned
+          ? "Installed in Adventure Library (build files cleaned)"
+          : cleanup?.deferred_reason
+            ? `Installed in Adventure Library — ${cleanup.deferred_reason}`
+            : cleanup
+              ? "Installed in Adventure Library; some temporary files could not be removed."
+              : "Installed in Adventure Library; the saved package ZIP has been cleared from storage.";
         panel.append(node(
           "p",
           "availability-note",
-          batchJob.auto_cleanup?.caches_cleaned
-            ? "Installed in Adventure Library (build files cleaned)"
-            : "Installed in Adventure Library; some temporary files were kept for another saved job.",
+          installedNote,
         ));
       } else if (batchJob.import_status === "ready") {
         panel.append(node(
@@ -6114,13 +6120,17 @@
       );
       rememberBatchJob(response.job);
       const cleanup = response.job?.auto_cleanup;
-      if (cleanup?.zip_deleted && cleanup?.caches_cleaned) {
+      if (cleanup?.zip_deleted) {
+        const freed = `freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.`;
+        const deferred = cleanup?.deferred_reason
+          ? ` ${cleanup.deferred_reason}`
+          : "";
         showCopySuccessToast(
-          `Story imported and ready to play — freed ${formatBytes(cleanup.bytes_freed || 0)} of build files.`,
+          `Story imported and ready to play — ${freed}${deferred}`,
         );
       } else if (cleanup?.deferred_reason) {
         showCopySuccessToast(
-          "Story imported and ready to play — temporary caches were kept while another job is paused.",
+          `Story imported and ready to play — ${cleanup.deferred_reason}`,
         );
       } else if (cleanup?.attempted) {
         showCopySuccessToast(

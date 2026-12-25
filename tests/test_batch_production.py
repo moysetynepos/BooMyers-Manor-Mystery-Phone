@@ -1,4 +1,5 @@
 import base64
+import copy
 import io
 import json
 import math
@@ -27,6 +28,7 @@ from mystery_phone import (
     creative_resources,
     engine,
     prepared_adventures,
+    storage_management,
 )
 from mystery_phone.batch_producer import (
     BatchProducer,
@@ -566,6 +568,15 @@ class BatchProducerTests(unittest.TestCase):
             for character in draft["characters"]
             if character.get("role") != "operator"
         )
+        speaker["voice_id"] = "Achernar"
+        draft["characters"].append({
+            "id": "second_detective",
+            "name": "Inspector Vale",
+            "role": "character",
+            "performance_direction": "Calm and precise.",
+            "voice_id": "Puck",
+        })
+        lite = "gemini-3.8-flash-lite-tts"
         audio_script = {
             "schema_version": 1,
             "events": {
@@ -573,11 +584,30 @@ class BatchProducerTests(unittest.TestCase):
                     {
                         "speaker": speaker["id"],
                         "voice_effect": "tannoy",
-                        "text": "An authored test line.",
+                        "tts_model": lite,
+                        "text": "The north gate is open.",
+                    },
+                    {
+                        "speaker": "second_detective",
+                        "voice_effect": "tannoy",
+                        "tts_model": lite,
+                        "text": "Then the road is clear.",
                     }
                 ]
             },
         }
+        prior = copy.deepcopy(draft)
+        prior_id = "assignment26-variety-prior"
+        prior["adventure_id"] = prior_id
+        prior_entry = batch_producer.history_ledger.entry_from_adventure(
+            prior,
+            time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+            audio_script=audio_script,
+        )
+        with self.store._locked():
+            ledger = self.store._read_history_ledger()
+            ledger["entries"][prior_id] = prior_entry
+            self.store._write_history_ledger(ledger)
 
         with patch.object(
             batch_producer.history_ledger,
@@ -604,6 +634,21 @@ class BatchProducerTests(unittest.TestCase):
                 for warning in plan["production_preflight_warnings"]
             )
         )
+        self.assertEqual(plan["planned_multi_speaker_calls"], 1)
+        self.assertEqual(
+            plan["speech_model_breakdown"][lite]["planned"],
+            1,
+        )
+        variety_warning = next(
+            (
+                warning
+                for warning in plan["variety_advisories"]
+                if "Overused recent voices" in warning
+            ),
+            "",
+        )
+        self.assertIn("Achernar", variety_warning)
+        self.assertIn("Puck", variety_warning)
         self.assertEqual(
             analyze_variety.call_args.kwargs["audio_script"],
             audio_script,
@@ -1034,7 +1079,12 @@ class BatchProducerTests(unittest.TestCase):
         )
         self.assertEqual(
             effect_speakers["stage:1"],
-            [{"speaker_id": caller_id, "voice_effect": "tannoy"}],
+            [{
+                "speaker_id": caller_id,
+                "voice_id": "fixture_voice",
+                "voice_effect": "tannoy",
+                "tts_model": "gemini-3.8-flash-tts",
+            }],
         )
 
     def test_voice_effects_are_distinct_telephone_safe_and_cache_key_neutral(self):
@@ -3198,6 +3248,155 @@ class BatchProducerTests(unittest.TestCase):
             ],
             [[2, 3, 4, 5]],
         )
+
+    def test_looping_sfx_ambience_does_not_disable_two_speaker_grouping(self):
+        asset = self._add_core_foley()
+        turns = [
+            {"speaker": "mara_vale", "text": "The lamps are lit."},
+            {"speaker": "second_detective", "text": "Then the room is occupied."},
+        ]
+        adventure, production = self._two_speaker_source_and_turns(turns)
+        production["sfx_cues"] = [{
+            "event_id": "stage:1",
+            "asset_id": asset["id"],
+            "revision": 1,
+            "start_seconds": 0,
+            "duration_seconds": 0.5,
+            "loop": True,
+        }]
+
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+
+        self.assertEqual(
+            descriptor["multi_speaker_groups"]["stage:1"][0]["turn_indices"],
+            [0, 1],
+        )
+
+    def test_identical_replay_batches_are_planned_and_synthesized_once(self):
+        turns = [
+            {"speaker": "mara_vale", "text": "The north gate is open."},
+            {"speaker": "second_detective", "text": "Then the road is clear."},
+            {"speaker": "mara_vale", "text": "Only until the bells ring."},
+            {"speaker": "second_detective", "text": "We should move now."},
+        ]
+        adventure, production = self._two_speaker_source_and_turns(turns)
+        production["audio_script"]["events"]["replay:1"] = copy.deepcopy(
+            turns
+        )
+
+        plan = self.producer.create_plan(adventure, production)
+        descriptor = self.producer._load_plan(plan["plan_hash"])
+        stage_group = descriptor["multi_speaker_groups"]["stage:1"][0]
+        replay_group = descriptor["multi_speaker_groups"]["replay:1"][0]
+        model = stage_group["model"]
+        speech_billable = sum(
+            counts["billable"]
+            for counts in plan["speech_model_breakdown"].values()
+        )
+        music_billable = sum(
+            counts["billable"]
+            for model, counts in plan["model_counts"].items()
+            if model in LYRIA_MODELS
+        )
+
+        self.assertEqual(stage_group["cache_key_sha256"], replay_group["cache_key_sha256"])
+        self.assertFalse(stage_group["in_plan_cache_hit"])
+        self.assertTrue(replay_group["in_plan_cache_hit"])
+        self.assertEqual(plan["planned_multi_speaker_calls"], 1)
+        self.assertEqual(
+            plan["model_counts"][model]["billable"],
+            plan["speech_model_breakdown"][model]["billable"],
+        )
+        self.assertEqual(
+            plan["request_count"],
+            sum(
+                counts["billable"]
+                for counts in plan["model_counts"].values()
+            ),
+        )
+        self.assertEqual(
+            plan["request_count"],
+            speech_billable + music_billable,
+        )
+
+        with patch.object(
+            self.producer.provider,
+            "synthesize_multi_speaker_speech",
+            wraps=self.producer.provider.synthesize_multi_speaker_speech,
+        ) as synthesize_multi:
+            queued = self.producer.start_job(plan["plan_hash"], mode="mock")
+            completed = self._wait(queued["job_id"])
+
+        self.assertEqual(completed["status"], "completed")
+        synthesize_multi.assert_called_once()
+        review = json.loads(
+            self.producer.get_production_review_report(queued["job_id"])
+        )
+        speakers = review["rendered_speaker_diagnostics"]["stage:1"]
+        self.assertEqual(
+            {
+                (
+                    speaker["speaker_id"],
+                    speaker["voice_id"],
+                    speaker["voice_effect"],
+                    speaker["tts_model"],
+                )
+                for speaker in speakers
+            },
+            {
+                (
+                    "mara_vale",
+                    "Achernar",
+                    "none",
+                    "gemini-3.8-flash-lite-tts",
+                ),
+                (
+                    "second_detective",
+                    "Puck",
+                    "none",
+                    "gemini-3.8-flash-lite-tts",
+                ),
+            },
+        )
+
+    def test_two_speaker_batch_is_skipped_when_only_one_single_turn_is_uncached(self):
+        turns = [
+            {"speaker": "mara_vale", "text": "The north gate is open."},
+            {"speaker": "second_detective", "text": "Then the road is clear."},
+            {"speaker": "mara_vale", "text": "Only until the bells ring."},
+            {"speaker": "second_detective", "text": "We should move now."},
+        ]
+        adventure, production = self._two_speaker_source_and_turns(turns)
+        initial = self.producer.create_plan(adventure, production)
+        descriptor = self.producer._load_plan(initial["plan_hash"])
+        single_audio = _pcm_to_wav(_test_speech_pcm())
+        for index, turn in enumerate(descriptor["script"]["stage:1"][:3]):
+            cache_key = self.producer._speech_cache_key(
+                turn,
+                descriptor["tts_models"][f"stage:1\0{index}"],
+            )
+            self.producer._write_speech_cache(
+                cache_key,
+                single_audio,
+                {"mode": "execute"},
+            )
+
+        cached_plan = self.producer.create_plan(adventure, production)
+        cached_descriptor = self.producer._load_plan(cached_plan["plan_hash"])
+
+        self.assertNotIn(
+            "stage:1",
+            cached_descriptor["multi_speaker_groups"],
+        )
+        self.assertEqual(cached_plan["planned_multi_speaker_calls"], 0)
+        self.assertEqual(
+            cached_plan["speech_model_breakdown"][
+                "gemini-3.8-flash-lite-tts"
+            ]["cached"],
+            3,
+        )
+
     def test_two_speaker_grouping_splits_on_effect_model_sfx_anchors_and_caps(self):
         turns = [
             {"speaker": "mara_vale", "text": "First line."},
@@ -3377,10 +3576,15 @@ class BatchProducerTests(unittest.TestCase):
                 )
         cached_singles = self.producer.create_plan(adventure, production)
         cached_descriptor = self.producer._load_plan(cached_singles["plan_hash"])
-        self.assertNotIn(
+        self.assertIn(
             "stage:1",
             cached_descriptor["multi_speaker_groups"],
         )
+        self.assertIn(
+            "replay:1",
+            cached_descriptor["multi_speaker_groups"],
+        )
+        self.assertEqual(cached_singles["planned_multi_speaker_calls"], 0)
         self.assertTrue(all(
             f"{event_id}\0{index}" in cached_descriptor["speech_cache"]
             for event_id in ("stage:1", "replay:1")
@@ -3443,6 +3647,207 @@ class BatchProducerTests(unittest.TestCase):
             "The north gate is open",
             json.dumps(report),
         )
+
+    def test_rate_limited_tts_call_does_not_increment_speech_summary(self):
+        job = {
+            "job_id": "a" * 32,
+            "mode": "mock",
+            "plan_hash": "b" * 64,
+            "status": "running",
+            "warning_codes": [],
+        }
+        with patch.object(
+            self.producer.provider,
+            "synthesize_speech",
+            side_effect=batch_producer.ProviderAudioError(
+                "rate_limited",
+                "HTTP 429 quota limit.",
+                status_code=429,
+            ),
+        ):
+            result = self.producer._get_or_create_audio(
+                job,
+                {},
+                "speech:stage:1:0",
+                "gemini-3.8-flash-tts",
+                "A local test line.",
+                "Achernar",
+                job_provider=self.producer.provider,
+            )
+
+        self.assertIsNone(result)
+        self.assertNotIn("speech_call_summary", job)
+        self.assertEqual(job["rate_limit_rejections"], 1)
+
+    def test_mock_two_speaker_import_auto_cleans_only_build_files(self):
+        root = self.root / "auto-clean-integration"
+        library = audio_library.AudioLibrary(
+            root / "audio-library",
+            low_space_min_bytes=0,
+            seed=False,
+        )
+        store = prepared_adventures.PreparedAdventureStore(
+            root / "prepared",
+            shared_asset_resolver=library.is_revision_available,
+        )
+        producer = BatchProducer(
+            library,
+            root,
+            store=store,
+            provider=MockAudioProvider(),
+            disk_usage=lambda _path: SimpleNamespace(free=3 * 1024**3),
+            ffmpeg_path=OFFLINE_FFMPEG,
+        )
+        turns = [
+            {"speaker": "mara_vale", "text": "The north gate is open."},
+            {"speaker": "second_detective", "text": "Then the road is clear."},
+            {"speaker": "mara_vale", "text": "Only until the bells ring."},
+            {"speaker": "second_detective", "text": "We should move now."},
+        ]
+        adventure, production = self._two_speaker_source_and_turns(turns)
+        plan = producer.create_plan(adventure, production)
+        queued = producer.start_job(plan["plan_hash"], mode="mock")
+        deadline = time.monotonic() + 60
+        completed = None
+        while time.monotonic() < deadline:
+            completed = producer.get_job(queued["job_id"])
+            if completed and completed["status"] in {
+                "completed",
+                "needs_review",
+                "failed",
+                "billing_uncertain",
+                "cancelled",
+                "paused",
+            }:
+                if producer._worker is None or not producer._worker.is_alive():
+                    break
+            time.sleep(0.05)
+        self.assertEqual(
+            completed["status"],
+            "completed",
+            producer.get_report(queued["job_id"]).decode("utf-8", "replace"),
+        )
+        descriptor = producer._load_plan(plan["plan_hash"])
+        group = descriptor["multi_speaker_groups"]["stage:1"][0]
+        self.assertGreater(completed["speech_call_summary"]["two_speaker_calls"], 0)
+        producer._write_speech_cache(
+            group["cache_key_sha256"],
+            _pcm_to_wav(_test_speech_pcm()),
+            {"mode": "execute"},
+        )
+
+        archive_path = library.root / "recordings" / "preserved-archive.wav"
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_path.write_bytes(b"Sound Archive recording.")
+        imported = producer.import_saved_package(queued["job_id"])
+        self.assertEqual(imported["import_status"], "ready")
+        self.assertIsNotNone(store.select(adventure_id=adventure["adventure_id"]))
+        revision_root, _manifest, _installed = store._read_installed_adventure(
+            adventure["adventure_id"],
+            1,
+            store._read_registry()["adventures"][
+                adventure["adventure_id"]
+            ]["revisions"]["1"],
+        )
+        playable_wavs = {
+            path.relative_to(store.root).as_posix(): path.read_bytes()
+            for path in store.root.rglob("*.wav")
+        }
+        self.assertTrue(playable_wavs)
+        history_path = store.history_ledger_path
+        history_before_cleanup = history_path.read_bytes()
+        archive_before_cleanup = archive_path.read_bytes()
+        review_path = producer.reports_root / f"review-{queued['job_id']}.json"
+        manager = storage_management.StorageManager(
+            root,
+            store,
+            producer,
+            library,
+        )
+        records = manager._snapshot_jobs()
+        job_record = next(
+            record
+            for record in records
+            if record["kind"] == "story"
+            and record["job_id"] == queued["job_id"]
+        )
+        files = manager._walk_files()
+        files_by_relative = {
+            relative.as_posix(): path.resolve()
+            for path, relative, _size in files
+        }
+        own_cache_paths = manager._story_cache_files(
+            job_record,
+            files_by_relative,
+        )
+        existing_cache_paths = {
+            path for path in own_cache_paths if path.is_file()
+        }
+        self.assertTrue(any(
+            path.parent.name == "speech_cache"
+            and path.name.startswith(group["cache_key_sha256"])
+            for path in existing_cache_paths
+        ))
+        self.assertTrue(any(
+            path.parent.name == "cache"
+            for path in existing_cache_paths
+        ))
+
+        class EngineStub:
+            BASE_DIR = str(root)
+
+        server = create_server(
+            ("127.0.0.1", 0),
+            library,
+            EngineStub(),
+            {
+                "audio_library_management_enabled": True,
+                "audio_production_enabled": True,
+                "batch_audio_execution_enabled": True,
+            },
+            trusted_proxy_ip="127.0.0.1",
+            batch_producer=producer,
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        ingress = "/api/hassio_ingress/ABCDEFGHIJKLMNOPQRSTUVWX/"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}{ingress}"
+            f"api/batch-production/jobs/{queued['job_id']}/import",
+            data=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "X-Ingress-Path": ingress,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                result = json.loads(response.read())
+                self.assertEqual(response.status, 200)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+        auto_cleanup = result["job"]["auto_cleanup"]
+        self.assertTrue(auto_cleanup["zip_deleted"], repr(auto_cleanup))
+        self.assertTrue(auto_cleanup["caches_cleaned"])
+        self.assertFalse(
+            (producer.packages_root / f"{queued['job_id']}.zip").exists()
+        )
+        self.assertTrue(review_path.is_file())
+        self.assertTrue(existing_cache_paths)
+        self.assertTrue(all(not path.exists() for path in existing_cache_paths))
+        self.assertEqual(
+            {
+                path.relative_to(store.root).as_posix(): path.read_bytes()
+                for path in store.root.rglob("*.wav")
+            },
+            playable_wavs,
+        )
+        self.assertEqual(archive_path.read_bytes(), archive_before_cleanup)
+        self.assertEqual(history_path.read_bytes(), history_before_cleanup)
 
     def test_execute_tts_calls_are_paced_but_mock_and_lyria_are_not(self):
         self.assertEqual(self.producer.tts_request_interval_seconds, 6.5)
@@ -4270,6 +4675,80 @@ class BatchProducerTests(unittest.TestCase):
             "gemini-3.8-flash-tts",
             job["rate_limited_models"],
         )
+        self.assertNotIn("speech_call_summary", job)
+
+    def test_multi_speaker_direction_accepts_combined_single_speaker_limit(self):
+        provider = GeminiAudioProvider()
+        direction = (
+            "p" * 2000
+            + "\n\nScene / Line Delivery:\n"
+            + "d" * 1000
+        )
+        turns = [
+            {
+                "speaker_id": "mara",
+                "text": "The north gate is open.",
+                "direction": direction,
+            },
+            {
+                "speaker_id": "inspector",
+                "text": "Then the road is clear.",
+                "direction": "Quiet and urgent.",
+            },
+        ]
+        with (
+            patch.object(
+                provider,
+                "_post_json",
+                return_value={"candidates": []},
+            ) as post,
+            patch(
+                "mystery_phone.provider_audio.engine._tts_pcm_from_response",
+                return_value=_test_speech_pcm(),
+            ),
+        ):
+            provider.synthesize_speech(
+                turns[0]["text"],
+                "Achernar",
+                direction=direction,
+                model="gemini-3.8-flash-tts",
+            )
+            result = provider.synthesize_multi_speaker_speech(
+                turns,
+                {"mara": "Achernar", "inspector": "Puck"},
+                "gemini-3.8-flash-tts",
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(post.call_count, 2)
+        payload = post.call_args.args[1]
+        self.assertEqual(
+            payload["contents"][0]["parts"][0]["speechMetadata"]["style"],
+            render_tts_prompt(turns[0]["text"], direction)["style"],
+        )
+
+    def test_mock_multi_speaker_audio_supports_long_scene_duration(self):
+        turns = [
+            {
+                "speaker_id": speaker,
+                "text": "word " * 75,
+                "direction": "",
+            }
+            for speaker in ("mara", "inspector", "mara", "inspector")
+        ]
+        audio = _pcm_to_wav(
+            MockAudioProvider().synthesize_multi_speaker_speech(
+                turns,
+                {"mara": "Achernar", "inspector": "Puck"},
+                "gemini-3.8-flash-tts",
+            )
+        )
+
+        with wave.open(io.BytesIO(audio), "rb") as rendered:
+            self.assertGreater(
+                rendered.getnframes() / rendered.getframerate(),
+                30.0,
+            )
 
     def test_speech_http_429_completes_pending_music_within_approved_limit(self):
         provider = GeminiAudioProvider()

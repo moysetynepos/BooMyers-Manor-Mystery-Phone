@@ -282,6 +282,7 @@ class StorageManagementTests(unittest.TestCase):
             target_id,
             "completed",
             plan_for(shared_key, target_only_key),
+            import_status="ready",
             paths={"import_status": "ready"},
         )
         target["status"] = "completed"
@@ -359,6 +360,163 @@ class StorageManagementTests(unittest.TestCase):
         self.assertFalse(cleanup["caches_cleaned"])
         self.assertTrue(package_path.is_file())
         self.assertIn("not confirmed", cleanup["deferred_reason"])
+
+    def test_cleanup_protects_and_then_removes_multi_speaker_cache_keys(self):
+        turns = [
+            {
+                "speaker_id": "mara",
+                "voice_id": "Achernar",
+                "voice_effect": "none",
+                "text": "The north gate is open.",
+                "performance_direction": "Calm and precise.",
+            },
+            {
+                "speaker_id": "inspector",
+                "voice_id": "Puck",
+                "voice_effect": "none",
+                "text": "Then the road is clear.",
+                "performance_direction": "Quietly urgent.",
+            },
+        ]
+        model = "gemini-3.8-flash-tts"
+        voices = {"mara": "Achernar", "inspector": "Puck"}
+        group_key = batch_producer._multi_speech_cache_key(turns, model)
+        group = {
+            "turn_indices": [0, 1],
+            "turn_count": 2,
+            "model": model,
+            "voice_effect": "none",
+            "speakers": [
+                {
+                    "speaker_id": speaker_id,
+                    "voice_id": voice_id,
+                    "voice_effect": "none",
+                    "tts_model": model,
+                }
+                for speaker_id, voice_id in voices.items()
+            ],
+            "speaker_voices": voices,
+            "cache_key_sha256": group_key,
+            "speech_cache": None,
+        }
+        plan = {
+            "speech_cache": {},
+            "music_cache_by_cue": {},
+            "reusable": {},
+            "tts_models": {
+                "stage:1\0" + str(index): model
+                for index in range(2)
+            },
+            "script": {"stage:1": turns},
+            "music": [],
+            "multi_speaker_groups": {"stage:1": [group]},
+        }
+        first_job_id = "4" * 32
+        target = self._save_story_plan(
+            first_job_id,
+            "completed",
+            plan,
+            mode="mock",
+            import_status="ready",
+            paths={"import_status": "ready"},
+            items={},
+        )
+        item_key = "speech-batch:stage:1:0-1"
+        provider_turns = [
+            {
+                "speaker_id": turn["speaker_id"],
+                "text": turn["text"],
+                "direction": batch_producer._turn_tts_direction(turn),
+            }
+            for turn in turns
+        ]
+        generated_signature = batch_producer._sha256(
+            batch_producer._canonical_json({
+                "plan_hash": target["plan_hash"],
+                "provider_kind": "mock",
+                "item_key": item_key,
+                "model": model,
+                "text": " ".join(turn["text"] for turn in turns),
+                "voice": batch_producer._canonical_json(
+                    voices
+                ).decode("utf-8"),
+                "direction": "",
+                "duration": None,
+                "synthesis_kind": "multi_speaker_v1",
+                "speaker_voice_map": voices,
+                "turns": provider_turns,
+            })
+        )
+        audio_content = b"generated mock synthesis cache"
+        audio_digest = batch_producer._sha256(audio_content)
+        target["items"] = {
+            generated_signature: {
+                "content_sha256": audio_digest,
+                "status": "completed",
+            }
+        }
+        self.producer._save_job(target)
+        index_path = self.producer.cache_root / f"{generated_signature}.json"
+        index_path.write_text(json.dumps({
+            "content_sha256": audio_digest,
+            "filename": f"{audio_digest}.audio",
+        }), encoding="utf-8")
+        audio_path = self.producer.cache_root / f"{audio_digest}.audio"
+        audio_path.write_bytes(audio_content)
+        speech_paths = [
+            self.producer.speech_cache_root / f"{group_key}{suffix}"
+            for suffix in (".json", ".master.wav", ".telephone.wav")
+        ]
+        for path in speech_paths:
+            path.write_bytes(b"multi-speaker cached audio")
+
+        package = self._package("multi-cache", "storage-multi-cache")
+        self.store.import_packages([package])
+        first_zip = self.producer.packages_root / f"{first_job_id}.zip"
+        shutil.copyfile(package, first_zip)
+        paused_id = "5" * 32
+        paused = self._save_story_plan(
+            paused_id,
+            "paused",
+            plan,
+            mode="mock",
+            import_status="not_ready",
+            paths={"import_status": "not_ready"},
+        )
+        self.assertTrue(paused)
+
+        deferred = self.manager.cleanup_imported_story_job(first_job_id)
+
+        self.assertTrue(deferred["zip_deleted"])
+        self.assertFalse(deferred["caches_cleaned"])
+        self.assertTrue(index_path.is_file())
+        self.assertTrue(audio_path.is_file())
+        self.assertTrue(all(path.is_file() for path in speech_paths))
+
+        paused["status"] = "completed"
+        paused["import_status"] = "ready"
+        paused["paths"] = {"import_status": "ready"}
+        self.producer._save_job(paused)
+        second_id = "6" * 32
+        self._save_story_plan(
+            second_id,
+            "completed",
+            plan,
+            mode="mock",
+            import_status="ready",
+            paths={"import_status": "ready"},
+            items=target["items"],
+        )
+        second_zip = self.producer.packages_root / f"{second_id}.zip"
+        shutil.copyfile(package, second_zip)
+
+        cleaned = self.manager.cleanup_imported_story_job(second_id)
+
+        self.assertTrue(cleaned["zip_deleted"])
+        self.assertTrue(cleaned["caches_cleaned"])
+        self.assertFalse(index_path.exists())
+        self.assertFalse(audio_path.exists())
+        self.assertTrue(all(not path.exists() for path in speech_paths))
 
     def test_breakdown_classifies_files_and_warns_at_backup_thresholds(self):
         package = self._package("installed.zip", "storage-installed")

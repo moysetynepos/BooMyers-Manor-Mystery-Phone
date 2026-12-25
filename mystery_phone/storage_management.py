@@ -412,11 +412,11 @@ class StorageManager:
             if record["kind"] == "story" and record["protected"]
         ]
         files_by_relative = {
-            relative.as_posix(): path
+            relative.as_posix(): path.resolve()
             for path, relative, _size in files
         }
         all_cache_files = {
-            path
+            path.resolve()
             for path, relative, _size in files
             if (
                 len(relative.parts) >= 2
@@ -453,10 +453,14 @@ class StorageManager:
             raise ValueError("production and storage roots do not match")
         if Path(plans_root).resolve() != expected_batch_root / "plans":
             raise ValueError("story plan directory is outside production storage")
+        cache_roots = {}
         for name in ("cache", "speech_cache", "music_cache"):
-            cache_root = Path(getattr(self.producer, f"{name}_root"))
+            cache_root = Path(
+                getattr(self.producer, f"{name}_root")
+            ).resolve()
             if cache_root.resolve() != expected_batch_root / name:
                 raise ValueError("story cache directory is outside production storage")
+            cache_roots[name] = cache_root
         plan_path = Path(plans_root) / f"{plan_hash}.json"
         plan_info = plan_path.lstat()
         if not stat.S_ISREG(plan_info.st_mode):
@@ -663,29 +667,56 @@ class StorageManager:
                 grouped_turns = [turns[index] for index in indices]
                 if any(not isinstance(turn, dict) for turn in grouped_turns):
                     raise ValueError("story multi-speaker turns are invalid")
-                add_generated_cache_keys(
-                    (
-                        f"speech-batch:{event_id}:"
-                        f"{indices[0]}-{indices[-1]}"
+                item_key = (
+                    f"speech-batch:{event_id}:"
+                    f"{indices[0]}-{indices[-1]}"
+                )
+                provider_turns = [
+                    {
+                        "speaker_id": turn["speaker_id"],
+                        "text": turn["text"],
+                        "direction": batch_producer._turn_tts_direction(turn),
+                    }
+                    for turn in grouped_turns
+                ]
+                signature_fields = {
+                    "plan_hash": plan_hash,
+                    "provider_kind": (
+                        "mock"
+                        if job.get("mode") == "mock"
+                        else "gemini-v1"
                     ),
-                    model,
-                    " ".join(turn["text"] for turn in grouped_turns),
-                    batch_producer._canonical_json(speaker_voices),
-                    "",
-                    None,
+                    "item_key": item_key,
+                    "model": model,
+                    "text": " ".join(
+                        turn["text"] for turn in grouped_turns
+                    ),
+                    "voice": batch_producer._canonical_json(
+                        speaker_voices
+                    ).decode("utf-8"),
+                    "direction": "",
+                    "duration": None,
+                    "synthesis_kind": "multi_speaker_v1",
+                    "speaker_voice_map": speaker_voices,
+                    "turns": provider_turns,
+                }
+                cache_keys.add(
+                    batch_producer._sha256(
+                        batch_producer._canonical_json(signature_fields)
+                    )
                 )
 
         protected = set()
         for key in speech_keys:
             protected.update({
-                Path(self.producer.speech_cache_root) / f"{key}.json",
-                Path(self.producer.speech_cache_root) / f"{key}.master.wav",
-                Path(self.producer.speech_cache_root) / f"{key}.telephone.wav",
+                cache_roots["speech_cache"] / f"{key}.json",
+                cache_roots["speech_cache"] / f"{key}.master.wav",
+                cache_roots["speech_cache"] / f"{key}.telephone.wav",
             })
         for key in music_keys:
             protected.update({
-                Path(self.producer.music_cache_root) / f"{key}.json",
-                Path(self.producer.music_cache_root) / f"{key}.wav",
+                cache_roots["music_cache"] / f"{key}.json",
+                cache_roots["music_cache"] / f"{key}.wav",
             })
         for key in cache_keys:
             index_relative = f"batch_production/cache/{key}.json"
@@ -702,9 +733,9 @@ class StorageManager:
                 ):
                     raise ValueError("story generated cache index is invalid")
                 digest = index["content_sha256"]
-            protected.add(Path(self.producer.cache_root) / f"{key}.json")
+            protected.add(cache_roots["cache"] / f"{key}.json")
             if digest is not None:
-                protected.add(Path(self.producer.cache_root) / f"{digest}.audio")
+                protected.add(cache_roots["cache"] / f"{digest}.audio")
         return protected
 
     @staticmethod
@@ -1722,15 +1753,17 @@ class StorageManager:
                     return result
                 job = target["job"]
                 paths = job.get("paths", {})
+                installed_statuses = {
+                    "ready",
+                    "already_available",
+                    "published",
+                }
                 if (
                     target["protected"]
                     or job.get("status") != "completed"
                     or not isinstance(paths, dict)
-                    or paths.get("import_status") not in {
-                        "ready",
-                        "already_available",
-                        "published",
-                    }
+                    or job.get("import_status") not in installed_statuses
+                    or paths.get("import_status") not in installed_statuses
                 ):
                     result["deferred_reason"] = (
                         "The package is not confirmed as safely installed; temporary files were kept."
@@ -1740,7 +1773,7 @@ class StorageManager:
                 try:
                     files = self._walk_files()
                     files_by_relative = {
-                        relative.as_posix(): path
+                        relative.as_posix(): path.resolve()
                         for path, relative, _size in files
                     }
                     own_cache_paths = self._story_cache_files(

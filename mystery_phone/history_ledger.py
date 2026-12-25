@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 import re
 
 try:
@@ -187,6 +188,18 @@ def _text(value):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _duration_minutes(value):
+    if type(value) is int and value >= 0:
+        return value
+    if (
+        isinstance(value, float)
+        and math.isfinite(value)
+        and value >= 0
+    ):
+        return int(round(value))
+    return None
+
+
 def _speaker_key(value):
     return " ".join(_text(value).casefold().split())
 
@@ -236,7 +249,7 @@ def _story_dna(metadata, character_names=()):
     antagonists = source.get("antagonists")
     if isinstance(antagonists, list):
         character_names = [
-            name.casefold()
+            name
             for name in character_names
             if isinstance(name, str) and name.strip()
         ]
@@ -249,11 +262,13 @@ def _story_dna(metadata, character_names=()):
             if isinstance(item, dict)
             and (_text(item.get("archetype")) or _text(item.get("delivery")))
             and not any(
-                name in (
+                re.search(
+                    rf"\b{re.escape(name)}\b",
                     _text(item.get("archetype"))
                     + " "
-                    + _text(item.get("delivery"))
-                ).casefold()
+                    + _text(item.get("delivery")),
+                    re.IGNORECASE,
+                )
                 for name in character_names
             )
         ]
@@ -340,14 +355,20 @@ def entry_from_adventure(
         role = turn.get("role") or character.get("role")
         effect = (
             turn.get("voice_effect")
-            or direction.get("voice_effect")
+            or model_direction.get("voice_effect")
             or character.get("voice_effect")
             or "none"
+        )
+        production_role_model = (
+            production.get("operator_tts_model")
+            if role == "operator"
+            else production.get("character_tts_model")
         )
         model = (
             turn.get("tts_model")
             or model_direction.get("tts_model")
             or character.get("tts_model")
+            or production_role_model
             or production_default_model
         )
         if effect not in _VOICE_EFFECT_ORDER:
@@ -380,8 +401,10 @@ def entry_from_adventure(
         voice_effects.setdefault(voice_id, set()).add(effect)
         voice_profiles.add((voice_id, effect, model))
 
-    for key, character in character_by_key.items():
-        add_voice(key)
+    for character in characters if isinstance(characters, list) else []:
+        if not isinstance(character, dict):
+            continue
+        add_voice(character.get("id") or character.get("name"))
 
     scripts = [audio_script, adventure.get("audio_script")]
     seen_turns = set()
@@ -631,9 +654,9 @@ def entry_from_adventure(
         "theme_id": metadata.get("theme_id", ""),
         "difficulty": metadata.get("difficulty"),
         "stage_count": len(stages),
-        "length_category": metadata.get("length_category", ""),
-        "estimated_duration_minutes": metadata.get(
-            "estimated_duration_minutes"
+        "length_category": _text(metadata.get("length_category")),
+        "estimated_duration_minutes": _duration_minutes(
+            metadata.get("estimated_duration_minutes")
         ),
         "imported_at": imported_at,
         "played_at": played_at,
@@ -845,13 +868,21 @@ def history_summary(entries, *, theme_profiles=None, now=None):
             entry for entry in records if entry.get("theme_id") == theme_id
         ]
         played_count = sum(
-            bool(entry.get("play_count", entry.get("played_at") is not None))
+            (
+                entry.get("completed_count", 0) > 0
+                or entry.get("played_at") is not None
+            )
+            for entry in theme_entries
+        )
+        started_count = sum(
+            entry.get("play_count", entry.get("played_at") is not None) > 0
             for entry in theme_entries
         )
         themes.append({
             "theme_id": theme_id,
             "display_name": profile.get("display_name", theme_id),
             "built_count": theme_counts[theme_id],
+            "started_count": started_count,
             "played_count": played_count,
         })
 
@@ -861,16 +892,40 @@ def history_summary(entries, *, theme_profiles=None, now=None):
         for family in entry.get("puzzle_families", [])
         if type(family) is int and 1 <= family <= 11
     )
+    nonzero_family_counts = [
+        family_counts[family]
+        for family in range(1, 12)
+        if family_counts[family] > 0
+    ]
+    least_used_family_count = min(nonzero_family_counts, default=None)
     styles_counts = Counter(
         style
         for entry in records
         for style in entry.get("puzzle_styles", [])
         if style in PUZZLE_STYLES
     )
+    code_hashes_by_entry = []
+    for entry in records:
+        hashes = entry.get("code_hashes")
+        if "code_hashes" not in entry:
+            codes = entry.get("codes_used", [])
+            hashes = (
+                [
+                    hashlib.sha256(
+                        ("boo-history-code:" + code).encode("ascii")
+                    ).hexdigest()
+                    for code in codes
+                    if isinstance(code, str)
+                    and _FOUR_DIGIT_CODE.fullmatch(code)
+                ]
+                if isinstance(codes, list)
+                else []
+            )
+        code_hashes_by_entry.append(hashes if isinstance(hashes, list) else [])
     code_counts = Counter(
         code_hash
-        for entry in records
-        for code_hash in entry.get("code_hashes", [])
+        for hashes in code_hashes_by_entry
+        for code_hash in hashes
         if isinstance(code_hash, str) and re.fullmatch(r"[a-f0-9]{64}", code_hash)
     )
     story_dna_fields = (
@@ -959,8 +1014,9 @@ def history_summary(entries, *, theme_profiles=None, now=None):
             ],
             "least_used_families": [
                 family for family in range(1, 12)
-                if family_counts[family] == min(
-                    family_counts[value] for value in range(1, 12)
+                if (
+                    least_used_family_count is not None
+                    and family_counts[family] == least_used_family_count
                 )
             ],
             "styles": [
@@ -999,7 +1055,10 @@ def history_summary(entries, *, theme_profiles=None, now=None):
                 for entry in records
             ),
             "total_completions": sum(
-                entry.get("completed_count", entry.get("played_at") is not None)
+                (
+                    entry.get("completed_count", 0) > 0
+                    or entry.get("played_at") is not None
+                )
                 for entry in records
             ),
             "by_stage_count": [

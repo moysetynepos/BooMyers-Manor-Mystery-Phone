@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -17,6 +18,7 @@ import time
 import unicodedata
 import wave
 import zipfile
+from datetime import datetime, timezone
 
 
 PACKAGE_SCHEMA_VERSION = 1
@@ -2137,7 +2139,22 @@ class PreparedAdventureStore:
                 or (
                     entry.get("estimated_duration_minutes") is not None
                     and (
-                        type(entry["estimated_duration_minutes"]) is not int
+                        isinstance(
+                            entry["estimated_duration_minutes"],
+                            bool,
+                        )
+                        or not isinstance(
+                            entry["estimated_duration_minutes"],
+                            (int, float),
+                        )
+                        or (
+                            isinstance(
+                                entry["estimated_duration_minutes"], float
+                            )
+                            and not math.isfinite(
+                                entry["estimated_duration_minutes"]
+                            )
+                        )
                         or entry["estimated_duration_minutes"] < 0
                     )
                 )
@@ -2538,11 +2555,14 @@ class PreparedAdventureStore:
             or not ID_PATTERN.fullmatch(adventure_id)
             or type(revision) is not int
             or revision < 1
-            or not isinstance(started_at, str)
             or not isinstance(session_id, str)
-            or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+            or not re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", session_id)
         ):
             return
+        if not isinstance(started_at, str) or not started_at:
+            started_at = datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            )
         with self._locked():
             registry = self._read_registry()
             record = registry.get("adventures", {}).get(adventure_id)
@@ -2588,7 +2608,7 @@ class PreparedAdventureStore:
         if entry["play_count"] == 0:
             entry["play_count"] = 1
         entry["last_completed_session_id"] = session_id
-        entry["last_played_at"] = entry.get("last_played_at") or completed_at
+        entry["last_played_at"] = completed_at
         entry["last_outcome"] = (
             outcome if outcome in ("success", "failure") else None
         )

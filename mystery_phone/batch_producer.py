@@ -3142,16 +3142,23 @@ class BatchProducer:
         if combine_two_speaker_scenes:
             anchor_event_defaults = _sfx_anchor_event_defaults(required)
             timed_sfx_events = {
-                cue.get("event_id")
-                for cue in production.get("sfx_cues", [])
-                if isinstance(cue, dict) and isinstance(cue.get("event_id"), str)
-            }
-            timed_sfx_events.update(
-                cue.get("event_id", anchor_event_defaults[anchor])
+                event_id
                 for anchor, cue in sfx.items()
-                if isinstance(cue, dict) and cue.get("asset_id")
-            )
-            for event_id, turns in scripts.items():
+                if isinstance(cue, dict)
+                and cue.get("asset_id")
+                for event_id in [
+                    cue.get(
+                        "event_id",
+                        anchor_event_defaults.get(anchor),
+                    )
+                ]
+                if isinstance(event_id, str)
+            }
+            seen_multi_speaker_keys = set()
+            for event_id, turns in sorted(
+                scripts.items(),
+                key=lambda item: (item[0].startswith("replay:"), item[0]),
+            ):
                 if event_id in timed_sfx_events:
                     continue
                 isolated_turns = set()
@@ -3257,9 +3264,6 @@ class BatchProducer:
                         f"{event_id}\0{turn_index}"
                         for turn_index in candidate_indices
                     ]
-                    if all(key in speech_cache_by_turn for key in turn_keys):
-                        index = candidate_indices[-1] + 1
-                        continue
                     group_turns = [
                         turns[turn_index] for turn_index in candidate_indices
                     ]
@@ -3288,13 +3292,14 @@ class BatchProducer:
                         key not in speech_cache_by_turn
                         for key in turn_keys
                     )
-                    previous_cached = len(turn_keys) - previous_billable
-                    counts[model]["billable"] -= previous_billable
-                    counts[model]["reuse"] -= previous_cached
-                    if cached_group is not None:
-                        counts[model]["reuse"] += 1
-                    else:
-                        counts[model]["billable"] += 1
+                    in_plan_cache_hit = cache_key in seen_multi_speaker_keys
+                    if (
+                        cached_group is None
+                        and not in_plan_cache_hit
+                        and previous_billable <= 1
+                    ):
+                        index += 1
+                        continue
                     speakers = [
                         {
                             "speaker_id": speaker_id,
@@ -3316,17 +3321,14 @@ class BatchProducer:
                         },
                         "cache_key_sha256": cache_key,
                         "speech_cache": cache_reference,
+                        "in_plan_cache_hit": in_plan_cache_hit,
+                        "previous_billable": previous_billable,
                     }
                     event_groups.append(group)
+                    seen_multi_speaker_keys.add(cache_key)
                     index = candidate_indices[-1] + 1
                 if event_groups:
                     multi_speaker_groups[event_id] = event_groups
-        billable = sum(item["billable"] for item in counts.values())
-        if billable > MAX_PROVIDER_REQUESTS:
-            raise BatchProductionError(
-                "request_limit_exceeded",
-                "The batch exceeds the maximum supported provider request count.",
-            )
         music_cost = sum(
             audio_collections.LYRIA_MODEL_PRICES_USD[model] * counts[model]["billable"]
             for model in LYRIA_MODELS
@@ -3342,6 +3344,8 @@ class BatchProducer:
             for event_id, groups in multi_speaker_groups.items()
             for group in groups
         }
+        for model in TTS_MODELS:
+            counts[model] = {"reuse": 0, "billable": 0}
         for event_id, turns in scripts.items():
             turn_index = 0
             while turn_index < len(turns):
@@ -3350,11 +3354,15 @@ class BatchProducer:
                     model = group["model"]
                     model_counts = speech_model_breakdown[model]
                     model_counts["planned"] += 1
-                    if group["speech_cache"]:
+                    if (
+                        group["speech_cache"]
+                        or group.get("in_plan_cache_hit")
+                    ):
                         model_counts["cached"] += 1
+                        counts[model]["reuse"] += 1
                     else:
                         model_counts["billable"] += 1
-                    if not group["speech_cache"]:
+                        counts[model]["billable"] += 1
                         grouped_text = " ".join(
                             turns[index]["text"]
                             for index in group["turn_indices"]
@@ -3374,6 +3382,7 @@ class BatchProducer:
                     continue
                 turn_key = f"{event_id}\0{turn_index}"
                 if reusable_by_turn.get(turn_key):
+                    counts[tts_models_by_turn[turn_key]]["reuse"] += 1
                     turn_index += 1
                     continue
                 model = tts_models_by_turn[turn_key]
@@ -3381,9 +3390,11 @@ class BatchProducer:
                 model_counts["planned"] += 1
                 if turn_key in speech_cache_by_turn:
                     model_counts["cached"] += 1
+                    counts[model]["reuse"] += 1
                     turn_index += 1
                     continue
                 model_counts["billable"] += 1
+                counts[model]["billable"] += 1
                 tts_text_tokens[model] += max(
                         1,
                         math.ceil(len(turn["text"].encode("utf-8")) / 4),
@@ -3391,6 +3402,23 @@ class BatchProducer:
                 estimated_seconds = max(0.5, len(turn["text"].split()) / 2.5)
                 tts_audio_tokens[model] += math.ceil(estimated_seconds * 25)
                 turn_index += 1
+        billable = sum(item["billable"] for item in counts.values())
+        speech_billable = sum(
+            item["billable"] for item in speech_model_breakdown.values()
+        )
+        music_billable = sum(
+            counts[model]["billable"] for model in LYRIA_MODELS
+        )
+        if billable != speech_billable + music_billable:
+            raise BatchProductionError(
+                "request_accounting_invalid",
+                "Planned billable request totals do not match the speech and music breakdown.",
+            )
+        if billable > MAX_PROVIDER_REQUESTS:
+            raise BatchProductionError(
+                "request_limit_exceeded",
+                "The batch exceeds the maximum supported provider request count.",
+            )
         pricing_before_2027 = datetime.now(timezone.utc).date() <= date(2026, 12, 31)
         audio_token_prices = {
             "gemini-3.8-flash-tts": 9.0 if pricing_before_2027 else 18.0,
@@ -3414,14 +3442,18 @@ class BatchProducer:
         complete_cost_estimate = round(music_cost + estimated_tts_cost, 4)
         planned_multi_speaker_calls = sum(
             group.get("speech_cache") is None
+            and not group.get("in_plan_cache_hit")
             for groups in multi_speaker_groups.values()
             for group in groups
         )
         requests_saved_by_batching = sum(
-            max(0, group["turn_count"] - 1)
+            max(0, group.get("previous_billable", 0) - 1)
             for groups in multi_speaker_groups.values()
             for group in groups
-            if group.get("speech_cache") is None
+            if (
+                group.get("speech_cache") is None
+                and not group.get("in_plan_cache_hit")
+            )
         )
         planned_speech_calls = sum(
             counts["billable"] for counts in speech_model_breakdown.values()
@@ -8794,6 +8826,7 @@ class BatchProducer:
                 paths = {}
                 job["paths"] = paths
             paths["import_status"] = readiness
+            job["import_status"] = readiness
             job["import_summary"] = self._import_summary(import_result)
             job["stage"] = "package_import_report"
             if readiness == "ready":
@@ -9143,6 +9176,7 @@ class BatchProducer:
             job["paths"]["import_status"] = import_result.get(
                 "playback_readiness", "unknown"
             )
+            job["import_status"] = job["paths"]["import_status"]
             job["import_summary"] = self._import_summary(import_result)
             job["stage"] = "package_import_report"
             self._write_import_report(job, import_result)
@@ -9764,8 +9798,13 @@ class BatchProducer:
             ).items()
             for group in groups
         }
-        for event_id in event_ids:
+        multi_speaker_audio_by_key = {}
+        for event_id in sorted(
+            event_ids,
+            key=lambda value: (value.startswith("replay:"), value),
+        ):
             rendered_turns = []
+            rendered_speakers = []
             event_missing_speech = False
             event_duration_review = False
             turn_index = 0
@@ -9779,6 +9818,8 @@ class BatchProducer:
                         for index in group["turn_indices"]
                     ]
                     cache_ref = group.get("speech_cache")
+                    clip_reused = bool(cache_ref)
+                    audio = None
                     if cache_ref:
                         cached_speech = self._read_speech_cache(
                             cache_ref.get("key_sha256"),
@@ -9796,42 +9837,55 @@ class BatchProducer:
                                 stage="audio_resolution",
                             )
                         audio = cached_speech["master"]
-                    elif group["model"] in job.get("rate_limited_models", {}):
-                        event_missing_speech = True
-                        turn_index = group["turn_indices"][-1] + 1
-                        continue
                     else:
-                        provider_turns = [
-                            {
-                                "speaker_id": turn["speaker_id"],
-                                "text": turn["text"],
-                                "direction": _turn_tts_direction(turn),
-                            }
-                            for turn in group_turns
-                        ]
-                        audio = self._get_or_create_audio(
-                            job,
-                            descriptor,
-                            (
-                                f"speech-batch:{event_id}:"
-                                f"{group['turn_indices'][0]}-"
-                                f"{group['turn_indices'][-1]}"
-                            ),
-                            group["model"],
-                            " ".join(turn["text"] for turn in group_turns),
-                            _canonical_json(
-                                group["speaker_voices"]
-                            ).decode("utf-8"),
-                            job_provider=job_provider,
-                            multi_speaker_turns=provider_turns,
-                            multi_speaker_voice_map=group["speaker_voices"],
-                            multi_speech_cache_key=group[
-                                "cache_key_sha256"
-                            ],
-                        )
+                        cache_key = group["cache_key_sha256"]
+                        audio = multi_speaker_audio_by_key.get(cache_key)
+                        if audio is not None:
+                            clip_reused = True
+                        else:
+                            cached_speech = self._read_speech_cache(cache_key)
+                            if cached_speech is not None:
+                                audio = cached_speech["master"]
+                                clip_reused = True
+                        if audio is None and (
+                            group["model"] in job.get("rate_limited_models", {})
+                        ):
+                            event_missing_speech = True
+                            turn_index = group["turn_indices"][-1] + 1
+                            continue
+                        if audio is None:
+                            provider_turns = [
+                                {
+                                    "speaker_id": turn["speaker_id"],
+                                    "text": turn["text"],
+                                    "direction": _turn_tts_direction(turn),
+                                }
+                                for turn in group_turns
+                            ]
+                            audio = self._get_or_create_audio(
+                                job,
+                                descriptor,
+                                (
+                                    f"speech-batch:{event_id}:"
+                                    f"{group['turn_indices'][0]}-"
+                                    f"{group['turn_indices'][-1]}"
+                                ),
+                                group["model"],
+                                " ".join(turn["text"] for turn in group_turns),
+                                _canonical_json(
+                                    group["speaker_voices"]
+                                ).decode("utf-8"),
+                                job_provider=job_provider,
+                                multi_speaker_turns=provider_turns,
+                                multi_speaker_voice_map=group["speaker_voices"],
+                                multi_speech_cache_key=cache_key,
+                            )
                         if (
-                            job.get("status") in TERMINAL_STATES
-                            or job.get("status") == "paused"
+                            audio is None
+                            and (
+                                job.get("status") in TERMINAL_STATES
+                                or job.get("status") == "paused"
+                            )
                         ):
                             return products
                         if audio is None:
@@ -9849,6 +9903,12 @@ class BatchProducer:
                             )
                     if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
                         audio = _pcm_to_wav(audio)
+                    multi_speaker_audio_by_key[
+                        group["cache_key_sha256"]
+                    ] = audio
+                    rendered_speakers.extend(
+                        copy.deepcopy(group["speakers"])
+                    )
                     spoken_text = " ".join(
                         turn["text"] for turn in group_turns
                     )
@@ -9878,7 +9938,7 @@ class BatchProducer:
                     })
                     for index in group["turn_indices"]:
                         products["turn_assets"][f"{event_id}:{index}"] = {
-                            "reuse": bool(cache_ref),
+                            "reuse": clip_reused,
                             "multi_speaker_batch": True,
                             "cache_key_sha256": group["cache_key_sha256"],
                         }
@@ -10014,6 +10074,20 @@ class BatchProducer:
                         }
                 if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
                     audio = _pcm_to_wav(audio)
+                rendered_model = descriptor.get(
+                    "tts_models", {}
+                ).get(turn_key)
+                if rendered_model not in TTS_MODELS:
+                    rendered_model = self._tts_model_for_turn(
+                        turn,
+                        production,
+                    )
+                rendered_speakers.append({
+                    "speaker_id": turn.get("speaker_id", ""),
+                    "voice_id": turn.get("voice_id", ""),
+                    "voice_effect": turn.get("voice_effect", "none"),
+                    "tts_model": rendered_model,
+                })
                 rendered_turns.append({
                     **turn,
                     "audio": audio,
@@ -10062,13 +10136,23 @@ class BatchProducer:
                     str(error),
                     stage="mix",
                 ) from None
-            products["rendered_speaker_diagnostics"][event_id] = [
-                {
-                    "speaker_id": speaker.get("speaker_id", ""),
-                    "voice_effect": speaker.get("voice_effect", "none"),
-                }
-                for speaker in mix_diagnostics.get("speakers", [])
-            ]
+            speaker_rows = {}
+            for speaker in rendered_speakers:
+                key = (
+                    speaker.get("speaker_id", ""),
+                    speaker.get("voice_id", ""),
+                    speaker.get("voice_effect", "none"),
+                    speaker.get("tts_model", ""),
+                )
+                speaker_rows.setdefault(key, {
+                    "speaker_id": key[0],
+                    "voice_id": key[1],
+                    "voice_effect": key[2],
+                    "tts_model": key[3],
+                })
+            products["rendered_speaker_diagnostics"][event_id] = list(
+                speaker_rows.values()
+            )
             products["mix_cues"][event_id] = [
                 {
                     key: cue.get(key)
@@ -10135,6 +10219,7 @@ class BatchProducer:
             completed_keys = set(job.get("completed_item_keys", []))
             tts_models = descriptor.get("tts_models", {})
             remaining_by_model = {model: 0 for model in TTS_MODELS}
+            remaining_group_keys = {model: set() for model in TTS_MODELS}
             grouped_starts = {
                 (event_id, group["turn_indices"][0]): group
                 for event_id, groups in descriptor.get(
@@ -10161,8 +10246,14 @@ class BatchProducer:
                                 in completed_keys
                                 for index in indices
                             )
-                            if not completed_group:
+                            cache_key = group.get("cache_key_sha256")
+                            if (
+                                not completed_group
+                                and isinstance(cache_key, str)
+                                and cache_key not in remaining_group_keys[model]
+                            ):
                                 remaining_by_model[model] += 1
+                                remaining_group_keys[model].add(cache_key)
                         turn_index = indices[-1] + 1
                         continue
                     turn = turns[turn_index]
@@ -10272,7 +10363,10 @@ class BatchProducer:
             if type(last_any) in {int, float} and math.isfinite(last_any):
                 global_remaining = max(
                     0.0,
-                    MIN_GLOBAL_TTS_INTERVAL_SECONDS
+                    min(
+                        MIN_GLOBAL_TTS_INTERVAL_SECONDS,
+                        self.tts_request_interval_seconds,
+                    )
                     - max(0.0, time.time() - last_any),
                 )
         remaining = max(model_remaining, global_remaining)
@@ -10457,23 +10551,6 @@ class BatchProducer:
                     "The provider request lacks matching explicit approval.",
                     stage="provider_request",
                 )
-        if model in TTS_MODELS:
-            call_summary = job.setdefault(
-                "speech_call_summary",
-                {
-                    "single_speaker_calls": 0,
-                    "two_speaker_calls": 0,
-                    "requests_saved_by_batching": 0,
-                },
-            )
-            if multi_speaker_turns is None:
-                call_summary["single_speaker_calls"] += 1
-            else:
-                call_summary["two_speaker_calls"] += 1
-                call_summary["requests_saved_by_batching"] += max(
-                    0,
-                    len(multi_speaker_turns) - 1,
-                )
         self._save_job(job)
         try:
             if model in TTS_MODELS:
@@ -10554,6 +10631,23 @@ class BatchProducer:
                 "The provider returned no complete audio content.",
                 code="incomplete_stream",
             )
+        if model in TTS_MODELS:
+            call_summary = job.setdefault(
+                "speech_call_summary",
+                {
+                    "single_speaker_calls": 0,
+                    "two_speaker_calls": 0,
+                    "requests_saved_by_batching": 0,
+                },
+            )
+            if multi_speaker_turns is None:
+                call_summary["single_speaker_calls"] += 1
+            else:
+                call_summary["two_speaker_calls"] += 1
+                call_summary["requests_saved_by_batching"] += max(
+                    0,
+                    len(multi_speaker_turns) - 1,
+                )
         try:
             cache_key = self._cache_content(result)
             index_path = self.cache_root / f"{signature}.json"
@@ -11497,6 +11591,9 @@ class BatchProducer:
 
     def _build_package(self, job, descriptor, products):
         adventure = copy.deepcopy(descriptor["adventure"])
+        speech_call_summary = job.get("speech_call_summary", {})
+        if not isinstance(speech_call_summary, dict):
+            speech_call_summary = {}
         files = {}
         for name, content in products["audio"].items():
             files[name] = content
@@ -11542,18 +11639,16 @@ class BatchProducer:
                     0,
                 ),
             },
-            "speech_call_summary": copy.deepcopy(
-                job.get("speech_call_summary", {})
-            ),
+            "speech_call_summary": copy.deepcopy(speech_call_summary),
             "tts_model_mix": {
                 "flash_turns": 0,
                 "flash_lite_turns": 0,
                 "flash_roles": 0,
                 "flash_lite_roles": 0,
-                "two_speaker_batched_calls": job.get(
-                    "speech_call_summary",
-                    {},
-                ).get("two_speaker_calls", 0),
+                "two_speaker_batched_calls": max(
+                    speech_call_summary.get("two_speaker_calls", 0),
+                    len(products.get("multi_speaker_diagnostics", [])),
+                ),
             },
             "voice_cast_profile": [],
             "speaking_cast_count": 0,
@@ -11810,6 +11905,7 @@ class BatchProducer:
             ),
         }
         job.setdefault("paths", {})["import_status"] = "not_ready"
+        job["import_status"] = "not_ready"
         job["import_summary"] = self._import_summary(import_result)
         try:
             self._write_import_report(job, import_result)

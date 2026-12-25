@@ -430,7 +430,7 @@ class MockAudioProvider:
         text = " ".join(turn["text"] for turn in turns)
         direction = "\n".join(turn.get("direction", "") for turn in turns)
         voices = "\0".join(speaker_voices.values())
-        duration = max(1.2, min(30.0, len(text.split()) / 2.5))
+        duration = max(1.2, min(90.0, len(text.split()) / 2.5))
         return _mock_pcm(
             text,
             voices,
@@ -572,12 +572,12 @@ class GeminiAudioProvider:
                 turn["text"],
                 turn.get("direction", ""),
             )
+            speech_metadata = {"speaker": labels[turn["speaker_id"]]}
+            if prompt["style"]:
+                speech_metadata["style"] = prompt["style"]
             parts.append({
                 "text": prompt["spoken_text"],
-                "speechMetadata": {
-                    "speaker": labels[turn["speaker_id"]],
-                    "style": prompt["style"],
-                },
+                "speechMetadata": speech_metadata,
             })
         speaker_voice_configs = [
             {
