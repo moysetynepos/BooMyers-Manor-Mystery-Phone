@@ -859,6 +859,7 @@ class PreparedAdventurePackageTests(unittest.TestCase):
             ),
             patch.object(engine, "STATE_FILE", str(state_path)),
             patch.object(engine, "HISTORY_FILE", str(history_path)),
+            patch.object(engine, "MEDIA_DIR", str(self.root / "engine-media")),
             patch.object(engine, "OUTPUT_WAV", str(output_wav)),
         ):
             self.assertTrue(
