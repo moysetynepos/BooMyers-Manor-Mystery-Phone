@@ -171,8 +171,10 @@
   let ambienceRepairAdventureId = "";
   let ambienceRepairRevision = "";
   let ambienceRepairFile = null;
+  let ambienceRepairPayload = null;
   let ambienceRepairConfirmedUnmixed = false;
   let ambienceRepairPreview = null;
+  let ambienceRepairReport = "";
   let ambienceRepairError = "";
   let ambienceRepairNotice = "";
   let ambienceRepairBusy = false;
@@ -3319,7 +3321,16 @@
     tools.append(renderStorageDrawer(reviewViewState.storageOpen));
     app.append(tools);
     const toolsDrawer = app.querySelector(".production-tools-drawer");
-    if (toolsDrawer) toolsDrawer.open = reviewViewState.toolsOpen;
+    if (toolsDrawer) {
+      toolsDrawer.open = reviewViewState.toolsOpen
+        || Boolean(
+          ambienceRepairFile
+          || ambienceRepairBusy
+          || ambienceRepairPreview
+          || ambienceRepairError
+          || ambienceRepairNotice,
+        );
+    }
     const phraseDrawer = app.querySelector('[data-review-drawer="phrases"]');
     const sfxDrawer = app.querySelector('[data-review-drawer="sfx"]');
     if (phraseDrawer) phraseDrawer.open = reviewViewState.phraseOpen;
@@ -3705,52 +3716,39 @@
 
   function renderAmbienceRepairCard() {
     const panel = card("Repair Installed Story Ambience", null);
-    let previewButton = null;
-    const updatePreviewButton = () => {
-      if (!previewButton) return;
-      previewButton.disabled = ambienceRepairBusy
-        || !ambienceRepairAdventureId
-        || !/^[1-9][0-9]{0,5}$/.test(ambienceRepairRevision)
-        || !ambienceRepairFile;
-    };
+    const adventures = Array.isArray(
+      state?.production_office?.ambience_repair_adventures,
+    )
+      ? state.production_office.ambience_repair_adventures
+      : [];
+    let selectedAdventure = adventures.find((item) => (
+      item?.adventure_id === ambienceRepairAdventureId
+      && String(item?.revision) === ambienceRepairRevision
+    ));
+    if (!selectedAdventure && adventures.length) {
+      selectedAdventure = adventures[0];
+      ambienceRepairAdventureId = selectedAdventure.adventure_id;
+      ambienceRepairRevision = String(selectedAdventure.revision);
+    } else if (!selectedAdventure) {
+      ambienceRepairAdventureId = "";
+      ambienceRepairRevision = "";
+    }
     panel.append(node(
       "p",
       "body-copy",
       "Restore only missing looping Sound Archive ambience on an already-installed story. This local repair uses the installed 8 kHz WAVs and costs £0.00; it makes no provider calls and requires no master files.",
     ));
-    const identity = node("div", "filter-grid");
-    const adventureField = node("label", "field-label");
-    adventureField.append(node("span", "", "Installed adventure ID"));
-    const adventureInput = node("input", "text-field");
-    adventureInput.type = "text";
-    adventureInput.autocomplete = "off";
-    adventureInput.value = ambienceRepairAdventureId;
-    adventureInput.setAttribute("aria-label", "Installed adventure ID");
-    adventureInput.addEventListener("input", () => {
-      ambienceRepairAdventureId = adventureInput.value.trim();
-      ambienceRepairPreview = null;
-      ambienceRepairError = "";
-      updatePreviewButton();
-    });
-    adventureField.append(adventureInput);
-    const revisionField = node("label", "field-label");
-    revisionField.append(node("span", "", "Installed revision"));
-    const revisionInput = node("input", "text-field");
-    revisionInput.type = "number";
-    revisionInput.min = "1";
-    revisionInput.step = "1";
-    revisionInput.inputMode = "numeric";
-    revisionInput.value = ambienceRepairRevision;
-    revisionInput.setAttribute("aria-label", "Installed adventure revision");
-    revisionInput.addEventListener("input", () => {
-      ambienceRepairRevision = revisionInput.value.trim();
-      ambienceRepairPreview = null;
-      ambienceRepairError = "";
-      updatePreviewButton();
-    });
-    revisionField.append(revisionInput);
-    identity.append(adventureField, revisionField);
-    panel.append(identity);
+    panel.append(button(
+      selectedAdventure
+        ? `${selectedAdventure.title} · rev ${selectedAdventure.revision}`
+        : "No published installed adventures available",
+      "button-secondary button-wide",
+      () => openAmbienceRepairAdventurePicker(adventures),
+      {
+        disabled: ambienceRepairBusy || adventures.length === 0,
+        id: "ambience-repair-adventure-picker",
+      },
+    ));
     panel.append(jsonFilePicker(
       "Production JSON",
       ".json,application/json,text/json,text/plain,application/octet-stream",
@@ -3758,8 +3756,11 @@
       ambienceRepairBusy,
       (file) => {
         ambienceRepairFile = file;
+        ambienceRepairPayload = null;
         ambienceRepairPreview = null;
+        ambienceRepairReport = "";
         ambienceRepairError = "";
+        ambienceRepairNotice = "";
       },
     ));
     const consentLabel = node("label", "checkbox-row");
@@ -3774,7 +3775,10 @@
     consent.addEventListener("change", () => {
       ambienceRepairConfirmedUnmixed = consent.checked;
       ambienceRepairPreview = null;
+      ambienceRepairReport = "";
       ambienceRepairError = "";
+      ambienceRepairNotice = "";
+      renderProduction();
     });
     consentLabel.append(
       consent,
@@ -3789,7 +3793,7 @@
       "muted-copy",
       "Leave this unchecked unless the installed WAVs were actually un-mixed. An unchanged repair is always blocked from being layered twice.",
     ));
-    previewButton = button(
+    const previewButton = button(
       ambienceRepairBusy ? "Checking installed story…" : "Preview Repair (Free)",
       "button-primary button-wide",
       () => { void previewInstalledAmbienceRepair(); },
@@ -3797,6 +3801,7 @@
         disabled: ambienceRepairBusy
           || !ambienceRepairAdventureId
           || !/^[1-9][0-9]{0,5}$/.test(ambienceRepairRevision)
+          || !selectedAdventure
           || !ambienceRepairFile,
       },
     );
@@ -3810,6 +3815,13 @@
     }
     if (ambienceRepairNotice) {
       panel.append(node("p", "success-message", ambienceRepairNotice));
+    }
+    if (ambienceRepairReport) {
+      panel.append(button(
+        "View / Download Repair Report",
+        "button-secondary button-wide",
+        () => { void viewAmbienceRepairReport(ambienceRepairReport); },
+      ));
     }
     if (ambienceRepairPreview) {
       const preview = ambienceRepairPreview;
@@ -3852,6 +3864,45 @@
     return panel;
   }
 
+  function openAmbienceRepairAdventurePicker(adventures) {
+    const choices = node("div", "dialog-choice-list");
+    for (const adventure of adventures) {
+      const option = button(
+        `${adventure.title} · rev ${adventure.revision}`,
+        "button-secondary button-wide",
+        () => {
+          ambienceRepairAdventureId = adventure.adventure_id;
+          ambienceRepairRevision = String(adventure.revision);
+          ambienceRepairPayload = null;
+          ambienceRepairPreview = null;
+          ambienceRepairReport = "";
+          ambienceRepairError = "";
+          ambienceRepairNotice = "";
+          dialog.close();
+          renderProduction();
+        },
+      );
+      option.setAttribute(
+        "aria-pressed",
+        String(
+          adventure.adventure_id === ambienceRepairAdventureId
+          && String(adventure.revision) === ambienceRepairRevision
+        ),
+      );
+      choices.append(option);
+    }
+    setDialog({
+      icon: "package",
+      title: "Choose an installed adventure",
+      content: choices,
+      actions: [{
+        label: "Close",
+        className: "button-primary",
+        onClick: () => dialog.close(),
+      }],
+    });
+  }
+
   async function previewInstalledAmbienceRepair() {
     if (
       ambienceRepairBusy
@@ -3861,12 +3912,18 @@
     ) return;
     ambienceRepairBusy = true;
     ambienceRepairPreview = null;
+    ambienceRepairPayload = null;
+    ambienceRepairReport = "";
     ambienceRepairError = "";
     ambienceRepairNotice = "";
     renderProduction();
     try {
-      const production = await readBatchJson(ambienceRepairFile);
-      ambienceRepairPreview = await api(
+      const parsedProduction = await readBatchJson(ambienceRepairFile);
+      if (!Array.isArray(parsedProduction.sfx_cues)) {
+        throw new Error("The selected Production JSON must contain an sfx_cues list.");
+      }
+      ambienceRepairPayload = { sfx_cues: parsedProduction.sfx_cues };
+      const preview = await api(
         state?.production_office?.ambience_repair_preview_endpoint
           || "api/prepared-adventures/ambience-repair/preview",
         {
@@ -3874,12 +3931,16 @@
           body: JSON.stringify({
             adventure_id: ambienceRepairAdventureId,
             revision: Number(ambienceRepairRevision),
-            production,
+            production: ambienceRepairPayload,
             confirmed_unmixed: ambienceRepairConfirmedUnmixed,
           }),
         },
       );
+      ambienceRepairPreview = preview;
+      ambienceRepairReport = preview.report || "";
     } catch (error) {
+      if (error?.status === 409) ambienceRepairPreview = null;
+      ambienceRepairReport = error?.details?.report || "";
       ambienceRepairError = formatErrorForDisplay(
         error,
         "The installed-story ambience preview failed.",
@@ -3890,8 +3951,89 @@
     }
   }
 
+  async function viewAmbienceRepairReport(filename) {
+    if (!/^[0-9a-f]{32}\.txt$/.test(filename || "")) {
+      notify("The repair report reference is invalid.", "error", true);
+      return;
+    }
+    try {
+      const response = await fetch(
+        `api/prepared-adventures/ambience-repair/reports/${filename}`,
+        {
+          cache: "no-store",
+          credentials: "same-origin",
+        },
+      );
+      if (!response.ok) {
+        throw new Error(
+          `The repair report could not be opened (HTTP ${response.status}). Refresh and try again.`,
+        );
+      }
+      const blob = await response.blob();
+      const report = await blob.text();
+      if (!response.headers.get("content-type")?.includes("text/plain")) {
+        throw new Error("The repair report response was not plain text.");
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      const preformatted = node("pre", "report-viewer-text");
+      preformatted.textContent = report;
+      preformatted.tabIndex = 0;
+      preformatted.setAttribute("aria-label", "Installed ambience repair report");
+      const feedback = node("p", "report-copy-status");
+      feedback.setAttribute("role", "status");
+      feedback.setAttribute("aria-live", "polite");
+      const content = node("div", "report-viewer");
+      content.append(preformatted, feedback);
+      setDialog({
+        icon: "document",
+        title: "Installed Ambience Repair Report",
+        content,
+        actions: [
+          {
+            label: "Download Report",
+            className: "button-secondary",
+            onClick: () => {
+              const link = document.createElement("a");
+              link.href = objectUrl;
+              link.download = "boomyers-ambience-repair-report.txt";
+              link.rel = "noopener";
+              link.hidden = true;
+              document.body.append(link);
+              try {
+                link.click();
+              } finally {
+                link.remove();
+              }
+            },
+          },
+          {
+            label: "Copy Report",
+            className: "button-secondary",
+            onClick: () => copyReportText(report, feedback),
+          },
+          {
+            label: "Close",
+            className: "button-primary",
+            onClick: () => dialog.close(),
+          },
+        ],
+      });
+    } catch (error) {
+      notify(
+        formatErrorForDisplay(error, "The repair report could not be opened."),
+        "error",
+        true,
+      );
+    }
+  }
+
   function confirmInstalledAmbienceRepair() {
-    if (!ambienceRepairPreview || ambienceRepairBusy) return;
+    if (
+      !ambienceRepairPreview
+      || !ambienceRepairPayload
+      || ambienceRepairBusy
+    ) return;
     const eventNames = ambienceRepairPreview.events
       .map((event) => event.event_id)
       .join(", ");
@@ -3903,9 +4045,9 @@
       destructive: true,
       onConfirm: async () => {
         ambienceRepairBusy = true;
+        ambienceRepairReport = "";
         ambienceRepairError = "";
         try {
-          const production = await readBatchJson(ambienceRepairFile);
           const result = await api(
             state?.production_office?.ambience_repair_apply_endpoint
               || "api/prepared-adventures/ambience-repair/apply",
@@ -3914,20 +4056,28 @@
               body: JSON.stringify({
                 adventure_id: ambienceRepairAdventureId,
                 revision: Number(ambienceRepairRevision),
-                production,
+                production: ambienceRepairPayload,
                 confirmed_unmixed: ambienceRepairConfirmedUnmixed,
                 preview_hash: ambienceRepairPreview.preview_hash,
               }),
             },
           );
           ambienceRepairPreview = null;
+          ambienceRepairReport = result.report || "";
           ambienceRepairNotice = (
             `Repair completed for ${result.updated_events.join(", ")}. `
             + (result.report
               ? `Offline report saved as ${result.report}.`
               : "The repair report could not be saved; check local storage diagnostics.")
           );
+          try {
+            await loadState();
+          } catch (_error) {
+            ambienceRepairNotice += " Refresh BooMyers to reload current state.";
+          }
         } catch (error) {
+          if (error?.status === 409) ambienceRepairPreview = null;
+          ambienceRepairReport = error?.details?.report || "";
           ambienceRepairError = formatErrorForDisplay(
             error,
             "The installed-story ambience repair failed.",

@@ -939,6 +939,24 @@ class BatchProducerTests(unittest.TestCase):
         imported, _asset, production = self._install_ambience_repair_fixture(
             peak_dbfs=-0.54,
         )
+        revision_info = self.store._read_registry()["adventures"][
+            imported["adventure_id"]
+        ]["revisions"][str(imported["revision"])]
+        revision_root, _manifest, adventure = self.store._read_installed_adventure(
+            imported["adventure_id"],
+            imported["revision"],
+            revision_info,
+        )
+        event_path = revision_root.joinpath(
+            *prepared_adventures.PurePosixPath(
+                adventure["playback_events"]["opening"]["file"]
+            ).parts
+        )
+        input_samples = audio_mixer._read_telephone_wav(event_path.read_bytes())
+        input_peak_dbfs = 20 * math.log10(
+            max(abs(sample) for sample in input_samples) / 32768
+        )
+        self.assertAlmostEqual(input_peak_dbfs, -0.54, places=2)
         preview = self.producer.preview_installed_ambience_repair(
             imported["adventure_id"],
             imported["revision"],
@@ -998,6 +1016,15 @@ class BatchProducerTests(unittest.TestCase):
             "archive-rain.wav",
             metadata,
         )
+        registry = self.store._read_registry()
+        revision_info = registry["adventures"][
+            imported["adventure_id"]
+        ]["revisions"][str(imported["revision"])]
+        source_manifest_sha256 = revision_info["source_manifest_sha256"]
+        revision_info.pop("installed_manifest_sha256")
+        self.store._write_registry(registry)
+        self.store.public_adventures()
+        self.assertIsNotNone(self.store._public_adventures_cache)
         production["sfx_cues"][0]["asset_id"] = archive_asset["id"]
         master = self.library.read_audio(
             archive_asset["id"],
@@ -1028,6 +1055,65 @@ class BatchProducerTests(unittest.TestCase):
 
         self.assertEqual(preview["status"], "preview")
         self.assertEqual(repaired["status"], "completed")
+        repaired_revision = self.store._read_registry()["adventures"][
+            imported["adventure_id"]
+        ]["revisions"][str(imported["revision"])]
+        self.assertEqual(
+            repaired_revision["source_manifest_sha256"],
+            source_manifest_sha256,
+        )
+        self.assertIsNone(self.store._public_adventures_cache)
+
+    def test_installed_ambience_repair_rollback_invalidates_public_adventure_cache(self):
+        imported, _asset, production = self._install_ambience_repair_fixture()
+        preview = self.producer.preview_installed_ambience_repair(
+            imported["adventure_id"],
+            imported["revision"],
+            production,
+        )
+        revision_info = self.store._read_registry()["adventures"][
+            imported["adventure_id"]
+        ]["revisions"][str(imported["revision"])]
+        revision_root, _manifest, adventure = self.store._read_installed_adventure(
+            imported["adventure_id"],
+            imported["revision"],
+            revision_info,
+        )
+        event_path = revision_root.joinpath(
+            *prepared_adventures.PurePosixPath(
+                adventure["playback_events"]["opening"]["file"]
+            ).parts
+        )
+        manifest_path = revision_root / "manifest.json"
+        event_before = event_path.read_bytes()
+        manifest_before = manifest_path.read_bytes()
+        registry_before = self.store.registry_path.read_bytes()
+        self.store.public_adventures()
+        self.assertIsNotNone(self.store._public_adventures_cache)
+
+        with (
+            patch.object(
+                self.store,
+                "_write_registry",
+                side_effect=OSError("injected registry write failure"),
+            ),
+            self.assertRaises(BatchProductionError) as raised,
+        ):
+            self.producer.execute_installed_ambience_repair(
+                imported["adventure_id"],
+                imported["revision"],
+                production,
+                preview_hash=preview["preview_hash"],
+            )
+
+        self.assertEqual(
+            raised.exception.code,
+            "ambience_repair_commit_failed",
+        )
+        self.assertEqual(event_path.read_bytes(), event_before)
+        self.assertEqual(manifest_path.read_bytes(), manifest_before)
+        self.assertEqual(self.store.registry_path.read_bytes(), registry_before)
+        self.assertIsNone(self.store._public_adventures_cache)
 
     def test_installed_ambience_repair_quality_failure_leaves_every_event_untouched(self):
         imported, _asset, production = self._install_ambience_repair_fixture()

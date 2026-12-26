@@ -772,6 +772,14 @@ class BooMyersApplication:
             "ambience_repair_apply_endpoint": (
                 "api/prepared-adventures/ambience-repair/apply"
             ),
+            "ambience_repair_adventures": [
+                {
+                    "adventure_id": adventure["adventure_id"],
+                    "revision": adventure["revision"],
+                    "title": adventure["title"],
+                }
+                for adventure in self._store().public_adventures()
+            ],
             "progress_endpoint": "api/batch-production/jobs/{job_id}/progress",
             "phrase_batch_plan_endpoint": (
                 "api/batch-production/phrase-batches/plan"

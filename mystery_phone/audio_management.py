@@ -2495,6 +2495,45 @@ class AudioLibraryManagementHandler(BaseHTTPRequestHandler):
                 "text/plain; charset=utf-8",
                 "prepared-adventure-support-report.txt",
             )
+        repair_report_match = re.fullmatch(
+            r"/api/prepared-adventures/ambience-repair/reports/"
+            r"([0-9a-f]{32}\.txt)",
+            path,
+        )
+        if repair_report_match:
+            producer = self.server.batch_producer
+            if producer is None:
+                return self._send_error(
+                    503,
+                    "No installed ambience repair reports are available.",
+                    code="ambience_repair_report_unavailable",
+                )
+            report_root = Path(producer.ambience_repair_reports_root)
+            report_path = report_root / repair_report_match.group(1)
+            try:
+                resolved_root = report_root.resolve(strict=True)
+                resolved_report = report_path.resolve(strict=True)
+                resolved_report.relative_to(resolved_root)
+                if not resolved_report.is_file():
+                    raise FileNotFoundError
+                content = resolved_report.read_bytes()
+            except FileNotFoundError:
+                return self._send_error(
+                    404,
+                    "That installed ambience repair report is not available.",
+                    code="ambience_repair_report_not_found",
+                )
+            except (OSError, ValueError):
+                return self._send_error(
+                    503,
+                    "The installed ambience repair report could not be read safely.",
+                    code="ambience_repair_report_unreadable",
+                )
+            return self._send_bytes(
+                200,
+                content,
+                "text/plain; charset=utf-8",
+            )
         fixture_match = re.fullmatch(r"/api/boomyers/fixture\.zip", path)
         if fixture_match:
             self._mobile_application()

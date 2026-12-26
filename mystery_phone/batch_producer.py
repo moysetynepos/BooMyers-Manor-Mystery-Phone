@@ -10961,6 +10961,14 @@ class BatchProducer:
                             "asset_id": reusable_id,
                             "revision": resolved["revision"],
                         }
+                rendered_model = descriptor.get(
+                    "tts_models", {}
+                ).get(turn_key)
+                if rendered_model not in TTS_MODELS:
+                    rendered_model = self._tts_model_for_turn(
+                        turn,
+                        production,
+                    )
                 if not reusable_id:
                     speech_cache = descriptor.get("speech_cache", {}).get(turn_key)
                     if speech_cache:
@@ -11043,20 +11051,13 @@ class BatchProducer:
                         products["turn_assets"][f"{event_id}:{turn_index}"] = {
                             "reuse": False,
                         }
-                rendered_model = descriptor.get(
-                    "tts_models", {}
-                ).get(turn_key)
-                if rendered_model not in TTS_MODELS:
-                    rendered_model = self._tts_model_for_turn(
-                        turn,
-                        production,
-                    )
-                if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
-                    audio = _pcm_to_wav(audio)
-                if not reusable_id:
+                    if isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
+                        audio = _pcm_to_wav(audio)
                     products["single_speech_audio_by_key"][
                         self._speech_cache_key(turn, rendered_model)
                     ] = audio
+                elif isinstance(audio, bytes) and not audio.startswith(b"RIFF"):
+                    audio = _pcm_to_wav(audio)
                 rendered_speakers.append({
                     "speaker_id": turn.get("speaker_id", ""),
                     "voice_id": turn.get("voice_id", ""),
